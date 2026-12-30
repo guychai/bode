@@ -37,12 +37,16 @@ pub const AT_BOX: u8 = 6
 pub const AT_CELL: u8 = 7
 /// The 8 bytes of such a cell in the lower half of a floating point register.
 pub const AT_PACK: u8 = 8
-/// An integer as its 64 bits, in the lower half of floating point register `reg`: it had to make room for another value (`Jc.evict`). To write it home as
-/// a double and to turn it back takes several times as long, and all rounds of a loop would wait for that.
+/// An integer as its 64 bits, in the lower half of floating point register `reg`: it had to make room for another value (`Jc.evict`), or to change its slot, and
+/// has no word for AT_RAW there.
 pub const AT_ASIDE: u8 = 9
-/// An integer as its 64 bits in memory, where no floating point register was free either: in the word of WORDS_RAW that slot `disp` has for itself, which is this one.
-/// Two slots never share such a word, so a slot that gets the value of another one takes it from a register.
+/// An integer as its 64 bits in memory, as it had to make room for another value (`Jc.evict`): in the word of WORDS_RAW that slot `disp` has for itself. To write it
+/// home as a double and to turn it back takes several times as long, and all rounds of a loop would wait for that. `disp` is always this slot: a copy of a local that
+/// reads the local's word saves next to nothing, and has to be right whenever one of the two changes or goes. Instructions of integers read the word where it is.
 pub const AT_RAW: u8 = 10
+/// An integer in the lower half of general register `reg`: it is these 32 bits with their sign, and what is in the upper half means nothing. Results of 32 bits are left
+/// like that. `Jc.load`, which `Jc.reg` calls, is the only way from here to AT_REG and so to a register that counts as a whole; `Jc.low` is for those who read 32 bits of it.
+pub const AT_HALF: u8 = 11
 
 /// Of cells with an object, a string, a boolean or an int32: what the payload is put into. One word each of `vm.jit.words`.
 pub const WORDS_CELL_OBJ: i32 = 437
@@ -62,11 +66,14 @@ pub const INT_BITS: u8 = 52
 @derive(Copy)
 pub struct Slot {
     ty: u8 = 0
+    /// Of an INT: its absolute value is at most 2 to the power of this; and for up to 31 it fits 32 bits with its sign, which 2 ** 31 does not (`up_to`).
     bits: u8 = 0
     at: u8 = 0
     reg: u8 = 0
     dirty: bool = false
     disp: i32 = 0
+    /// Its word for AT_RAW has the value too: it need not be written there again. Only until the end of a version, or a call.
+    filed: bool = false
     /// For a temporary: the local (or `this`) that it is a copy of, NONE for none.
     from: u32 = NONE
     k: Value = .Undef
@@ -589,6 +596,9 @@ priv fn Jc.prices(c: Jc) -> u32 {
     (all & ~(by_slots * 3)) | held
 }
 
+/// `Jc.fault` where a slot is in no register after it was loaded into one.
+pub const FAULT_LOAD: u32 = 17
+
 /// Notes that this cannot be translated, and which check said so for the log.
 @inline(never)
 pub fn Jc.give_up(mut c: Jc, why: u32) { if !c.failed { c.failed = true; c.fault = why } }
@@ -596,7 +606,7 @@ pub fn Jc.give_up(mut c: Jc, why: u32) { if !c.failed { c.failed = true; c.fault
 /// A free register, taken from another value if there is none. It is pinned, but belongs to no slot yet.
 pub fn Jc.take(mut c: Jc) -> u8 {
     for r in POOL {
-        if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); return r }
+        if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); c.a.whole(r); return r }
     }
     let best = NO_REG
     let least: u32 = 0
@@ -609,6 +619,7 @@ pub fn Jc.take(mut c: Jc) -> u8 {
     if best == NO_REG { c.give_up(8); return RBX }
     c.evict(best)
     c.pin(best)
+    c.a.whole(best)
     best
 }
 
@@ -652,15 +663,17 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         if c.register(i) != r { continue }
         // (nobody reads it any more)
         if !c.is_live(c.pc, i) { c.unlink(i); c.forget(i.to_u32()); c.release(i); c.slots[i] = Slot { hint: c.slots[i].hint }; continue }
-        if x == NO_REG && c.slots[i].ty == TY_INT && (c.slots[i].at == AT_REG || c.slots[i].at == AT_ASIDE) && i < RAW_SLOTS {
-            c.put_raw(i)
+        if i < RAW_SLOTS && c.slots[i].ty == TY_INT && (c.slots[i].at == AT_REG || c.slots[i].at == AT_HALF || c.slots[i].at == AT_ASIDE) {
+            if !c.slots[i].filed { c.put_raw(i, false) }
             c.let_go(r)
+            c.slots[i].filed = true
             c.slots[i].at = AT_RAW
             c.slots[i].disp = i.to_i32()
             continue
         }
-        if x == NO_REG || c.slots[i].ty != TY_INT || c.slots[i].at != AT_REG { c.send_home(i); continue }
-        if !aside { c.a.from_bits(x, r); aside = true }
+        let half = c.slots[i].at == AT_HALF
+        if x == NO_REG || c.slots[i].ty != TY_INT || !(c.slots[i].at == AT_REG || half) { c.send_home(i); continue }
+        if !aside { if half { c.a.extend32(RAX, r) }; c.a.from_bits(x, if half { RAX } else { r }); aside = true }
         c.let_go(r)
         c.hold(x + 16)
         c.slots[i].at = AT_ASIDE
@@ -670,15 +683,31 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
 
 /// The word of slot `i` for AT_RAW.
 @inline
-pub fn raw(i: u64) -> Mem { mem(R15, (WORDS_RAW + i.to_i32()) * 8) }
+pub fn raw(i: u64) -> Mem { one_word(WORDS_RAW.to_u64(), RAW_SLOTS, i) }
 
-/// Writes slot `i`, an integer, into its word. Uses rax.
-pub fn Jc.put_raw(mut c: Jc, i: u64) {
+/// Word `i` of the `n` from `from` on in `vm.jit.words`, where others see to it that there is one. If they do not, the program ends here, in all builds: the code would
+/// write over something else.
+pub fn one_word(from: u64, n: u64, i: u64) -> Mem {
+    let there: [u64; 1] = [from]
+    mem(R15, (there[if i < n { 0 } else { i }] + i).to_i32() * 8)
+}
+
+/// Whether of the word of slot `s`, at AT_RAW, all 64 bits count. For a value of at most 31 bits and a sign it is the lower half alone, so that halves of registers
+/// go there as they are.
+@inline
+pub fn Slot.is_wide(s: Slot) -> bool { s.bits > 31 }
+
+/// d = the integer of slot `s`, at AT_RAW, as a whole.
+pub fn Jc.raw_into(mut c: Jc, d: u8, s: Slot) { let m = raw(s.disp.to_u64()); if s.is_wide() { c.a.load64(d, m) } else { c.a.load32_s(d, m) } }
+
+/// Writes slot `i`, an integer, into its word; all 64 bits of it if `wide` or if its type says that these count. Uses rax.
+pub fn Jc.put_raw(mut c: Jc, i: u64, wide: bool) {
     let s = c.slots[i]
     match s.at {
         AT_REG => c.a.store64(raw(i), s.reg),
+        AT_HALF => if wide { c.a.extend32(RAX, s.reg); c.a.store64(raw(i), RAX) } else { c.a.store_half(raw(i), s.reg) },
         AT_ASIDE => c.a.fstore(raw(i), s.reg),
-        AT_RAW => {},
+        AT_RAW => { if wide && !s.is_wide() { c.raw_into(RAX, s); c.a.store64(raw(i), RAX) } },
         AT_CONST => { if s.k is .Num(x) { c.a.imm(RAX, x.to_i64()); c.a.store64(raw(i), RAX) } },
         _ => { let from = c.place(i); c.a.to_int_m(RAX, from.plus(8)); c.a.store64(raw(i), RAX) },
     }
@@ -763,11 +792,13 @@ priv fn Jc.idle_x(c: Jc) -> u8 {
 @inline
 pub fn Jc.register(c: Jc, i: u64) -> u8 {
     let s = c.slots[i]
-    if s.at == AT_REG || s.at == AT_MEM || s.at == AT_CELL { s.reg } else if s.at == AT_XMM || s.at == AT_BOX || s.at == AT_PACK || s.at == AT_ASIDE { s.reg + 16 } else { NO_REG }
+    if s.at == AT_REG || s.at == AT_HALF || s.at == AT_MEM || s.at == AT_CELL { s.reg } else if s.at == AT_XMM || s.at == AT_BOX || s.at == AT_PACK || s.at == AT_ASIDE { s.reg + 16 } else { NO_REG }
 }
 
 /// Takes slot `i` out of its register, or wherever it is, and makes its home hold the value.
 pub fn Jc.send_home(mut c: Jc, i: u64) {
+    // (mostly for a call, and what is called has numbers of its own in the words)
+    c.slots[i].filed = false
     let s = c.slots[i]
     if s.at == AT_HOME { return }
     if s.dirty { c.save(i, s) }
@@ -920,7 +951,8 @@ pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
         AT_XMM => { c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), s.reg) },
         AT_BOX => c.a.store128(to, s.reg),
         AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
-        AT_RAW => { c.a.load64(RAX, raw(s.disp.to_u64())); c.a.from_int(0, RAX); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
+        AT_HALF => { c.a.from_int32(0, s.reg); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
+        AT_RAW => { c.raw_into(RAX, s); c.a.from_int(0, RAX); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
         AT_REG => match s.ty {
             TY_INT => { c.a.from_int(0, s.reg); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
             // all 8 bytes at once: the CPU stalls when it reads more than was just written
@@ -1012,7 +1044,8 @@ pub fn Jc.store_cell(mut c: Jc, to: Mem, i: u64) {
         AT_CONST => c.cell_const(to, s.k),
         AT_XMM => c.a.fstore(to, s.reg),
         AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
-        AT_RAW => { c.a.load64(RAX, raw(i)); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
+        AT_HALF => { c.a.from_int32(0, s.reg); c.a.fstore(to, 0) },
+        AT_RAW => { c.raw_into(RAX, s); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
         AT_REG => {
             if s.ty == TY_INT { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
             c.pack_reg(s.reg, s.ty)
@@ -1071,6 +1104,7 @@ pub fn Jc.store_beside(mut c: Jc, to: Mem, i: u64) { c.wrote = true; c.store_cel
 pub fn Jc.store_var(mut c: Jc, id: u32, v: u32, to: Mem, i: u64) {
     c.drop_vars(v)
     c.store_beside(to, i)
+    if c.slots[i].at == AT_HALF { c.load(i) }
     let s = c.slots[i]
     if s.at == AT_REG && s.ty == TY_INT && s.bits <= 31 { c.add_fact(Fact { kind: CA_VAR_NUM, slot: id, v, r1: s.reg, r2: NO_REG }) }
     else if s.at == AT_XMM && s.ty == TY_NUM { c.add_fact(Fact { kind: CA_VAR_DBL, slot: id, v, r1: s.reg + 16, r2: NO_REG }) }
@@ -1083,6 +1117,7 @@ pub fn Jc.store_prop(mut c: Jc, id: u32, v: u32, to: Mem, i: u64) {
     c.wrote = true
     c.store_cell(to, i)
     if id == NONE { return }
+    if c.slots[i].at == AT_HALF { c.load(i) }
     let s = c.slots[i]
     if s.at == AT_REG && s.ty == TY_INT && s.bits <= 31 { c.add_fact(Fact { kind: CA_NUM, slot: id, v, r1: s.reg, r2: NO_REG }) }
     else if s.at == AT_XMM && s.ty == TY_NUM { c.add_fact(Fact { kind: CA_DBL, slot: id, v, r1: s.reg + 16, r2: NO_REG }) }
@@ -1125,10 +1160,18 @@ pub fn Jc.top(c: Jc) -> u64 { c.slots.len() - 1 }
 
 /// Pushes a value; a register in it must have been counted.
 @inline
-pub fn Jc.push(mut c: Jc, s: Slot) { c.slots.push(s) }
+pub fn Jc.push(mut c: Jc, s: Slot) { c.slots.push(Slot { filed: false, ..s }) }
 
-pub fn Jc.push_reg(mut c: Jc, ty: u8, r: u8) { c.hold(r); c.push(Slot { ty, at: AT_REG, reg: r, dirty: true }) }
-pub fn Jc.push_int(mut c: Jc, r: u8, bits: u8) { c.hold(r); c.push(Slot { ty: TY_INT, bits, at: AT_REG, reg: r, dirty: true }) }
+pub fn Jc.push_reg(mut c: Jc, ty: u8, r: u8) { if c.a.is_half(r) { c.a.misused = true }; c.hold(r); c.push(Slot { ty, at: AT_REG, reg: r, dirty: true }) }
+pub fn Jc.push_int(mut c: Jc, r: u8, bits: u8) { if c.a.is_half(r) { c.a.misused = true }; c.hold(r); c.push(Slot { ty: TY_INT, bits, at: AT_REG, reg: r, dirty: true }) }
+/// The integer that the lower half of `r` is; the upper half means nothing.
+pub fn Jc.push_half(mut c: Jc, r: u8, bits: u8) {
+    // (checked code gets rubbish there: who reads it, shows at once)
+    if c.checking != 0 { c.a.imm(RAX, 0x5B3D7F1900000000); c.a.mov32(r, r); c.a.or64(r, RAX) }
+    c.a.half(r)
+    c.hold(r)
+    c.push(Slot { ty: TY_INT, bits, at: AT_HALF, reg: r, dirty: true })
+}
 pub fn Jc.push_x(mut c: Jc, x: u8) { c.hold(x + 16); c.push(Slot { ty: TY_NUM, at: AT_XMM, reg: x, dirty: true }) }
 /// A value in memory at `reg` + `disp`.
 pub fn Jc.push_mem(mut c: Jc, ty: u8, r: u8, disp: i32, hint: Value) { c.hold(r); c.push(Slot { ty, at: AT_MEM, reg: r, disp, dirty: true, hint }) }
@@ -1164,6 +1207,9 @@ pub fn bits_for(v: i64) -> u8 {
     n
 }
 
+/// `Slot.bits` of a result whose absolute value may be 2 ** `bits`: -32768 * -65536 and -(-(2 ** 31)) are one more than what 31 stands for.
+pub fn up_to(bits: u8) -> u8 { if bits == 31 { 32 } else { bits } }
+
 pub fn const_slot(k: Value) -> Slot {
     let ty: u8 = match k {
         .Undef => TY_UNDEF, .Null => TY_NULL, .Bool(_) => TY_BOOL, .Str(_) => TY_STR, .Obj(_) => TY_OBJ, .Empty => TY_EMPTY,
@@ -1195,15 +1241,18 @@ pub fn Jc.copied(mut c: Jc, i: u64) -> Slot {
     if id == NONE && s.at != AT_CONST && (s.ty == TY_OBJ || s.ty <= TY_SOME) { id = c.name_it(i) }
     let r = c.register(i)
     if r != NO_REG { c.hold(r) }
-    let s2 = Slot { from: id, dirty: true, ..s }
+    let s2 = Slot { from: id, dirty: true, filed: false, ..s }
     if s.at == AT_HOME { s2.at = AT_SLOT; s2.disp = i.to_i32(); c.copies = true }
     s2
 }
 
+/// Whether it is known where the bytes of this object are, a typed array: mostly nobody asks for more than those.
+priv fn Jc.has_place(c: Jc, id: u32) -> bool { for f in c.facts { if f.slot == id && f.is_place() { return true } }; false }
+
 /// Pushes a copy of slot `i`. A local whose type is known goes into a register first, where both can use it.
 pub fn Jc.push_copy_of(mut c: Jc, i: u64) {
     let s = c.slots[i]
-    if s.at == AT_HOME && (s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL) { c.load(i) }
+    if s.at == AT_HOME && (s.ty == TY_NUM || s.ty == TY_INT || (s.ty == TY_OBJ && !c.has_place(c.identity(i))) || s.ty == TY_STR || s.ty == TY_BOOL) { c.load(i) }
     let s2 = c.copied(i)
     c.push(s2)
 }
@@ -1252,12 +1301,14 @@ pub fn Jc.uproot(mut c: Jc, n: u64) {
         else if c.slots[i].at == AT_RAW {
             // (it has a word of its own only where it is now)
             let x = c.take_x()
-            c.a.fload(x, raw(i))
+            let s = c.slots[i]
+            if s.is_wide() { c.a.fload(x, raw(i)) } else { c.raw_into(RAX, s); c.a.from_bits(x, RAX) }
             c.hold(x + 16)
             c.slots[i].at = AT_ASIDE
             c.slots[i].reg = x
         }
         c.slots[i].dirty = true
+        c.slots[i].filed = false
     }
 }
 
@@ -1292,7 +1343,7 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
         c.slots[i] = Slot { ty: s.ty, bits: s.bits, at: AT_HOME, dirty: false, hint: s.hint }
     } else {
         c.release(i)
-        c.slots[i] = Slot { dirty: true, from: NONE, ..s }
+        c.slots[i] = Slot { dirty: true, from: NONE, filed: false, ..s }
     }
     // the temporary is a copy of this local from now on
     if v >= c.fixed() { c.slots[v].from = i.to_u32() }
@@ -1311,14 +1362,21 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
 pub fn Jc.load(mut c: Jc, i: u64) {
     let s = c.slots[i]
     if s.at == AT_REG || s.at == AT_XMM { let r = c.register(i); c.pin(r); return }
+    if s.at == AT_HALF {
+        c.pin(s.reg)
+        c.a.extend32(s.reg, s.reg)
+        for k in 0..c.slots.len() { if c.slots[k].at == AT_HALF && c.slots[k].reg == s.reg { c.slots[k].at = AT_REG } }
+        return
+    }
     if s.at == AT_BOX || s.at == AT_PACK { c.unbox(i); return }
     if s.at == AT_ASIDE { c.take_back(i); return }
     if s.at == AT_RAW {
         let into = c.take()
-        c.a.load64(into, raw(i))
+        c.raw_into(into, s)
         c.hold(into)
         c.slots[i].at = AT_REG
         c.slots[i].reg = into
+        c.slots[i].filed = true
         return
     }
     // a base register in use must survive until the load is done
@@ -1414,7 +1472,15 @@ pub fn Jc.unbox(mut c: Jc, i: u64) {
 }
 
 /// The general register of slot `i`: INT, BOOL, OBJ or STR.
-pub fn Jc.reg(mut c: Jc, i: u64) -> u8 { c.load(i); c.slots[i].reg }
+pub fn Jc.reg(mut c: Jc, i: u64) -> u8 {
+    c.load(i)
+    // this must not happen: the number of the register would be a left over one, and the code wrong
+    if c.slots[i].at != AT_REG { c.give_up(FAULT_LOAD) }
+    c.slots[i].reg
+}
+
+/// The same for an INT of which only the lower 32 bits are read.
+pub fn Jc.low(mut c: Jc, i: u64) -> u8 { if c.slots[i].at == AT_HALF { c.pin(c.slots[i].reg); c.slots[i].reg } else { c.reg(i) } }
 
 /// The value of slot `i`, a NUM or INT, as a double. The register may be the slot's own: not to be changed.
 pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
@@ -1427,7 +1493,8 @@ pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
         return x
     }
     if c.slots[i].at == AT_ASIDE { let x = c.take_x(); if c.slots[i].at == AT_ASIDE { c.a.fbits(RAX, c.slots[i].reg); c.a.from_int(x, RAX); return x } }
-    if c.slots[i].at == AT_RAW { let x = c.take_x(); c.a.load64(RAX, raw(i)); c.a.from_int(x, RAX); return x }
+    if c.slots[i].at == AT_RAW { let x = c.take_x(); let s = c.slots[i]; c.raw_into(RAX, s); c.a.from_int(x, RAX); return x }
+    if c.slots[i].at == AT_HALF { c.pin(c.slots[i].reg); let x = c.take_x(); c.a.from_int32(x, c.slots[i].reg); return x }
     let r = c.reg(i)
     let x = c.take_x()
     c.a.from_int(x, r)
@@ -1603,7 +1670,7 @@ pub fn Jc.narrow(mut c: Jc, i: u64, r: u8) {
         c.release(k)
         c.hold(r)
         let dirty = c.slots[k].dirty
-        c.slots[k] = Slot { ty: TY_INT, bits: 31, at: AT_REG, reg: r, dirty: dirty, ..c.slots[k] }
+        c.slots[k] = Slot { ty: TY_INT, bits: 31, at: AT_REG, reg: r, dirty, filed: false, ..c.slots[k] }
     }
 }
 
@@ -1661,6 +1728,8 @@ pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
             let s = c.slots[i]
             if s.at == AT_HOME || !s.dirty || !c.is_live(c.pc, i) { continue }
             let disp = s.disp
+            // (an exit does not know how many bits there are)
+            if s.at == AT_RAW { disp = disp * 2 + (if s.is_wide() { 1 } else { 0 }) }
             if s.at == AT_CONST { disp = -1; if s.k is .Undef {} else { disp = place_of_const(mut c.saved_k, s.k).to_i32() } }
             c.saves.push(Saved { disp, slot: i.to_u16(), how: s.at * 16 + s.ty, reg: s.reg })
         }
@@ -1675,10 +1744,13 @@ pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
 
 /// Writes values home.
 pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>, saved_k: Vec<Value>) {
+    // (the registers are as they were elsewhere, and each of these says how that is)
+    c.a.halves = 0
     for j in from..to {
         let s = saves[j]
         let at = s.how / 16
-        c.save(s.slot.to_u64(), Slot { ty: s.how % 16, at, reg: s.reg, disp: s.disp, k: if at == AT_CONST && s.disp >= 0 { saved_k[s.disp.to_u64()] } else { .Undef } })
+        let (disp, bits) = if at == AT_RAW { (s.disp / 2, if s.disp & 1 != 0 { WIDE_BITS } else { 31u8 }) } else { (s.disp, 0u8) }
+        c.save(s.slot.to_u64(), Slot { ty: s.how % 16, bits, at, reg: s.reg, disp, k: if at == AT_CONST && s.disp >= 0 { saved_k[s.disp.to_u64()] } else { .Undef } })
     }
 }
 
@@ -1722,6 +1794,7 @@ pub fn Jc.write_stubs(mut c: Jc) {
 pub fn Jc.flush(mut c: Jc, pc: u32) {
     c.enter_tries(0)
     for i in 0..c.slots.len() {
+        c.slots[i].filed = false
         if c.slots[i].at == AT_HOME { continue }
         if !c.is_live(pc, i) {
             c.release(i)
