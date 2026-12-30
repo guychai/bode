@@ -235,6 +235,8 @@ pub struct JitFun {
     loops: Vec<JitLoop>
     /// Locals whose value may still be read, for the first 63; bit 63 stands for all others.
     live: Vec<u64>
+    /// By instruction: the number of the local that it reads, READS_THIS, READS_NO_MORE, READS_MAYBE, READS_ON and the instruction that comes next instead of the one behind it, or NONE.
+    reads: Vec<u32> = []
     /// By instruction: the first version.
     heads: Vec<u32>
     versions: Vec<Version>
@@ -442,6 +444,11 @@ pub struct Jc {
     builds: Vec<Build> = []
     /// Where functions return to whose frames were made late: label, exit and depth.
     returns: Vec<(u32, u32, u32, bool)> = []
+    /// Where `call_out` goes if the function is closure `callee`: a door, or 0. Calls that found another one: label, and where they go on.
+    door: u64 = 0
+    callee: u32 = NONE
+    callee_env: u32 = NONE
+    others: Vec<(u32, u32)> = []
     /// Instructions of other functions in this piece.
     taken: u64 = 0
     /// For `Later.inner`; `outer_at` is the number of the present callers in `outers`, NONE if they are not in it.
@@ -479,6 +486,7 @@ pub struct Jc {
     last_exit: (u32, u8, u32, u32)
     moves: u32 = 0
     leave: u64
+    out: u64
     /// As in `JitState`.
     await_out: u64
     async_out: u64
@@ -608,6 +616,75 @@ pub const FAULT_LOAD: u32 = 17
 @inline(never)
 pub fn Jc.give_up(mut c: Jc, why: u32) { if !c.failed { c.failed = true; c.fault = why } }
 
+/// In `JitFun.reads`: the instruction that comes next, a loop's first or where a branch meets the others; that `this` is read; that the function returns; and that it may go on elsewhere.
+pub const READS_ON: u32 = 0x80000000
+pub const READS_THIS: u32 = 0x7FFFFFFF
+pub const READS_NO_MORE: u32 = 0x7FFFFFFE
+pub const READS_MAYBE: u32 = 0x7FFFFFFD
+/// With so many conditions within sight nobody knows what is read next.
+priv const MANY_CONDITIONS: u32 = 3
+/// So many instructions are looked at for the next that reads a value; and so many slots.
+priv const SIGHT: u32 = 100
+priv const SIGHT_SLOTS: u64 = 256
+/// To write a value to its home first is as dear as so many instructions less until it is read again; if it has to become a double for that, twice as dear.
+priv const HOMEWARD: u32 = 8
+/// About when an operand that is `k` below the top is read, by `k`, and when the bytes of a view are.
+priv const OPERAND_AWAY: u32 = 4
+priv const BYTES_AWAY: u32 = 12
+
+/// The register whose value is read last of all that hold one, of those that can be taken away: in long straight code, as that of hash functions, it is not the one
+/// that was used longest ago. `best`, which is that, among many conditions.
+priv fn Jc.last_wanted(c: Jc, best: u8) -> u8 {
+    let next: [u32; 256] = [SIGHT; 256]
+    // when the function that is a part of its caller is done
+    let back = SIGHT
+    let maybe: u32 = 0
+    let level = c.outer.len()
+    let (body, low, this_at) = (c.at.body, c.at.low, c.at.this_at)
+    let pc = c.pc.to_u64()
+    for k in 0..SIGHT {
+        let x = NONE
+        if body == c.at.body { if pc >= c.f.reads.len() { break }; x = c.f.reads[pc] }
+        else {
+            let open = c.bodies[body.to_u64()].open
+            if open == NONE || pc >= c.opened[open.to_u64()].reads.len() { break }
+            x = c.opened[open.to_u64()].reads[pc]
+        }
+        pc += 1
+        if x == NONE { continue }
+        if x == READS_MAYBE { maybe += 1; if maybe == MANY_CONDITIONS { return best }; continue }
+        if x & READS_ON != 0 { pc = (x & ~READS_ON).to_u64(); continue }
+        if x == READS_NO_MORE {
+            if level == 0 { break }
+            level -= 1
+            back = std.num.min(back, k)
+            body = c.outer[level].body
+            low = c.outer[level].low
+            this_at = c.outer[level].this_at
+            pc = c.outer[level].next.to_u64()
+            continue
+        }
+        let i = if x == READS_THIS { this_at } else { low + 1 + x.to_u64() }
+        if i < SIGHT_SLOTS && next[i] == SIGHT { next[i] = k }
+    }
+    let away: [u32; 16] = [SIGHT; 16]
+    for f in c.facts { if f.kind == CA_BYTES && f.r1 < 16 { away[f.r1.to_u64()] = BYTES_AWAY } }
+    for i in 0..c.slots.len() {
+        let r = c.register(i)
+        if r >= 16 || !c.is_live(c.pc, i) { continue }
+        let n = if i >= c.fixed() { OPERAND_AWAY * (c.slots.len() - i).to_u32() } else if !c.is_local(i) { back + OPERAND_AWAY } else if i < SIGHT_SLOTS { next[i] } else { SIGHT }
+        if c.slots[i].dirty && !c.slots[i].filed { n = n.saturating_sub(if c.slots[i].ty == TY_INT && i >= RAW_SLOTS { HOMEWARD * 2 } else { HOMEWARD }) }
+        away[r.to_u64()] = std.num.min(away[r.to_u64()], n)
+    }
+    let last = best
+    for r in POOL {
+        if c.pins & reg_bit(r) != 0 { continue }
+        let (x, y) = (away[r.to_u64()], away[last.to_u64()])
+        if x > y || (x == y && c.used[r.to_u64()] < c.used[last.to_u64()]) { last = r }
+    }
+    last
+}
+
 /// A free register, taken from another value if there is none. It is pinned, but belongs to no slot yet.
 pub fn Jc.take(mut c: Jc) -> u8 {
     for r in POOL {
@@ -621,6 +698,7 @@ pub fn Jc.take(mut c: Jc) -> u8 {
         let price = (prices >> (r.to_u32() * 2)) & 3
         if best == NO_REG || price < least || (price == least && c.used[r.to_u64()] < c.used[best.to_u64()]) { best = r; least = price }
     }
+    if least >= 2 { best = c.last_wanted(best) }
     if best == NO_REG { c.give_up(8); return RBX }
     c.evict(best)
     c.pin(best)
