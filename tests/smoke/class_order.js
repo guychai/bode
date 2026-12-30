@@ -26,6 +26,7 @@ const table = [
   `class { static ['proto' + 'type']() {} a() {} }`,
   `class { static get ['prototype']() {} a() {} }`,
   `class { static 'prototype'() {} }`,
+  `class { static [say('proto') + 'type'] = say('value'); static [say('after')]() {} }`,
   `class { get constructor() {} }`,
   `class { ['constructor']() { return 'not it'; } a() {} b() {} }`,
   `class { 'constructor'() { this.made = 1; } a() {} b() {} }`,
