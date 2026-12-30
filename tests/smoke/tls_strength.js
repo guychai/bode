@@ -124,8 +124,27 @@ async function comingBack() {
   }
   assert.throws(() => new tls.TLSSocket().setSession(5), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE', message: 'Session must be a buffer' });
 }
+/** The connection comes before its sessions, no key is longer than HKDF can make, and what is stapled must be bytes. */
+async function details() {
+  const server = tls.createServer({ key, cert: read('sha256.pem') }).listen(0, '127.0.0.1'), seen = [];
+  await once(server, 'listening');
+  server.on('secureConnection', (s) => { seen.push('connection'); s.on('error', () => {}); }).on('newSession', (id, session, done) => { seen.push('session'); done(); }).on('tlsClientError', (e) => seen.push(e.code));
+  const o = { port: server.address().port, host: '127.0.0.1', servername: 'a.test', ca };
+  let s = tls.connect(o);
+  await once(s, 'session');
+  assert.deepStrictEqual(seen, ['connection', 'session', 'session']);
+  assert.strictEqual(s.exportKeyingMaterial(4000, 'x').length, 4000);
+  assert.throws(() => s.exportKeyingMaterial(70000, 'x'), { code: 'ERR_SSL_INTERNAL_ERROR' });
+  s.destroy();
+  server.on('OCSPRequest', (cert, issuer, done) => done(null, 'text'));
+  s = tls.connect({ ...o, requestOCSP: true });
+  await new Promise((resolve) => { s.on('error', resolve); });
+  assert.strictEqual(seen[3], 'ERR_INVALID_ARG_TYPE');
+  server.close();
+}
 
 (async () => {
+  await details();
   await comingBack();
   await signatures();
   await lists();
