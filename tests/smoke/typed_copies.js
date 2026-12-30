@@ -25,6 +25,12 @@ for (const A of KINDS) attempt(`${A.name} into the others`, () => {
   return [...new Set(errors)].join('; ');
 });
 
+// which of two errors comes first
+{
+  const a = new Uint8Array(4), b = new BigInt64Array(8), none = new BigInt64Array(0);
+  for (const [to, from, at] of [[a, b, 0], [a, b.subarray(6), 0], [a, b.subarray(6), 9], [a, b.subarray(6), -1], [a, none, 0], [a, none, 5], [b, a, 0], [b, a, 7], [b, new Uint8Array(0), 8]]) attempt(`set of ${from.length} at ${at}`, () => to.set(from, at));
+}
+
 // parts
 for (const K of KINDS) {
   const a = big(K) ? new K([5n, 3n, 4n, 1n]) : new K([5, 3, 4, 1]);
