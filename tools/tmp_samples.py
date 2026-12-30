@@ -11,13 +11,17 @@ try:
         q = l.split()
         if len(q) > 5 and q[5].startswith('/') and 'x' in q[1]: maps.append((int(q[0].split('-')[0], 16), int(q[0].split('-')[1], 16), int(q[2], 16), q[5]))
 except FileNotFoundError: pass
+memory = open(f'/proc/{pid}/mem', 'rb', 0)
+def stack(sp):
+    try: memory.seek(sp); return memory.read(1600)
+    except OSError: return b''
 while len(ips) < want:
     if libc.ptrace(0x4207, pid, 0, 0) != 0: break
     try: _, st = os.waitpid(pid, 0x40000000)
     except ChildProcessError: break
     if os.WIFEXITED(st) or os.WIFSIGNALED(st): break
     if libc.ptrace(12, pid, 0, ctypes.addressof(regs)) != 0: break
-    ips.append((log.tell() if False else os.path.getsize('/tmp/samples.log'), regs[16], regs[15] and regs[10])); libc.ptrace(7, pid, 0, 0); time.sleep(0.0009)
+    ips.append((log.tell() if False else os.path.getsize('/tmp/samples.log'), regs[16], stack(regs[19]))); libc.ptrace(7, pid, 0, 0); time.sleep(0.0009)
 try: os.kill(pid, 9)
 except ProcessLookupError: pass
 # what was at an address at the time: the last piece printed before the sample
@@ -55,7 +59,20 @@ def name_of(ip):
                     return ('' if 'bode' in f else 'libc ') + (re.sub(r'(_[0-9a-f]{20,})?\$[0-9a-f]{32}$', '', t[k][1].split('@')[0]).replace('blood$bode_bode.', '').replace('blood$', '') if k >= 0 else '?')
     return 'nowhere'
 native = collections.Counter()
-for at, ip, _ in ips:
+import struct
+groups, callers = collections.Counter(), collections.Counter()
+ran = [m for m in maps if 'bode' in m[3]]
+def after_call(p):
+    return any(a <= p < b for a, b, _, _ in ran)
+def group(q):
+    if re.match(r'(Jc|Asm|ExitTable|WayTable|JitFun|JitExit|SlotTable|BlockTable)\.|Vm\.jit_(?!handle_in|enter|run|invoke|through|mark|equal|call|array_room|returns|settled|room|job)|(put_num|const_slot|place_of_const|same_const|has_reg)$', q): return 'making machine code'
+    if re.match(r'(Parser|Lexer|Compiler|Scope)\.', q): return 'parser and compiler'
+    if re.search(r'mark|sweep|collect|room_for_objs|\bgc|Gc|crew|helper', q): return 'collector'
+    if re.match(r'rx_|Vm\.rx_|Rx', q): return 'regular expressions'
+    if re.match(r'Vm\.(exec|enter_closure|op_|call_op|push_frame|jit_handle_in|jit_enter|jit_run|jit_through)', q): return 'interpreter, in and out'
+    if q.startswith(('std.', 'libc ', 'nowhere')): return None
+    return 'natives and the rest'
+for at, ip, st in ips:
     hit = None
     for i in reversed(bypage.get(ip >> 12, [])):
         s = starts[i]
@@ -66,6 +83,16 @@ for at, ip, _ in ips:
         else: kinds['op ' + hit[3][k][1]] += 1; places[hit[3][k][2] + ' ' + hit[3][k][1]] += 1
     elif shared and low <= ip < first: kinds['shared ' + shared[bisect.bisect_right(keys, ip) - 1][1]] += 1
     else:
-        q = name_of(ip); native[q] += 1; kinds['libc' if q.startswith('libc ') else 'nowhere' if q == 'nowhere' else 'bode'] += 1
+        q = name_of(ip); g = group(q); chain = [q]
+        if g is None:
+            for (w,) in struct.iter_unpack('<Q', st[:len(st) // 8 * 8]):
+                if after_call(w):
+                    z = name_of(w - 1); chain.append(z); g = group(z)
+                    if g: break
+            callers[' < '.join([chain[0], chain[-1]])] += 1
+        groups[g or '?'] += 1
+        native[q] += 1; kinds['libc' if q.startswith('libc ') else 'nowhere' if q == 'nowhere' else 'bode'] += 1
 n = len(ips); print(n, 'samples'); print('  '.join(f'{k} {100 * v / n:.1f}' for k, v in kinds.most_common(45))); print('places:', '  '.join(f'{k} {100 * v / n:.1f}' for k, v in places.most_common(12)))
 print('native:', '  '.join(f'{k} {100 * v / n:.1f}' for k, v in native.most_common(60)))
+print('groups:', '  '.join(f'{k} {100 * v / n:.1f}' for k, v in groups.most_common()))
+print('called by:', '  '.join(f'{k} {100 * v / n:.1f}' for k, v in callers.most_common(25)))
