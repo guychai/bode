@@ -77,4 +77,25 @@ const either = (i) => { if (i % 3 === 0) return { s: `t${i}`, o: [i] }; return {
 function many(n) { let len = 0, last; for (let i = 0; i < n; i++) { const { s, o } = either(i); len += s.length; last = o; if (i % 5000 === 0 && typeof gc === 'function') gc(); } return [len, last]; }
 say(many(20000));
 
+// a round of blake2 with halves of 64 bits, whose functions are properties: they are known only once they have run
+const u64 = {
+  low: (a, b, c) => (a >>> 0) + (b >>> 0) + (c >>> 0), high: (l, a, b, c) => (a + b + c + ((l / 2 ** 32) | 0)) | 0,
+  rotH: (h, l, n) => (h >>> n) | (l << (32 - n)), rotL: (h, l, n) => (h << (32 - n)) | (l >>> n), bigH: (h, l, n) => (h << (64 - n)) | (l >>> (n - 32)), bigL: (h, l, n) => (h >>> (n - 32)) | (l << (64 - n)),
+};
+const V = Uint32Array.from({ length: 32 }, (_, i) => i * 0x9e3779b1), W = Uint32Array.from({ length: 32 }, (_, i) => i * 0x85ebca77);
+function G(a, b, c, d, x) {
+  const Xl = W[x], Xh = W[x + 1];
+  let Al = V[2 * a], Ah = V[2 * a + 1], Bl = V[2 * b], Bh = V[2 * b + 1], Cl = V[2 * c], Ch = V[2 * c + 1], Dl = V[2 * d], Dh = V[2 * d + 1];
+  const ll = u64.low(Al, Bl, Xl);
+  Ah = u64.high(ll, Ah, Bh, Xh); Al = ll | 0;
+  ({ Dh, Dl } = { Dh: Dl ^ Al, Dl: Dh ^ Ah });
+  ({ h: Ch, l: Cl } = add(Ch, Cl, Dh, Dl));
+  ({ Bh, Bl } = { Bh: Bh ^ Ch, Bl: Bl ^ Cl });
+  ({ Bh, Bl } = { Bh: u64.rotH(Bh, Bl, 24), Bl: u64.rotL(Bh, Bl, 24) });
+  ({ Dh, Dl } = { Dh: u64.bigH(Dh, Dl, 63), Dl: u64.bigL(Dh, Dl, 63) });
+  V[2 * a] = Al; V[2 * a + 1] = Ah; V[2 * b] = Bl; V[2 * b + 1] = Bh; V[2 * c] = Cl; V[2 * c + 1] = Ch; V[2 * d] = Dl; V[2 * d + 1] = Dh;
+}
+for (let i = 0; i < 3000; i++) { G(i & 3, 4 + (i & 3), 8 + (i & 3), 12 + (i & 3), i % 31); if (i === 2 || i === 700) say(V.join()); }
+say(V.join());
+
 console.log(seen.join('\n'));
