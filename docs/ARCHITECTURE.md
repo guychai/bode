@@ -154,7 +154,7 @@ Add a kind of program there rather than a larger one. A function that has change
 Compare speeds only between builds made the same way.
 
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
-several runs, taking turns). Measure before and after a change to anything below.
+several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
 - **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
@@ -395,6 +395,8 @@ A program with a large heap spends much of its time on pages: the system makes e
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
 so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
+The table of objects grows by moving its pages (`grow_table`), which the system only does for one mapping: so whatever is mapped or asked for on a part of it has to be made the same
+everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which of both happened.
 
 ### Code and names
 
@@ -613,11 +615,12 @@ In `lib/internal`, on top of the records above:
   `src/node_module.blood` (`sys` ids 200 to 219).
 - **Asynchronous hooks** run in a thread of their own, as in Node. The program sends
   one request at a time and blocks for the answer. Seen from outside: what `register()` passes has to survive structured cloning.
-- **The compile cache holds no byte code.** An entry has what the loader works out from a file before
+- **The compile cache** (`compile_cache.js`). An entry has what the loader works out from a file before
   running it: whether a file that does not say so is an ES module, the names a CommonJS module
-  exports, and TypeScript without its types. It is used only while the source is unchanged. The
+  exports, and TypeScript without its types; and the byte code of the functions that ran (next section). It is used only while the source is unchanged. The
   directory layout, return values and `NODE_DEBUG_NATIVE=COMPILE_CACHE` messages are as in Node, but
-  the files cannot be exchanged with Node's.
+  the files cannot be exchanged with Node's. An entry is only written again when a run called many functions that are not in it (`lacksCode`; Node never does). Tools switch
+  the cache on for themselves: tsc, webpack, eslint, prettier, vite, vitest, npm, pnpm and rolldown do.
 - **TypeScript**: the parser itself accepts types when `Parser.ts` is set, and notes what to remove.
   Every removed character leaves a space (two for one outside the BMP), so lines and columns stay.
   Then the text is parsed again as JavaScript. Where the lines around removed text would join, a `;`
@@ -1419,7 +1422,7 @@ byte and nothing else.
 - `lib/internal/sea_build.js` has `--experimental-sea-config`, which writes the note's content, and `--build-sea`, which
   writes an executable. `addNote` puts the note behind everything else, together with a longer copy of the table of
   segments, both in a segment of their own on pages of their own. Nothing that was in the file moves.
-- The code cache holds no code, like the compile cache: it says that this version of bode compiled this source. A syntax
+- The code cache of a CommonJS program is its byte code ("Code that is kept"); of a module it only says that this version of bode compiled this source. A syntax
   error is found when the program is built, and a cache that does not belong to the source gives Node's warning.
 - Only ELF executables of 64 bits can be written: there is no bode for other systems yet.
 
@@ -1440,7 +1443,7 @@ before and after.
   and the build ends with an error that names them, since a heap without them would fail later and in stranger ways.
   Workers are refused when they are created, as in Node.
 - **Only for the same build.** The numbers of natives and opcodes differ between builds, so a snapshot carries a
-  number made from the machine code (`build_number`). It, the length and a checksum are compared before anything is
+  number of the binary (`build_number`): `tools/gen_image.mjs` makes it of every byte and leaves it in the image. It, the length and a checksum are compared before anything is
   read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
   program that is started with it: the checksum finds damage, not malice.
 - **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
@@ -1454,6 +1457,25 @@ before and after.
   start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
 - **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
   the configuration says `withoutCodeCache`.
+
+## Code that is kept
+
+`src/code_cache.blood` packs the compiled code of a script or module as bytes, and puts it into the tables of another process without parsing the text. The compile cache, `cachedData` of
+`vm.Script`, `vm.compileFunction` and `vm.SourceTextModule`, and applications with a code cache use it. A program that loads many small files starts with 12 to 25 % less
+CPU time, one large file loads in half of the time, and what then runs for long gains nothing (`tools/bench/programs.mjs`).
+
+- **What is in it.** The functions that something had called when it was packed, with their instructions as the compiler made them (`compiled_op` takes back what the interpreter put there); the
+  others with their description only. For these, the state of the compiler (names, scopes, parameters, places of the bodies; "Start-up" under "What makes it fast") follows as one block with names of
+  its own. It stays packed (`LibraryUnit.saved`) until the first of these functions is called (`wake_saved`), which a program that does the same as the last time never does.
+- **Numbers.** Atoms, functions, side tables and import cells are numbers in tables of the `Vm`; within packed code they are numbers of its own. `packed_op` and `Unpacker.op` translate. **A new instruction
+  that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
+- **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
+  is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
+  only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
+  read and write the same ones at the same time.
+- **Tests**: `node tools/cachetest.mjs` (the same output with and without, damaged and exchanged entries, many at a time). `BODE_DEFER=again` packs and loads all code right after it was compiled, `always,again` also lets
+  each function wait: the suites have to pass with both.
 
 ## The library's image
 
