@@ -144,6 +144,15 @@ way('many-kinds', (i) => { const p = [{ a: 1 }, new Proxy({ a: 2 }, {}), new Pro
   way('typed-length', () => p.length); way('typed-length-two', () => q.length); way('typed-length-keys', (i) => p[['length', 'x', 1][i % 3]], 60); way('typed-length-mixed', (i) => (i & 1 ? p : u).length, 60); way('typed-length-list', (i) => [l, [1], p][i % 3].length, 60);
   way('typed-length-super', () => o.l); way('typed-length-under', () => o.length); way('typed-length-receivers', (i) => Reflect.get(u, 'length', [u, p, new Uint8Array(7), o, 5][i % 5]), 60); way('typed-length-trap', (i) => new Proxy(u, { get: (t, k, r) => Reflect.get(t, k, i & 1 ? t : r) }).length, 60); }
 
+// a trap that is something else once the access is hot, in the handler itself or above it
+{ const odd = { object: {}, array: [], regexp: /a/, number: 5, cls: class K {}, native: Math.max, bound: function (...a) { return a.length; }.bind(null), proxy: new Proxy((...a) => a.length, {}), notCalled: new Proxy({}, {}) };
+  const uses = { get: { name: (p) => p.x, number: (p) => p[1], key: (p, k) => p[k], reflect: (p) => Reflect.get(p, 'x') }, has: { name: (p) => 'x' in p, number: (p) => 1 in p, key: (p, k) => k in p, reflect: (p) => Reflect.has(p, 'x') },
+    set: { name: (p) => { p.x = 1; return 'set'; }, number: (p) => { p[1] = 1; return 'set'; }, key: (p, k) => { 'use strict'; p[k] = 1; return 'set'; }, reflect: (p) => Reflect.set(p, 'x', 1) } };
+  for (const [trap, all] of Object.entries(uses)) for (const [use, f] of Object.entries(all)) for (const [name, other] of Object.entries(odd)) for (const above of [false, true]) {
+    const h = { [trap]: () => 1 }, p = new Proxy({}, above ? Object.create(h) : h), run = new Function('f', `return (p, k) => f(p, k); // ${trap} ${use} ${name} ${above}`)(eval(`(${f})`));
+    way(`not-a-trap-${trap}-${use}-${name}${above ? '-above' : ''}`, (i) => { if (i === 500) h[trap] = other; if (i === 550) h[trap] = () => 1; return run(p, i & 1 ? 'x' : 'y'); });
+  } }
+
 // a trap that is no part of the function that has the access, which is one of another
 { const seen = [], q = new Proxy({ a: 1 }, { set: function () { return Reflect.set(...arguments); }, get: function () { return Reflect.get(...arguments); } }), f = (q) => { 'use strict'; let n = 0; try { q.b = null; } catch (e) { seen.push(e.message); } n += q.a; return n; }, g = (...all) => f(...all); way('not-inlined', () => [g(q), seen.length]); }
 
