@@ -53,6 +53,7 @@ priv fn close_side(at: u64, alone: bool) needs { Native, std.Unsafe } {
 pub fn Vm.release_links(mut vm: Vm) needs { Io } {
     let all = std.mem.replace(mut vm.node.links, [])
     for at in all { close_side(at, false) }
+    for m in std.mem.replace(mut vm.node.unsent, []) { Native.free(m) }
 }
 
 priv fn Vm.link_lost(mut vm: Vm, at: u64) {
@@ -61,11 +62,12 @@ priv fn Vm.link_lost(mut vm: Vm, at: u64) {
     if i < vm.node.links.len() { let _ = try vm.node.links.swap_remove(i) }
 }
 
-/// Queues a message for the other side and wakes it, unless it knows already.
-priv fn Vm.link_put(mut vm: Vm, at: u64, fd: i32, parts: [Value]) needs { Io } {
+/// A message with these parts, or 0 if there is not enough memory.
+priv fn Vm.link_make(mut vm: Vm, parts: [Value]) -> u64 needs { Io } {
     let size: u64 = (2 + parts.len()) * 8
     for p in parts { if vm.view_span(p) is .Some((_, _, len)) { size += len } }
     let m = Native.malloc(size)
+    if m == 0 { return 0 }
     poke64(m, 0)
     poke64(m + 8, parts.len())
     let to = m + (2 + parts.len()) * 8
@@ -79,6 +81,11 @@ priv fn Vm.link_put(mut vm: Vm, at: u64, fd: i32, parts: [Value]) needs { Io } {
         vm.bufs.data[slot.to_u64()] = bytes
         to += len
     }
+    m
+}
+
+/// Queues a message for the other side and wakes it, unless it knows already.
+priv fn Vm.link_put(mut vm: Vm, at: u64, fd: i32, m: u64) needs { Io } {
     let side = side_of(at ^ 1)
     let _ = Native.mutex_lock(pair_of(at))
     let gone = peek64(side + LK_STATE * 8) == LINK_CLOSED
@@ -94,7 +101,17 @@ priv fn Vm.link_put(mut vm: Vm, at: u64, fd: i32, parts: [Value]) needs { Io } {
     if !told { let _ = send_byte(fd, []) }
 }
 
-/// The next message: its frame, or an array of the frame and its buffers; undefined if none waits.
+/// Takes a message off the list of those that wait for their descriptors to go first. False if it is not there: a thread that was stopped begins again with it.
+priv fn Vm.link_unsent(mut vm: Vm, m: u64) -> bool {
+    let i: u64 = 0
+    while i < vm.node.unsent.len() && vm.node.unsent[i] != m { i += 1 }
+    if i == vm.node.unsent.len() { return false }
+    let _ = try vm.node.unsent.swap_remove(i)
+    true
+}
+
+/// The next message: its frame, or an array of the frame and its buffers; undefined if none waits. If there is not enough memory for it, it
+/// is lost, and this gives the number of descriptors that came for it.
 priv fn Vm.link_take(mut vm: Vm, at: u64) -> Value needs { Io } fails { Throw } {
     let side = side_of(at)
     if peek64(side + LK_FIRST * 8) == 0 { return .Undef }
@@ -112,7 +129,14 @@ priv fn Vm.link_take(mut vm: Vm, at: u64) -> Value needs { Io } fails { Throw } 
     let out: Vec<Value> = []
     for i in 0..n {
         let len = peek64(m + (2 + i) * 8)
-        let made = try { vm.new_buffer(len)? } catch { e => { Native.free(m); fail e } }
+        let made = try { vm.new_buffer(len)? } catch { _ => {
+            vm.handles.truncate(mark)
+            // (the head of a frame: how many descriptors at 4, its kind at 12)
+            let head = m + (2 + n) * 8
+            let fds = if peek64(head + 8) >> 32 == 0 { peek64(head) >> 32 } else { 0 }
+            Native.free(m)
+            return .Num(fds.to_f64())
+        } }
         vm.handles.push(.Obj(made))
         out.push(.Obj(made))
         if len == 0 { continue }
@@ -146,6 +170,12 @@ priv fn Vm.link_hear(mut vm: Vm, at: u64, fd: i32) -> Value needs { Io } {
     if out.len() == 0 { .Undef } else { .Obj(vm.new_array(out)) }
 }
 
+priv fn Vm.parts_of(vm: Vm, frame: Value, buffers: Value) -> Vec<Value> {
+    let parts: Vec<Value> = [frame]
+    if buffers is .Obj(list) { for i in 0..vm.array_len(list).to_u64() { parts.push(vm.dense_get(list, i)) } }
+    parts
+}
+
 pub fn Vm.sys_link(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
     let at = if vm.arg(base, argc, 0) is .Num(n) { n.to_u64() } else { 0 }
     match k {
@@ -162,13 +192,27 @@ pub fn Vm.sys_link(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             vm.node.links.push(pair + 1)
             vm.num_array([a.to_f64(), pair.to_f64(), b.to_f64(), (pair + 1).to_f64()])
         },
-        // linkPut(side, descriptor, frame, buffers)
+        // linkPut(side, descriptor, frame, buffers), or with what linkMake() gave: false if there is not enough memory
         610 => {
-            let parts: Vec<Value> = [vm.arg(base, argc, 2)]
-            if vm.arg(base, argc, 3) is .Obj(list) { for i in 0..vm.array_len(list).to_u64() { parts.push(vm.dense_get(list, i)) } }
-            vm.link_put(at, vm.int_arg(base, argc, 1).to_i32(), parts)
-            .Undef
+            let what = vm.arg(base, argc, 2)
+            let m: u64 = 0
+            if what is .Num(made) {
+                m = made.to_u64()
+                if !vm.link_unsent(m) { return .Bool(true) }
+            } else { m = vm.link_make(vm.parts_of(what, vm.arg(base, argc, 3))) }
+            if m == 0 { return .Bool(false) }
+            vm.link_put(at, vm.int_arg(base, argc, 1).to_i32(), m)
+            .Bool(true)
         },
+        // linkMake(frame, buffers): a message for linkPut() or linkDrop() later on, or 0 if there is not enough memory
+        617 => {
+            let m = vm.link_make(vm.parts_of(vm.arg(base, argc, 0), vm.arg(base, argc, 1)))
+            if m != 0 { vm.node.unsent.push(m) }
+            .Num(m.to_f64())
+        },
+        618 => { if vm.link_unsent(at) { Native.free(at) }; .Undef },
+        // hasRoom(bytes): whether the process can have so many more
+        619 => .Bool(can_allocate(at)),
         611 => vm.link_take(at)?,
         // linkHear(side, descriptor)
         612 => vm.link_hear(at, vm.int_arg(base, argc, 1).to_i32()),
