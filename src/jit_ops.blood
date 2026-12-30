@@ -265,7 +265,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .MakeClosure(p) => vm.jit_make_closure(mut c, p),
         .RunFields(t) => vm.jit_run_fields(mut c, t),
         .DefineField { name, anon } => if anon { c.step() } else { vm.jit_define_field(mut c, name) },
-        .GetGlobal(a) | .GetGlobalSeen(a) | .GetGlobalIc { atom: a, .. } => vm.jit_get_global(mut c, a),
+        .GetGlobal(a) | .GetGlobalTypeof(a) | .GetGlobalSeen(a) | .GetGlobalIc { atom: a, .. } => vm.jit_get_global(mut c, a),
         .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } => vm.jit_get_prop(mut c, a, false),
         .GetPropKeep(a) | .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } => vm.jit_get_prop(mut c, a, true),
         .SetProp(a) | .SetPropSeen(a) | .SetPropIc { atom: a, .. } => vm.jit_set_prop(mut c, a),
@@ -848,6 +848,16 @@ priv fn Vm.jit_rotated(vm: Vm, mut c: Jc) -> u32 {
     end.to_u32() + 2
 }
 
+/// Integers that take more than this are not looked at as indexes that are known to be there.
+priv const UNDER_MOST: u8 = 24
+
+/// The value just made is not negative and below 2 to the power of `under`.
+priv fn Jc.done_under(mut c: Jc, to: u32, under: u8) -> u32 {
+    let t = c.top()
+    if under <= UNDER_MOST && c.slots[t].ty == TY_INT { c.slots[t].under = under }
+    to
+}
+
 @overflow(wrap)
 priv fn Jc.bits(mut c: Jc) -> u32 {
     let b = c.top()
@@ -859,6 +869,9 @@ priv fn Jc.bits(mut c: Jc) -> u32 {
         if !c.has_int32(i) { return c.step() }
     }
     let op = c.op
+    // what is known of the result, if anything is
+    let (ua, ub) = (c.slots[a].under, c.slots[b].under)
+    let under = match op { .BitAnd => if ua == 0 || (ub != 0 && ub < ua) { ub } else { ua }, .BitOr | .BitXor => if ua == 0 || ub == 0 { 0 } else { std.num.max(ua, ub) }, _ => 0 }
     if c.const_int(b) is .Some(v) {
         if c.const_int(a) is .Some(u) {
             let (x, y) = (u.to_i32(), v.to_i32())
@@ -876,12 +889,12 @@ priv fn Jc.bits(mut c: Jc) -> u32 {
         let n = (k & 31).to_u8()
         let bits: u8 = 31
         match op {
-            .BitAnd => { c.a.and32_i(d, k); if k >= 0 { c.a.whole(d); return c.done_int(2, d, bits_for(k.to_i64() + 1)) } },
+            .BitAnd => { c.a.and32_i(d, k); if k >= 0 { c.a.whole(d); let n = bits_for(k.to_i64() + 1); if ua != 0 && ua < n { n = ua }; let to = c.done_int(2, d, n); return c.done_under(to, n) } },
             .BitOr => { if k != 0 { c.a.or32_i(d, k) } },
             .BitXor => c.a.xor32_i(d, k),
             .Shl => c.a.shl32_i(d, n),
             .Sar => { if n > 0 { c.a.sar32_i(d, n) }; bits = 31 - n; if bits == 0 { bits = 1 } },
-            _ => { if n > 0 { c.a.shr32_i(d, n) } else { c.a.mov32(d, d) }; c.a.whole(d); return c.done_int(2, d, 32 - n) },
+            _ => { if n > 0 { c.a.shr32_i(d, n) } else { c.a.mov32(d, d) }; c.a.whole(d); let to = c.done_int(2, d, 32 - n); return c.done_under(to, 32 - n) },
         }
         return c.done_half(2, d, bits)
     }
@@ -893,7 +906,8 @@ priv fn Jc.bits(mut c: Jc) -> u32 {
         // (reading the other one may have brought it back)
         if c.slots[v].at == AT_RAW { let m = raw(v); c.a.bits32_m(match op { .BitAnd => 0x23, .BitOr => 0x0B, _ => 0x33 }, d, m) }
         else { let y = c.int32(v); match op { .BitAnd => c.a.and32(d, y), .BitOr => c.a.or32(d, y), _ => c.a.xor32(d, y) } }
-        return c.done_half(2, d, 31)
+        let to = c.done_half(2, d, 31)
+        return c.done_under(to, under)
     }
     let x = c.int32(a)
     let y = c.int32(b)
@@ -909,7 +923,8 @@ priv fn Jc.bits(mut c: Jc) -> u32 {
         },
     }
     if op is .Shr { c.a.mov32(d, d); return c.done_int(2, d, 32) }
-    c.done_half(2, d, 31)
+    let to = c.done_half(2, d, 31)
+    c.done_under(to, under)
 }
 
 // ---------------------------------------------------------------- conditions
@@ -1461,7 +1476,7 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Units
     let key = vm.key_of_atom(name)
     if vm.objs[g.to_u64()].kind is .CtxGlobal { .. } || !(key is .Atom(_)) || c.noted(JR_SHAPE) >= 2 { return c.step() }
     let at = vm.find_prop(g, key)
-    if at == NONE { return c.step() }
+    if at == NONE { return if c.op is .GetGlobalTypeof(_) { vm.jit_no_global(mut c, g, name) } else { c.step() } }
     let p = vm.prop_at(g.to_u64(), at.to_u64())
     let getter = p.flags & F_ACCESSOR != 0
     if at > 100000 || (getter && !(p.value is .Obj(f) && vm.objs[f.to_u64()].kind is .Closure { .. })) { return c.step() }
@@ -1498,6 +1513,32 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Units
         return vm.jit_go_in(mut c, fun, f, 0, false, 0)
     }
     c.push_cell(TY_SOME, from.base, from.disp, p.value)
+    c.pc + 1
+}
+
+/// `typeof` of a name that nobody has declared: it stays unknown as long as the global object neither gets another property nor loses one.
+priv fn Vm.jit_no_global(mut vm: Vm, mut c: Jc, g: u32, name: u32) -> u32 needs { Units } {
+    vm.own_shape(g, false)
+    let table = vm.own_table(g.to_u64())
+    if table == NONE || !(vm.locate(g, name) is .Some((_, IC_ABSENT))) { return c.step() }
+    let (n, lost) = (vm.shapes.tables[table.to_u64()].keys.len(), vm.shapes.tables[table.to_u64()].lost)
+    if n > 100000 || lost == LOST_COUNT { return c.step() }
+    let odd = (if vm.shapes.tables[table.to_u64()].symbols { 1u32 } else { 0 }) | (if vm.shapes.tables[table.to_u64()].numbers { 0x100 } else { 0 })
+    let l = c.l
+    let d = c.take()
+    let out = c.side(JR_SHAPE)
+    c.a.cmp64_mi(mem(R15, l.v_lex + 8), vm.global_lex.len().to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(R15, l.v_global), g.cast_signed())
+    c.a.jcc(CC_NE, out)
+    c.need_epoch()
+    let t = (table.to_u64() * std.mem.size_of<KeyTable>()).to_i32()
+    c.a.load64(d, mem(R15, l.v_tables))
+    c.a.cmp64_mi(mem(d, t + 8), n.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, t + KEYS_LOST), (odd | (lost.to_u32() << 16)).cast_signed())
+    c.a.jcc(CC_NE, out)
+    c.push_k(.Undef)
     c.pc + 1
 }
 
@@ -2216,6 +2257,12 @@ priv fn Vm.jit_view_at(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32) -> Mem {
         return mem(p, x.to_i32() << shift_of(kind).to_i32())
     }
     let r = c.reg(k)
+    let most = 1u64 << c.slots[k].under.to_u32()
+    if most > 1 && most <= vm.ta_view(o).len && c.noted(JR_HOLE) == 0 {
+        // whatever it is, there is such an element
+        c.need_element(id, n, (most - 1).to_u32())
+        return mem_x(p, r, shift_of(kind), 0)
+    }
     let out = c.side(JR_HOLE)
     if n != NO_REG { c.a.cmp(r, n) } else { c.a.cmp_m(r, c.length_beside(id)) }
     c.a.jcc(CC_AE, out)
@@ -2343,7 +2390,8 @@ pub fn Jc.load_typed(mut c: Jc, kind: u8, at: Mem, pops: u64) -> u32 {
         TA_INT32 => { c.a.load32_s(d, at); 31 },
         _ => { c.a.load32(d, at); 32 },
     }
-    c.done_int(pops, d, bits)
+    let to = c.done_int(pops, d, bits)
+    if bits == 8 || bits == 16 { c.done_under(to, bits) } else { to }
 }
 
 priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
@@ -3671,6 +3719,7 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if id == N_NODE + 221 && argc == 7 { return vm.jit_encode_at(mut c, base, id) }
     if id == N_NODE + 222 && argc == 2 { return vm.jit_new_bytes(mut c, base, id) }
     if id == N_NODE + 223 && argc == 4 { return vm.jit_view_bytes(mut c, base, id) }
+    if id == N_TYPED + 51 || id == N_TYPED + 13 { return vm.jit_own_part(mut c, base, argc, id) }
     if id == N_NODE + 224 || id == N_TYPED + 54 { return vm.jit_part_view(mut c, base, argc, id) }
     if id == N_NODE + 46 && argc == 1 && c.object(x) != NONE { return vm.jit_kind_of(mut c, base) }
     if (id == N_BIGINT + 1 || id == N_BIGINT + 2) && argc == 2 { return c.big_cut(base, id) }
