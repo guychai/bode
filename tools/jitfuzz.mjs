@@ -1323,9 +1323,21 @@ const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647,
 /** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, and one each over copies, over what grows by them, over older and looser code, and over calculations with many values. */
 const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, LOOSE = GROWS + 1, TIGHT = LOOSE + 1, FUNCTIONS = TIGHT + 1;
 
+/** Functions that work on typed arrays they just made, each hot with one kind of them and then with a second one: only that one gets code for which there is no sample of such an array. */
+function meetKinds(r) {
+  const hard = ['Float16', 'BigInt64', 'BigUint64'], all = [...hard, ...hard, 'Uint8', 'Uint8Clamped', 'Int16', 'Uint32', 'Float32', 'Float64'], many = (from, n) => Array.from({ length: n }, () => r.of(from));
+  const texts = ['a.slice().fill(v, 1, 5)', 'a.subarray(1).fill(v)', 'a.slice(1, 5).fill(v, 1)', 'a.slice(0, 3).fill(v)', 'a.subarray(2, 5).fill(v, 0, 2)', '(m => (m.set([v, v], 1), m))(a.slice())', 'a.slice().with(1, v)', 'a.subarray(1).slice(1, 3).fill(v)'];
+  return `for (const K of [${many(all, 2 + r.int(2)).map((x) => `${x}Array`).join()}]) for (const text of ${JSON.stringify(many(texts, 2 + r.int(3)))}) {
+  const way = new Function('a', 'v', 'return ' + text), a = new K(6);
+  for (const v of [${many(['128', '-3', '7', '70000', '5n', '0.5'], 3).join()}]) { const all = new Set(); for (let i = 0; i < ${r.of([1000, 2500, 4000])}; i++) { let t; try { t = way(a, v).join(); } catch (e) { t = e.message; } all.add(t); } print(K.name + ' ' + v + ' ' + text + ': ' + [...all].join(' or ')); }
+}
+`;
+}
+
 function program(seed, keepOnly) {
   const plain = [...Array(PLAIN).keys(), COPIES, GROWS, LOOSE, TIGHT], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
+  if (VIEWED && !KINDS) text += meetKinds(new Random(seed ^ 0xddddd));
   for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : k === GROWS ? GrowMaker : k === LOOSE ? LooseMaker : TightMaker)(seed, k).make();
   const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777), looses = new Random(seed ^ 0x99999), tights = new Random(seed ^ 0xbbbbb);
   for (let round = 0; round < 4; round++) for (const k of plain) {
