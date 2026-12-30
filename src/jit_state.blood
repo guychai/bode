@@ -338,6 +338,27 @@ pub struct Level {
     alone: bool = true
     /// Of a caller: where it goes on.
     next: u32 = 0
+    /// The object that is not made, here or in a caller.
+    un: Unmade = Unmade {}
+}
+
+/// An object literal whose values are on the stack (jit_unmade.blood).
+@derive(Copy)
+pub struct Unmade {
+    /// The slot that stands for the object; the values are above it.
+    at: u64 = 0
+    /// Where the literal begins, and its instruction.
+    pc: u32 = 0
+    op: Op = .Nop
+    /// How many values there are, and the place of their names in `Jc.unmade_names`.
+    n: u32 = 0
+    names: u32 = 0
+    /// How many callers the function has that it belongs to, NONE for no object.
+    deep: u32 = NONE
+    /// It is complete and is taken apart: no exit can go back any more.
+    done: bool = false
+    /// `Jc.unmade_key`
+    key: u64 = 0
 }
 
 pub fn Level.duplicate(l: Level) -> Level { Level { scopes: l.scopes.clone(), ..l } }
@@ -469,6 +490,10 @@ pub struct Jc {
     spent: u64 = 0
     /// The function in `vm.jit.funs` that should not have been made part of its caller: the piece is made again without.
     solid: u32 = NONE
+    /// The same for an object that cannot do without being made: its `Unmade.key`, or 0. And where this piece began, after an exit.
+    refused: u64 = 0
+    after_exit: u32 = NONE
+    unmade_names: Vec<Vec<u32>> = []
     /// It may have as much of other functions as there is room for.
     big: bool = false
     /// `JitState.extras`
@@ -1394,6 +1419,17 @@ pub fn Jc.settle(mut c: Jc) {
     }
 }
 
+/// Gets slot `i` out of the home of another one, into a register of the kind that there are many of.
+pub fn Jc.set_aside(mut c: Jc, i: u64) {
+    let x = c.take_x()
+    let from = c.place(i)
+    c.a.load128(x, from)
+    c.release(i)
+    c.hold(x + 16)
+    c.slots[i].at = AT_BOX
+    c.slots[i].reg = x
+}
+
 /// Before temporaries change places: none may depend on its home, or on that of another one.
 pub fn Jc.uproot(mut c: Jc, n: u64) {
     // one of them must not send another one back to its home
@@ -1809,7 +1845,10 @@ pub fn Jc.is_local(c: Jc, i: u64) -> bool {
 @inline
 pub fn Jc.is_live(c: Jc, pc: u32, i: u64) -> bool {
     if i <= c.at.low || i >= c.fixed() { return true }
-    c.f.live[pc.to_u64()] & (1u64 << std.num.min(i - c.at.low - 1, 63).to_u32()) != 0
+    let live = c.f.live[pc.to_u64()]
+    // (an exit goes back to there)
+    if c.has_own_unmade() && !c.at.un.done { live = live | c.f.live[c.at.un.pc.to_u64()] }
+    live & (1u64 << std.num.min(i - c.at.low - 1, 63).to_u32()) != 0
 }
 
 /// A label to jump to when the instruction cannot be done as compiled: the interpreter does it. Nothing of the
@@ -1825,8 +1864,15 @@ pub fn Jc.side(mut c: Jc, why: u8) -> u32 {
 }
 
 pub fn Jc.new_exit(mut c: Jc, kind: u8, why: u8) -> u32 {
-    let op = c.op
-    c.exits.push(JitExit { fun: c.at.fun, owner: c.owner, deep: c.outer.len().to_u32(), pc: c.pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false, grows: false })
+    if !c.has_unmade() { return c.exit_at(kind, why, c.at.fun, c.outer.len().to_u32(), c.pc, c.op) }
+    let un = c.at.un
+    if un.done || kind != JX_SIDE || why == JR_ROOT { c.refuse_unmade() }
+    c.exit_at(kind, why, if c.has_own_unmade() { c.at.fun } else { c.outer[un.deep.to_u64()].fun }, un.deep, un.pc, un.op)
+}
+
+/// The same for an exit from another place than the present one.
+pub fn Jc.exit_at(mut c: Jc, kind: u8, why: u8, fun: u32, deep: u32, pc: u32, op: Op) -> u32 {
+    c.exits.push(JitExit { fun, owner: c.owner, deep, pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false, grows: false })
     c.resumes.push((NONE, NONE))
     c.first_exit + (c.exits.len() - 1).to_u32()
 }
@@ -1834,11 +1880,16 @@ pub fn Jc.new_exit(mut c: Jc, kind: u8, why: u8) -> u32 {
 /// Notes the code of an exit from the present state, to be written at the end.
 pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
     let (pc, state, from, to) = c.last_saves
+    // with an object that is not made, all is as it was before that
+    let un = c.at.un
+    let own = !c.has_unmade() || c.has_own_unmade()
+    let (n, at) = if c.has_unmade() { (un.at, un.pc) } else { (c.slots.len() - c.extra, c.pc) }
+    let (low, build) = if own { (c.at.low, c.at.build) } else { let l = c.outer[un.deep.to_u64()]; (l.low, l.build) }
     if pc != c.pc || state != c.moves + c.clock {
         from = c.saves.len().to_u32()
-        for i in 0..c.slots.len() - c.extra {
+        for i in 0..n {
             let s = c.slots[i]
-            if s.at == AT_HOME || !s.dirty || !c.is_live(c.pc, i) { continue }
+            if s.at == AT_HOME || !s.dirty || (own && !c.is_live(at, i)) { continue }
             let disp = s.disp
             // (an exit does not know how many bits there are)
             if s.at == AT_RAW { disp = disp * 2 + (if s.is_wide() { 1 } else { 0 }) }
@@ -1846,12 +1897,12 @@ pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
             c.saves.push(Saved { disp, slot: i.to_u16(), how: s.at * 16 + s.ty, reg: s.reg })
         }
         // the home of a local whose frame is only made on the way out has no value at all. Last, since others may be read from there
-        if c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(c.pc, i) { c.saves.push(Saved { disp: -1, slot: i.to_u16(), how: AT_CONST * 16 + TY_UNDEF, reg: 0 }) } } }
+        if own && c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(at, i) { c.saves.push(Saved { disp: -1, slot: i.to_u16(), how: AT_CONST * 16 + TY_UNDEF, reg: 0 }) } } }
         to = c.saves.len().to_u32()
         c.last_saves = (c.pc, c.moves + c.clock, from, to)
     }
     let tail = c.tail()
-    c.stubs.push(Stub { label, id, from, to, depth: (c.slots.len() - c.extra - 1 - c.at.low).to_u32(), build: c.at.build, tail })
+    c.stubs.push(Stub { label, id, from, to, depth: (n - 1 - low).to_u32(), build, tail })
 }
 
 /// Writes values home.
@@ -1868,6 +1919,7 @@ pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>, saved_k:
 
 /// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
 pub fn Jc.write_stubs(mut c: Jc) {
+    c.at.un = Unmade {}
     if c.lazy != 0 {
         for k in 0..c.stubs.len() {
             c.a.bind(c.stubs[k].label)
@@ -1904,6 +1956,7 @@ pub fn Jc.write_stubs(mut c: Jc) {
 
 /// Writes everything home and empties the registers. Locals that nobody reads any more are forgotten.
 pub fn Jc.flush(mut c: Jc, pc: u32) {
+    if c.has_unmade() { c.refuse_unmade() }
     c.enter_tries(0)
     for i in 0..c.slots.len() {
         c.slots[i].filed = false
