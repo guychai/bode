@@ -44,11 +44,18 @@ const textual = { toString() { say('toString'); return 'a'; } };
 `;
 
 class Program {
-  constructor(seed) { this.r = new Random(seed); }
+  // (in some programs the proxies mostly stand for functions, and are called)
+  constructor(seed) { this.r = new Random(seed); this.calls = this.r.chance(0.35); }
   key() { return this.r.of(["'a'", "'a'", "'b'", "'zz'", "'length'", "'sum'", "'0'", "'fixed'", 'SYM', '0', '1', '-0', '1.5', '7', 'key', 'key', 'i % 3', 'textual', 'Symbol.toStringTag', 'null', 'KEYS[i % KEYS.length]', "'a' + (i & 1)"]); }
   dot() { return this.r.of(['a', 'a', 'a', 'b', 'zz', 'length', 'sum', 'fixed', 'x', 'put']); }
   value() { return this.r.of(['i', 'v', '1.5', "'text'", 'undefined', 'null', 'p', '{ i }', '-0', '2n', "'t' + i", '1', 'NaN']); }
   target() {
+    if (this.calls && this.r.chance(0.85)) {
+      return this.r.of([
+        "function near(x, y) { say('t', this, x, y, arguments.length); return x; }", "function near(x, y) { 'use strict'; say('t', this, x, y); return this; }", '(x, y) => x', "(...all) => { say('t', ...all); return all.length; }", '((x) => x + 1)', "({ method(x) { return say('t', this), x; } }).method",
+        "(function (x) { return say('t', this, x), 1; }).bind(3, 4)", 'Math.max', 'String', 'class A { static a = 1; constructor(x) { this.x = x; } }', "function* steps(x) { yield x; }", "async (x) => { say('t', x); }", "(x) => { if (turn % 40 === 39) throw new Error('from the target'); return x; }", 'Array.prototype.slice', '(function () { return arguments; })',
+      ]);
+    }
     return this.r.of([
       '{ a: 1, b: 2 }', '{ a: 1, b: 2 }', '{ a: 1, b: 2, x: 3, y: 4, z: 5, w: 6 }', 'new Plain(3)', 'new Plain(4)', 'new Private()', '[1, 2, 3]', '[1, , 3]', '[]', 'Object.freeze({ a: 1, b: { c: 1 } })', 'Object.freeze([4, 5])', 'Object.seal({ a: 1 })',
       'Object.preventExtensions({ b: 1 })', 'Object.create(null, { a: { value: 1, configurable: true, writable: true } })', "Object.defineProperty({ a: 1 }, 'fixed', { value: 9 })", "Object.defineProperty({ b: 1 }, 'a', { get() { return say('ga', this), 5; }, configurable: true })",
@@ -70,6 +77,11 @@ class Program {
   }
   trap(kind, h) {
     const r = this.r, log = r.chance(0.5) ? `say('${kind}', k${kind === 'set' ? ', v' : ''}${kind !== 'has' && r.chance(0.5) ? ', r' : ''});` : '';
+    if (kind === 'apply') {
+      const e = r.of(['t(...l)', 'Reflect.apply(t, self, l)', 'Reflect.apply(t, self, l)', 'Reflect.apply(...arguments)', 't.apply(self, l)', 'l', 'l.length', 'self', 'l[0]', 't(l[0], l[1])', '(l.push(7), l[1] = 8, t(...l))', 't.call(this, ...l)', '[l, self]', 'l.map((x) => x)', 'undefined']);
+      const text = r.chance(0.5) ? "say('apply', self, l.length, ...l);" : '', rest = this.aside(h).replaceAll('(t, k, {', "(t, 'a', {");
+      return !e.includes('arguments') && !e.includes('this') && r.chance(0.4) ? `(t, self, l) => { ${text} ${rest} return ${e}; }` : `function (t, self, l) { ${text} ${rest} return ${e}; }`;
+    }
     const list = kind === 'has' ? '(t, k)' : kind === 'get' ? '(t, k, r)' : '(t, k, v, r)';
     const end = {
       get: ['t[k]', 't[k]', 't[k]', 'Reflect.get(t, k, r)', 'Reflect.get(t, k, r)', 'Reflect.get(t, k)', 'Reflect.get(...arguments)', '5', 'k', 'undefined', "k === 'a' ? 1 : t[k]", 'typeof t[k] === "function" ? t[k].bind(t) : t[k]', '({ k })'],
@@ -80,8 +92,8 @@ class Program {
     return arrow ? `${list} => { ${log} ${this.aside(h)} return ${e}; }` : `function ${list} { ${log} ${this.aside(h)} return ${e}; }`;
   }
   handler(h) {
-    const r = this.r, traps = ['get', 'set', 'has'].filter(() => r.chance(0.6));
-    const more = r.chance(0.12) ? r.of(["getOwnPropertyDescriptor(t, k) { say('gopd', k); return Reflect.getOwnPropertyDescriptor(t, k); }", "defineProperty(t, k, d) { say('define', k); return Reflect.defineProperty(t, k, d); }", 'get: undefined', 'get: null', 'set: null', 'get: 5', 'has: undefined',
+    const r = this.r, traps = this.calls ? ['get', 'set', 'has', 'apply'].filter((k) => r.chance(k === 'apply' ? 0.75 : 0.2)) : ['get', 'set', 'has'].filter(() => r.chance(0.6));
+    const more = this.calls && r.chance(0.12) ? r.of(['apply: undefined', 'apply: null', 'apply: 5', "get apply() { say('trap'); return (t, self, l) => l.length; }", 'apply: Reflect.apply', 'apply: ((x, t, self, l) => l[0]).bind(null, 1)', "construct(t, l) { say('new', ...l); return { l }; }"]) : r.chance(0.12) ? r.of(["getOwnPropertyDescriptor(t, k) { say('gopd', k); return Reflect.getOwnPropertyDescriptor(t, k); }", "defineProperty(t, k, d) { say('define', k); return Reflect.defineProperty(t, k, d); }", 'get: undefined', 'get: null', 'set: null', 'get: 5', 'has: undefined',
       "get get() { say('trap'); return (t, k) => t[k]; }", 'get: Reflect.get', 'has: Reflect.has', 'get: ((x, t, k) => t[k]).bind(null, 1)']) : '';
     const body = traps.map((k) => `${k}: ${this.trap(k, h)}`);
     if (more) body.push(more);
@@ -93,6 +105,14 @@ class Program {
   }
   access() {
     const r = this.r, p = r.of(['p', 'p', 'p', 'p', 'q']);
+    if (this.calls && r.chance(0.75)) {
+      return r.of([
+        () => `say('c', ${p}(i, ${this.value()}));`, () => `say('c', ${p}(i, ${this.value()}));`, () => `${p}(i);`, () => `say('c', ${p}());`, () => `say('c', ${p}(i, 2, 3, 4));`, () => `say('c', ${p}(i, 2, 3, 4, 5));`, () => `say('c', ${p}(...[i, ${this.value()}]));`,
+        () => `say('c', holder.m(i));`, () => `holder.m = ${p}; say('c', holder.m(i, v));`, () => `say('c', ${p}.call(${this.value()}, i));`, () => `say('c', ${p}.apply(q, [i, 1]));`, () => `say('c', Reflect.apply(${p}, holder, [i]));`, () => `say('c', ...[i, 2].map(${p}));`,
+        () => `say('c', typeof new ${p}(i));`, () => `say('c', ${p}?.(i));`, () => `{ const l = ${p}(i, v); if (Array.isArray(l)) say('l', l.length, ...l, Object.getPrototypeOf(l) === Array.prototype); }`, () => `for (let j = 0; j < 3; j++) n += ${p}(j) === j ? 1 : 2;`, () => `return ${p}(i, n);`,
+        () => `say('c', \`${'$'}{typeof ${p}(i)}\`);`, () => `say('c', ${p}\`text\`?.length);`,
+      ])();
+    }
     return r.of([
       () => `say('r', ${p}.${this.dot()});`, () => `say('r', ${p}.${this.dot()});`, () => `say('r', ${p}[${this.key()}]);`, () => `say('r', ${p}[${this.key()}]);`, () => `n += ${p}.a === 1 ? 1 : 0;`,
       () => `${p}.${this.dot()} = ${this.value()};`, () => `${p}[${this.key()}] = ${this.value()};`, () => `say('s', ${p}.${this.dot()} = ${this.value()});`, () => `say('s', ${p}[${this.key()}] = ${this.value()});`,
@@ -112,6 +132,7 @@ class Program {
       const t = i > 0 && r.chance(0.25) ? `proxies[${r.int(i)}]` : `targets[${r.int(T)}]`, h = `handlers[${r.int(H)}]`;
       text.push(r.chance(0.2) ? `{ const { proxy, revoke } = Proxy.revocable(${t}, ${h}); proxies.push(proxy); revokes.push(revoke); }\n` : `proxies.push(new Proxy(${t}, ${h}));\n`);
     }
+    if (this.calls) text.push(`const holder = { m: proxies[0] };\n`);
     text.push(`const under = Object.create(proxies[${r.int(P)}]);\n`);
     for (let i = 0; i < F; i++) {
       const own = r.chance(0.3) ? '"use strict"; ' : '', kind = r.of(['', '', '', '', 'async ', 'function*']);
@@ -120,16 +141,19 @@ class Program {
       text.push(`${kind === 'function*' ? 'function*' : `${kind}function`} f${i}(p, q, i, key, v) { ${own}let n = 0; ${all.join(' ')}${wait} return n; }\n`);
       text.push(`const go${i} = (...all) => ${kind === 'function*' ? `{ const g = f${i}(...all); g.next(); return g.next(3).value; }` : kind ? `f${i}(...all).then((n) => say('then', n), wrong)` : `f${i}(...all)`};\n`);
     }
-    const odd = (h) => r.of([
+    const odd = (h) => (this.calls && r.chance(0.6) ? r.of([
+      `delete handlers[${h}].apply`, `handlers[${h}].apply = ${this.trap('apply', h)}`, `handlers[${h}].apply = ${this.trap('apply', h)}`, `Object.setPrototypeOf(handlers[${h}], { apply: ${this.trap('apply', h)} })`, "Object.prototype.apply = (t, self, l) => 'from above'", 'delete Object.prototype.apply',
+      `handlers[${h}].apply = null`, 'revokes.forEach((f) => f())', `proxies[${r.int(P)}] = proxies[${r.int(P)}]`, `Object.defineProperty(handlers[${h}], 'apply', { get() { return (t, self, l) => l.length; }, configurable: true })`, "Object.defineProperty(Array.prototype, '1', { get() { return 'hole'; }, configurable: true })", 'delete Array.prototype[1]',
+    ]) : r.of([
       `delete handlers[${h}].get`, `handlers[${h}].get = ${this.trap('get', h)}`, `handlers[${h}].set = ${this.trap('set', h)}`, `handlers[${h}].has = ${this.trap('has', h)}`, `Object.setPrototypeOf(handlers[${h}], { get: ${this.trap('get', h)} })`,
       "Object.prototype.get = (t, k) => 'from above'", 'delete Object.prototype.get', "Object.prototype.has = () => true", 'delete Object.prototype.has', "Object.prototype.a = 'far up'", 'delete Object.prototype.a', "Object.prototype.defineProperty = (t, k, d) => (say('up', k), Reflect.defineProperty(t, k, d))", 'delete Object.prototype.defineProperty',
       `Object.freeze(targets[${r.int(T)}])`, `Object.defineProperty(targets[${r.int(T)}], 'a', { value: 'stays', configurable: false, writable: false })`, `targets[${r.int(T)}].a = 'new'`, `delete targets[${r.int(T)}].a`, `Object.setPrototypeOf(targets[${r.int(T)}], new Plain(8))`,
       `handlers[${h}].get = undefined`, `handlers[${h}].set = null`, 'revokes.forEach((f) => f())', `proxies[${r.int(P)}] = proxies[${r.int(P)}]`, `Object.defineProperty(handlers[${h}], 'get', { get() { return (t, k) => k; }, configurable: true })`,
-    ]);
+    ]));
     const events = Array.from({ length: r.int(5) }, () => `if (turn === ${r.int(turns)}) try { ${odd(r.int(H))}; } catch (e) { wrong(e); }`);
     if (r.chance(0.6)) {
       // for a few rounds a trap is something else than a function of the program
-      const from = turns / 3 + r.int(turns / 2), trap = r.of(['get', 'set', 'has']), what = r.of(['{}', '[]', '5', 'class K {}', 'Math.max', '((...a) => a.length).bind(null)', 'new Proxy((...a) => a.length, {})', 'new Proxy({}, {})']);
+      const from = turns / 3 + r.int(turns / 2), trap = this.calls ? 'apply' : r.of(['get', 'set', 'has']), what = r.of(['{}', '[]', '5', 'class K {}', 'Math.max', '((...a) => a.length).bind(null)', 'new Proxy((...a) => a.length, {})', 'new Proxy({}, {})']);
       events.push(`if (turn === ${from}) try { globalThis.changed = handlers.find((h) => typeof h.${trap} === 'function') ?? handlers[0]; globalThis.was = changed.${trap}; changed.${trap} = ${what}; } catch (e) { wrong(e); }`,
         `if (turn === ${from + 3}) try { changed.${trap} = was; } catch (e) { wrong(e); }`);
     }
@@ -158,7 +182,8 @@ const run = (bin, file, env) => new Promise((done) => {
   const timer = setTimeout(() => { late = true; child.kill('SIGKILL'); }, 30000);
   child.on('close', (code, signal) => {
     clearTimeout(timer);
-    const out = fs.readFileSync(to, 'utf8');
+    // (a program that dies of an error shows places in Node's library, whose lines are not ours)
+    const out = fs.readFileSync(to, 'utf8').replace(/(node:[\w/]+):\d+(?::\d+)?/g, '$1');
     fs.rmSync(to);
     done({ out: `${out}end ${signal ?? code}\n`, lost: late || signal !== null });
   });

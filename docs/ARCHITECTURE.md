@@ -242,6 +242,8 @@ function that can run JS has the signature `needs { Io } fails { Throw }`. Creat
 read makes the text, its first line included, so a name or message set in between shows, as in V8. The runtime's
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
+What Node throws natively (`process.dlopen`, `vm` timeouts, `cpSync`, `v8.deserialize`, a fatal `TextDecoder`) has its code as a property only: make such errors plainly, with
+`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys.
 
 ### The end of the stack
 
@@ -565,10 +567,20 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **URLPattern** (`internal/urlpattern.js`): tokens, then parts, then a regular expression and the
   normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
 - **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
-  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`, or
-  through the dispatcher that a program that uses the package undici gives, for one request or for all (`dispatcher.js`).
-  `eventsource.js` and `websocket.js` sit on top. Integrity metadata and `Sec-WebSocket-Accept` are
+  source while it can be sent again), `request.js`, `response.js`; `fetch.js` follows the steps of the standard (redirects, cookies,
+  integrity, decoding), and `eventsource.js` and `websocket.js` make their requests through it.
+  Requests go to a dispatcher, an object with `dispatch(options, handler)` as in the package undici: that of a request, or the one for
+  all under `Symbol.for('undici.globalDispatcher.2')`, which programs may replace. Ours is in `agent.js`: an `Agent` has a `Pool` for each
+  origin, and that a `Client` for each connection, over `connection.js` (HTTP/1.1 with the parser of `node:http`) or
+  `connection_h2.js` (over `node:http2`), as the server chose by ALPN. `proxy.js` has the agents for proxies: forwarding, tunnels, SOCKS5, and what
+  the environment says. `node:http` is not involved. `channels.js` holds the diagnostics channels. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
+- **What strangers send or could foresee**: `trimOf()` of `internal/util.js` trims texts in linear time, where `/[ ]+$/` starts
+  over at each space. `randomBelow()` is for numbers that others must not guess (boundaries of forms, DNS queries, names of
+  blobs and temporary folders), which `Math.random()` gives away.
+- **What logs show**: programs log sockets, contexts and handles whole. Keys and secrets are therefore in private fields, to which
+  no getter of the object leads (`SecureContext`, `TLSWrap`, ECDH and DH), and a handle leads back to its socket by the symbol
+  `kOwner` only, or `JSON.stringify(socket)` would go round in circles.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
@@ -677,7 +689,6 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
 - `lib/https.js` is the same over `node:tls`: a server, an agent that keeps sessions, and tunnels through a proxy (`CONNECT`).
-  `fetch` and `WebSocket` use it for `https:` and `wss:`.
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
 
@@ -911,14 +922,19 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 - **Always checked**: CertificateVerify or the signed key exchange, Finished and PSK binders (compared in constant
   time), the marks of a downgrade in the server's random, TLS_FALLBACK_SCSV, extensions nobody asked for, shares
   that are not on the curve or lead to a secret of zero. A client insists on secure renegotiation.
-  Limits exist for the size of messages and chains, and for empty records, warnings and key updates in a row.
+  Limits exist for the size of chains, for empty records, warnings and key updates in a row, and for each type of message
+  (`kMostMessage`, as in OpenSSL). Type and size are looked at before the rest of a message is there, and one that comes in
+  many pieces costs no more than in one.
 - **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
   branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
   decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
   JavaScript, where nothing promises constant time: prefer the defaults, which are ECDHE with an AEAD.
 - **Verification follows OpenSSL**, in the order of its checks and in which error is reported when there are
   several. As in Node the engine finishes a handshake with a certificate it does not trust, and notes why;
-  `socket.js` then ends the connection unless `rejectUnauthorized` is false.
+  `socket.js` then ends the connection unless `rejectUnauthorized` is false. How strong a signature is comes from
+  `signedBits()`, which knows the hash inside RSA-PSS; what it does not know has no strength. A revocation list counts only
+  for certificates that it covers (`Crl.covers()`: issuer, key, kind, place), and one that is limited in ways not known here for none.
+- **A name of a key agreed on elsewhere is a text.** Tickets come in the same field; bytes that are no text never reach `pskCallback`.
 - **bode has no list of root certificates.** Node carries Mozilla's; bode reads the system's: the file of
   `SSL_CERT_FILE` and the folders of `SSL_CERT_DIR`, else `/etc/ssl/certs/ca-certificates.crt` and the other usual places, plus
   `NODE_EXTRA_CA_CERTS`. So `tls.rootCertificates` and the lists `bundled` and `system` are the same here, and
@@ -929,8 +945,8 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 - **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
   event loop and not from within the read; a write is reported done before the next read; ticks do not run
   between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
-- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, engines, `openssl.cnf`, Node's
-  blocklist of public keys, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
+- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, certificates with DSA, engines,
+  `openssl.cnf`, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
 - To test it, run the same program with Node on either side, and `openssl s_client` and `s_server`. For
   the rest take two `Connection`s in one process (`--expose-internals`) and change what passes between them: every
   message dropped, doubled, swapped, renamed, cut and with bits flipped, once with and once without a transcript that
@@ -983,6 +999,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     proxies. There are no previews of results: they need evaluation free of side effects.
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
+- **os**. `node_host.blood` asks libc for the addresses of the interfaces (`getifaddrs`) and for a user (`getpwuid_r`, for those that
+  `/etc/passwd` does not list); the rest is read from `/proc`. How many processors and how much memory the process may use, by its
+  affinity and its control group, is in `lib/internal/memory_limits.js`.
 
 ## Intl
 
@@ -1068,7 +1087,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 |---|---|
 | `sqlite.js` | Databases, statements, iterators, tag stores, limits |
 | `sqlite_functions.js` | Functions, aggregates and modules in JavaScript |
-| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()` |
+| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()`, whose steps only count pages: the last one reads them all, so it ends whoever writes meanwhile (Node's begins again when another connection does) |
 | `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
 
 - **The engine never calls JavaScript.** `Conn.step` returns `ST_HOST` when it needs a function, an aggregate, a module or
@@ -1551,7 +1570,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Generators that loops go through, from the call to the end |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
-| `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
+| `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
@@ -1757,7 +1776,8 @@ handler with a getter for it, or one that is something special itself, is for th
 An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
 `target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
 Where proxies and other objects come by at one place, the way for what the table of places does not know looks whether this is a proxy (`jit_leave_proxy`) and goes to a path made for it. Only programs
-that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`).
+that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`). A call of a proxy with a trap `apply` becomes a call of that trap, with a
+list of the arguments that is made in place, and without one a call of what it stands for (`jit_call_proxy`; `unwrap_call` in the interpreter). `new` on a proxy is for `proxy.blood`.
 
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
@@ -1769,6 +1789,8 @@ exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, bac
 except with `BODE_JIT=check`, which compares both. `calls_only` tells which natives may be called so: not those that make a call of another function. Machine code is left with calls open that never return,
 so nothing on this way may be a `ret` whose `call` the processor does not remember: it foresees the wrong place then, for all returns above it too. That code is reached by a jump therefore, and
 `jit_epilogue` goes back by a jump. (C cannot be handed the Vm, so that machine code cannot call a native itself.) A call takes some 45 ns, so what programs ask most is done in place: see `jit_native`.
+What is done in place depends on what the operands are, and a function may be compiled before it has seen them (a branch not taken yet, an empty array). Then the call waits for the next time
+(`c.unknown()`) instead of leaving for good: `done_in_place` tells for which natives that is worth it.
 
 **Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
 interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
@@ -1875,6 +1897,12 @@ Many loops want one value or a few, so what comes before and after costs more th
 makes the object and takes the frame away again (`gen_out`), the loop's `[Symbol.iterator]` and `next`, which are pinned (`jit_self_iter`), the first step, the end
 (`gen_end`, which goes back to a jump that every such loop has `AFTER_LAST` bytes behind the place for a value) and the `return()` of a loop that is left (`gen_close`). That one runs
 nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's.
+`step_in` and `step_out` take the handlers along, so a generator may `yield` within `try` or `for…of`.
+Others step generators in the same way. `[...x]` has a loop of its own for them (`SpreadSteps`, `Collect`); machine code leaves that loop out, as if it were not there, until the function has met a generator
+(`jit_met_spread`), or every function with a spread would be one with a loop, which is not made a part of its callers. `yield*` goes through arrays, strings, maps and sets as `for…of` does
+(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and only calls what a program made itself, whose result objects it hands on unread. `next` called by hand is a
+step whose caller wants a result object: `GenState.ended` has `AS_RESULT` then, and `yield` and `return` make the object before they do anything else, so that they can still leave it to the interpreter.
+In the interpreter it is the instruction of the caller that tells what becomes of a value (`gen_give`, `steps_end`). Not stepped are `Array.from`, `new Set` and other natives, and patterns.
 A generator that is over gives its `GenState` back at once, as async functions do, and has that in place 0 from then on. So the next one finds one with room for its stack.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
@@ -2062,6 +2090,7 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong
