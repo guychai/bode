@@ -1,8 +1,9 @@
 /// Profiles: which functions the time goes to, and which allocate.
 ///
-/// Samples are taken where the collector may run: at calls, backward jumps and new closures. For that the
-/// collector's threshold, which these places look at anyway, is lowered while a profile is taken; nothing is
-/// checked otherwise. What a native function takes is counted for the function that called it.
+/// Samples are taken where the collector may run: at calls, backward jumps and new closures. These places look at the collector's threshold
+/// anyway. While a CPU profile is taken, a thread sets it to 0 whenever a sample is due (`profile_clock`), and nothing else is slower for it. Without
+/// machine code nobody knows the address of the threshold: then it is 0 all the time, and each of these places looks at the clock. For
+/// allocations it is lowered to where the next sample is. What a native function takes is counted for the function that called it.
 namespace bode
 
 /// A function in the tree of calls. `proto` is NONE for the root, or one of the PN_*.
@@ -15,8 +16,8 @@ pub const PN_GC: u32 = 4294967293
 pub const PN_PROGRAM: u32 = 4294967292
 
 pub struct Profiler {
-    /// The collector's own threshold, while one of the two is on.
-    threshold: u64 = 0
+    /// The block of memory shared with the thread that says when a sample is due, 0 if there is none.
+    clock: u64 = 0
     cpu: bool = false
     /// Nanoseconds between samples; when the last one was due; safepoints since the clock was read.
     interval: u64 = 1000000
@@ -43,15 +44,17 @@ pub fn Vm.profiling(vm: Vm) -> bool { vm.prof.cpu || vm.prof.heap }
 @inline(never)
 pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
     if !vm.profiling() { if !vm.stop_only() { vm.collect(GC_AUTOMATIC) }; return }
-    if vm.prof.cpu { vm.sample_cpu() }
+    if vm.prof.cpu {
+        if vm.prof.clock == 0 { vm.start_clock() }
+        vm.sample_cpu()
+    }
     if vm.prof.heap && vm.allocs >= vm.prof.seen + vm.prof.step {
         let node = vm.profile_node()
         vm.prof.allocated.push((node, vm.allocs - vm.prof.seen))
         vm.prof.seen = vm.allocs
     }
-    if vm.allocs >= vm.prof.threshold {
+    if vm.allocs >= vm.pages.next && !vm.stop_only() {
         vm.collect(GC_AUTOMATIC)
-        vm.prof.threshold = vm.pages.due
         vm.prof.seen = 0
         if vm.prof.cpu && std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.add_sample(vm.child_node(vm.node_at_root(), PN_GC), NONE) }
     }
@@ -59,7 +62,8 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
 }
 
 priv fn Vm.lower_threshold(mut vm: Vm) {
-    vm.gc_threshold = if vm.prof.cpu { 0 } else { std.num.min(vm.prof.threshold, vm.prof.seen + vm.prof.step) }
+    let next = vm.pages.next
+    vm.gc_threshold = if vm.prof.cpu && vm.prof.clock == 0 { 0 } else if vm.prof.heap { std.num.min(next, vm.prof.seen + vm.prof.step) } else { next }
 }
 
 priv fn Vm.node_at_root(mut vm: Vm) -> u32 {
@@ -96,9 +100,17 @@ priv fn Vm.add_sample(mut vm: Vm, node: u32, place: u32) {
 }
 
 pub fn Vm.sample_cpu(mut vm: Vm) {
-    vm.prof.ticks += 1
-    if vm.prof.ticks & 15 != 0 { return }
-    if std.perf.now_ns() - vm.prof.last < vm.prof.interval { return }
+    let least = vm.prof.interval
+    if vm.prof.clock != 0 {
+        if vm.gc_threshold != 0 { return }
+        vm.lower_threshold()
+        // (unless there was one just now)
+        least = least / 2
+    } else {
+        vm.prof.ticks += 1
+        if vm.prof.ticks & 15 != 0 { return }
+    }
+    if std.perf.now_ns() - vm.prof.last < least { return }
     vm.sample_now()
 }
 
@@ -122,10 +134,54 @@ pub fn Vm.sample_idle(mut vm: Vm) {
     vm.add_sample(vm.child_node(root, PN_IDLE), NONE)
 }
 
-pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) {
-    if !vm.profiling() { vm.prof.threshold = vm.pages.due }
+// The block, in words: whether the thread is to go on, to end, or has ended; the address of `vm.gc_threshold`; ns between samples.
+priv const PC_STATE: u64 = 0
+priv const PC_AT: u64 = 8
+priv const PC_EVERY: u64 = 16
+/// It never sleeps longer than this, so that it can be ended soon.
+priv const NAP_NS: u64 = 5000000
+
+/// Sets the threshold to 0 whenever a sample is due. The engine may write another value there at the same moment: then the sample comes with the next one.
+@export("bode_napi_profile_clock")
+pub fn profile_clock(b: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let waited: u64 = 0
+        while peek64(b + PC_STATE) == 0 {
+            let every = peek64(b + PC_EVERY)
+            let nap = std.num.min(if waited < every { every - waited } else { 1 }, NAP_NS)
+            let _ = Native.usleep(((nap + 999) / 1000).to_u32())
+            waited += nap
+            if peek64(b + PC_STATE) != 0 { break }
+            if waited >= every { poke64(peek64(b + PC_AT), 0); waited = 0 }
+        }
+        poke64(b + PC_STATE, 2)
+        0
+    } }
+}
+
+/// Machine code finds the fields of the engine by their distance from `vm.jit.words`, and so does the thread.
+@inline(never)
+priv fn Vm.start_clock(mut vm: Vm) needs { Io } {
+    if !vm.jit.on || !vm.jit.ready || vm.jit.layout.v_threshold == 0 { return }
+    let b = Native.calloc(3, 8)
+    poke64(b + PC_AT, (Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + vm.jit.layout.v_threshold.to_i64()).cast_unsigned())
+    poke64(b + PC_EVERY, vm.prof.interval)
+    if start_quiet_thread(std.ffi.CFn.raw(Native.at_profile_clock()), b, 0) { vm.prof.clock = b } else { Native.free(b) }
+}
+
+/// Before the profile or the engine ends: when this returns, the thread writes nothing any more.
+pub fn Vm.end_clock(mut vm: Vm) needs { Io } {
+    let b = std.mem.replace(mut vm.prof.clock, 0)
+    if b == 0 { return }
+    poke64(b + PC_STATE, 1)
+    while peek64(b + PC_STATE) != 2 { let _ = Native.poll_at(0, 0, 1) }
+    Native.free(b)
+}
+
+pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) needs { Io } {
     if cpu {
         vm.prof.interval = std.f64.max(every, 1000.0).to_u64()
+        if vm.prof.clock != 0 { poke64(vm.prof.clock + PC_EVERY, vm.prof.interval) }
         if vm.prof.cpu { return }
         vm.prof.cpu = true
         vm.jit_profile(true)
@@ -139,11 +195,10 @@ pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) {
     vm.lower_threshold()
 }
 
-pub fn Vm.stop_profile(mut vm: Vm, cpu: bool) {
-    if cpu { if vm.prof.cpu { vm.sample_now() }; vm.prof.cpu = false; vm.jit_profile(false) } else { vm.prof.heap = false }
+pub fn Vm.stop_profile(mut vm: Vm, cpu: bool) needs { Io } {
+    if cpu { if vm.prof.cpu { vm.sample_now() }; vm.prof.cpu = false; vm.end_clock(); vm.jit_profile(false) } else { vm.prof.heap = false }
     if vm.profiling() { vm.lower_threshold() } else {
-        vm.pages.due = vm.prof.threshold
-        vm.gc_threshold = vm.prof.threshold
+        vm.gc_threshold = vm.pages.next
         vm.prof.nodes = []
         vm.prof.index = Map.new()
         vm.prof.samples = []
@@ -425,7 +480,7 @@ priv fn push_json(mut out: Vec<u8>, text: [u8]) {
 /// The heap as a .heapsnapshot file, on request with the numbers in it. `head` is its first member, with a hole for the counts.
 pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Vec<u8> needs { Io } {
     vm.gc()
-    if vm.profiling() { vm.prof.threshold = vm.pages.due; vm.prof.seen = 0; vm.lower_threshold() }
+    if vm.profiling() { vm.prof.seen = 0; vm.lower_threshold() }
     let s = Snapshot { numbers }
     let live: Vec<u32> = []
     for i in 0..vm.objs.len() {
