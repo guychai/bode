@@ -19,6 +19,16 @@ Object.defineProperty(globalThis, 'two', { configurable: true, get() { throw new
 assert.throws(() => read(1), RangeError);
 Object.defineProperty(globalThis, 'two', { configurable: true, writable: true, value: null });
 hot('undefinedobjectundefined');
+// one comes for another, so that there are as many as before
+globalThis.other = 1;
+hot('undefinedobjectundefined');
+delete globalThis.other;
+globalThis.one = 2n;
+hot('bigintobjectundefined');
+delete globalThis.one;
+globalThis.other = 1;
+hot('undefinedobjectundefined');
+delete globalThis.other;
 // a property of the prototype
 Object.prototype.one = () => 1;
 hot('functionobjectundefined');
