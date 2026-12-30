@@ -2,6 +2,8 @@
 process.noDeprecation = true;
 const { parseEnv } = require('util'), url = require('url');
 const n = 200000;
+// With BODE_GC a collection comes after so many steps and looks at all that lives, so that time grows by the square with any program: less is made there.
+const most = process.env.BODE_GC ? n / 8 : n;
 const show = (name, f) => { const t = performance.now(); let r; try { r = f(); } catch (e) { r = `${e.name}: ${e.message}`; } r = String(r); console.log(name, r.length, r.slice(0, 60)); if (performance.now() - t > 20000) console.log('too slow'); };
 for (const base of ['http://a/b/c?q', 'file:///C:/a/b', 'x:/a/b', 'x:opaque']) {
   for (const p of ['../', './', '%2e%2E/', 'a/../', '..\\', '//', '/C|/../', 'a/%2e/', '.%2e/', 'é/']) show(`${base} ${p}`, () => new URL(p.repeat(n / 10), base).href);
@@ -13,15 +15,23 @@ for (const t of ['file:///C:/..', 'file:///C|/../..', 'file://h/C|/..', 'file:C|
 const q = new URLSearchParams('a=1&b=2&'.repeat(n));
 show('delete', () => { q.delete('a'); return q.size; });
 show('set', () => { q.set('b', 3); return q; });
-const s = new URLSearchParams(); for (let i = 0; i < n; i++) s.append('k' + (i * 7919) % 1000, i);
-show('sort', () => { s.sort(); return s; });
+{
+  const s = new URLSearchParams();
+  for (let i = 0; i < most; i++) s.append('k' + (i * 7919) % 1000, i);
+  show('sort', () => {
+    s.sort();
+    let before = ['', -1], wrong = 0, count = 0;
+    for (const [k, v] of s) { if (k < before[0] || (k === before[0] && +v < before[1])) wrong++; before = [k, +v]; count++; }
+    return `${wrong} wrong, ${count === most}`;
+  });
+}
 show('legacy', () => url.resolve('http://a/b/', '../'.repeat(n / 10)));
 for (const [k, t] of Object.entries({ spaces: ' '.repeat(n) + 'A=1', lines: ' \n'.repeat(n) + 'A=1', value: 'A=' + ' '.repeat(n) + 'x', after: 'A=x' + ' '.repeat(n) + 'y', quotes: 'A="\n'.repeat(n / 4), keys: 'A\n'.repeat(n), equals: '='.repeat(n), hashes: 'A=' + '#'.repeat(n) }))
   show(`env ${k}`, () => { const e = parseEnv(t); return JSON.stringify(Object.entries(e).slice(0, 3)).slice(0, 80); });
 // the old parser drops white space within a host, and a certificate may have very many names in quotes
 show('legacy lines', () => url.parse('http://' + 'a\r\n'.repeat(n / 10) + '/b').href);
 show('legacy quotes', () => url.parse('http://' + '"\n'.repeat(n)).href);
-show('names', () => require('tls').checkServerIdentity('a.b.c', { subject: { CN: 'x' }, subjectaltname: '"DNS:a", '.repeat(n) + 'DNS:a.b.c' }));
+show('names', () => require('tls').checkServerIdentity('a.b.c', { subject: { CN: 'x' }, subjectaltname: '"DNS:a", '.repeat(most) + 'DNS:a.b.c' }));
 // a text that would be too long is refused before there is memory for it
 for (const T of [Uint8Array, BigInt64Array]) show(T.name, () => { try { return new T(1e5).join('x'.repeat(1e6)).length; } catch (e) { return `${e}`; } });
 // programs with very many names in one scope
