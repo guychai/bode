@@ -9,6 +9,9 @@ if (process.argv[2] === 'child') {
   process.on('message', (m) => { process.send(m, () => { if (m === 'end') process.disconnect(); }); });
   return;
 }
+// Whether time grows with the square of what waits is told by the usual run: what did so took more than 80 s there, and this takes 4. A mode that collects after every
+// few objects goes through all that waits each time, which is such a square itself, and one that checks machine code takes several times as long: less waits for them.
+const share = /^(?:always|dead)/.test(process.env.BODE_GC ?? '') ? 0.1 : /check/.test(process.env.BODE_JIT ?? '') ? 0.2 : 1;
 const echo = "const { parentPort: p } = require('worker_threads'); p.on('message', (m) => { if (m === null) p.close(); else p.postMessage(m); });";
 async function flood(count) {
   const w = new Worker(echo, { eval: true });
@@ -29,7 +32,7 @@ async function busy() {
   assert.ok(longest < 1000 && ticks > 10, `${longest} ms without a timer, ${ticks} in all`);
 }
 async function processes(serialization) {
-  const child = fork(__filename, ['child'], { serialization }), count = 20000, large = 'q'.repeat(5e6);
+  const child = fork(__filename, ['child'], { serialization }), count = 20000 * share, large = 'q'.repeat(5e6);
   let next = 0;
   for (let i = 0; i < count; i++) child.send({ i });
   child.send(large);
@@ -51,11 +54,11 @@ async function lines(count) {
   port1.close();
 }
 (async () => {
-  await flood(30000);
-  await flood(30000);
+  await flood(30000 * share);
+  await flood(30000 * share);
   await busy();
   const start = performance.now();
-  await lines(300000);
+  await lines(300000 * share);
   await Promise.all([processes('json'), processes('advanced')]);
   assert.ok(performance.now() - start < 60000);
   console.log('ok');
