@@ -153,6 +153,13 @@ way('many-kinds', (i) => { const p = [{ a: 1 }, new Proxy({ a: 2 }, {}), new Pro
     way(`not-a-trap-${trap}-${use}-${name}${above ? '-above' : ''}`, (i) => { if (i === 500) h[trap] = other; if (i === 550) h[trap] = () => 1; return run(p, i & 1 ? 'x' : 'y'); });
   } }
 
+// texts of errors about what a proxy is not, and what is assigned past an inherited property
+{ const u = new Uint8Array(2), p = new Proxy(u, {}), made = (r) => ({ constructor: { [Symbol.species]: function () { return r; } } }), closed = () => Object.preventExtensions({ __proto__: { a: 0 }, b: 1 });
+  const T = Object.getPrototypeOf(Uint8Array.prototype); for (const k of Object.getOwnPropertyNames(T)) { const f = Object.getOwnPropertyDescriptor(T, k).value; if (typeof f === 'function' && k !== 'constructor') way(`not-typed-${k}`, (i) => f.call([p, {}, undefined][i], k === 'with' ? 0 : (x) => x), 3); }
+  for (const k of ['map', 'filter', 'slice', 'subarray']) way(`not-typed-made-${k}`, () => Object.assign(new Uint8Array(2), made({}))[k]((x) => x), 2); way('not-typed-from', () => Uint8Array.from.call(Array, [1]), 2); way('not-typed-of', () => Uint8Array.of.call(Object, 1), 2);
+  const odd = [5, 'x', {}, S, true, 7n].map((x) => new Proxy({ [Symbol.toPrimitive]: x }, {})); way('not-primitive', (i) => { const o = odd[i]; return `${o}`; }, 6);
+  way('closed-set', (i) => { 'use strict'; const o = closed(); (i & 1 ? new Proxy(o, {}) : o).a = 1; }, 4); }
+
 // a trap that is no part of the function that has the access, which is one of another
 { const seen = [], q = new Proxy({ a: 1 }, { set: function () { return Reflect.set(...arguments); }, get: function () { return Reflect.get(...arguments); } }), f = (q) => { 'use strict'; let n = 0; try { q.b = null; } catch (e) { seen.push(e.message); } n += q.a; return n; }, g = (...all) => f(...all); way('not-inlined', () => [g(q), seen.length]); }
 
