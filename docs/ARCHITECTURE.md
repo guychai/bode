@@ -101,7 +101,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 | `at` | The units |
 |---|---|
-| `[NONE, _]` | its own, in `own` |
+| `[NONE, _]` | its own, in `own`. The second word notes how they came about (`WAS_LINKED`, `WAS_JOINED` to `WAS_GROWN`), or the name with this text (`NAMED_FROM`) |
 | `[b, 0]` | the first `len` of buffer `b` (`vm.str_bufs`), which other strings may share and extend |
 | `[s, t]` | a *link*: those of string `s`, then those of `t`. Nobody has read it yet |
 | `[s, PART_OF + i]` | a *part*: `len` units of string `s`, from number `i` on. `s` is neither a link nor a part |
@@ -177,7 +177,8 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
-  (see "Strings"). `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
+  from 128 units on, once `s` is itself the result of three joins (see "Strings"). Machine code remembers the joins of up to 32 units and the digits of integers until
+  the next collection (`Vm.forget_joins`), and a string that was used as a key its name: so `o['k' + i]` finds the same string and the same name again. `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
   or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
   hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
