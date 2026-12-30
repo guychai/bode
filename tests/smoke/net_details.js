@@ -1,0 +1,97 @@
+'use strict';
+// Small things of the network modules that programs can see: what NODE_DEBUG prints, when ticks run in http2, the groups a socket of
+// UDP is in, and what a TLS socket says of its connection. Node runs this file the same.
+const assert = require('assert');
+const { spawnSync } = require('child_process');
+const { once } = require('events');
+
+if (process.argv[2] === 'talk') {
+  const http = require('http');
+  const server = http.createServer((q, r) => r.end('x')).listen(0, '127.0.0.1', () => {
+    http.get({ port: server.address().port, host: '127.0.0.1' }, (r) => r.resume().on('end', () => { server.close(); server.closeAllConnections(); }));
+  });
+  return;
+}
+
+function debugLines() {
+  const lines = (NODE_DEBUG) => spawnSync(process.execPath, [__filename, 'talk'], { env: { ...process.env, NODE_DEBUG }, encoding: 'utf8' }).stderr;
+  const http = lines('http');
+  assert.strictEqual(http.split("environment variable to 'http' can expose").length, 2, http); // said once, though several modules print
+  for (const what of ['createConnection 127.0.0.1:', 'SERVER new http connection', 'AGENT incoming response!']) assert.match(http, new RegExp(`^HTTP \\d+: .*${what}`, 'm'));
+  const net = lines('NET');
+  for (const what of ['setupListenHandle 127.0.0.1 0 4', 'bind to 127.0.0.1', 'connect: attempting to connect to 127.0.0.1:\\d+ \\(addressType: 4\\)', 'onconnection', 'afterConnect', 'destroy', 'SERVER: emit close']) assert.match(net, new RegExp(`^NET \\d+: ${what}`, 'm'));
+  assert.doesNotMatch(net, /can expose/);
+  assert.strictEqual(lines(''), '');
+}
+
+/** What a program calls inside a callback of http2 returns before any tick runs, whatever it brings about. */
+async function ticksOfHttp2() {
+  const http2 = require('http2');
+  const server = http2.createServer().listen(0, '127.0.0.1');
+  const seen = [];
+  const calm = (name, call) => { let ticked = false; process.nextTick(() => { ticked = true; }); call(); seen.push([name, ticked]); };
+  server.on('stream', (stream) => {
+    stream.on('error', () => {});
+    calm('respond', () => stream.respond({ ':status': 200 }));
+    calm('write', () => stream.write('a'));
+    calm('close', () => stream.close(8));
+  });
+  // The session calls its own destroy() once the other side has said that it goes.
+  server.on('session', (session) => { const { destroy } = session; session.destroy = (...args) => calm('end of the session', () => destroy.apply(session, args)); });
+  await once(server, 'listening');
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const request = client.request();
+  request.on('error', () => {});
+  request.on('response', () => calm('close of the client', () => request.close(8)));
+  request.resume();
+  await once(request, 'close');
+  const last = client.request();
+  last.on('error', () => {});
+  last.on('response', () => { client.close(); calm('destroy', () => client.destroy()); });
+  await once(last, 'close');
+  const quiet = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  await once(quiet, 'remoteSettings');
+  quiet.close();
+  await once(quiet, 'close');
+  server.close();
+  await once(server, 'close');
+  assert.deepStrictEqual(seen.filter(([, ticked]) => ticked), []);
+  assert.ok(seen.length >= 8, String(seen));
+}
+
+async function groups() {
+  const dgram = require('dgram');
+  const socket = dgram.createSocket('udp6').bind(0);
+  await once(socket, 'listening');
+  assert.throws(() => socket.addMembership('nothing'), { code: 'EINVAL', syscall: 'addMembership' });
+  assert.throws(() => socket.dropMembership('224.0.0.114'), { code: 'EADDRNOTAVAIL', syscall: 'dropMembership' });
+  socket.close();
+}
+
+/** The signature schemes that both sides know, on the side of the client too, and the version before and after the handshake. */
+async function schemes() {
+  const fs = require('fs'), path = require('path'), tls = require('tls');
+  const keys = path.join(__dirname, '../../third_party/node/test/fixtures/keys');
+  if (!fs.existsSync(keys)) return;
+  const own = { key: fs.readFileSync(path.join(keys, 'agent1-key.pem')), cert: fs.readFileSync(path.join(keys, 'agent1-cert.pem')) };
+  for (const version of ['TLSv1.2', 'TLSv1.3']) {
+    const server = tls.createServer({ ...own, maxVersion: version, requestCert: true, rejectUnauthorized: false }, (s) => s.end()).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const socket = tls.connect({ port: server.address().port, host: '127.0.0.1', rejectUnauthorized: false, sigalgs: 'RSA-PSS+SHA256:RSA+SHA384', ...own });
+    assert.strictEqual(socket.getProtocol(), 'TLSv1.3');
+    await once(socket, 'secureConnect');
+    assert.strictEqual(socket.getProtocol(), version);
+    assert.deepStrictEqual(socket.getSharedSigalgs(), ['RSA-PSS+SHA256', 'RSA+SHA384']);
+    socket.resume();
+    await once(socket, 'close');
+    server.close();
+  }
+}
+
+(async () => {
+  debugLines();
+  await ticksOfHttp2();
+  await groups();
+  await schemes();
+  console.log('ok');
+})();
