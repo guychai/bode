@@ -1592,6 +1592,10 @@ It is a cache of 4,096 places without chains; entries about prototypes hold for 
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
 
+**Getters of the library that are answered without a call** are `buffer`, `byteLength`, `byteOffset` and `length` of typed arrays, those of DataViews, `byteLength` of an ArrayBuffer and `size` of a Map or Set; each such way
+compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
+the length of a typed array, is left to its getter (`not_typed_length`).
+
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
