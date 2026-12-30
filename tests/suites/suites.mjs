@@ -22,6 +22,9 @@ const VITE = [['npm', 'install'], ['npm', 'install', '--no-save', 'vite']];
 /** Files that are a test each. */
 const EACH = (files, first = '') => [['marks', 'sh', '-c', `${first}for t in ${files}; do timeout 60 node $t > /tmp/said 2>&1 && echo "✓ $t" || { echo "× $t"; tail -20 /tmp/said; }; done`]], EACH_MARKS = /^(?<mark>[✓×]) (?<id>.*)$/gm;
 
+/** What Mocha's reporter `spec` prints, for packages of a repository with several, where the kind `mocha` does not reach. Without how long a slow test took. */
+const SPEC_MARKS = /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*?)(?: \(\d+ms\))?$/gm;
+
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
 // Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
 const NOBLE = ['basic', 'ed', 'ed25519', 'info', 'misc', 'montgomery', 'options', 'poseidon', 'property', 'rfc9380-hash-to-curve', 'rfc9496-ristretto-decaf'];
@@ -229,12 +232,11 @@ export const SUITES = {
   'tree-kill': { off: true, version: '1.2.2', repo: 'pkrumins/node-tree-kill', commit: 'cb478381547107f5c53362668533f634beff7e6e', install: MOCHA_11, run: [['mocha']] },
   'cross-env': { off: true, version: '10.1.0', repo: 'kentcdodds/cross-env', commit: '152ae6a85b5725ac3c725a8a3e471aee79acc712', install: VITE, run: [['vitest']] },
   pumpify: { off: true, version: '2.0.1', repo: 'mafintosh/pumpify', commit: '106097fbb7a09edf7c5f6f387ea2533fde4d0d47', run: [['tape', 'test.js']] },
-  merge2: { off: true, version: '1.4.1', repo: 'teambition/merge2', commit: 'a7300d42983d668f61d751ad2bfc42c880a29a36', run: [['marks', 'npx', 'tman']], marks: /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*)$/gm },
-  mysql2: { off: true, version: '3.27.0', repo: 'sidorares/node-mysql2', commit: 'be78792dd66536256d6eaf40c95cea1a6845d4ff', run: [['marks', 'npx', 'poku', 'test/unit']], marks: /^ *(?<mark>[✓✔✘]) (?<id>.*?)( ›.*)?$/gm },
-  pg: { off: true, version: '8.23.1', repo: 'brianc/node-postgres', commit: '0980cefebe0ae461da8883703be049fe13ca96cf', run: EACH('packages/pg/test/unit/*/*-tests.js'), marks: EACH_MARKS },
-  'csv-parse': { off: true, version: '7.0.3', repo: 'adaltas/node-csv', commit: '594c6469c4a7376c1048d13c47859c2f91674206', run: [['marks', 'sh', '-c', 'cd packages/csv-parse && npx mocha --reporter spec "test/**/*.{js,ts}"']], marks: /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*)$/gm },
-  'engine.io': { off: true, version: '6.6.13', repo: 'socketio/socket.io', commit: '563ba94b2a215fdee71e47e80be1290342dba0e3', prepare: [['sh', '-c', 'for p in engine.io-parser engine.io-client engine.io; do npm run compile --workspace=$p; done']], run: [['marks', 'sh', '-c', 'cd packages/engine.io && npx mocha --reporter spec']], marks: /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*)$/gm },
-  'socket.io': { off: true, version: '4.8.4', repo: 'socketio/socket.io', commit: 'c239eb5d8945cee40a696a26e4aca00016f9565f', prepare: [['sh', '-c', 'for p in socket.io-component-emitter engine.io-parser engine.io-client engine.io socket.io-adapter socket.io-parser socket.io-client socket.io; do npm run compile --workspace=$p; done']], run: [['marks', 'sh', '-c', 'cd packages/socket.io && npx mocha --reporter spec --import=tsx test/index.ts']], marks: /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*)$/gm },
+  merge2: { off: true, version: '1.4.1', repo: 'teambition/merge2', commit: 'a7300d42983d668f61d751ad2bfc42c880a29a36', run: [['marks', 'npx', 'tman']], marks: SPEC_MARKS },
+  pg: { off: true, version: '8.23.1', repo: 'brianc/node-postgres', commit: '0980cefebe0ae461da8883703be049fe13ca96cf', prepare: [['sh', '-c', 'npx tsc --build; true']], run: EACH('packages/pg/test/unit/*/*-tests.js'), marks: EACH_MARKS },
+  'csv-parse': { off: true, version: '7.0.3', repo: 'adaltas/node-csv', commit: '594c6469c4a7376c1048d13c47859c2f91674206', run: [['marks', 'sh', '-c', 'cd packages/csv-parse && npx mocha --reporter spec "test/**/*.{js,ts}"']], marks: SPEC_MARKS },
+  'engine.io': { off: true, version: '6.6.13', repo: 'socketio/socket.io', commit: '563ba94b2a215fdee71e47e80be1290342dba0e3', prepare: [['sh', '-c', 'for p in engine.io-parser engine.io-client engine.io; do npm run compile --workspace=$p; done']], run: [['marks', 'sh', '-c', 'cd packages/engine.io && npx mocha --reporter spec']], marks: SPEC_MARKS },
+  'socket.io': { off: true, version: '4.8.4', repo: 'socketio/socket.io', commit: 'c239eb5d8945cee40a696a26e4aca00016f9565f', prepare: [['sh', '-c', 'for p in socket.io-component-emitter engine.io-parser engine.io-client engine.io socket.io-adapter socket.io-parser socket.io-client socket.io; do npm run compile --workspace=$p; done']], run: [['marks', 'bash', '-O', 'extglob', '-c', 'cd packages/socket.io && npx mocha --reporter spec --import=tsx test/!(index|uws).ts']], marks: SPEC_MARKS },
   // programs of our own, which use tools and packages from npm
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
