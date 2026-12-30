@@ -1819,7 +1819,7 @@ that gets one of these ends the path with a way of its own kind (`WAY_LOOK`): wh
 known. What was seen is kept for each instruction (`JitState.looks`), so that pieces made later need not stop there (`jit_recall`); the collector takes dead examples out. The versions of a loop
 that led to such a place only know the loop up to there and are *partial*: later pieces do not go on in them, but make a version that has all of it. So `const a = f(); for (…) a[i]` has the whole
 loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
-the last that a loop gets, or made when an unusual way needs it, as whoever gets into that one stays there.
+only made once a loop has no room for more and for a path that fits none of its versions, as whoever gets into that one stays there.
 
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
