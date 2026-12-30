@@ -18,9 +18,16 @@ static napi_value deep(napi_env env, napi_callback_info info) {
   if (x != y) { napi_get_undefined(env, &none); return none; }
   napi_create_array(env, &list); napi_set_element(env, list, 0, b[0]); napi_set_element(env, list, 1, r); return list;
 }
+/** row(n, ...): all arguments, found from the first, as koffi does: the values of a call lie side by side. */
+static napi_value row(napi_env env, napi_callback_info info) {
+  size_t n = 1; napi_value first, list; uint32_t all;
+  napi_get_cb_info(env, info, &n, &first, NULL, NULL); napi_get_value_uint32(env, first, &all); napi_create_array(env, &list);
+  for (uint32_t i = 0; i < all; i++) napi_set_element(env, list, i, (napi_value)((uintptr_t)first + i * sizeof(void *)));
+  return list;
+}
 /** Without a call there is no information. */
 static napi_value wrong(napi_env env, napi_callback_info info) { napi_value r; size_t n = 0; napi_create_uint32(env, napi_get_cb_info(env, NULL, &n, NULL, NULL, NULL), &r); return r; }
 NAPI_MODULE_INIT() {
-  napi_property_descriptor p[] = { { "look", 0, look, 0, 0, 0, napi_default, exports }, { "deep", 0, deep, 0, 0, 0, napi_default, 0 }, { "wrong", 0, wrong, 0, 0, 0, napi_default, 0 } };
-  napi_define_properties(env, exports, 3, p); return exports;
+  napi_property_descriptor p[] = { { "look", 0, look, 0, 0, 0, napi_default, exports }, { "deep", 0, deep, 0, 0, 0, napi_default, 0 }, { "wrong", 0, wrong, 0, 0, 0, napi_default, 0 }, { "row", 0, row, 0, 0, 0, napi_default, 0 } };
+  napi_define_properties(env, exports, 4, p); return exports;
 }
