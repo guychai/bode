@@ -19,6 +19,7 @@ typedef struct State {
   uv_work_t work;
   uv_check_t check;
   napi_threadsafe_function function;
+  const char *closed; // (another thread wakes the loop at the same time)
   int ticks;
 } State;
 static void note(State *s, const char *what) { strncat(s->log, what, sizeof s->log - strlen(s->log) - 2); strcat(s->log, " "); }
@@ -65,7 +66,7 @@ static void async_hook(napi_async_cleanup_hook_handle handle, void *data) {
 static void hook(void *data) { State *s = data; note(s, "hook"); }
 /** Threadsafe functions are closed when all hooks have run, as those may still use them. */
 static void called(napi_env env, napi_value f, void *context, void *data) {}
-static void function_gone(napi_env env, void *data, void *hint) { State *s = data; note(s, "function"); }
+static void function_gone(napi_env env, void *data, void *hint) { State *s = data; s->closed = strstr(s->log, " hook ") ? "function" : "FUNCTION-TOO-EARLY"; }
 static void calls_it(void *data) { State *s = data; note(s, napi_acquire_threadsafe_function(s->function) == napi_ok ? "acquired" : "closing"); }
 /** Memory of a thread is new for each worker. */
 static _Thread_local int loaded;
@@ -89,6 +90,7 @@ static void second(void *data) {
 static void gone(napi_env env, void *data, void *hint) {
   State *s = data;
   note(s, "gone");
+  note(s, s->closed ? s->closed : "FUNCTION-LEFT");
   printf("%s\n", s->log);
   fflush(stdout);
   free(s);

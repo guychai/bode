@@ -1,6 +1,7 @@
-// What libuv tells addons about the machine and the process, beside what node:os says; V8's clock; and work whose name is no value but the address of a text, as napi-rs 1 has it.
+// What libuv tells addons about the machine and the process, beside what node:os says; V8's clock and the spaces of its heap; and work whose name is no value but the address of a text, as napi-rs 1 has it.
 #include <node_api.h>
 #include <uv.h>
+#include <v8.h>
 #include <stdlib.h>
 #include <string>
 #include <string.h>
@@ -34,17 +35,21 @@ static napi_value look(napi_env env, napi_callback_info info) {
   double ticks = v8::base::TimeTicks::Now().us; s += " " + num(ticks >= (double)(int64_t)(now / 1000) && ticks - now / 1000 < 1e6) + "\n";
   s += "kinds"; size_t argc = 4; napi_value a[4]; napi_get_cb_info(env, info, &argc, a, NULL, NULL);
   for (size_t i = 0; i < argc; i++) { int fd; napi_get_value_int32(env, a[i], &fd); s += " " + num(uv_guess_handle(fd)); }
+  v8::Isolate *isolate = v8::Isolate::GetCurrent(); v8::HeapSpaceStatistics space; size_t used = 0; s += "\nspaces " + num(isolate->NumberOfHeapSpaces());
+  for (size_t i = 0; i < isolate->NumberOfHeapSpaces(); i++) if (isolate->GetHeapSpaceStatistics(&space, i)) { s += std::string(" ") + space.space_name(); used += space.space_used_size(); }
+  s += " " + num(used > 100000) + num(isolate->GetHeapSpaceStatistics(&space, 99));
   return text(env, s + "\nparallel " + num(uv_available_parallelism()));
 }
-// A thread that asks about the handle before it wakes the loop, as WebRTC does.
+// A thread that asks about the handle and counts a reference before it wakes the loop, as WebRTC does.
 static uv_async_t bell; static uv_thread_t other; static napi_ref heard; static napi_env home; static std::string seen;
 static void closed(uv_handle_t *h) {
-  napi_handle_scope scope; napi_open_handle_scope(home, &scope); napi_value f, u, a; seen += " closed " + num(uv_is_closing(h) != 0);
+  napi_handle_scope scope; napi_open_handle_scope(home, &scope); napi_value f, u, a; uint32_t n; napi_reference_unref(home, heard, &n); seen += " closed " + num(uv_is_closing(h) != 0) + " count " + num(n);
   napi_get_reference_value(home, heard, &f); napi_get_undefined(home, &u); a = text(home, seen); napi_call_function(home, u, f, 1, &a, NULL); napi_delete_reference(home, heard); napi_close_handle_scope(home, scope);
 }
 static void rang(uv_async_t *h) { uv_thread_join(&other); seen += " rang " + num(uv_is_closing((uv_handle_t *)h) != 0); uv_close((uv_handle_t *)h, closed); seen += " " + num(uv_is_closing((uv_handle_t *)h) != 0); }
 static void asks(void *) {
   uv_handle_t *h = (uv_handle_t *)&bell; seen = "closing " + num(uv_is_closing(h) != 0) + " data " + num(uv_handle_get_data(h) == &seen) + " kind " + num(uv_handle_get_type(h)) + " loop " + num(uv_handle_get_loop(h) == bell.loop);
+  uint32_t n; seen += " counts " + num(napi_reference_ref(home, heard, &n)) + num(napi_reference_ref(home, heard, NULL)) + num(napi_reference_unref(home, heard, NULL));
   if (!uv_is_closing(h)) uv_async_send(&bell);
 }
 static napi_value ring(napi_env env, napi_callback_info info) {
