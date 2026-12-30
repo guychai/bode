@@ -64,16 +64,22 @@ pub fn Vm.map_release(mut vm: Vm, slot: u32) {
 }
 
 /// No entries any more, and no memory for them either if there were many.
-priv fn Vm.map_wipe(mut vm: Vm, si: u64) {
-    let n = vm.maps.data[si].table.len()
-    if n == 0 || n > FEW_ENTRIES * 4 || vm.maps.data[si].keys.cap() > FEW_ENTRIES || vm.maps.data[si].vals.cap() > FEW_ENTRIES { vm.maps.data[si] = MapStore {}; return }
-    vm.maps.data[si].keys.clear()
-    vm.maps.data[si].vals.clear()
-    for i in 0..n { vm.maps.data[si].table[i] = NONE }
-    vm.maps.data[si].live = 0
-    vm.maps.data[si].used = 0
-    vm.maps.data[si].iters = 0
+priv fn Vm.map_wipe(mut vm: Vm, si: u64) { vm.maps.data[si].wipe() }
+
+priv fn MapStore.wipe(mut m: MapStore) {
+    let n = m.table.len()
+    // (never used)
+    if n == 0 && m.keys.cap() == 0 { m.iters = 0; return }
+    if n == 0 || n > FEW_ENTRIES * 4 || m.keys.cap() > FEW_ENTRIES || m.vals.cap() > FEW_ENTRIES { m = MapStore {}; return }
+    m.keys.clear()
+    m.vals.clear()
+    if m.used > 0 { all_free(mut m.table) }
+    m.live = 0
+    m.used = 0
+    m.iters = 0
 }
+
+priv fn all_free(mut table: [u32]) { for i in 0..table.len { table[i] = NONE } }
 
 /// Gives back the memory of those that nobody has taken since the last collection of garbage.
 pub fn Vm.cool_maps(mut vm: Vm) {
@@ -166,12 +172,17 @@ priv fn Vm.build_table(vm: Vm, keys: [Value], min_live: u64) -> Vec<u32> needs {
 /// Position of `key` in collection `o`, or NOT_FOUND.
 pub fn Vm.coll_find(vm: Vm, o: u32, key: Value) -> u64 needs { Units } {
     let si = vm.map_slot(o)
-    if si == NOT_FOUND { return NOT_FOUND }
+    if si == NOT_FOUND || vm.maps.data[si].table.len() == 0 { return NOT_FOUND }
+    vm.coll_find_by(si, key, vm.hash_value(key))
+}
+
+/// The same in store `si` for a key with hash `h`.
+priv fn Vm.coll_find_by(vm: Vm, si: u64, key: Value, h: u64) -> u64 needs { Units } {
     let m = vm.maps.data[si]
     let cap = m.table.len()
     if cap == 0 { return NOT_FOUND }
     let mask = cap - 1
-    let i = vm.hash_value(key) & mask
+    let i = h & mask
     for _ in 0..cap {
         let e = m.table[i]
         if e == NONE { return NOT_FOUND }
@@ -212,7 +223,8 @@ priv fn Vm.coll_room(mut vm: Vm, o: u32, n: u64) needs { Units } {
     if si == NOT_FOUND || n == 0 || n > 1000000 || vm.maps.data[si].keys.len() > 0 { return }
     vm.maps.data[si].keys.reserve(n)
     vm.maps.data[si].vals.reserve(n)
-    vm.maps.data[si].table = vm.build_table([], (n + 1) / 2)
+    // (one that was used before may have a table that will do)
+    if vm.maps.data[si].used > 0 || vm.maps.data[si].table.len() < n * 2 { vm.maps.data[si].table = vm.build_table([], (n + 1) / 2); vm.maps.data[si].used = 0 }
     if n >= SOME_ENTRIES { vm.allocs += n / 4 }
 }
 
@@ -220,6 +232,11 @@ priv fn Vm.coll_room(mut vm: Vm, o: u32, n: u64) needs { Units } {
 pub fn Vm.coll_append(mut vm: Vm, o: u32, key: Value, val: Value, hashed: bool) needs { Units } {
     let si = vm.map_slot(o)
     if si == NOT_FOUND { return }
+    vm.coll_append_by(si, key, val, hashed, if hashed { vm.hash_value(key) } else { 0 })
+}
+
+/// The same in store `si` for a key with hash `h`.
+priv fn Vm.coll_append_by(mut vm: Vm, si: u64, key: Value, val: Value, hashed: bool, h: u64) needs { Units } {
     let e = vm.maps.data[si].keys.len().to_u32()
     // (an entry takes 40 bytes with its place in the table, so also small ones are more than one object)
     if e.to_u64() >= SOME_ENTRIES && e.to_u64() == vm.maps.data[si].keys.cap() { vm.allocs += e.to_u64() / 4 }
@@ -229,7 +246,6 @@ pub fn Vm.coll_append(mut vm: Vm, o: u32, key: Value, val: Value, hashed: bool) 
     if (vm.maps.data[si].used + 1) * 2 > vm.maps.data[si].table.len() {
         vm.rehash(si)
     } else {
-        let h = vm.hash_value(key)
         table_insert(mut vm.maps.data[si].table, h, e)
         vm.maps.data[si].used += 1
     }
@@ -360,9 +376,12 @@ pub fn Vm.new_coll(mut vm: Vm, proto: Value, is_set: bool, weak: bool) -> u32 {
 /// Map.set / Set.add semantics.
 pub fn Vm.coll_put(mut vm: Vm, o: u32, key0: Value, val: Value) needs { Units } {
     let key = if key0 is .Num(n) { if n == 0.0 { Value.Num(0.0) } else { key0 } } else { key0 }
-    let e = vm.coll_find(o, key)
-    if e != NOT_FOUND { vm.coll_set_val(o, e, val); return }
-    vm.coll_append(o, key, val, true)
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return }
+    let h = vm.hash_value(key)
+    let e = vm.coll_find_by(si, key, h)
+    if e != NOT_FOUND { vm.store_entry(si, e, val); return }
+    vm.coll_append_by(si, key, val, true, h)
 }
 
 pub fn Vm.coll_delete(mut vm: Vm, o: u32, key: Value) -> bool needs { Units } {
@@ -1052,8 +1071,9 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
         // ---- Set
         21 => {
             let o = vm.this_coll(this, 1, "Set.prototype.add")?
-            let c = canon_zero(a0)
-            if vm.coll_find(o, c) == NOT_FOUND { vm.coll_append(o, c, c, true) }
+            let (c, si) = (canon_zero(a0), vm.map_slot(o))
+            let h = vm.hash_value(c)
+            if vm.coll_find_by(si, c, h) == NOT_FOUND { vm.coll_append_by(si, c, c, true, h) }
             this
         },
         22 => { let o = vm.this_coll(this, 1, "Set.prototype.has")?; .Bool(vm.coll_find(o, a0) != NOT_FOUND) },
