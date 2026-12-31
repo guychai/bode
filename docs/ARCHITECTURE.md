@@ -21,6 +21,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `compile_eval.blood` | Direct/indirect eval, global declaration instantiation, tagged templates |
 | `scope_dynamic.blood` | `with` and sloppy-eval scopes, name references, completion values, Annex B functions, mapped arguments |
 | `parse_early.blood` | Early errors about redeclared names |
+| `parse_order.blood` | Which error is the first in a text that is refused |
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
@@ -540,6 +541,23 @@ An error of syntax is the one that V8 finds first, which is not always the first
 ends, so the error of a name that nobody declares is weighed against the one that ended the class: the earlier place wins. Texts of a program that are only a part of
 what is parsed, as for `Function(...)`, `vm.compileFunction()` and CommonJS files, come with a `Wrap`, which says where the program's own part is: nothing in
 there can end the parameters or the body early, and errors name no place outside of it. `tools/syntaxfuzz.mjs` and `tools/semfuzz.mjs` compare with Node.
+
+**The first error.** A text with several errors is refused for the one that stands first in it, as in V8. The parser finds most of them in order, but names that are declared twice only at the end of
+a block or function, where it is cheap. So `Parser.first_error` reads a refused text once more and notes each declaration as it comes (`parse_order.blood`): that finds `let a; let a` before what is
+wrong behind it, and after an error it still looks at the blocks and functions that are open. A sound text costs nothing of this.
+
+**Mistakes of V8 that bode does not make.** `tools/semfuzz.mjs` leaves them out (`STAYS`), each with its test of test262 or its place in the standard:
+
+- `yield*` and `for await` in async functions over an iterator that is not async, and `Iterator.concat`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
+- `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
+- An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
+- What a class extends is looked at before the keys of its members are evaluated, not after.
+- A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
+- `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
+- `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
+
+**Strict parts of sloppy functions.** All of a class is strict, also what it extends and the computed keys of its members, which belong to the code of the function around it. There the compiler (`FnState.head`)
+puts `Op.Strictly` before each instruction that asks whether its function is strict; the interpreter does both as one. Ordinary code has none of that.
 
 **Lengths** that a program can choose are checked before memory is taken: `Vm.fits` refuses a text that is too long before its pieces are put together, and not at the
 end, when all memory may be gone.
@@ -1118,23 +1136,30 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and
   in base64 (English is a plain object), and each regional variant is only what differs from the base or from another
   variant. `shared.js` has what is the same everywhere. `node tools/gen_intl.mjs de fr shared` makes some of the
-  files anew. V8 crashes on a few patterns that lose the year; the generator avoids those.
+  files anew.
 - **Which locales there are**, their likely scripts and regions, week and hour rules and collations are in `tags.js`
   (`node tools/gen_intl.mjs tags`). The classes do not have the same locales: `resolveLocale` and `supportedLocalesOf` are
   told which class asks.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
   Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
-- **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.
+- **Dates:** which fields a program asks for, and how a language writes them, is decided as in ICU, by ICU's own patterns. `tools/gen_dates.mjs` takes them from the data
+  in Node's binary: `dates/<language>.js` has them for the language and its regions, each only with what differs from what it inherits (`usual` for the Gregorian calendar,
+  the default one and the names of fields, `others` for the rest, unpacked when first asked for); `dates/root.js` also has who inherits from whom, the periods of the day and the
+  first days of the Japanese eras. `patterns.js` does what ICU's DateTimePatternGenerator and DateIntervalFormat do: the nearest of the known skeletons, its fields made longer or
+  shorter, missing ones added, dates and times joined; for ranges the pattern for the largest field that differs, or both dates in full. `datetime.js` does what V8 adds:
+  skeletons out of options, hour cycles, styles, the kinds of Temporal and which part of a range comes from which end.
   `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
-  most) and joins the language's data for it, `calendars/<language>.js`, written by `node tools/gen_intl.mjs calendars`,
-  with the data of the language. Each language is asked of in a process of its own, as V8 crashes on some patterns; the
-  generator then starts again without them.
+  most); names, patterns and eras of the calendars come from `dates/`, too.
+  `tools/datefuzz.mjs` compares all of this with Node, in all locales. Some things stay different, as test262 wants what the standard says and V8 does not do it: Chinese and Korean
+  dates are those of Temporal (see below), and objects of Temporal before 1582 are shown in the calendar that they are in, where V8 takes the days for Julian ones. The others are marked
+  with "STANDARD" in `datetime.js`, one line each, and left out by `standard()` in the fuzzer: for objects of Temporal, `era` alone comes with the usual fields, `hour12` and `hourCycle`
+  count without `hour`, too, a style without fields that the object lacks is shown as it is, and a date with time that the time zone skips stays what it is; for all values, `hour12: true` in `en-US-u-hc-h23` gives a time style the width it has in `en-US`.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation** (`src/collation.blood`, tables in `src/collation.bin`, 2.6 MB, made by `tools/gen_collation.mjs` from the data in Node's binary): ICU's own tables, in a section `.bode_collation`
   of the binary that is mapped when a text first needs it. `collator.js` chooses the table for a language and a way to sort, and puts it and the options into one number, the
-  key; `sys.collate(key, a, b)` does the rest. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
+  key; `sys.collate(key, a, b)` does the rest. `localeCompare` is a native that calls the library only until it has the key of the usual collator (`sys.sortBy`), as the way there took most of its time. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
   whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
@@ -1214,6 +1239,11 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
 - **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+- **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
+  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). One call of a native binds, runs and gives the result.
+- **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
+  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it.
+- **Registers are written in place.** A `Val` that a function gives back goes through the memory in parts and is read in one piece, which the processor waits for; so `Conn.column` gets the register and writes there.
 - **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
   a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
   database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
@@ -1225,6 +1255,12 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   RBU, although `PRAGMA compile_options` lists it as Node's does.
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
+- **Damaged files** are input like any other. A record is only read through what checks its header against the size of its cell
+  (`VCur.whole()` in `src/sql/vm.blood`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
+  "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
+  repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
+  Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses.
+- **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
   files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
   binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
@@ -1876,8 +1912,9 @@ What would be in the frame has another place until then. A scope that such a fun
 frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
 How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
-compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
+compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
@@ -1895,7 +1932,7 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A budget for the whole function* too (`GROWN_WHOLE`, `JitFun.spent`): what goes on after an exit is a piece of its own, with room of its own. A large `switch` that is left in dozens of ways
   would have dozens of large pieces; when the budget is spent each gets the usual room only.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
-  run eight times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
+  run three times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
 
 Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
