@@ -1764,7 +1764,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
 | `jit_exits` | The exits of machine code that exists, packed |
-| `jit_pack`, `jit_notes` | What later pieces of code need, packed: ways nobody has taken yet, versions, functions that are part of others or are no longer compiled; how much memory all notes take, for the log |
+| `jit_pack`, `jit_notes` | What later pieces of code need, packed: ways nobody has taken yet, versions, functions that are part of others; how much memory all notes take, for the log |
 | `jit_census` | What each table takes, for `BODE_HEAP=parts` |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
@@ -1813,8 +1813,6 @@ which stay unpacked until there is a piece for another function, `jit_turn_of`),
 code, `Jc.opened` those that are unpacked. Do not keep places in one of the packed lists beyond a piece, except for the number of a way.
 - An exit gets a place in `ExitTable.ready` and `links` when it is taken; `ExitTable.find` goes through the few of its group. A way never does: nothing is asked of it after its code is made.
 - Up to seven ways after another are written as differences to the one before all of them (`W_LIKE`). (As differences to each other they are smaller, but reading one means to read all of those.) What `mark` changes about a way is therefore beside the bytes, not in them.
-- What there is by instruction of a function (`ways`, `seams`, `notes`, `live`, `reads`, `heads`: 20 bytes for each) is packed to 2 bytes once 4096 pieces of code were made without it (`jit_put_away`). **Whoever reads or
-  writes one of these of a function in `vm.jit.funs` calls `jit_wake` first**; otherwise the list is empty. `BODE_JIT=idle:0` packs all but the present function each time, for tests.
 - `BODE_HEAP=parts` tells what each table takes, and how much of it was used again (`jit_census.blood`).
 
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
