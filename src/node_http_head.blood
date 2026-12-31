@@ -28,6 +28,23 @@ const HEAD_FIELDS: u64 = 31
 /// Texts up to this length are looked for among those of earlier messages.
 const KEEP_MOST: u64 = 128
 const KEEP_MASK: u32 = 511
+/// So many blocks of headers are kept with what is in them: a client that keeps its connection sends the same ones with each request, as a rule.
+const HEADS: u64 = 8
+const HEAD_MOST: u64 = 4096
+/// After so many messages in a row with headers that were not kept, only each of so many is.
+const HEADS_PATIENCE: u64 = 16
+
+/// The headers of a message, from the end of its first line to the empty one, and what `read_fields` found in them. Their texts are in an array in `kept` behind the texts
+/// there; the last element is `stamp`, for the array could be that of another realm.
+pub struct KeptHead {
+    bytes: Vec<u8> = []
+    stamp: u64 = 0
+    flags: u32 = 0
+    left: u64 = 0
+    seen: u32 = 0
+    count: u64 = 0
+    size: u64 = 0
+}
 
 priv fn head_word(b: Vec<u8>, at: u64) -> u32 { std.bytes.load_u32_le(b.view_of(), at) }
 priv fn put_head_word(mut b: Vec<u8>, at: u64, v: u32) {
@@ -91,8 +108,8 @@ pub struct Head {
     spans: [u32; 128] = [0; 128]
 }
 
-/// Reads a head from `from` on; false if it is not a plain one.
-priv fn read_head(d: [u8], from: u64, request: bool, mut h: Head) -> bool {
+/// Reads the first line of a head from `from` on, up to its end; false if it is not a plain one.
+priv fn read_start(d: [u8], from: u64, request: bool, mut h: Head) -> bool {
     let n = d.len()
     let p = from
     if request {
@@ -128,6 +145,14 @@ priv fn read_head(d: [u8], from: u64, request: bool, mut h: Head) -> bool {
         if h.spans[1] == h.spans[0] { return false }
     }
     h.size = (h.spans[1] - h.spans[0]).to_u64()
+    h.pos = p
+    true
+}
+
+/// The same for the headers behind it.
+priv fn read_fields(d: [u8], mut h: Head) -> bool {
+    let n = d.len()
+    let p = h.pos
     loop {
         // at the end of a line
         if p + 3 >= n || d[p] != 13 || d[p + 1] != 10 { return false }
@@ -202,7 +227,51 @@ priv fn are_units(u: [u16], d: [u8]) -> bool {
     other == 0
 }
 
-/// The text of some bytes: a string of an earlier message if it is still in `kept`, an array whose length is KEEP_MASK + 1.
+/// Whether these bytes are at `at`.
+priv fn are_there(d: [u8], at: u64, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 8 || at + n > d.len() || std.bytes.load_u64_le(d, at + n - 8) != std.bytes.load_u64_le(bytes, n - 8) { return false }
+    let i: u64 = 0
+    while i + 8 < n {
+        if std.bytes.load_u64_le(d, at + i) != std.bytes.load_u64_le(bytes, i) { return false }
+        i += 8
+    }
+    true
+}
+
+/// The place in `vm.node.heads` of the headers at `at` in these bytes, or HEADS.
+priv fn Vm.kept_head(mut vm: Vm, kept: u32, slot: u64, end: u64, at: u64) -> u64 {
+    let last = vm.node.heads_last
+    for k in 0..vm.node.heads.len() {
+        // (the one of the last message first)
+        let i = if k == 0 { last } else if k <= last { k - 1 } else { k }
+        if !are_there(vm.bufs.data[slot].view_of()[0..end], at, vm.node.heads[i].bytes.view_of()) { continue }
+        let .Obj(list) = vm.dense_get(kept, KEEP_MASK.to_u64() + 1 + i) else { continue }
+        if vm.dense_get(list, vm.node.heads[i].count * 2) is .Num(x) && x == vm.node.heads[i].stamp.to_f64() { vm.node.heads_last = i; return i }
+    }
+    HEADS
+}
+
+/// Keeps the headers of `h` that began at `at`, with their texts.
+priv fn Vm.keep_head(mut vm: Vm, kept: u32, slot: u64, at: u64, h: Head, size: u64, texts: [Value]) needs { Units } {
+    let missed = vm.node.heads_missed
+    vm.node.heads_missed = missed + 1
+    if h.pos - at > HEAD_MOST || (missed >= HEADS_PATIENCE && missed % HEADS_PATIENCE != 0) || vm.dense_len(kept) != KEEP_MASK.to_u64() + 1 + HEADS { return }
+    // the one that comes after the last in turn goes
+    let i = if vm.node.heads.len() < HEADS { vm.node.heads.push(KeptHead {}); vm.node.heads.len() - 1 } else { (vm.node.heads_last + 1) % HEADS }
+    vm.node.heads_stamp += 1
+    let stamp = vm.node.heads_stamp
+    let bytes = vm.bufs.data[slot].view_of()[at..h.pos].to_vec()
+    vm.node.heads[i] = KeptHead { bytes, stamp, flags: h.flags, left: h.left, seen: h.seen, count: h.count, size }
+    vm.node.heads_last = i
+    let all: Vec<Value> = Vec.with_capacity(texts.len() + 1)
+    for t in texts { all.push(t) }
+    all.push(.Num(stamp.to_f64()))
+    let list = vm.new_array(all)
+    vm.dense_set(kept, KEEP_MASK.to_u64() + 1 + i, .Obj(list))
+}
+
+/// The text of some bytes: a string of an earlier message if it is still in `kept`, an array with KEEP_MASK + 1 places for them, and HEADS behind them.
 priv fn Vm.kept_text(mut vm: Vm, kept: u32, slot: u64, from: u64, until: u64) -> Value needs { Units } {
     let n = until - from
     if n == 0 { return .Str(A_EMPTY) }
@@ -242,7 +311,18 @@ pub fn Vm.http_head(mut vm: Vm, base: u64, argc: u64) -> Value needs { Units } {
     let limit = head_word(vm.bufs.data[reg], ro + W_MAX * 4).to_u64()
     let before = head_word(vm.bufs.data[reg], ro + W_NREAD * 4).to_u64()
     let h = Head {}
-    if !read_head(vm.bufs.data[ds.to_u64()].view_of()[0..off + len], from, request, mut h) { return .Undef }
+    if !read_start(vm.bufs.data[ds.to_u64()].view_of()[0..off + len], from, request, mut h) { return .Undef }
+    let (fields, start_size) = (h.pos, h.size)
+    let known = vm.kept_head(kept, ds.to_u64(), off + len, fields)
+    if known < HEADS {
+        vm.node.heads_missed = 0
+        h.pos = fields + vm.node.heads[known].bytes.len()
+        h.flags = vm.node.heads[known].flags
+        h.left = vm.node.heads[known].left
+        h.seen = vm.node.heads[known].seen
+        h.count = vm.node.heads[known].count
+        h.size += vm.node.heads[known].size
+    } else if !read_fields(vm.bufs.data[ds.to_u64()].view_of()[0..off + len], mut h) { return .Undef }
     if before + h.size >= limit || (request && most > 0 && h.count * 2 > most) { return .Undef }
     let plan = PLAN_MACHINE
     let left = h.left
@@ -262,7 +342,12 @@ pub fn Vm.http_head(mut vm: Vm, base: u64, argc: u64) -> Value needs { Units } {
     let first = vm.kept_text(kept, ds.to_u64(), h.spans[0].to_u64(), h.spans[1].to_u64())
     vm.dense_set(text, 0, first)
     let out: Vec<Value> = Vec.with_capacity(h.count * 2)
+    if known < HEADS {
+        if vm.dense_get(kept, KEEP_MASK.to_u64() + 1 + known) is .Obj(list) { for i in 0..h.count * 2 { out.push(vm.dense_get(list, i)) } }
+        return .Obj(vm.new_array(out))
+    }
     for i in 0..h.count * 2 { out.push(vm.kept_text(kept, ds.to_u64(), h.spans[2 + i * 2].to_u64(), h.spans[3 + i * 2].to_u64())) }
+    vm.keep_head(kept, ds.to_u64(), fields, h, h.size - start_size, out.view_of())
     .Obj(vm.new_array(out))
 }
 
