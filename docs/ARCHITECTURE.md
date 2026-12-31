@@ -1872,6 +1872,7 @@ frames to be made are other ones from there on (`renew_build`). Loops are not do
 How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
 compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
