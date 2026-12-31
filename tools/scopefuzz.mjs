@@ -63,8 +63,8 @@ expectJit(o.bin);
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'scopefuzz-'));
 process.on('exit', () => fs.rmSync(temp, { recursive: true, force: true }));
 
-const ask = ([, bin, env], file) => new Promise((done) => {
-  const p = spawn(bin, [file], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+const ask = ([, bin, env, ...flags], file) => new Promise((done) => {
+  const p = spawn(bin, [...flags, file], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '', late = false;
   const timer = setTimeout(() => { late = true; p.kill('SIGKILL'); }, 20000);
   for (const s of [p.stdout, p.stderr]) s.setEncoding('utf8').on('data', (d) => { out += d; });
@@ -83,7 +83,10 @@ async function one(seed) {
   if (o.case !== null) console.log(text);
   const all = [];
   for (const e of engines) all.push(await ask(e, file));
+  // (a function that calls itself without end counts how much stack there is: then Node with less of it says something else than Node)
+  const deep = !all.includes(null) && all.some((t) => t !== all[0]) && await ask(['', o.node, {}, '--stack-size=600'], file) !== all[0];
   fs.rmSync(file);
+  if (deep) { left++; console.log(`  left out: seed ${seed}, where Node says something else with less stack`); return; }
   // (slow for Node too, or for this machine)
   if (all.includes(null)) { left++; console.log(`  too slow: seed ${seed} with ${engines.filter((_, i) => all[i] === null).map(([name]) => name).join(', ')}`); return; }
   done++;
