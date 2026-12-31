@@ -443,6 +443,7 @@ What it was: names inside of `with` went to the interpreter (83 % of a page by E
 call (12 % of the joins of Pug), names of headers were made in lower case and looked up anew each time, and each response made of a text was asked whether it is form data by an exception (a fifth of what
 `new Response(text)` and all around it took in Hono, without its server for Node). "Templates" in ARCHITECTURE.md says how it is now.
 
-What remains is spread out. A page by React is 4 million instructions with two exits; no place in it has 1 % for itself. A request to Koa without the network is 80,000, of which a setter that is called by a
+What remains is spread out. A page by React is 3 to 4 million instructions with two exits: a tenth is writing
+1,400 small pieces into the buffer of a stream (or 6 % joining them to a text), and the rest lies all over React's functions. A request to Koa without the network is 80,000, of which a setter that is called by a
 computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) takes 4 %, as the interpreter does it, `Object.create` 2 % and the memory of
 closures and lists 5 %. In Pug, a third is appending 2,000 short texts to the page.
