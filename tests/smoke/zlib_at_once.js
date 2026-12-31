@@ -34,3 +34,7 @@ zlib.gunzipSync(gz);
 hook.disable();
 zlib.gunzipSync(gz);
 console.log(seen.length);
+// a length that is not the true one, as an own property and by a class
+const lying = Object.defineProperties(new Uint8Array(1).fill(0x41), { length: { value: 5000 }, byteLength: { value: 5000 } });
+class Shorter extends Uint8Array { get byteLength() { return 3; } }
+for (const name of names) console.log(name, tried(() => zlib[`${name}Sync`](lying)), tried(() => zlib[`${name}Sync`](new Shorter(gz))));
