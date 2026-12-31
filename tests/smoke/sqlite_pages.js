@@ -1,0 +1,42 @@
+// Pages that leave the database or its cache in the middle of a change: nothing may be lost with them.
+'use strict';
+const assert = require('node:assert'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-pages-')), one = (db, sql) => Object.values(db.prepare(sql).get());
+
+// the database was made shorter: what a savepoint, or the start of the transaction, goes back to has those pages again
+for (const name of [':memory:', path.join(dir, 'short.db')]) for (const back of ['ROLLBACK TO s', 'ROLLBACK']) {
+  fs.rmSync(name, { force: true });
+  const db = new DatabaseSync(name);
+  db.exec('PRAGMA auto_vacuum = 2; CREATE TABLE a(x); CREATE TABLE b(x); BEGIN');
+  const a = db.prepare('INSERT INTO a VALUES (?)'), b = db.prepare('INSERT INTO b VALUES (?)');
+  for (let i = 0; i < 300; i++) { a.run(`a${i}${'x'.repeat(900)}`); b.run(`b${i}${'y'.repeat(900)}`); }
+  db.exec('DELETE FROM a WHERE rowid % 3 < 2 OR rowid < 200');
+  db.exec(back === 'ROLLBACK' ? 'COMMIT; BEGIN' : 'SAVEPOINT s');
+  const [pages] = one(db, 'PRAGMA page_count');
+  db.exec('PRAGMA incremental_vacuum');
+  assert(one(db, 'PRAGMA page_count')[0] < pages);
+  db.exec(back);
+  assert.deepStrictEqual([one(db, 'PRAGMA page_count')[0], one(db, 'PRAGMA integrity_check')[0], ...one(db, 'SELECT count(*), sum(length(x)) FROM b')], [pages, 'ok', 300, 271090]);
+  if (back !== 'ROLLBACK') db.exec('COMMIT');
+  db.close();
+}
+
+// indexes whose keys are so long that they go on in other pages, and a cache of ten pages: reading a key puts out the page that is being changed
+for (let seed = 1; seed <= 12; seed++) {
+  let x = seed * 48271;
+  const random = (n) => (x = x * 48271 % 2147483647) % n;
+  const file = path.join(dir, `keys${seed}.db`), db = new DatabaseSync(file);
+  db.exec('PRAGMA page_size = 512; PRAGMA cache_size = 10; PRAGMA synchronous = 0; CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID; CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX i ON t(b)');
+  const known = new Map(), put = db.prepare('INSERT OR REPLACE INTO u VALUES (?, ?)'), drop = db.prepare('DELETE FROM u WHERE k = ?'), row = db.prepare('INSERT OR REPLACE INTO t VALUES (?, ?)');
+  for (let i = 0; i < 700; i++) {
+    const n = random(250), k = `${n * 7919 % 251}${'k'.repeat(n % 5 === 0 ? n % 40 : 300 + n * 5)}`;
+    if (random(5) < 3) { put.run(k, i); known.set(k, i); row.run(n, k + i); } else { drop.run(k); known.delete(k); }
+  }
+  db.exec("UPDATE t SET b = b || 'q' WHERE a % 2; DELETE FROM t WHERE a % 3 = 0");
+  assert.deepStrictEqual(one(db, 'PRAGMA integrity_check'), ['ok'], `seed ${seed}`);
+  assert.deepStrictEqual(db.prepare('SELECT k, v FROM u').all().map((r) => [r.k, r.v]), [...known].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+  db.close();
+}
+fs.rmSync(dir, { recursive: true });
+console.log('ok');
