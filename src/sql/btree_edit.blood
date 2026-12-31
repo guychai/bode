@@ -223,6 +223,7 @@ fn Bt.balance(mut b: Bt, mut c: Cursor, move first: Vec<Over>, full: bool) needs
             for x in 0..b.page_size { b.pages[k].data[x] = 0 }
             let top = be16(from, h + 5).to_u64()
             if top == 0 { top = 65536 }
+            if top > b.usable { fail corrupt() }
             b.pages[k].data.copy_from_slice(top, from.view_of(), top, b.usable - top)
             let head = (if b.pages[r].leaf { 8u64 } else { 12u64 }) + ncell * 2
             b.pages[k].data.copy_from_slice(0, from.view_of(), h, head)
@@ -271,7 +272,11 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
     let first: u64 = if n < 2 || at == 0 { 0 } else if at == n { n - 2 } else { at - 1 }
     let count: u64 = if n < 2 { n + 1 } else { 3 }
     let old: Vec<u32> = []
-    for k in 0..count { old.push(b.child(p, first + k)?) }
+    for k in 0..count {
+        let q = b.child(p, first + k)?
+        if q == parent || old.contains(q) { fail corrupt() }
+        old.push(q)
+    }
     // all cells in order, with the dividers between them
     let buf: Vec<u8> = Vec.with_capacity(b.page_size * (count + 1))
     let ats: Vec<u64> = []
@@ -293,6 +298,7 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
         if k == 0 { leaf = b.pages[i].leaf; intkey = b.pages[i].intkey; kind = b.pages[i].data[b.pages[i].hdr] }
         else if b.pages[i].data[b.pages[i].hdr] != kind { fail corrupt() }
         let extra: u64 = 0
+        let _ = b.free_bytes(i)?
         let mine = old[k] == no
         let c: u64 = 0
         let total = b.pages[i].ncell + (if mine { over.len() } else { 0 })
@@ -312,10 +318,12 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
             ats.push(buf.len())
             lens.push(size)
             buf.push_bytes(b.pages[i].data[from..from + size])
+            extra += size + 2
             c += 1
         }
         ends.push(ats.len())
-        sizes.push(b.usable - 12 + (if leaf { 4 } else { 0 }) - b.free_bytes(i)? + extra)
+        // counted from the cells: a damaged page may say something else of its free space
+        sizes.push(extra)
         if !leaf { right = b.right(i) }
         if k + 1 < count && !(leaf && intkey) {
             let from = buf.len()
@@ -343,6 +351,7 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
     while i < k {
         while sz[i] > room {
             if i + 1 >= k { k = i + 2; if k > count + 3 { fail corrupt() }; if sz.len() < k { sz.push(0); cnt.push(total) } else { sz[k - 1] = 0; cnt[k - 1] = total } }
+            if cnt[i] == 0 { fail corrupt() }
             let s = 2 + lens[cnt[i] - 1].to_i64()
             sz[i] -= s
             if !table { s = if cnt[i] < total { 2 + lens[cnt[i]].to_i64() } else { 0 } }
@@ -474,7 +483,9 @@ pub fn Bt.create_tree(mut b: Bt, index: bool) -> u32 needs { Sys } fails { SqlEr
         return no
     }
     // roots are kept together at the start of the file
-    let want = b.header(META_LARGEST_ROOT)? + 1
+    let want = b.header(META_LARGEST_ROOT)?
+    if want > b.n_pages { fail corrupt() }
+    want += 1
     while b.map_of(want) == want || want == b.lock_page() { want += 1 }
     b.version += 1
     let no = b.allocate_from(want, true, 0)?
@@ -520,8 +531,9 @@ fn Bt.clear_node(mut b: Bt, no: u32, depth: u64) -> u64 needs { Sys } fails { Sq
     let cells: Vec<Cell> = []
     let below: Vec<u32> = []
     for c in 0..n {
-        if !leaf { below.push(b.child(i, c)?) }
-        if leaf || !intkey { let e = b.cell(i, c)?; if e.overflow != 0 { cells.push(e) } }
+        // what a damaged cell refers to stays as it is, so that a damaged index can still be made anew
+        if !leaf { if (try b.child(i, c)) is .Ok(q) { below.push(q) } }
+        if leaf || !intkey { if (try b.cell(i, c)) is .Ok(e) && e.overflow != 0 { cells.push(e) } }
     }
     if !leaf { below.push(b.right(i)) }
     for e in cells { b.free_overflow(e)? }
@@ -530,6 +542,7 @@ fn Bt.clear_node(mut b: Bt, no: u32, depth: u64) -> u64 needs { Sys } fails { Sq
 }
 /// Drops a tree. In an auto-vacuum database another root may move into its place: then its old number.
 pub fn Bt.drop_tree(mut b: Bt, root: u32) -> u32 needs { Sys } fails { SqlErr } {
+    if root < 2 || root > b.n_pages { fail corrupt() }
     let _ = b.clear_tree(root, true)?
     if b.auto_vacuum == 0 { b.release_page(root)?; return 0 }
     let last = b.header(META_LARGEST_ROOT)?
@@ -597,6 +610,8 @@ fn Bt.final_size(b: Bt, from: u32, free: u32) -> u32 {
     let maps = (free.to_i64() - from.to_i64() + b.map_of(from).to_i64() + per.to_i64()) / per.to_i64()
     let end = from.to_i64() - free.to_i64() - maps
     if from > b.lock_page() && end < b.lock_page().to_i64() { end -= 1 }
+    // (more than there are: for the caller to refuse)
+    if end < 1 { return std.u32.MAX }
     let n = end.to_u32()
     while b.is_map(n) || n == b.lock_page() { n -= 1 }
     n
@@ -610,9 +625,11 @@ fn Bt.vacuum_step(mut b: Bt, end: u32, last: u32, whole: bool) -> bool needs { S
         if kind == PM_ROOT { fail corrupt() }
         if kind == PM_FREE { if !whole { let _ = b.allocate_from(last, true, 0)? } }
         else {
+            let had = b.n_pages
             let to = b.allocate_from(0, false, if whole { 0 } else { end })?
-            while whole && to > end { to = b.allocate_from(0, false, 0)? }
-            if to == 0 { fail corrupt() }
+            while whole && to > end && to <= had { to = b.allocate_from(0, false, 0)? }
+            // a new page at the end: the list had fewer than the header says
+            if to == 0 || to > had { fail corrupt() }
             b.move_page(last, kind, up, to)?
         }
     }
@@ -629,6 +646,7 @@ pub fn Bt.vacuum_free(mut b: Bt, n: u32) -> i64 needs { Sys } fails { SqlErr } {
     if b.auto_vacuum == 0 || b.n_pages == 0 { return 0 }
     let free = b.header(36)?
     if free == 0 { return 0 }
+    if free >= b.n_pages { fail corrupt() }
     b.version += 1
     if b.auto_vacuum == 1 && n == 0 {
         let from = b.n_pages
@@ -649,7 +667,8 @@ pub fn Bt.vacuum_free(mut b: Bt, n: u32) -> i64 needs { Sys } fails { SqlErr } {
         let left = b.header(36)?
         if left == 0 { break }
         let end = b.final_size(b.n_pages, left)
-        if b.n_pages <= end { break }
+        if end > b.n_pages { fail corrupt() }
+        if b.n_pages == end { break }
         if !b.vacuum_step(end, b.n_pages, false)? { break }
         did += 1
     }
