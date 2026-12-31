@@ -95,6 +95,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
   lie like the values of properties, but it has no shape.
+  An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
+  and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`).
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
