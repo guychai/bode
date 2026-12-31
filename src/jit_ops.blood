@@ -1205,6 +1205,17 @@ priv fn Vm.jit_equal(mut vm: Vm, mut c: Jc, a: u64, b: u64, loose: bool) -> Cond
         c.a.bind(done)
         return flags(CC_E)
     }
+    // A value from the heap is a number other than 0 if it has the same bits: nothing else has them
+    for side in 0..2 {
+        let (i, j) = if side == 0 { (a, b) } else { (b, a) }
+        if loose || c.slots[j].at != AT_CONST || c.slots[i].at != AT_CELL || (c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_NUM) { continue }
+        let .Num(x) = c.slots[j].k else { continue }
+        if x == 0.0 || x != x { continue }
+        let m = c.place(i)
+        c.a.imm(RAX, std.f64.to_bits(x).cast_signed())
+        c.a.cmp_m(RAX, m)
+        return flags(CC_E)
+    }
     // with an object no guess is needed about the other one: a wrong one would lead away from here each time
     for side in 0..2 {
         let (i, j) = if side == 0 { (a, b) } else { (b, a) }
@@ -2003,7 +2014,7 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
     let key = vm.key_of_atom(a)
     if vm.is_kept(c.f.proto, key) { return c.step() }
     if key is .Atom(_) && vm.jit_is_proxy(c, i) { return vm.jit_proxy_get(mut c, i, .Str(a), 0, keep) }
-    if key is .Atom(_) && (t == TY_UNKNOWN || t == TY_OBJ) && c.has_many() { return vm.jit_get_any(mut c, a, keep) }
+    if key is .Atom(_) && (t == TY_UNKNOWN || t == TY_OBJ) && c.has_many() && !vm.jit_finds_getter(c, i, a) { return vm.jit_get_any(mut c, a, keep) }
     if t == TY_UNKNOWN { return c.unknown() }
     if c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 4 { return c.step() }
     let l = c.l
@@ -2086,6 +2097,17 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
     if !keep { c.pop() }
     c.push_cell(TY_SOME, from.base, from.disp, vm.prop_value(holder.to_u64(), place.to_u64()))
     c.pc + 1
+}
+
+/// Whether property `a` of the object in slot `i` is a getter that had better become a part of this code, although the place has seen some shapes: the general way ends in a
+/// call. (What is noted of a function counts for all places that it is a part of, so that two shapes can look like four.)
+priv fn Vm.jit_finds_getter(mut vm: Vm, c: Jc, i: u64, a: u32) -> bool needs { Units } {
+    let o = c.object(i)
+    if o == NONE || c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 2 || c.noted(JR_COLD) >= 2 || vm.shape_of(o) <= DICT_SHAPE { return false }
+    let .Some((h, idx)) = vm.locate(o, a) else { return false }
+    if idx == IC_ABSENT || idx & IC_ACCESSOR == 0 { return false }
+    let holder = if h == NONE { o } else { h }
+    vm.prop_getter(holder.to_u64(), (idx & ~IC_ACCESSOR).to_u64()) is .Obj(g) && vm.objs[g.to_u64()].kind is .Closure { .. }
 }
 
 /// Whether slot `i` held an array with the usual prototype and nothing but elements when this was compiled, or holds an array that was made here.
@@ -2978,9 +3000,28 @@ priv fn Vm.jit_get_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: b
     c.pc + 1
 }
 
-/// The same where that is property `at` of `holder`, a prototype of `o`, with a getter.
+/// The same where that is property `at` of `holder`, a prototype of `o`, or of `o` itself for NONE, with a getter.
 priv fn Vm.jit_symbol_getter(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, holder: u32, at: u32, keep: bool) -> u32 {
-    if holder == NONE { return c.step() }
+    if holder == NONE {
+        // (as when the prototype of a class is asked)
+        let .Obj(g) = vm.prop_getter(o.to_u64(), at.to_u64()) else { return c.step() }
+        if !(vm.objs[g.to_u64()].kind is .Closure { .. }) || !c.need(i, TY_OBJ) { return c.step() }
+        c.need_symbol(k, c.symbol(k))
+        let d = c.object_at(i)
+        vm.jit_need_look(mut c, i, d, vm.shape_of(o))
+        let p = c.take()
+        let out = c.side(JR_SHAPE)
+        let from = c.value_in(d, vm.jit_place_of(o, at), p)
+        c.cell_is(from, TY_OBJ)
+        c.a.jcc(CC_NE, out)
+        c.a.load32(p, from)
+        c.getter_of(p, out)
+        let fun = vm.jit_may_enter(mut c, g, p)
+        if fun == NONE && c.at.base != 0 { return c.step() }
+        c.pop()
+        c.push_reg(TY_OBJ, p)
+        return vm.jit_get_by(mut c, i, fun, g, keep)
+    }
     let f = vm.prop_getter(holder.to_u64(), at.to_u64())
     let .Obj(g) = f else { return c.step() }
     let s = c.symbol(k)
@@ -3502,7 +3543,7 @@ priv fn Vm.jit_stand_in(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id:
     if place == 255 || sorts(place) || argc == 0 || i + 1 >= c.slots.len() || vm.stands[vm.realm.to_u64()].funs.len() == 0 || vm.builtin_id(.Obj(f)) != id || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
     let (a, g) = (c.object(i), c.object(i + 1))
     if (a == NONE || g == NONE) && c.noted(JR_COLD) < 2 { return c.unknown() }
-    if a == NONE || g == NONE || c.guess(i) != TY_OBJ || c.guess(i + 1) != TY_OBJ || (place == 6 && argc < 2) { return NONE }
+    if a == NONE || g == NONE || c.guess(i) != TY_OBJ || c.guess(i + 1) != TY_OBJ { return NONE }
     let ctor = vm.intr[I_ARRAY]
     let on_map = place == STAND_MAP || place == STAND_SET
     if place == STAND_FROM && (c.object(base + 1) != ctor || vm.stand_source(.Obj(a)) != STAND_FROM) { return NONE }
@@ -3537,11 +3578,12 @@ priv fn Vm.jit_stand_in(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id:
         c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
         c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
         c.a.jcc(CC_NE, out)
-        if place == 5 && argc < 2 {
+        if (place == 5 || place == 6) && argc < 2 {
+            // the first or the last one is what it begins with
             c.a.test(n, n)
             c.a.jcc(CC_E, out)
-            c.a.load64(n, mem(d, l.o_elems.to_i32()))
-            c.cell_is(mem(n, 0), TY_EMPTY)
+            c.a.load64(RAX, mem(d, l.o_elems.to_i32()))
+            c.cell_is(if place == 5 { mem(RAX, 0) } else { mem_x(RAX, n, 3, -8) }, TY_EMPTY)
             c.a.jcc(CC_E, out)
         }
     }
@@ -3883,16 +3925,16 @@ pub fn Vm.jit_reflected_getter(mut vm: Vm, mut c: Jc) -> u32 {
     c.call_moved(base, 2)
 }
 
-/// GetProp, GetPropKeep, GetSuper and SetProp after the shared code found no value: calls the getter or setter that it noted, or leaves the instruction to the interpreter.
+/// GetProp, GetPropKeep, GetElem, GetElemKeep, GetSuper and SetProp after the shared code found no value: calls the getter or setter that it noted, or leaves the instruction to the interpreter.
 pub fn Jc.call_getter(mut c: Jc) -> u32 {
     let sets = c.op is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. }
-    let keep = c.op is .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. }
+    let keep = c.op is .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. } | .GetElemKeep
     let slow = c.other_way()
     c.fills()
     c.a.cmp64_mi(mem(R15, WORDS_GETTER * 8), 0)
     c.a.jcc(CC_E, slow)
     // (`super.x` has the object that it is asked for under the one where the look begins, and the name)
-    if c.op is .GetSuper { c.pops(2) }
+    if c.op is .GetSuper { c.pops(2) } else if c.op is .GetElem | .GetElemKeep { c.pop() }
     let i = if sets { c.top() - 1 } else { c.top() }
     let base = if keep { i + 1 } else { i }
     // `this` is written like all else, not copied from where it was just written: the CPU would stall
