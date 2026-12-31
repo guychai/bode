@@ -1664,14 +1664,19 @@ priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     a.ret()
 }
 
-/// Integers of so many digits are exact.
-const DIGITS_MOST: i32 = 15
+/// So long a text of digits and a point is a number that fits in 63 bits, times a power of ten.
+const DIGITS_MOST: i32 = 19
+/// Whose rules `jit_shared_number` takes.
+pub const READ_NUMBER: i64 = 0
+pub const READ_INT: i64 = 1
+pub const READ_FLOAT: i64 = 2
 
-/// The number that string edx stands for, in xmm0: by the rules of `Number` if rcx is 0, of `parseInt` in decimal if not. rax is 0 if this is not
-/// for here, as with signs, spaces, points and long texts. Changes rcx and rdx as well, nothing else.
+/// The number that string edx stands for, in xmm0: by the rules of `Number`, of `parseInt` in decimal or of `parseFloat`, as rcx says. rax is 0 if this is not for here, as
+/// with spaces, exponents and long texts. Changes rcx and rdx as well, nothing else.
 priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
-    for r in [RSI, R8, R9] { a.push(r) }
+    let saved = [RBX, RSI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
     let (out, none, slow, exact, empty) = (a.label(), a.label(), a.label(), a.label(), a.label())
     a.mov32(RDX, RDX)
     a.imul_i(RDX, RDX, l.str_size.to_i32())
@@ -1679,17 +1684,31 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     text_units(mut a, l, vm.jit.flat, RSI, RDX)
     a.load32(R8, mem(RDX, l.s_len.to_i32()))
     a.imm(RAX, 0)
+    // rbx: whether it is negative; r10: how much of the text was left behind the point, if there was one
+    a.imm(RBX, 0)
+    a.imm(R10, -1)
     a.test(R8, R8)
     a.jcc(CC_E, empty)
     // what begins with a letter is no number, but for Infinity
     a.load16(RDX, mem(RSI, 0))
     a.lea(R9, mem(RDX, -48))
     a.cmp32_i(R9, 9)
-    let digits = a.label()
+    let (digits, letter, plain) = (a.label(), a.label(), a.label())
     a.jcc(CC_BE, digits)
-    let letter = a.label()
-    a.test(RCX, RCX)
-    a.jcc(CC_NE, letter)
+    a.cmp32_i(RDX, 45)
+    a.jcc(CC_NE, plain)
+    a.imm(RBX, 1)
+    a.sub_i(R8, 1)
+    a.jcc(CC_E, slow)
+    a.add_i(RSI, 2)
+    a.load16(RDX, mem(RSI, 0))
+    a.sub_i(RDX, 48)
+    a.cmp32_i(RDX, 9)
+    a.jcc(CC_BE, digits)
+    a.jmp(slow)
+    a.bind(plain)
+    a.cmp_i(RCX, READ_INT.to_i32())
+    a.jcc(CC_E, letter)
     a.cmp32_i(RDX, 73)
     a.jcc(CC_E, slow)
     a.bind(letter)
@@ -1701,25 +1720,41 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     a.bind(digits)
     a.cmp_i(R8, DIGITS_MOST)
     a.jcc(CC_A, slow)
-    let next = a.label()
-    let other = a.label()
+    let (next, other, rest) = (a.label(), a.label(), a.label())
     a.bind(next)
     a.load16(RDX, mem(RSI, 0))
     a.lea(R9, mem(RDX, -48))
     a.cmp32_i(R9, 9)
     a.jcc(CC_A, other)
-    a.imul_i(RAX, RAX, 10)
-    a.add(RAX, R9)
+    a.lea(RAX, mem_x(RAX, RAX, 2, 0))
+    a.lea(RAX, mem_x(R9, RAX, 1, 0))
+    a.bind(rest)
     a.add_i(RSI, 2)
     a.sub_i(R8, 1)
     a.jcc(CC_NE, next)
     a.jmp(exact)
-    // parseInt stops here, but 0x1 is in another base
     a.bind(other)
+    let (float, first) = (a.label(), a.label())
+    a.cmp_i(RCX, READ_INT.to_i32())
+    a.jcc(CC_NE, float)
+    // parseInt stops here, but 0x1 is in another base
+    a.or32_i(RDX, 32)
+    a.cmp32_i(RDX, 120)
+    a.jcc(CC_E, slow)
+    a.jmp(exact)
+    a.bind(float)
+    a.cmp32_i(RDX, 46)
+    a.jcc(CC_NE, first)
+    a.cmp_i(R10, -1)
+    a.jcc(CC_NE, first)
+    a.lea(R10, mem(R8, -1))
+    a.jmp(rest)
+    // parseFloat stops too, if there is no exponent
+    a.bind(first)
     a.test(RCX, RCX)
     a.jcc(CC_E, slow)
     a.or32_i(RDX, 32)
-    a.cmp32_i(RDX, 120)
+    a.cmp32_i(RDX, 101)
     a.jcc(CC_E, slow)
     a.jmp(exact)
     a.bind(empty)
@@ -1734,11 +1769,97 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     a.imm(RAX, 0)
     a.jmp(out)
     a.bind(exact)
+    // rax: the digits as a number, which has 63 bits at most; r10: how many of them are behind the point
+    let (whole, signed, made) = (a.label(), a.label(), a.label())
+    a.test(RAX, RAX)
+    a.jcc(CC_S, slow)
+    a.jcc(CC_E, whole)
+    a.sub(R10, R8)
+    a.jcc(CC_G, made)
+    a.bind(whole)
     a.from_int(0, RAX)
+    a.test(RBX, RBX)
+    let done = a.label()
+    a.jcc(CC_E, done)
+    a.fbits(RAX, 0)
+    a.jmp(signed)
+    a.bind(made)
+    // as `nearest` (decimal.blood) does it, for powers from 10^-19 to 10^-1: r8 gets the digits with their first bit in front, rdx:rax the product
+    let powers = a.label()
+    a.highest_bit64(RCX, RAX)
+    a.imm(R9, 63)
+    a.sub(R9, RCX)
+    a.mov(RCX, R9)
+    a.shl_c(RAX)
+    a.mov(R8, RAX)
+    a.lea_label(RSI, powers)
+    a.mov(RCX, R10)
+    a.shl_i(RCX, 4)
+    a.add(RSI, RCX)
+    a.load64(RCX, mem(RSI, 0))
+    a.multiply64u(RCX)
+    let near = a.label()
+    a.lea(RCX, mem(RDX, 1))
+    a.and_i(RCX, 0x1FF)
+    a.jcc(CC_NE, near)
+    a.push(RDX)
+    a.mov(R11, RAX)
+    a.mov(RAX, R8)
+    a.load64(RCX, mem(RSI, 8))
+    a.multiply64u(RCX)
+    a.mov(RAX, R11)
+    a.pop(R11)
+    a.add(RAX, RDX)
+    a.setcc(CC_B, RCX)
+    a.lea(RDX, mem_x(R11, RCX, 0, 0))
+    a.bind(near)
+    // r9: the exponent; rcx: how far the 54 bits are from their place
+    a.imul_i(R11, R10, -1741647)
+    a.sar_i(R11, 19)
+    a.sub(R11, R9)
+    a.mov(R9, RDX)
+    a.shr_i(R9, 63)
+    a.lea(RCX, mem(R9, 9))
+    a.lea(R9, mem_x(R9, R11, 0, 63 + 1023 - 1))
+    a.mov(R8, RDX)
+    a.shr_c(R8)
+    // just between two numbers it is the even one, and else the nearer one
+    let upwards = a.label()
+    a.cmp_i(RAX, 1)
+    a.jcc(CC_A, upwards)
+    a.cmp_i(R10, 4)
+    a.jcc(CC_A, upwards)
+    a.mov(RAX, R8)
+    a.and_i(RAX, 3)
+    a.cmp_i(RAX, 1)
+    a.jcc(CC_NE, upwards)
+    a.mov(RAX, R8)
+    a.shl_c(RAX)
+    a.cmp(RAX, RDX)
+    a.jcc(CC_NE, upwards)
+    a.sub_i(R8, 1)
+    a.bind(upwards)
+    a.lea(RAX, mem(R8, 1))
+    a.shr_i(RAX, 1)
+    a.shl_i(R9, 52)
+    a.add(RAX, R9)
+    a.bind(signed)
+    a.shl_i(RBX, 63)
+    a.or64(RAX, RBX)
+    a.from_bits(0, RAX)
+    a.bind(done)
     a.imm(RAX, 1)
     a.bind(out)
-    for r in [R9, R8, RSI] { a.pop(r) }
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
+    // 10^0 to 10^-19, the last word just above the power
+    a.bind(powers)
+    for i in 0..20u64 {
+        for half in 0..2u64 {
+            let w = POWERS[(-POWERS_FROM - i.to_i64()).to_u64() * 2 + half] + (if half == 1 && i > 0 { 1 } else { 0 })
+            for k in 0..8u64 { a.data((w >> (k * 8) & 0xFF).to_u8()) }
+        }
+    }
 }
 
 /// Longer texts are searched by the native function.
@@ -2123,13 +2244,13 @@ pub fn Jc.trim_text(mut c: Jc, base: u64, id: u32) -> u32 {
     c.pc + 1
 }
 
-/// The number that the string in slot `i` stands for, by the rules of `Number` or of `parseInt`: in a register that is taken with it.
-pub fn Jc.number_of(mut c: Jc, i: u64, whole: bool) -> u8 {
+/// The number that the string in slot `i` stands for, by the rules that `how` says (READ_NUMBER): in a register that is taken with it.
+pub fn Jc.number_of(mut c: Jc, i: u64, how: i64) -> u8 {
     let r = c.reg(i)
     let d = c.take_x()
     let slow = c.other_way()
     c.a.mov32(RDX, r)
-    c.a.imm(RCX, if whole { 1 } else { 0 })
+    c.a.imm(RCX, how)
     c.a.call_to(c.number)
     c.a.test(RAX, RAX)
     c.a.jcc(CC_E, slow)
@@ -2137,7 +2258,7 @@ pub fn Jc.number_of(mut c: Jc, i: u64, whole: bool) -> u8 {
     d
 }
 
-/// `Number(x)` of a string, a number or a boolean, `isNaN(x)` and `parseInt(text)` in decimal. NONE, with nothing done but checks, if they are to be called.
+/// `Number(x)` of a string, a number or a boolean, `isNaN(x)`, `parseFloat(text)`, and `parseInt(text)` in decimal. NONE, with nothing done but checks, if they are to be called.
 pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let x = base + 2
     let t = c.guess(x)
@@ -2151,7 +2272,7 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
             return c.pc + 1
         }
         let d = c.take()
-        let s = if t == TY_STR { c.number_of(x, false) } else { c.xmm(x) }
+        let s = if t == TY_STR { c.number_of(x, READ_NUMBER) } else { c.xmm(x) }
         c.a.fcmp(s, s)
         c.a.setcc(CC_P, d)
         c.pops(3)
@@ -2165,7 +2286,7 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
         c.a.mov32(d, r)
         return c.done_int(argc + 2, d, 1)
     }
-    if id == N_NUMBER && (t == TY_NUM || t == TY_INT) {
+    if (id == N_NUMBER || id == N_GLOBAL + 3) && (t == TY_NUM || t == TY_INT) {
         if !c.need_native(base, id) || !c.need(x, TY_NUM) { return NONE }
         if c.slots[x].ty == TY_INT {
             let bits = c.slots[x].bits
@@ -2173,11 +2294,17 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
             return c.done_int(argc + 2, r, bits)
         }
         let s = c.xmm(x)
-        return c.done_x(argc + 2, s)
+        if id == N_NUMBER { return c.done_x(argc + 2, s) }
+        // (the text of -0 is 0)
+        let d = c.take_x()
+        c.a.fmov(d, s)
+        c.a.fzero(0)
+        c.a.fadd(d, 0)
+        return c.done_x(argc + 2, d)
     }
     if t != TY_STR || (argc == 2 && !(c.slots[x + 1].at == AT_CONST && c.slots[x + 1].k is .Num(n) && n == 10.0)) { return NONE }
     if !c.need_native(base, id) || !c.need(x, TY_STR) { return NONE }
-    let d = c.number_of(x, id == N_GLOBAL + 2)
+    let d = c.number_of(x, if id == N_GLOBAL + 2 { READ_INT } else if id == N_GLOBAL + 3 { READ_FLOAT } else { READ_NUMBER })
     c.pops(argc + 2)
     c.push_x(d)
     c.pc + 1
