@@ -42,3 +42,12 @@ for (const [a, b] of [[1, 2], ['undefined', undefined], ['null', null], [{ toStr
 for (const l of ['xx-invalid-locale-name', 'e', ['de', 'en'], [], null, 5]) try { console.log(JSON.stringify(l), f('a', 'b', l), f('b', 'a', l)); } catch (e) { console.log(JSON.stringify(l), e.name, e.message); }
 // the options are asked in order, each time
 { const seen = []; const o = new Proxy({}, { get(t, k) { seen.push(k); return k === 'numeric' ? 'yes' : undefined; } }); for (let i = 0; i < 3; i++) console.log('a10'.localeCompare('a9', 'en', o)); console.log(seen.length, seen.slice(0, 7).join()); }
+
+// numbers: zeros in front, one inside of what both begin with, more digits than are compared at once
+{
+  const C = new Intl.Collator('en', { numeric: true }), B = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+  const L = [['1', '01'], ['a1', 'a01'], ['a01b', 'a1a'], ['a01b', 'a1B'], ['a1B', 'a01b'], ['0', '00'], ['0', ''], ['a0', 'a'], ['a00', 'a0'], ['0a', '00b'], ['12', '1a'], ['12', '1-'], ['1.5', '1.50'], ['1.05', '1.5'], ['1 2', '12'], ['9'.repeat(300), '1' + '0'.repeat(300)], ['0'.repeat(300) + '1', '1'], ['A1', 'a01'], ['a01', 'A1'], ['a01', 'A1b'], ['1' + '2'.repeat(254) + '3', '1' + '2'.repeat(254) + '4'], ['1' + '2'.repeat(254) + '34', '1' + '2'.repeat(254) + '35'], ['1' + '2'.repeat(255), '1' + '2'.repeat(254)], ['x'+'12345678'.repeat(40), 'x0'+'12345678'.repeat(40)], ['1' + '0'.repeat(254) + '2', '1' + '0'.repeat(254)], ['2'+'0'.repeat(253)+'1a5', '2'+'0'.repeat(253)+'1a4']];
+  console.log(L.map(([a, b]) => [C.compare(a, b), C.compare(b, a), B.compare(a, b)].join()).join(' | '));
+  const files = Array.from({ length: 300 }, (_, i) => `${'fF'[i % 7 & 1]}ile${'0'.repeat(i % 3)}${i * 37 % 100}${['', '.b', '-2', '-10', ' é'][i % 5]}`);
+  console.log(files.toSorted(C.compare).join(), files.toSorted((a, b) => a.localeCompare(b, 'en', { numeric: true })).join() === files.toSorted(C.compare).join());
+}
