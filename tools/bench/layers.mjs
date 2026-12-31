@@ -32,7 +32,7 @@ function codeOf(at) {
     if ((m = /^jit: op (\d+) #(\d+) \d+ \d+ \d+ (\S+)/.exec(l))) pieces.at(-1)?.ops.push([+m[1], m[3], m[2]]);
     else if ((m = /^jit: code (\d+) (\d+) #(\d+) (\d*)/.exec(l))) pieces.push({ from: +m[1], to: +m[1] + +m[2], fun: m[3] === '0' ? null : m[3], main: +m[1] + +m[4], ops: [] });
     else if ((m = /^jit: shared (\d+) (.*)/.exec(l))) { if (m[1] !== '0') shared.push([+m[1], m[2]]); }
-    else if ((m = /^jit: (.*?)#(\d+) at \d+ of \d+(?: from (\d+) in (\S+))?/.exec(l))) names.set(m[2], { name: m[1] || `(line ${m[3]})`, file: m[4] ?? '' });
+    else if ((m = /^jit: (.*?)#(\d+) at \d+ of \d+(?: from (\d+) in (\S+))?/.exec(l))) names.set(m[2], { name: m[1] || `(at ${m[3]})`, file: m[4] ?? '' });
   }
   for (const l of lines(`${at}.code`)) {
     const m = /^([0-9a-f]+) ([0-9a-f]+) (.*)/.exec(l);
@@ -67,8 +67,9 @@ function lookup(at, bin) {
     const p = code.at(a);
     if (p) {
       if (p.fun === null) return { kind: 'shared', name: p.what ?? 'exits' };
+      // (a function that was only ever merged into others is not told of by name: its time counts for them)
       const op = a < p.main ? before(p.ops, a) : undefined;
-      return { kind: 'js', op: op?.[1] ?? (p.ops.length > 0 ? (a < p.main ? '(entry)' : '(beside the main path)') : undefined), ...(code.names.get(op?.[2] ?? p.fun) ?? { name: '?', file: '' }) };
+      return { kind: 'js', op: op?.[1] ?? (p.ops.length > 0 ? (a < p.main ? '(entry)' : '(beside the main path)') : undefined), ...(code.names.get(op?.[2]) ?? code.names.get(p.fun) ?? { name: '?', file: '' }) };
     }
     const m = maps.find((x) => x.runs && a >= x.from && a < x.to);
     if (!m) return null;
