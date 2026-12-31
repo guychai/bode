@@ -4,7 +4,7 @@
 //
 // First it starts workers that sort, compile, collect, compute keys, ask databases and so on without end, and stops each after a random time: it has to end
 // soon, without an error. Then, one after the other: clones of shared memory that others write to, ports that travel between workers, broadcasts, locks,
-// Atomics.wait and waitAsync, large messages, workers in workers, and memories that grow under all of them. KIND names some of these or of that work.
+// Atomics.wait and waitAsync, large messages, workers in workers, memories that grow under all of them, and what lies in messages when their receiver is gone. KIND names some of these or of that work.
 // It fails when a result is wrong, a worker does not end, or threads or descriptors are left. Node passes too: `--bin node`.
 import { Worker, isMainThread, workerData, parentPort, MessageChannel, BroadcastChannel, receiveMessageOnPort, locks, SHARE_ENV } from 'node:worker_threads';
 import assert from 'node:assert';
@@ -15,6 +15,26 @@ import path from 'node:path';
 
 const url = new URL(import.meta.url);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** Says what is wrong at once and whole: what comes later may be cut off, or never come. */
+const wrong = (bad, text) => { bad.push(text); fs.writeSync(1, `  WRONG ${text}\n`); };
+
+/** What `promise` gives, or fails after `ms` of this machine's time: where more threads want to run than there are processors, that takes longer by as much. */
+async function inTime(promise, ms, what) {
+  const from = performance.now(), over = Symbol('over');
+  let share = 0, last = from;
+  for (;;) {
+    let timer;
+    const r = await Promise.race([promise, new Promise((done) => { timer = setTimeout(done, 250, over); })]);
+    clearTimeout(timer);
+    if (r !== over) return r;
+    const now = performance.now(), load = os.loadavg()[0] / os.availableParallelism();
+    // (a turn that itself came late says more than the load of the last minute; nothing counts for more than it should have lasted)
+    share += Math.min(now - last, 250) / Math.max(1, load);
+    last = now;
+    if (share > ms) throw new Error(`${what} within ${Math.round(now - from)} ms, at a load of ${load.toFixed(1)} for each processor`);
+  }
+}
 
 let state = 1;
 const chance = () => { state = Math.imul(state, 1103515245) + 12345 & 0x7fffffff; return state / 0x7fffffff; };
@@ -75,15 +95,11 @@ async function endWork(names, o, folder) {
       const kind = names[rnd(names.length)];
       const worker = new Worker(WORK[kind], { eval: true, stdout: true, env: { ...process.env, FOLDER: folder } });
       worker.on('message', () => {});
-      worker.on('error', (e) => bad.push(`${kind}: ${String(e?.stack ?? e).slice(0, 300)}`));
+      worker.on('error', (e) => wrong(bad, `${kind}: ${String(e?.stack ?? e)}`));
       const gone = new Promise((done) => worker.on('exit', done));
       if (rnd(5)) await new Promise((done) => { worker.once('online', done); gone.then(done); });
       await sleep(rnd(3) ? rnd(60) : 0);
-      let timer;
-      const late = new Promise((done) => { timer = setTimeout(done, o.patience, 'late'); });
-      const code = await Promise.race([worker.terminate(), late]);
-      clearTimeout(timer);
-      if (code === 'late') { bad.push(`${kind}: did not end within ${o.patience} ms`); return; }
+      try { await inTime(worker.terminate(), o.patience, `${kind}: did not end`); } catch (e) { wrong(bad, e.message); return; }
       count++;
     }
   }));
@@ -178,12 +194,11 @@ const BETWEEN = {
   locks: {
     async main(until, start) {
       let n = 0, held = 0;
-      const late = () => { throw new Error('the lock never came'); };
       while (Date.now() < until) {
         const workers = [0, 1, 2].map(() => start({}));
         for (let i = 0; i < 6; i++) {
           await sleep(rnd(6));
-          await Promise.race([sleep(10000).then(late), locks.request('death', async () => { n++; assert.strictEqual(held++, 0); await sleep(rnd(2)); held--; })]);
+          await inTime(locks.request('death', async () => { n++; assert.strictEqual(held++, 0); await sleep(rnd(2)); held--; }), 10000, 'the lock did not come');
           if (!rnd(3)) await workers[rnd(3)].terminate();
         }
         await Promise.all(workers.map((w) => w.terminate()));
@@ -332,6 +347,82 @@ const BETWEEN = {
       }
     },
   },
+
+  /** What lies in messages that nobody receives, or belonged to a thread that is gone: it is given back, and what did arrive is whole. */
+  leftovers: {
+    async main(until, start) {
+      const size = 1 << 20, spare = 2 * size + 65536;
+      const stuff = (n) => {
+        const own = new ArrayBuffer(size), shared = new SharedArrayBuffer(size), memory = new WebAssembly.Memory({ initial: 16, maximum: 17, shared: true });
+        for (const b of [own, shared, memory.buffer]) new Uint8Array(b).fill(n);
+        return { n, own, shared, memory, copied: new Uint8Array(65536).fill(n) };
+      };
+      const isWhole = ({ n, own, shared, memory, copied }) => { for (const b of [own, shared, memory.buffer, copied.buffer]) { const at = new Uint8Array(b); for (const i of [0, 1, rnd(at.length), at.length - 1]) assert.strictEqual(at[i], n); } };
+      const send = (to, ...more) => { const x = stuff(rnd(256)); to.postMessage([x, ...more], [x.own, ...more]); };
+      const over = (w) => new Promise((done) => w.once('exit', done));
+      const ways = [
+        // no end of the channel is held any longer
+        () => { const { port1 } = new MessageChannel(); send(port1); },
+        // each end of two channels lies in a message of the other one, or in one of its own
+        () => { const a = new MessageChannel(), b = new MessageChannel(); send(a.port1, b.port1); send(b.port2, a.port2); },
+        () => { const a = new MessageChannel(); send(a.port2, new MessageChannel().port1); a.port2.close(); },
+        // a worker is stopped before it has read them, with the port of a channel whose other end is here and learns of it
+        async () => {
+          const w = start({ how: 'busy' }), { port1, port2 } = new MessageChannel(), closed = new Promise((done) => port1.once('close', done));
+          await new Promise((done) => w.once('message', done));
+          send(w); send(w, port2); send(port1);
+          await sleep(rnd(10));
+          await Promise.all([w.terminate(), closed]);
+        },
+        // a worker ends right after it has given all away, or in the midst of it
+        async () => {
+          const w = start({ how: 'giving', stop: rnd(4) === 0 }), got = [], end = over(w);
+          w.on('message', (x) => got.push(x));
+          await end;
+          globalThis.gc?.();
+          got.forEach(isWhole);
+          assert.strictEqual(got.length, 6);
+        },
+        async () => { const w = start({ how: 'busy' }), got = []; w.on('message', (x) => got.push(x)); send(w); await sleep(rnd(60)); await w.terminate(); for (const x of got) if (x !== 'here') isWhole(x); },
+        // it dies with one end of a stream
+        async () => {
+          const w = start({ how: 'stream' }), end = over(w);
+          const from = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(1000)); } }), to = new WritableStream();
+          w.postMessage([from, to], [from, to]);
+          assert.strictEqual(await end, 0);
+        },
+        // finalizers that would run in a thread which ends
+        async () => { const w = start({ how: 'finalizers' }); assert.strictEqual(await over(w), 0); },
+      ];
+      let n = 0, most = 0;
+      for (; n < 3 * ways.length || Date.now() < until; n++) {
+        await ways[n % ways.length]();
+        if (n % ways.length !== 0) continue;
+        globalThis.gc?.();
+        await sleep(1);
+        if (n < 2 * ways.length) most = process.memoryUsage().rss; else assert.ok(process.memoryUsage().rss < most + 120 * spare, `${process.memoryUsage().rss >> 20} MB after ${n} rounds, and ${most >> 20} MB before`);
+      }
+      return n;
+    },
+    worker({ how, stop }) {
+      if (how === 'busy') { parentPort.on('message', () => {}); parentPort.postMessage('here'); for (;;); }
+      if (how === 'giving') {
+        for (let n = 1; n < 7; n++) {
+          const own = new ArrayBuffer(1 << 20), shared = new SharedArrayBuffer(1 << 20), memory = new WebAssembly.Memory({ initial: 16, maximum: 17, shared: true }), copied = new Uint8Array(65536);
+          for (const b of [own, shared, memory.buffer, copied.buffer]) new Uint8Array(b).fill(n);
+          parentPort.postMessage({ n, own, shared, memory, copied }, [own]);
+        }
+        if (stop) process.exit(0);
+      }
+      if (how === 'stream') parentPort.on('message', async ([from, to]) => { const r = from.getReader(), w = to.getWriter(); for (let i = 0; i < 5; i++) w.write((await r.read()).value); process.exit(0); });
+      if (how === 'finalizers') {
+        // (not without end: where collections are frequent, the thread would live on and on)
+        let again = 3000; const r = new FinalizationRegistry((x) => { parentPort.postMessage(new Array(100).fill(x)); if (again-- > 0) r.register({}, x); });
+        for (let i = 0; i < 1000; i++) r.register({ i }, i); const weak = new WeakRef([1]); setImmediate(() => weak.deref());
+        process.on('exit', () => { globalThis.gc?.(); for (let i = 0; i < 1000; i++) r.register([i], i); globalThis.gc?.(); });
+      }
+    },
+  },
 };
 
 async function between(kind, o) {
@@ -341,14 +432,14 @@ async function between(kind, o) {
     alive.add(w);
     w.setMaxListeners(0);
     w.on('exit', () => alive.delete(w));
-    w.on('error', (e) => { if (e?.message !== 'on purpose') bad.push(`${kind}: error in a worker: ${String(e?.stack ?? e).slice(0, 300)}`); });
+    w.on('error', (e) => { if (e?.message !== 'on purpose') wrong(bad, `${kind}: error in a worker: ${String(e?.stack ?? e)}`); });
     return w;
   };
-  const stuck = setTimeout(() => { console.log(`${kind}: STUCK with ${alive.size} workers`); process.exit(1); }, o.seconds * 1000 + 2 * o.patience);
   let n = 0;
-  try { n = await BETWEEN[kind].main(Date.now() + o.seconds * 1000, start); } catch (e) { bad.push(`${kind}: ${String(e.stack).slice(0, 400)}`); }
-  await Promise.all([...alive].map((w) => w.terminate()));
-  clearTimeout(stuck);
+  try {
+    n = await inTime(BETWEEN[kind].main(Date.now() + o.seconds * 1000, start), o.seconds * 1000 + 2 * o.patience, `${kind}: did not come to its end with ${alive.size} workers`);
+    await inTime(Promise.all([...alive].map((w) => w.terminate())), o.patience, `${kind}: ${alive.size} workers did not end`);
+  } catch (e) { wrong(bad, `${kind}: ${e.stack}`); }
   return [`${kind} ${n}`, bad];
 }
 
@@ -370,9 +461,10 @@ if (isMainThread) {
   fs.writeFileSync(path.join(folder, 'large'), Buffer.alloc(3e7, 'some text '));
   const count = (what) => fs.readdirSync(`/proc/self/${what}`).length;
   const work = names.length ? names.filter((n) => n in WORK) : Object.keys(WORK), pairs = names.length ? names.filter((n) => n in BETWEEN) : Object.keys(BETWEEN);
-  const tell = ([text, bad]) => { console.log(text); for (const b of bad) console.log(`  ${b}`); all.push(...bad); };
+  const tell = ([text, bad]) => { console.log(text); all.push(...bad); };
+  console.log(`seed ${o.seed}`);
   try {
-    await between('nested', { ...o, seconds: 0.1 });
+    all.push(...(await between('nested', { ...o, seconds: 0.1 }))[1]);
     const before = count('fd');
     if (work.length) tell(await endWork(work, { ...o, seconds: o.seconds * 3 }, folder));
     for (const kind of pairs) tell(await between(kind, o));
@@ -381,7 +473,7 @@ if (isMainThread) {
     if (count('fd') > before + 3) {
       const kinds = {};
       for (const f of fs.readdirSync('/proc/self/fd')) { let to = 'closed'; try { to = fs.readlinkSync(`/proc/self/fd/${f}`).replace(/\d+/g, 'N'); } catch {} kinds[to] = (kinds[to] ?? 0) + 1; }
-      tell(['', [`${count('fd') - before} descriptors are left: ${JSON.stringify(kinds)}`]]);
+      wrong(all, `${count('fd') - before} descriptors are left: ${JSON.stringify(kinds)}`);
     }
     console.log(`seed ${o.seed}: ${all.length ? `${all.length} failed` : 'all right'}, ${count('fd')} descriptors, ${count('task')} threads, ${process.memoryUsage().rss >> 20} MB`);
   } finally { fs.rmSync(folder, { recursive: true, force: true }); }
