@@ -1256,6 +1256,25 @@ priv fn Vm.jit_equal(mut vm: Vm, mut c: Jc, a: u64, b: u64, loose: bool) -> Cond
         return flags(CC_E)
     }
     if c.both_big(a, b) { c.big_compare(a, b); return flags(CC_E) }
+    // `x == 'text'`, where the text is no number: only the same text is equal to it, or an object that becomes that
+    for side in 0..2 {
+        let (i, j) = if side == 0 { (a, b) } else { (b, a) }
+        if !loose || c.slots[j].at != AT_CONST || c.guess(i) == TY_UNKNOWN || c.guess(i) == TY_OBJ || c.guess(i) == TY_EMPTY { continue }
+        let .Str(s) = c.slots[j].k else { continue }
+        let x = string_to_number(vm.chars(s))
+        if x == x { continue }
+        let (t, g) = (c.slots[i].ty, c.guess(i))
+        if t > TY_SOME { if t == TY_STR || t == TY_OBJ { continue }; return known(false) }
+        if c.noted(JR_TYPE) == 0 && c.noted(JR_COLD) < 2 {
+            if g == TY_STR { continue }
+            if is_num(g) || g == TY_BOOL { return if c.need(i, if g == TY_BOOL { TY_BOOL } else { TY_NUM }) { known(false) } else { unclear(CK_STEP) } }
+        }
+        let slow = c.other_way()
+        c.compare_tag(i, c.tag(TY_OBJ))
+        c.a.jcc(CC_E, slow)
+        c.same_values(a, b, false)
+        return flags(CC_E)
+    }
     let sure = c.slots[a].ty > TY_SOME && c.slots[b].ty > TY_SOME
     if !sure && (c.noted(JR_TYPE) >= 2 || c.noted(JR_COLD) >= 2) { c.same_values(a, b, loose); return flags(CC_E) }
     if ta == TY_UNKNOWN || tb == TY_UNKNOWN { return unclear(CK_COLD) }
@@ -2759,7 +2778,12 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units 
     if (ti == TY_OBJ || ti == TY_UNKNOWN) && (c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2) { return vm.jit_get_key(mut c, keep) }
     if ti == TY_UNKNOWN || tk == TY_UNKNOWN { return c.unknown() }
     let o = c.object(i)
-    if c.guess(i) == TY_STR && c.has_index(k) && c.noted(JR_HOLE) < 3 && c.noted(JR_TYPE) < 3 { return c.unit_at(i, k, keep) }
+    if c.guess(i) == TY_STR && c.has_index(k) && c.noted(JR_TYPE) < 3 {
+        let r = if c.noted(JR_HOLE) >= 2 { vm.jit_unit_or(mut c, i, k, keep) } else { NONE }
+        if r != NONE || c.failed { return r }
+        if c.noted(JR_HOLE) < 3 { return c.unit_at(i, k, keep) }
+    }
+    if ti != TY_OBJ && c.noted(JR_TYPE) < 3 && c.noted(JR_SHAPE) < 3 { let r = vm.jit_get_of_plain(mut c, i, k, keep); if r != NONE || c.failed { return r } }
     if c.guess(i) == TY_OBJ && c.guess(k) == TY_STR { return vm.jit_get_key(mut c, keep) }
     if c.guess(i) == TY_OBJ && c.symbol(k) != NONE && c.noted(JR_SHAPE) < 3 && c.noted(JR_TYPE) < 3 { return vm.jit_get_symbol(mut c, i, k, o, keep) }
     // (the value looked at may be one that is replaced just before)
@@ -2983,6 +3007,75 @@ pub fn Jc.unit_at(mut c: Jc, i: u64, k: u64, keep: bool) -> u32 {
     c.char_of(d, false, slow, slow)
     c.pops(if keep { 1 } else { 2 })
     c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// The same where that was behind the end before: the text, or undefined. NONE, with nothing done but checks, if the prototypes of texts have elements.
+priv fn Vm.jit_unit_or(mut vm: Vm, mut c: Jc, i: u64, k: u64, keep: bool) -> u32 needs { Units } {
+    let p = vm.intr[I_STRING_PROTO]
+    if p == NONE { return NONE }
+    vm.watch(p)
+    for j in 0..vm.prop_count(p.to_u64()) { if vm.prop_at(p.to_u64(), j).key is .Idx(_) { return NONE } }
+    if !vm.protos_index_free(p) || !c.need(i, TY_STR) || !c.need_int(k) { return NONE }
+    c.need_epoch()
+    let (q, n) = c.units(i)
+    let r = c.reg(k)
+    let d = c.take()
+    let x = c.take_x()
+    let slow = c.other_way()
+    let (none, done) = (c.a.label(), c.a.label())
+    c.a.cmp(r, n)
+    c.a.jcc(CC_AE, none)
+    c.a.load16(d, mem_x(q, r, 1, 0))
+    c.char_of(d, false, slow, slow)
+    c.pack_reg(d, TY_STR)
+    c.a.from_bits(x, RAX)
+    c.a.jmp(done)
+    c.a.bind(none)
+    // (what is below 0, or too large for an index, is a name)
+    c.a.cmp_i(r, 0x7FFFFFFF)
+    c.a.jcc(CC_A, slow)
+    c.a.fload(x, mem(R15, WORDS_NOTHING * 8))
+    c.a.bind(done)
+    c.pops(if keep { 1 } else { 2 })
+    c.push_pack(x, .Str(vm.ascii[97]))
+    c.pc + 1
+}
+
+/// `v[k]` for a number, a text or a boolean value and a name or symbol that is mostly the same: what its prototype has. NONE, with nothing done but checks, for others.
+priv fn Vm.jit_get_of_plain(mut vm: Vm, mut c: Jc, i: u64, k: u64, keep: bool) -> u32 needs { Units } {
+    let t = if is_num(c.guess(i)) { TY_NUM } else { c.guess(i) }
+    let sample = match t { TY_NUM => Value.Num(0.0), TY_STR => Value.Str(0), TY_BOOL => Value.Bool(false), _ => return NONE }
+    let s = c.symbol(k)
+    let name = NONE
+    if s == NONE {
+        let v = if c.slots[k].at == AT_CONST { c.slots[k].k } else { c.slots[k].hint }
+        let .Str(a) = v else { return NONE }
+        if c.guess(k) != TY_STR || !vm.strs[a.to_u64()].atom || (a == A_LENGTH && t == TY_STR) { return NONE }
+        name = a
+    } else if c.slots[k].ty > TY_SOME { return NONE }
+    let key = if s == NONE { vm.key_of_atom(name) } else { PropKey.Sym(s) }
+    let (shape, slot) = vm.prim_shape(sample)
+    if key is .Idx(_) || shape == NO_SHAPE || vm.is_kept(c.f.proto, key) || vm.is_restless(key) { return NONE }
+    let from = vm.intr[slot]
+    if from == NONE { return NONE }
+    vm.watch_for(from, key, false)
+    let .Some((h, at)) = vm.locate_key(from, key) else { return NONE }
+    let holder = if h == NONE { from } else { h }
+    if (at != IC_ABSENT && at & IC_ACCESSOR != 0) || !c.need(i, t) { return NONE }
+    if s != NONE { c.need_symbol(k, s) } else {
+        if !c.need(k, TY_STR) { return NONE }
+        if c.slots[k].at != AT_CONST {
+            let r = c.reg(k)
+            let out = c.side(JR_SHAPE)
+            c.a.cmp32_i(r, name.cast_signed())
+            c.a.jcc(CC_NE, out)
+        }
+    }
+    c.need_epoch()
+    if at != IC_ABSENT && !vm.jit_pin(holder, at) { return NONE }
+    c.pops(if keep { 1 } else { 2 })
+    c.push_k(if at == IC_ABSENT { Value.Undef } else { vm.prop_value(holder.to_u64(), at.to_u64()) })
     c.pc + 1
 }
 
