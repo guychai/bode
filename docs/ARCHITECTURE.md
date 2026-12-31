@@ -1386,7 +1386,7 @@ cannot be restarted.
 ## Native addons
 
 Addons made for Node-API load unchanged, prebuilt ones from npm included. `process.dlopen` (`lib/internal/addons.js`)
-ends in `sys.addonOpen` (`src/node_napi.blood`). Linux on x86-64 only, so far.
+ends in `sys.addonOpen` (`src/node_napi.blood`). Linux on x86-64 and arm64.
 
 **How a C function reaches the Vm.** An addon expects the symbols `napi_*` in the process. Blood's linker does not show
 a program's own functions to the libraries it loads, and a function exported to C could not get at the Vm anyway: no
@@ -1400,7 +1400,7 @@ a compiler, and loads it with `RTLD_GLOBAL`. The conversation (`Vm.napi_run`) go
 4. In the end `enter` or `resume` returns `NAPI_RETURNED`.
 
 JavaScript that an addon calls may call an addon again: the inner call starts further down on the same stack. The code
-of the library is all that depends on the processor (`Shim.x64`); the rest of the generator would do for arm64 too.
+of the library is all that depends on the processor (`Shim.x64`, and `Shim.a64` in `napi_arm64.blood`).
 
 | File | Contents |
 |---|---|
@@ -1528,7 +1528,7 @@ Not the same as in Node:
 
 `lib/ffi.js` has what is about names: signatures, the caches of a library, permissions, and what is checked before memory
 is touched. `src/node_ffi.blood` does the calls, on the stack and through the library that native addons use (above).
-Linux on x86-64 only.
+Linux on x86-64 and arm64.
 
 **Calls.** A function of C is a native function object with its address, its types and the library in an `External`;
 nothing runs in JavaScript between the caller and C. The arguments are converted as they are read, into a block on the
@@ -2271,6 +2271,52 @@ what is compiled and at the end which exits were taken most. `node tools/jitfuzz
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
+
+## Processors
+
+bode is made for x86-64. On Linux with arm64 it builds and runs as well, with everything but machine code of its own: programs, regular expressions and WebAssembly are
+interpreted, and ciphers and hash functions take their plain ways, on every such processor (`-march=armv8-a`, as Node's own binaries).
+
+**How the source knows.** Blood (0.0.27) has no constant for the processor, so `ARM64` in `src/target.blood` is one. `tools/build.sh` sets it on such a machine and puts it back
+afterwards. Being a constant it costs nothing: what is for the other processor is not in the binary. `HAS_JIT` is what decides about machine code, and `vm.jit.on` starts with it; all that makes such
+code asks that already. What runs without a JIT still needs the layout of objects, which the collector uses (`Vm.heap_stop`).
+
+**What differs**
+
+| | x86-64 | arm64 | Where |
+|---|---|---|---|
+| Numbers of system calls | a list of its own | the one of all newer processors | `target.blood`; `node_repl.blood` |
+| `struct epoll_event` | 12 bytes, data at 4 | 16 bytes, data at 8 | `EPOLL_EVENT`, `EPOLL_DATA` |
+| `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT`, `O_TMPFILE` | | other numbers | `target.blood`, `sql/os.blood`, `lib/internal/constants.js` |
+| `pthread_mutex_t`, `pthread_attr_t` | 40, 56 bytes | 48, 64 bytes | room for the larger one everywhere; the word at `lock + 48` still lies behind |
+| Pages | 4 KB | 4, 16 or 64 KB, by the kernel | `page_size()`: protected pages, stacks, the index of SQLite's log, `lib/internal/process.js` |
+| The library's image | mapped where objects need it | copied unless pages have 4 KB; its sections lie at multiples of 64 KB | `Sheet.spread`, `tools/gen_image.mjs` |
+| Addresses | 47 bits | 48 bits, or 39 with some kernels | `WASM_SPAN`, `STACK_FROM` |
+| Calls of C | System V | AAPCS64 | `napi_arm64.blood`, `node_ffi.blood` |
+
+Structs that the C library fills are read at the same places otherwise: `stat` is not used (`statx` is the same everywhere), and those of sockets, directories, times and signals do not differ.
+`ucontext_t` is only given to functions that take it as a block.
+
+**The order of memory.** arm64 may do writes in another order than they are written, and reads, too, where x86-64 keeps both. Each place where threads share memory was looked at for this:
+
+- *Under a mutex*, which orders everything: the pool's jobs, thread-safe functions, broadcasts, `Atomics.waitAsync`, the thread pool of engines, what the process has once for native addons.
+- *`Atomics` and the atomic instructions of WebAssembly* take the mutex of their buffer for each operation, so they are in one order for all, and a fence has nothing to do. `Atomics.wait` holds the mutex
+  of the list from its look at the value until it is in the list, and the futex of the system orders the rest.
+- *An `eventfd` or a socket* between writer and reader: the system's lock orders what was written before the one and is read after the other. So it is with the end of an engine (`EN_CODE`) and messages.
+- *Things made before a thread*, or before `dlopen`, are seen by it.
+- *Flags that say nothing but themselves* (`EN_STOP`, `JB_STOP`, `ISO_TERMINATE`) need no order: whoever sees one takes the lock for the rest, or looks again soon.
+- *Pointers and lengths read without a lock* do need it: the lists of the process, the time zone, the length of shared memory that grows. They go through `publish64` and `observe64`.
+- *SQLite's log*: its index in shared memory has a full fence where SQLite has `walShmBarrier`.
+- *Collections* are the business of one thread: each engine has a heap of its own, and none collects beside a running program.
+- *Counts of owners* in the shims for V8's `BackingStore` are taken down with acquire and release (`ldaxr`, `stlxr`), as whoever is last frees what the others wrote.
+- *Machine code*: arm64 does not see that code was changed by writing it. The regions of callbacks of `node:ffi` are written before they may be run, and never after; the system tidies the caches when it
+  makes such pages runnable. A JIT that changes code in place will have to say so itself (`dc cvau`, `ic ivau`, `isb`).
+
+**Calls of C on arm64.** Eight registers for whole numbers instead of six, so `C_INTS` and `FRAME_STACK` say where an argument is in the frame that a call leaves. Two things of C++ differ beyond that: the address for a
+result by hidden reference comes in x8 and not as the first argument, for which `v8_hidden` has a list and the frame puts it in front; and `Maybe<double>` comes back in two registers for whole numbers. `node tools/check_arm64.mjs`
+assembles the comments in `napi_arm64.blood` and compares.
+
+**To test there:** `node tools/remote.mjs --needs arm64 'COMMAND'` builds and runs on GitHub's machines with arm64.
 
 ## The event loop
 
