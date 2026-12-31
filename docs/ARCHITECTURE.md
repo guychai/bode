@@ -591,6 +591,7 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
 - `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
 - `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
+- `var arguments` or `function arguments() {}` in a sloppy `eval` among the parameters of a function: a SyntaxError, as `arguments` is there already (test262 has 150 such tests). V8 declares it once more.
 - `var a = delete a` in a sloppy `eval`: the value goes where `a` was found before the right side ran, and makes the variable anew there. V8 looks for the name again and assigns to one outside.
   `tools/scopefuzz.mjs`, which compares hot functions with `eval`, `with` and `arguments`, leaves that out.
 
