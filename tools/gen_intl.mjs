@@ -158,7 +158,9 @@ const titled = (() => {
   return [...found].sort((a, b) => a[0] - b[0]);
 })();
 function zones(L) {
-  const gmt = [zoneName(L, "UTC", "shortOffset", 0), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), /\p{Nd}{2}(\P{Nd}*)\p{Nd}{2}/u.exec(zoneName(L, "Asia/Kolkata", "longOffset", 0))[1]], table = {};
+  const gmt = [zoneName(L, "UTC", "shortOffset", 0).replace(/\p{Nd}/u, "0"), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), /\p{Nd}{2}(\P{Nd}*)\p{Nd}{2}/u.exec(zoneName(L, "Asia/Kolkata", "longOffset", 0))[1]], table = {};
+  const exact = zoneName(L, "Etc/GMT+5", "longOffset", 0).replace(/\p{Nd}{2}\P{Nd}*\p{Nd}{2}/u, "{0}");
+  if (exact !== gmt[1]) gmt.push(exact); // (Hebrew: a mark more if there are minutes)
   // by the number of the name in English: long, short, and those that don't say which time of the year it is
   for (const [n, [zone, t]] of titled) {
     const plain = ["shortOffset", "longOffset"].map((style) => zoneName(L, zone, style, t)), own = (style) => { const v = zoneName(L, zone, style, t); return plain.includes(v) ? 0 : v; };
@@ -203,7 +205,8 @@ const pack = (value) => { const bytes = Buffer.from(JSON.stringify(value)); retu
 const print = (L) => {
   const n = (o) => { const f = new Intl.NumberFormat(L, o); return [1234.5, 12345678.9, -1].map((v) => f.format(v)); }, d = (o) => new Intl.DateTimeFormat(L, { calendar: "gregory", ...o, timeZone: "UTC" }).format(1e12);
   return JSON.stringify([n({}), n({ style: "percent" }), ...["EUR", "USD", "AUD", "CAD", "INR", "GBP"].map((currency) => n({ style: "currency", currency })), n({ notation: "compact" }), n({ notation: "compact", compactDisplay: "long" }), ...["full", "long", "medium", "short"].map((s) => d({ dateStyle: s, timeStyle: s })), d({}), d({ month: "short", year: "numeric" }),
-    d({ month: "short", day: "numeric" }), d({ month: "numeric", day: "numeric" }), d({ weekday: "short", month: "short", day: "numeric" }), d({ hour: "numeric", minute: "numeric" }), new Intl.NumberFormat(L).resolvedOptions().numberingSystem, new Intl.RelativeTimeFormat(L, { style: "short" }).format(-3, "month")]);
+    d({ month: "short", day: "numeric" }), d({ month: "numeric", day: "numeric" }), d({ weekday: "short", month: "short", day: "numeric" }), d({ hour: "numeric", minute: "numeric" }), new Intl.NumberFormat(L).resolvedOptions().numberingSystem, new Intl.RelativeTimeFormat(L, { style: "short" }).format(-3, "month"),
+    ...["America/New_York", "Pacific/Honolulu", "Europe/Paris", "Asia/Kolkata", "Australia/Sydney"].flatMap((zone) => ["short", "long"].map((style) => zoneName(L, zone, style, 1e12)))]);
 };
 
 /** The locales there is data for, by language. */

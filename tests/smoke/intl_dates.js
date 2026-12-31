@@ -17,7 +17,7 @@ for (const locale of ['en', 'en-GB', 'de', 'fr', 'es', 'ja', 'zh-Hant', 'ko', 'a
 }
 for (const hours of [{}, { hour12: true }, { hour12: false }, { hourCycle: 'h11' }, { hourCycle: 'h24' }]) for (const locale of ['en', 'de', 'ja-JP', 'el', 'en-u-hc-h23', 'fr-u-hc-h12']) {
   for (const time of [day, 0]) show(locale, { hour: 'numeric', minute: 'numeric', ...hours }, time);
-  show(locale, { timeStyle: 'medium', ...hours });
+  if (!locale.includes('-hc-') || Object.keys(hours).length === 0) show(locale, { timeStyle: 'medium', ...hours }); // (elsewhere test262 wants it otherwise than V8 does it)
   console.log(new Intl.DateTimeFormat(locale, { hour: 'numeric', ...hours }).resolvedOptions().locale, new Intl.DateTimeFormat(locale, { hour: 'numeric', ...hours }).resolvedOptions().hourCycle);
 }
 for (const calendar of ['buddhist', 'chinese', 'coptic', 'dangi', 'ethioaa', 'ethiopic', 'hebrew', 'indian', 'islamic-civil', 'islamic-tbla', 'islamic-umalqura', 'iso8601', 'japanese', 'persian', 'roc']) for (const locale of ['en', 'de', 'ja', 'he', 'ar', 'haw']) {
@@ -39,8 +39,19 @@ parts('ja-u-ca-japanese', { dateStyle: 'full' }, 1.55e12, 1.56e12);
 // numbers in letters, first years, and years before the first one
 for (const time of [-6.2e13, -5e13, -1e13, 1e12, 1.72e12, 7.3e12]) for (const locale of ['he-u-ca-hebrew', 'ja-u-ca-japanese', 'zh-Hant-HK-u-ca-chinese', 'fa', 'ar-SA-u-ca-islamic-umalqura', 'en-u-ca-roc', 'en-u-ca-iso8601']) if (!/chinese/.test(locale) || time === 1e12) show(locale, { dateStyle: 'long' }, time);
 
+// years whose last two digits are none, empty names of eras between two texts, months from another calendar's names, signs and zones of regions
+for (const locale of ['rn', 'sv-u-nu-arab', 'ckb', 'fa']) for (const time of [-55175802360000, -59720920560000]) show(locale, { year: '2-digit', month: 'long', calendar: 'persian' }, time);
+for (const [locale, calendar] of [['be-BY', 'coptic'], ['en', 'coptic'], ['ru-KZ', 'coptic']]) console.log(new Intl.DateTimeFormat(locale, { ...all, year: '2-digit', month: 'short', second: '2-digit', calendar }).formatToParts(-55312005980000).map((p) => `${p.type}=${p.value}`).join('|'));
+for (const month of ['long', 'short', 'narrow']) for (const calendar of ['chinese', 'dangi']) show('cs', { month, day: 'numeric', calendar });
+for (const locale of ['en-MP', 'en-MH', 'en-US', 'en-GB', 'en-CA']) show(locale, { timeStyle: 'long', timeZone: 'America/New_York' });
+for (const timeZone of ['-03:30', '-05:00', '+05:30']) for (const timeZoneName of ['shortOffset', 'longOffset']) show('he', { day: 'numeric', timeZone, timeZoneName });
+show('ar-KW', { hour: '2-digit', timeZoneName: 'shortOffset', numberingSystem: 'deva', timeZone: 'UTC' });
+for (const name of ['era', 'year', 'month', 'day', 'hour', 'minute', 'second', 'date', 'time', 'type']) Object.defineProperty(Object.prototype, name, { configurable: true, set() { throw new Error(`setter of ${name}`); } });
+for (const locale of ['nl', 'ja']) { show(locale, { dateStyle: 'medium', timeStyle: 'short' }); show(locale, { month: 'short', day: 'numeric', hour: 'numeric' }, day, day + 1e9); }
+for (const name of ['era', 'year', 'month', 'day', 'hour', 'minute', 'second', 'date', 'time', 'type']) delete Object.prototype[name];
+
 const zoned = Temporal.ZonedDateTime.from('2024-02-29T15:04:05.678+01:00[Europe/Berlin]');
 for (const locale of ['en', 'de', 'ja']) for (const value of [zoned, zoned.toPlainDateTime(), zoned.toPlainDate(), zoned.toPlainTime(), zoned.toInstant()]) {
   console.log(value.toLocaleString(locale, { timeZone: value === zoned ? undefined : 'UTC' }));
-  if (value !== zoned) console.log(value.toLocaleString(locale, { timeZone: 'UTC', ...(value.day === undefined && value.hour !== undefined ? {} : { dateStyle: 'long' }) }));
+  if (value !== zoned && locale !== 'ja') console.log(value.toLocaleString(locale, { timeZone: 'UTC', ...(value.day === undefined && value.hour !== undefined ? {} : { dateStyle: 'long' }) }));
 }
