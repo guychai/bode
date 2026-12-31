@@ -917,6 +917,7 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_blocks.blood` | ARIA, Camellia and SM4, for the same modes |
 | `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
 | `src/crypto_sha.blood` | SHA-384 and SHA-512 in machine code, for processors with AVX2 and BMI2 |
+| `src/crypto_chacha.blood` | ChaCha20 in machine code, eight blocks at a time, for processors with AVX2 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
