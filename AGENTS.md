@@ -100,6 +100,7 @@ node tools/wasmfuzz.mjs                                   # random WebAssembly m
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
 node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
 node tools/bigintfuzz.mjs                                 # random BigInts of all sizes, likewise
+node tools/sqlitefuzz.mjs --count 100                     # random programs of node:sqlite with next to no memory, and databases whose writer is killed or loses power, which both programs then open; needs strace; after changes of src/sql/
 node tools/zlibfuzz.mjs                                   # what deflate and gzip give with all settings, likewise; after changes of src/node_deflate.blood or src/node_zlib.blood
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
