@@ -38,7 +38,15 @@ function between(x, i) {
   const at = i % (digits.length + 1);
   return `${digits.slice(0, at)}.${digits.slice(at)}e${ten + digits.length - at}`;
 }
+/** A number at a half of the last digit that `toFixed(digits)` gives, or next to one. */
+function half(x, i, digits) {
+  double[0] = (whole(x, 11 + i % 53) + 0.5) / 10 ** digits;
+  halves[0] += i % 5 - 2;
+  return double[0];
+}
 const TEXTS = {
+  // (with constants: machine code then writes them)
+  fixed: (x, y, i) => `${x.toFixed(2)} ${x.toFixed(9)} ${y.toFixed(15)} ${half(x, i, 1).toFixed(1)} ${half(x, i, 2).toFixed(2)} ${half(y, i, 3).toFixed(3)} ${half(x, i, 6).toFixed(6)} ${half(y, i, 10).toFixed(10)} ${half(x, i, 15).toFixed(15)}`,
   between: (x, y, i) => { const t = between(x, i); return `${Number(t)} ${JSON.parse(t[0] === '.' ? `0${t}` : t.endsWith('.') ? `${t}0` : t.replace(/^0+(?=\d)/, '').replace('.e', '.0e'))} ${parseFloat(`-${t}x`)}`; },
   decimals: (x, y, i) => { const n = whole(x, 11 + i % 53) / 10 ** (i % 9), t = `${n} ${JSON.stringify([n, y])} ${n.toFixed(i % 7)} ${n.toPrecision(1 + i % 21)}`; return `${t} ${Number(String(n))} ${n + 'px'}`; },
   String: (x) => String(x), toString: (x, y, i) => x.toString(2 + i % 35), toFixed: (x, y, i) => x.toFixed(i % 101), toPrecision: (x, y, i) => x.toPrecision(1 + i % 100), toExponential: (x, y, i) => x.toExponential(i % 101),

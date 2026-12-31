@@ -210,7 +210,7 @@ class Maker {
   decimals(d, pad) {
     const r = this.r, n = () => r.of(['v', 'v', 'v', '-v', 'v / 3', 'v * 100', 'v + 0.1', 'j / 8', 'j', 'x', 'v * 2 ** (j % 70 - 35)', 'v / 1e6', 'Math.sqrt(j)', 'MIXED[j % 11]', 'NaN']);
     const use = () => r.of([() => `t += \`${r.of(['', '<', 'a,'])}\${${n()}}${r.of(['', '>', ';'])}\`;`, () => `t = ${n()} + ${r.of(['"px"', 't', 's', '","'])};`, () => `t += ${n()};`, () => `t += String(${n()});`, () => `t = (${n()}).toString() + t;`, () => `bag[${n()}] = j;`, () => `h = hashed(h, ${n()});`, () => `h = hashed(h, [${n()}].join());`,
-      () => `t += (${n()})?.toFixed?.(j % 9);`, () => `t += Number(t.slice(-${1 + r.int(12)}));`, () => `t += (${n()} + "|" + ${n()});`, () => `h = (h + Number(String(${n()})) * 64) | 0;`, () => `if (j === ${r.int(200)}) { gc(); t += ${n()}; }`])();
+      () => `t += (${n()})?.toFixed?.(${r.of(["j % 9", 1, 2, 2, 6, 15])});`, () => `t += Number(t.slice(-${1 + r.int(12)}));`, () => `t += (${n()} + "|" + ${n()});`, () => `h = (h + Number(String(${n()})) * 64) | 0;`, () => `if (j === ${r.int(200)}) { gc(); t += ${n()}; }`])();
     const kind = r.of(['j / 8 + 0.125', 'j * 1.1', 'j / 7', '(j * 7919 % 1000) / 100', 'j % 5 ? j : j / 2', 'j % 9 === 8 ? 1e300 * j : j / 3', '2 ** (j % 90 - 30) / 3', 'j % 40 === 39 ? "7.5" : j / 4']);
     return `${pad}{ const go = (n) => { let t = "", h = 0; const bag = {}; for (let j = 0; j < n; j++) { const v = ${kind}; try { ${use()} ${use()} ${use()} } catch (e) { t += e.name; } if (t.length > 200) { h = hashed(h, t); t = t.slice(0, 20); } } return [t, h, Object.keys(bag).join("|")]; }; for (const n of [3, 40, ${r.of([90, 400])}, 60]) log(...go(n)); }\n`;
   }
