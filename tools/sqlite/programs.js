@@ -14,7 +14,7 @@ function setup(seed) {
   const note = (what, r) => { r = JSON.stringify(r).replaceAll(dir, ''); lines.push(`${what.replaceAll(dir, '').slice(0, 170)} -> ${r.length > 160 ? `${sha(r)} ${r.slice(0, 150)}` : r}`); };
   const go = (db, sql) => { let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; } note(sql, r); };
   const say = (db, sql, of = (rows) => rows) => { let r; try { r = of(db.prepare(sql).all().map((o) => Object.values(o).map(val))); } catch (e) { r = e.message; } note(sql, r); };
-  const whole = (db) => { const w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
+  const whole = (db) => { let w; try { w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); } catch (e) { w = e.message; } if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
   clean();
   return { rnd, file, other, clean, note, go, say, whole };
 }
