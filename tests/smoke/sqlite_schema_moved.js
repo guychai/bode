@@ -19,6 +19,17 @@ for (const mode of ['WAL', 'DELETE']) {
   say(() => b.prepare('SELECT * FROM t').all())
   say(() => b.exec('CREATE TABLE t(z)'))
   say(() => a.exec('DROP TABLE t'))
+  // what tells about the schema, or does nothing without a table, knows it too
+  a.exec('CREATE TABLE u(p, q)')
+  say(() => b.prepare('PRAGMA table_info(u)').all().map((c) => c.name))
+  a.exec('CREATE TABLE w(p)')
+  say(() => b.exec('DROP TABLE IF EXISTS w'))
+  say(() => a.prepare('SELECT count(*) n FROM sqlite_schema WHERE name = ?').get('w'))
+  a.exec('CREATE TABLE w(p); INSERT INTO w VALUES(8); DROP TABLE u')
+  say(() => b.prepare('PRAGMA integrity_check').all())
+  a.exec('CREATE TABLE u(p, q); INSERT INTO u VALUES(9, 9)')
+  say(() => b.exec('VACUUM'))
+  say(() => a.prepare('SELECT * FROM u, w').all())
   // a transaction goes on seeing what was there when it began
   b.exec('BEGIN')
   say(() => b.prepare('SELECT count(*) n FROM o').get())
