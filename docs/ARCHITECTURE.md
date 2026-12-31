@@ -1257,6 +1257,12 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   RBU, although `PRAGMA compile_options` lists it as Node's does.
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
+- **Damaged files** are input like any other. A record is only read through what checks its header against the size of its cell
+  (`VCur.whole()` in `src/sql/vm.blood`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
+  "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
+  repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
+  Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses.
+- **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
   files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
   binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
