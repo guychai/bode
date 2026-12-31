@@ -26,6 +26,9 @@ priv fn sha3(rate: u64, parts: [Vec<u8>], n: u64) -> Vec<u8> {
     k.squeeze(n)
 }
 priv fn wipe_poly(mut p: Poly) { std.mem.volatile_zero_slice(mut p.c[0..256]) }
+priv fn wipe_smalls(mut v: Vec<Small>) { for i in 0..v.len() { std.mem.volatile_zero_slice(mut v[i].c[0..256]) } }
+priv fn wipe_twice(mut v: Vec<Twice>) { for i in 0..v.len() { std.mem.volatile_zero_slice(mut v[i].even.c[0..256]); std.mem.volatile_zero_slice(mut v[i].odd.c[0..256]) } }
+priv fn wipe_sums(mut s: Sums) { std.mem.volatile_zero_slice(mut s.even[0..128]); std.mem.volatile_zero_slice(mut s.odd[0..128]) }
 priv fn wipe_polys(mut v: Vec<Poly>) { for i in 0..v.len() { std.mem.volatile_zero_slice(mut v[i].c[0..256]) } }
 
 /// The lowest `bits` of every coefficient, one after the other
@@ -66,64 +69,182 @@ const KQ: u32 = 3329
 @overflow(wrap)
 priv fn kred(x: u32) -> u32 { once(x - ((x.to_u64() * 5039) >> 24).to_u32() * KQ, KQ) }
 
-pub struct Kem { k: u64, eta1: u64, du: u64, dv: u64, z: [u32; 128], g: [u32; 128] }
+/// A polynomial whose numbers have a sign and stand for themselves modulo q, sixteen bits each, for the arithmetic
+@derive(Copy)
+pub struct Small { c: [i16; 256] }
+const ZERO_SMALL: Small = Small { c: [0; 256] }
+/// a b / 2^16 modulo q, between -q and q, for |a b| < 2^15 q
+@inline(always)
+@overflow(wrap)
+priv fn mont16(a: i16, b: i16) -> i16 {
+    let m = a * b * -3327i16
+    ((a.to_i32() * b.to_i32()) >> 16).to_i16() - ((m.to_i32() * 3329) >> 16).to_i16()
+}
+/// The same number closer to zero: between -q and q, for any
+@inline(always)
+@overflow(wrap)
+priv fn near16(a: i16) -> i16 { a - ((a.to_i32() * 20159) >> 26).to_i16() * 3329i16 }
+
+/// z and g are powers of 17 times 2^16, which a product by mont16 takes away
+pub struct Kem { k: u64, eta1: u64, du: u64, dv: u64, z: [i16; 128], g: [i16; 128] }
 /// k is 2, 3 or 4 for ML-KEM-512, 768 and 1024
 pub fn Kem.new(k: u64) -> Kem {
     let m = Kem { k, eta1: if k == 2 { 3 } else { 2 }, du: if k == 4 { 11 } else { 10 }, dv: if k == 4 { 5 } else { 4 }, z: [0; 128], g: [0; 128] }
     // 17^mirror(i), by squaring what has been found, and 17^(2 mirror(i) + 1)
-    for i in 0..128 { m.z[i] = 1 }
+    let z: [u32; 128] = [1; 128]
     let p: u32 = 17
     let step: u64 = 64
     while step >= 1 {
-        for i in 0..128 { if i & step != 0 { m.z[i] = kred(m.z[i] * p) } }
+        for i in 0..128 { if i & step != 0 { z[i] = kred(z[i] * p) } }
         p = kred(p * p)
         step = step / 2
     }
-    for i in 0..128 { m.g[i] = kred(kred(m.z[i] * m.z[i]) * 17) }
+    for i in 0..128 { m.z[i] = (z[i] * 65536 % KQ).to_i16(); m.g[i] = (kred(kred(z[i] * z[i]) * 17) * 65536 % KQ).to_i16() }
     m
 }
-priv fn Kem.ntt(m: Kem, mut f: Poly) {
+@inline(always)
+priv fn lanes_at(f: Small, at: u64) -> [i16; 16] { std.simd.i16x16.to_array(std.simd.i16x16.load_slice(f.c, at)) }
+@inline(always)
+priv fn lanes_to(mut f: Small, at: u64, v: [i16; 16]) { std.simd.i16x16.store_slice(std.simd.i16x16.from_array(v), mut f.c, at) }
+
+@overflow(wrap)
+priv fn Kem.ntt(m: Kem, mut f: Small) {
     let i: u64 = 1
     let len: u64 = 128
+    while len >= 16 {
+        let s: u64 = 0
+        while s < 256 {
+            let z = m.z[i]
+            i += 1
+            let j = s
+            while j < s + len {
+                let a = lanes_at(f, j)
+                let b = lanes_at(f, j + len)
+                let x: [i16; 16] = [0; 16]
+                let y: [i16; 16] = [0; 16]
+                for k in 0..16 { let t = mont16(b[k], z); x[k] = a[k] + t; y[k] = a[k] - t }
+                lanes_to(mut f, j, x)
+                lanes_to(mut f, j + len, y)
+                j += 16
+            }
+            s += 2 * len
+        }
+        len = len / 2
+    }
     while len >= 2 {
         let s: u64 = 0
         while s < 256 {
             let z = m.z[i]
             i += 1
-            for j in s..s + len { let t = kred(z * f.c[j + len]); f.c[j + len] = once(f.c[j] + KQ - t, KQ); f.c[j] = once(f.c[j] + t, KQ) }
+            for j in s..s + len { let t = mont16(f.c[j + len], z); f.c[j + len] = f.c[j] - t; f.c[j] = f.c[j] + t }
             s += 2 * len
         }
         len = len / 2
     }
 }
-priv fn Kem.back(m: Kem, mut f: Poly) {
+/// Back from a transform that `summed` gave
+@overflow(wrap)
+priv fn Kem.back(m: Kem, x: Small) -> Poly {
+    let f = x
     let i: u64 = 127
     let len: u64 = 2
+    while len < 16 {
+        let s: u64 = 0
+        while s < 256 {
+            let z = m.z[i]
+            i = i - 1
+            for j in s..s + len { let t = f.c[j]; f.c[j] = near16(t + f.c[j + len]); f.c[j + len] = mont16(f.c[j + len] - t, z) }
+            s += 2 * len
+        }
+        len = len * 2
+    }
     while len <= 128 {
         let s: u64 = 0
         while s < 256 {
             let z = m.z[i]
             i = i - 1
-            for j in s..s + len { let t = f.c[j]; f.c[j] = once(t + f.c[j + len], KQ); f.c[j + len] = kred(z * once(f.c[j + len] + KQ - t, KQ)) }
+            let j = s
+            while j < s + len {
+                let a = lanes_at(f, j)
+                let b = lanes_at(f, j + len)
+                let x: [i16; 16] = [0; 16]
+                let y: [i16; 16] = [0; 16]
+                for k in 0..16 { x[k] = near16(a[k] + b[k]); y[k] = mont16(b[k] - a[k], z) }
+                lanes_to(mut f, j, x)
+                lanes_to(mut f, j + len, y)
+                j += 16
+            }
             s += 2 * len
         }
         len = len * 2
     }
-    for j in 0..256 { f.c[j] = kred(f.c[j] * 3303) }
+    // 1 / 128, and 2^32 for this product and for the one of transforms before
+    let j: u64 = 0
+    while j < 256 {
+        let a = lanes_at(f, j)
+        let x: [i16; 16] = [0; 16]
+        for k in 0..16 { x[k] = mont16(a[k], 1441) }
+        lanes_to(mut f, j, x)
+        j += 16
+    }
+    plain(f)
 }
-/// r + a b, of transforms
-priv fn Kem.mul_add(m: Kem, mut r: Poly, a: Poly, b: Poly) {
+/// What a transform is multiplied with, prepared: of each pair b0, b1 the numbers b0, g b1 and b1, b0
+@derive(Copy)
+pub struct Twice { even: Small, odd: Small }
+@overflow(wrap)
+priv fn Kem.twice(m: Kem, b: Small) -> Twice {
+    let r = Twice { even: ZERO_SMALL, odd: ZERO_SMALL }
     for i in 0..128 {
-        let a0 = a.c[2 * i]
-        let a1 = a.c[2 * i + 1]
-        let b0 = b.c[2 * i]
-        let b1 = b.c[2 * i + 1]
-        r.c[2 * i] = once(r.c[2 * i] + kred(a0 * b0), KQ)
-        r.c[2 * i] = once(r.c[2 * i] + kred(kred(a1 * b1) * m.g[i]), KQ)
-        r.c[2 * i + 1] = once(r.c[2 * i + 1] + kred(a0 * b1), KQ)
-        r.c[2 * i + 1] = once(r.c[2 * i + 1] + kred(a1 * b0), KQ)
+        r.even.c[2 * i] = near16(b.c[2 * i])
+        r.even.c[2 * i + 1] = mont16(b.c[2 * i + 1], m.g[i])
+        r.odd.c[2 * i] = near16(b.c[2 * i + 1])
+        r.odd.c[2 * i + 1] = near16(b.c[2 * i])
+    }
+    r
+}
+/// Sums of products of transforms
+@derive(Copy)
+pub struct Sums { even: [i32; 128], odd: [i32; 128] }
+const ZERO_SUMS: Sums = Sums { even: [0; 128], odd: [0; 128] }
+/// r + a b, for |a| < 8 q and up to 4 times
+@overflow(wrap)
+priv fn times16(mut r: Sums, a: Small, b: Twice) {
+    let i: u64 = 0
+    while i < 256 {
+        let x = std.simd.i16x16.load_slice(a.c, i)
+        let e = std.simd.i16x16.madd(x, std.simd.i16x16.load_slice(b.even.c, i))
+        let o = std.simd.i16x16.madd(x, std.simd.i16x16.load_slice(b.odd.c, i))
+        std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(r.even, i / 2), e), mut r.even, i / 2)
+        std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(r.odd, i / 2), o), mut r.odd, i / 2)
+        i += 16
     }
 }
+/// The sums / 2^16
+@overflow(wrap)
+priv fn summed(r: Sums) -> Small {
+    let f = ZERO_SMALL
+    for i in 0..128 {
+        let e = r.even[i]
+        let o = r.odd[i]
+        f.c[2 * i] = ((e - (e.to_i16() * -3327i16).to_i32() * 3329) >> 16).to_i16()
+        f.c[2 * i + 1] = ((o - (o.to_i16() * -3327i16).to_i32() * 3329) >> 16).to_i16()
+    }
+    f
+}
+@overflow(wrap)
+priv fn small_of(p: Poly) -> Small { let r = ZERO_SMALL; for i in 0..256 { r.c[i] = p.c[i].cast_signed().to_i16() }; r }
+/// Every number from 0 to below q
+@overflow(wrap)
+priv fn plain(f: Small) -> Poly {
+    let r = ZERO_POLY
+    for i in 0..256 { let x = near16(f.c[i]).to_i32(); x = x + (3329 & (x >> 31)); r.c[i] = (x.cast_unsigned()) }
+    r
+}
+
+/// t + s, for sums s that `summed` gave
+@overflow(wrap)
+priv fn plus16(t: Small, s: Small) -> Small { let r = ZERO_SMALL; for i in 0..256 { r.c[i] = t.c[i] + mont16(s.c[i], 1353) }; r }
 priv fn kadd(mut r: Poly, a: Poly) { for i in 0..256 { r.c[i] = once(r.c[i] + a.c[i], KQ) } }
 /// A uniform polynomial from public bytes
 priv fn vt_ksample(rho: [u8], j: u64, i: u64) -> Poly {
@@ -190,22 +311,25 @@ pub fn Kem.cipher_len(m: Kem) -> u64 { 32 * (m.du * m.k + m.dv) }
 pub fn Kem.key(m: Kem, seed: [u8]) -> Vec<u8> {
     if seed.len != 64 { return [] }
     let g = sha3(72, [seed[0..32].to_vec(), [m.k.to_u8()]], 64)
-    let s: Vec<Poly> = []
-    for i in 0..m.k { let p = knoise(g[32..64], i, m.eta1); m.ntt(mut p); s.push(p) }
+    let s: Vec<Small> = []
+    let ready: Vec<Twice> = []
+    for i in 0..m.k { let p = small_of(knoise(g[32..64], i, m.eta1)); m.ntt(mut p); s.push(p); ready.push(m.twice(p)) }
     let public: Vec<u8> = []
     for i in 0..m.k {
-        let t = knoise(g[32..64], m.k + i, m.eta1)
+        let t = small_of(knoise(g[32..64], m.k + i, m.eta1))
         m.ntt(mut t)
-        for j in 0..m.k { m.mul_add(mut t, vt_ksample(g[0..32], j, i), s[j]) }
-        pack(t, 12, mut public)
+        let sums = ZERO_SUMS
+        for j in 0..m.k { times16(mut sums, small_of(vt_ksample(g[0..32], j, i)), ready[j]) }
+        pack(plain(plus16(t, summed(sums))), 12, mut public)
     }
     public.push_bytes(g[0..32])
     let out: Vec<u8> = Vec.with_capacity(m.secret_len())
-    for i in 0..m.k { pack(s[i], 12, mut out) }
+    for i in 0..m.k { pack(plain(s[i]), 12, mut out) }
     out.push_bytes(public)
     out.push_bytes(sha3(136, [public.clone()], 32))
     out.push_bytes(seed[32..64])
-    wipe_polys(mut s)
+    wipe_smalls(mut s)
+    wipe_twice(mut ready)
     wipe(mut g)
     out
 }
@@ -217,24 +341,25 @@ pub fn Kem.valid(m: Kem, public: [u8]) -> bool {
 }
 priv fn Kem.encrypt(m: Kem, public: [u8], msg: [u8], coins: [u8]) -> Vec<u8> {
     let rho = public[384 * m.k..384 * m.k + 32]
-    let y: Vec<Poly> = []
-    for i in 0..m.k { let p = knoise(coins, i, m.eta1); m.ntt(mut p); y.push(p) }
+    let y: Vec<Twice> = []
+    for i in 0..m.k { let p = small_of(knoise(coins, i, m.eta1)); m.ntt(mut p); y.push(m.twice(p)) }
     let out: Vec<u8> = Vec.with_capacity(m.cipher_len())
     for i in 0..m.k {
-        let u = ZERO_POLY
-        for j in 0..m.k { m.mul_add(mut u, vt_ksample(rho, i, j), y[j]) }
-        m.back(mut u)
+        let sums = ZERO_SUMS
+        for j in 0..m.k { times16(mut sums, small_of(vt_ksample(rho, i, j)), y[j]) }
+        let u = m.back(summed(sums))
         kadd(mut u, knoise(coins, m.k + i, 2))
         pack(kcompress(u, m.du), m.du, mut out)
     }
-    let v = ZERO_POLY
-    for i in 0..m.k { m.mul_add(mut v, unpack(public[384 * i..384 * i + 384], 12), y[i]) }
-    m.back(mut v)
+    let sums = ZERO_SUMS
+    for i in 0..m.k { times16(mut sums, small_of(unpack(public[384 * i..384 * i + 384], 12)), y[i]) }
+    let v = m.back(summed(sums))
     kadd(mut v, knoise(coins, 2 * m.k, 2))
     let text = kexpand(unpack(msg, 1), 1)
     kadd(mut v, text)
     pack(kcompress(v, m.dv), m.dv, mut out)
-    wipe_polys(mut y)
+    wipe_twice(mut y)
+    wipe_sums(mut sums)
     wipe_poly(mut v)
     wipe_poly(mut text)
     out
@@ -252,13 +377,13 @@ pub fn Kem.encapsulate(m: Kem, public: [u8], msg: [u8]) -> Vec<u8> {
 pub fn Kem.decapsulate(m: Kem, secret: [u8], cipher: [u8]) -> Vec<u8> {
     if secret.len != m.secret_len() || cipher.len != m.cipher_len() { return [] }
     let n = 384 * m.k
-    let w = ZERO_POLY
+    let sums = ZERO_SUMS
     for i in 0..m.k {
-        let u = kexpand(unpack(cipher[32 * m.du * i..32 * m.du * (i + 1)], m.du), m.du)
+        let u = small_of(kexpand(unpack(cipher[32 * m.du * i..32 * m.du * (i + 1)], m.du), m.du))
         m.ntt(mut u)
-        m.mul_add(mut w, unpack(secret[384 * i..384 * i + 384], 12), u)
+        times16(mut sums, small_of(unpack(secret[384 * i..384 * i + 384], 12)), m.twice(u))
     }
-    m.back(mut w)
+    let w = m.back(summed(sums))
     let v = kexpand(unpack(cipher[32 * m.du * m.k..cipher.len], m.dv), m.dv)
     for i in 0..256 { w.c[i] = once(v.c[i] + KQ - w.c[i], KQ) }
     let msg: Vec<u8> = []
@@ -275,6 +400,7 @@ pub fn Kem.decapsulate(m: Kem, secret: [u8], cipher: [u8]) -> Vec<u8> {
     wipe(mut g)
     wipe(mut msg)
     wipe(mut other)
+    wipe_sums(mut sums)
     wipe_poly(mut w)
     out
 }
