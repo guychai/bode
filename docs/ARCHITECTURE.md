@@ -2107,6 +2107,14 @@ what is known of the first value (nothing) made each `a + b` in the callback a w
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
+`replace` and `replaceAll` of a string with a function go the same way. A native function finds all matches before the first call and says where they are (`parts_to_put`), or that something is
+not as it was made, in which case the native `replace` does it all. The rest is a loop that joins the pieces, of which the callback becomes a part, for patterns with up to three groups and no names.
+
+Machine code that wants one of these before there are any (`stands_ready`) ends its path there and is made again: the interpreter makes them at its next call.
+
+**Names in `with`** (`jit_dyn.blood`), which templates are made of. `DynProbe` asks one object whether it has the name. That is told by its shape, as long as `vm.epoch` stays, and so is where the value lies;
+where it has not, nothing is left of the question but the look at the shape. Objects that are something special, those with `Symbol.unscopables` and dictionaries are for the interpreter (scope_dynamic.blood).
+
 **Proxies** (`jit_proxy.blood`). An access to a proxy with a trap `get`, `has` or `set` becomes a call of a small stand-in (`trapGet` and others), which calls the trap and then runs the instruction
 `Trapped`. That looks whether the target contradicts what the trap said; it cannot if no property of it has to stay, which `ShapeInfo.fixed` tells. Both are calls like any other and mostly become a
 part of the caller. Traces and profiles leave these stand-ins out, and so does `f.caller`. Each access compares the shape of the handler, which with `vm.epoch` tells whether there is a trap and where; a
