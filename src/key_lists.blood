@@ -30,7 +30,23 @@ pub struct KeyLists {
     bare_epoch: u32 = 0
     merges: Vec<Merge> = []
     quick: Vec<u64> = []
+    /// By the low bits of a prototype.
+    settled: Vec<Settled> = []
 }
+
+/// How often `for…in` went over objects of prototype `proto` and found enumerable names there or above while nothing changed on the way up: `sum` tells. `lost` is how often
+/// something did after their names had been kept.
+pub struct Settled {
+    proto: u32 = 4294967295
+    met: u32 = 0
+    lost: u32 = 0
+    sum: u64 = 0
+}
+
+priv const SETTLED: u64 = 64
+/// So often, and twice as often each time that it was no use. A prototype whose names are kept tells of each change from then on, which outdates machine code: that must not
+/// happen to one that is a scope or a record, and changes all the time.
+priv const SETTLED_MET: u32 = 8
 
 priv const MERGES: u64 = 64
 
@@ -214,11 +230,49 @@ pub fn Vm.quick_lists(mut vm: Vm) needs { Io } {
 
 // The iterator is an object that no program sees, with three elements: the object that is gone over, or undefined; the list of names; and where in that the next one
 // is. The list is another such object. Its first element is the shape for which all its names are of properties of the object's own (they need no look at the object
-// while it has that shape, and are all texts), or something that is no shape; after it come the names, those of indexes as numbers. Shape and place are written as integers into the
-// bits of a double, so that machine code need not convert them.
+// while it has that shape, and are all texts), or something that is no shape; after it come the names, those of indexes as numbers. If some of the names are those of prototypes, the epoch
+// stands above the shape, and they are good as long as both are the same. Shape and place are written as integers into the bits of a double, so that machine code need not convert them.
 
 priv fn whole_num(n: u64) -> Value { .Num(std.f64.from_bits(n)) }
-priv const NO_SUCH_SHAPE: u64 = 0x100000000
+priv const NO_SUCH_SHAPE: u64 = 0x1FFFFFFFF
+
+/// Whether the names above object `oi`, which are those of ordinary objects, are worth keeping by now.
+priv fn Vm.names_settled(mut vm: Vm, oi: u64) -> bool {
+    let proto = vm.objs[oi].proto
+    let sum: u64 = 0
+    let above = proto
+    while above != NONE {
+        let a = above.to_u64()
+        sum = sum.wrapping_mul(1000003).wrapping_add(vm.objs[a].shape.to_u64() * 4096 + vm.prop_count(a)).wrapping_add(a << 32)
+        above = vm.objs[a].proto
+    }
+    if vm.key_lists.settled.len() == 0 { for _ in 0..SETTLED { vm.key_lists.settled.push(Settled {}) } }
+    let at = proto.to_u64() % SETTLED
+    let had = vm.key_lists.settled[at]
+    if had.proto != proto { vm.key_lists.settled[at] = Settled { proto, met: 1, lost: 0, sum }; return false }
+    let enough = SETTLED_MET << had.lost
+    if had.sum != sum {
+        vm.key_lists.settled[at] = Settled { proto, met: 1, lost: if had.met >= enough { std.num.min(had.lost + 1, 20) } else { had.lost }, sum }
+        return false
+    }
+    if had.met < enough { vm.key_lists.settled[at].met += 1 }
+    had.met + 1 >= enough
+}
+
+/// The next loops over objects of this shape take these names too, in which are those of the prototypes.
+priv fn Vm.keep_names_above(mut vm: Vm, oi: u64, move names: Vec<Value>) -> u32 needs { Io } {
+    let above = vm.objs[oi].proto
+    while above != NONE { vm.watch(above); above = vm.objs[above.to_u64()].proto }
+    vm.quick_lists()
+    let shape = vm.objs[oi].shape.to_u64()
+    let known = shape | (vm.epoch.to_u64() << 32)
+    names[0] = whole_num(known)
+    for i in 1..names.len() { if names[i] is .Num(x) { names[i] = .Str(vm.index_text(x.to_u32())) } }
+    let list = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
+    vm.key_lists.quick[shape % QUICK_LISTS * 2] = known
+    vm.key_lists.quick[shape % QUICK_LISTS * 2 + 1] = list.to_u64()
+    list
+}
 
 /// Whether `for…in` finds nothing on `v` or the objects above it.
 pub fn Vm.shows_nothing(mut vm: Vm, v: Value) -> bool {
@@ -242,6 +296,12 @@ pub fn Vm.shows_nothing(mut vm: Vm, v: Value) -> bool {
 pub fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw } {
     if o.is_nullish() { let none = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, [whole_num(NO_SUCH_SHAPE)]); return vm.for_in_over(.Undef, none) }
     let oo = vm.to_object(o)?
+    if vm.key_lists.quick.len() > 0 && vm.objs[oo.to_u64()].kind is .Ordinary {
+        // (as machine code does it)
+        let shape = vm.objs[oo.to_u64()].shape.to_u64()
+        let at = shape % QUICK_LISTS * 2
+        if shape > DICT_SHAPE.to_u64() && vm.key_lists.quick[at] == shape | (vm.epoch.to_u64() << 32) { return vm.for_in_over(.Obj(oo), vm.key_lists.quick[at + 1].to_u32()) }
+    }
     // (what is above a proxy only its trap tells)
     let own = !(vm.objs[oo.to_u64()].kind is .Proxy { .. }) && vm.shows_nothing(vm.proto_at(oo.to_u64()))
     let l = if own { vm.key_list(oo) } else { NONE }
@@ -253,7 +313,8 @@ pub fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw }
         let until = if vm.plain_above(oo.to_u64()) { vm.epoch } else { vm.epoch.wrapping_sub(1) }
         let known = shape.to_u64() | (until.to_u64() << 32)
         let list = vm.key_lists.quick[at + 1].to_u32()
-        if vm.key_lists.quick[at] & 0xFFFFFFFF != shape.to_u64() {
+        // (one of the same shape may have had names from above until now)
+        if vm.key_lists.quick[at] & 0xFFFFFFFF != shape.to_u64() || !vm.list_is_for(list, shape.to_u64()) {
             let names: Vec<Value> = [whole_num(shape.to_u64())]
             for x in vm.key_lists.lists[l.to_u64()].names.clone() { names.push(if x is .Num(i) { Value.Str(vm.index_text(i.to_u32())) } else { x }) }
             list = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
@@ -268,6 +329,9 @@ pub fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw }
         let list = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
         return vm.for_in_over(.Obj(oo), list)
     }
+    // (the shape comes last: who asks for it may make one)
+    let ordinary = vm.objs[oo.to_u64()].kind is .Ordinary
+    let keep = !own && ordinary && vm.epoch != 0 && vm.epoch < 0x40000000 && vm.plain_above(oo.to_u64()) && vm.names_settled(oo.to_u64()) && vm.shape_of(oo) > DICT_SHAPE
     let seen: Set<PropKey> = Set.new()
     let cur = oo
     let passed: u32 = 0
@@ -289,9 +353,12 @@ pub fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw }
         // (one that a trap made belongs to nobody else)
         vm.handles.push(.Obj(cur))
     }
+    if keep { let list = vm.keep_names_above(oo.to_u64(), move names); return vm.for_in_over(.Obj(oo), list) }
     let list = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
     vm.for_in_over(.Obj(oo), list)
 }
+
+priv fn Vm.list_is_for(vm: Vm, list: u32, shape: u64) -> bool { vm.objs[list.to_u64()].elems[0].get() is .Num(s) && std.f64.to_bits(s) == shape }
 
 priv fn Vm.for_in_over(mut vm: Vm, o: Value, list: u32) -> u32 { vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, [o, .Obj(list), whole_num(1)]) }
 
@@ -328,7 +395,10 @@ pub fn Vm.for_in_next(mut vm: Vm, it: u32) -> Value needs { Io } fails { Throw }
         vm.store_elem(ii, 2, whole_num(at + 1))
         let v = vm.objs[li].elems[at].get()
         let .Obj(o) = vm.objs[ii].elems[0].get() else { return .Empty }
-        if vm.objs[li].elems[0].get() is .Num(s) { if std.f64.to_bits(s) == vm.objs[o.to_u64()].shape.to_u64() { return v } }
+        if vm.objs[li].elems[0].get() is .Num(s) { 
+            let shape = vm.objs[o.to_u64()].shape.to_u64()
+            if std.f64.to_bits(s) == shape || std.f64.to_bits(s) == shape | (vm.epoch.to_u64() << 32) { return v }
+        }
         if v is .Num(x) && vm.objs[o.to_u64()].kind is .Array { .. } {
             let i = x.to_u64()
             if i < vm.objs[o.to_u64()].elems.len() && !(vm.objs[o.to_u64()].elems[i].get() is .Empty) { return .Str(vm.index_text(i.to_u32())) }

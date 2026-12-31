@@ -236,7 +236,10 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
-  those of their shape (proxies, typed arrays), and those whose prototypes show something, get a list of their own each time. Indexes are in the lists as numbers, sorted, before all names, and an
+  those of their shape (proxies, typed arrays) get a list of their own each time.
+  Instances of old classes (`Old.prototype.method = function…`) and what `Object.create` makes have enumerable names above them. After eight loops over objects of one prototype, with nothing changed on the
+  way up (`names_settled`), such a list has these names too, and the epoch stands beside the shape in it. From then on the prototypes tell of each change, which outdates machine code. So one that changed after its
+  names were kept has to stay the same for twice as many loops the next time: scopes and records are prototypes too. Not for arrays, functions and errors, nor with more than ordinary objects above. Indexes are in the lists as numbers, sorted, before all names, and an
   array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
