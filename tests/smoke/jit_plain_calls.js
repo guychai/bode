@@ -145,3 +145,41 @@ const hot = (f, ...args) => { let r; for (let i = 0; i < ROUNDS; i++) r = f(...a
   let next; class Any { constructor() { return next; } } class N extends Any { x = 1; y = 2; } const make = (o) => { next = o; return own(new N()); };
   hot(() => make(new Map())); for (const o of [{}, [], new Set(), () => 1, new Date(0), new Map([[1, 2]])]) say(attempt(() => make(o)));
 }
+
+// Maps and sets of lists: filled in place, with keys of all kinds, the same ones twice, holes, pairs that are none, and what looks on
+{
+  const show = (c) => (c instanceof Map ? [...c].map(([k, v]) => `${Object.is(k, -0) ? '-0' : String(k)}=${String(v)}`) : [...c].map(String)).join() + ' of ' + c.size;
+  const O = { toString: () => 'O' }, S = Symbol('s'), kept = [];
+  const maps = [
+    (i) => new Map([[i, i + 1]]), (i) => new Map([['a', i], ['b', 2], ['a', 3]]), () => new Map([]), () => new Map(undefined), () => new Map(null), (i) => new Map([[-0, i], [0, 2]]),
+    (i) => new Map([[NaN, i], [NaN, 2]]), (i) => new Map([[O, S], [S, O], [undefined, null], [null, undefined], [true, false], [1.5, i]]), (i) => new Map([[1n, i], [1n, 2]]),
+    (i) => new Map([[i, 1, 2]]), (i) => new Map([[i]]), (i) => new Map([[, i]]), (i) => new Map([[i, ]]), () => new Map([[]]), () => new Map([{ 0: 'x', 1: 'y' }]),
+    (i) => new Map(Array.from({ length: i % 40 }, (_, k) => [k % 25, `v${k}`])), (i) => new Map([['x' + i, i], ['x' + i, 2]]), (i) => new Map(new Map([[i, 2]])),
+    (i) => { const m = new Map([[i, [i]]]); m.set('more', 1).set('and', 2).delete(i); return m; }, (i) => { const m = new Map([[i % 100, 1]]); kept[i % 100] = m; return kept[(i * 7) % 100] ?? m; },
+  ];
+  const sets = [
+    (i) => new Set([i]), (i) => new Set(['a', 'b', 'a', 'a' + i, 'a' + i]), () => new Set([]), () => new Set(), () => new Set(null), (i) => new Set([-0, 0, NaN, NaN, i]), () => new Set([1n, 1n]), () => new Set([, 1]),
+    (i) => new Set([O, S, undefined, null, true, i]), (i) => new Set(Array.from({ length: i % 40 }, (_, k) => k % 25)), () => new Set('hello'), (i) => new Set(new Set([i, 2])),
+  ];
+  for (const f of [...maps, ...sets]) { let last, n = 0; for (let i = 0; i < 3000; i++) { last = f(i); n += last.size; } console.log(show(last), n); }
+  const bad = [(x) => new Map([x]), (x) => new Map(x), (x) => new Set(x)];
+  for (const f of bad) for (const x of [1, 'ab', true, {}, Symbol.iterator]) {
+    let r; for (let i = 0; i < 300; i++) try { r = f(x).size; } catch (e) { r = `${e.name}: ${e.message}`; }
+    console.log(r);
+  }
+  // the same places after others were there
+  const m = (l) => new Map(l), s = (l) => new Set(l), own = Object.assign([[1, 2]], { *[Symbol.iterator]() { yield ['own', 1]; yield ['two', 2]; } });
+  class L extends Array { *[Symbol.iterator]() { yield ['derived', 1]; } }
+  for (let i = 0; i < 2000; i++) { m([[i, 1]]); s([i]); }
+  console.log(show(m(own)), show(s(own)), show(m(L.of(1, 2))), show(s(L.of(1, 2))), show(m(m([[1, 2]]))), show(s(s([1]))), show(m([[1, 2], [3, 4]].values())), show(s([1, 2].values())));
+  console.log(show(m([Object.freeze([1, 2])])), show(m(Object.freeze([[1, 2]]))), show(m(Object.setPrototypeOf([[1, 2]], { __proto__: null, *[Symbol.iterator]() { yield ['bare', 1]; } }))));
+  const l = [[1, 2]]; l.length = 3; try { console.log(show(m(l))); } catch (e) { console.log(e.message); }
+  const add = Set.prototype.add, set = Map.prototype.set; let seen = 0;
+  Set.prototype.add = function(x) { seen++; return add.call(this, x); }; Map.prototype.set = function(k, v) { seen++; return set.call(this, k, v + 1); };
+  console.log(show(m([[1, 2], [3, 4]])), show(s([1, 2, 1])), seen);
+  Set.prototype.add = add; Map.prototype.set = set;
+  console.log(show(m([[1, 2], [3, 4]])), show(s([1, 2, 1])), seen);
+  const it = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function*() { yield ['mine', this.length]; };
+  const mine = [m([[1, 2]]), s([1, 2])]; Array.prototype[Symbol.iterator] = it;
+  console.log(...mine.map(show), show(m([[1, 2]])));
+}
