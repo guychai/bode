@@ -75,7 +75,7 @@ process.on('uncaughtException', (e) => { say('WRONG: uncaught', e); });
 function damage(r) {
   const i = r.int(2), n = r.chance(0.8) ? r.int(4) : r.int(9), at = r.chance(0.35) ? r.int(12) : r.int(400), size = 1 + r.int(4);
   const change = r.of([
-    () => `b[${at} % b.length] ^= ${1 << r.int(8)}; return b;`, () => `b[${at} % b.length] = ${r.of([0, 1, 127, 128, 255])}; return b;`, () => `b[b.length - 1 - ${r.int(40)} % b.length] ^= ${1 << r.int(8)}; return b;`,
+    () => `b[${at} % b.length] ^= ${1 << r.int(8)}; return b;`, () => `const at = ${at} % b.length, v = ${r.of([0, 1, 127, 128, 255])}; b[at] = b[at] === v ? v ^ 1 : v; return b;`, () => `b[b.length - 1 - ${r.int(40)} % b.length] ^= ${1 << r.int(8)}; return b;`,
     () => 'return Buffer.alloc(0);', () => 'return Buffer.concat([b, b]);', () => `return b.subarray(0, ${at} % b.length);`, () => 'return null;', () => `last = b; hold = 1; return Buffer.alloc(0);`,
     // pieces lost and put in, with the length of the record as it should be then, or not
     () => `b = Buffer.concat([b.subarray(0, 5 + ${at} % (b.length - 4)), b.subarray(5 + ${at} % (b.length - 4) + ${size})]); ${r.chance(0.8) ? 'b.writeUInt16BE(b.length - 5, 3); ' : ''}return b;`,
@@ -87,15 +87,21 @@ function damage(r) {
   ])();
   return `let last, hold = 0; const f = (i, n, b) => { if (i === ${i} && n === ${n}) { ${change} } if (i === ${i} && hold) { hold = 0; return Buffer.concat([b, last]); } return b; };`;
 }
+/** The errors of client and server. */
+const both = (t) => ['client', 'server'].map((side) => new RegExp(`${side} \\w+,\\d+,\\w+,(\\w*)`).exec(t)?.[1] ?? '');
+/** Node refuses the connection, and bode has nothing against it: never on purpose, and never chance. */
+const serious = (a, b) => both(a).some(Boolean) && !both(b).some(Boolean);
 /** What stays different, and why. */
 function stays(source, a, b) {
-  const code = (side, t) => new RegExp(`${side} \\w+,\\d+,\\w+,(\\w*)`).exec(t)?.[1] ?? '', both = (t) => [code('client', t), code('server', t)];
-  const octets = (t) => t.replace(/ERR_SSL_(FIRST_OCTET_INVALID|LAST_OCTET_INVALID|SLEN_RECOVERY_FAILED|INVALID_PADDING|DATA_TOO_LARGE_FOR_MODULUS|BAD_SIGNATURE)/g, 'RSA');
+  const octets = (t) => t.replace(/ERR_SSL_(FIRST_OCTET_INVALID|LAST_OCTET_INVALID|SLEN_RECOVERY_FAILED|SALT_LENGTH_RECOVERY_FAILED|INVALID_PADDING|DATA_TOO_LARGE_FOR_MODULUS|BAD_SIGNATURE)/g, 'RSA');
   if (octets(a) === octets(b)) return 'what is wrong first in a damaged RSA signature is up to chance';
   const [ca, sa] = both(a), [cb, sb] = both(b);
   const asn1 = /^ERR_SSL_(ASN1_LIB|WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|TYPE_NOT_CONSTRUCTED|SEQUENCE_NOT_CONSTRUCTED|NOT_ENOUGH_DATA|UNEXPECTED_EOC|\w*LENGTH_MISMATCH|FIELD_MISSING|BAD_OBJECT_HEADER|\w+_PADDING|ILLEGAL_\w+|INVALID_\w+|\w+_IS_WRONG_LENGTH|MSTRING_\w+|UNSUPPORTED_\w+)$/;
   if ((cb === 'ERR_SSL_ASN1_LIB' && asn1.test(ca) && sa === sb) || (sb === 'ERR_SSL_ASN1_LIB' && asn1.test(sa) && ca === cb)) return 'OpenSSL says what its reader of ASN.1 stumbled over in a certificate';
-  if (/^ERR_SSL_(WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|NOT_ENOUGH_DATA)$/.test(ca) && (sa === sb || /^(ERR_SSL_(PROVIDER_SIGNATURE_FAILURE|BAD_SIGNATURE|DIGEST_CHECK_FAILED))?$/.test(sb))) return 'the names of authorities in a CertificateRequest are not read, as nobody can ask for them: the error is that of what follows';
+  if (/^ERR_SSL_(WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|NOT_ENOUGH_DATA|SEQUENCE_LENGTH_MISMATCH|INVALID_(UTF8STRING|BMPSTRING_LENGTH|UNIVERSALSTRING_LENGTH))$/.test(ca) && (sa === sb || /^(ERR_SSL_(PROVIDER_SIGNATURE_FAILURE|BAD_SIGNATURE|DIGEST_CHECK_FAILED))?$/.test(sb))) return 'the names of authorities in a CertificateRequest are not read, as nobody can ask for them: the error is that of what follows';
+  if (ca === 'ERR_SSL_INVALID_PUBLIC_KEY' && cb === 'ERR_SSL_WRONG_CURVE' && /TLSv1.2/.test(source)) return 'the damage made a group of TLS 1.3 alone (ffdhe3072) out of a curve: OpenSSL reads the key all the same, and refuses that';
+  if (cb === 'ERR_SSL_TLS_INVALID_ECPOINTFORMAT_LIST') return 'a client ends the connection when the uncompressed form is not in the list (RFC 8422, section 5.2); OpenSSL only looks where a program has set forms of its own';
+  if (sa === 'ERR_SSL_LENGTH_TOO_SHORT' && sb === 'ERR_SSL_UNEXPECTED_MESSAGE' && /i === 0 && n === 0/.test(source)) return 'the first byte makes the record the hello of SSL 2, which bode does not know';
   if (cb === 'ERR_SSL_UNSOLICITED_EXTENSION') return 'an extension nobody asked for ends the connection (RFC 8446, section 4.2); OpenSSL passes over those that it does not know';
   if (/^ERR_SSL_(BAD_LEGACY_VERSION|VERSION_TOO_LOW)$/.test(sa) && sa === sb) return 'the alert is in a record of a version that exists, not of the one from the damaged ClientHello';
   if (sb === 'ERR_SSL_BAD_EXTENSION' && /"retry":true/.test(source)) return 'the second ClientHello has to be the first one but for its shares (RFC 8446, section 4.1.2); OpenSSL does not compare them';
@@ -103,7 +109,7 @@ function stays(source, a, b) {
   return undefined;
 }
 await compare({
-  name: 'tlsfuzz', head: HEAD, stays, again: 2,
+  name: 'tlsfuzz', head: HEAD, stays, serious, again: 8,
   sources: (seed, cases) => {
     const r = new Random(seed);
     return Array.from({ length: cases }, () => {
