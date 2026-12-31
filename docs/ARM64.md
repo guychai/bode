@@ -49,6 +49,6 @@ WebAssembly's machine code and that of cryptography write opcodes of x86-64 them
 
 ## How it is tested
 
-- `node tools/asmtest.mjs` runs 940 pieces of code, each method with many operands, on 60 sets of registers and memory, and compares registers, flags and memory with what x86-64 made of the same.
+- `node tools/asmtest.mjs` runs 1228 pieces of code, each method with many operands, on 60 sets of registers and memory, and compares registers, flags and memory with what x86-64 made of the same.
 - `tools/smoketest.mjs`, also with `BODE_JIT=check`; `tools/jitfuzz.mjs` with all its kinds; test262 and Node's tests; `packagetest`.
 - That x86-64 is as before: the bytes of machine code are compared (`BODE_JIT=map`), and the binary's speed.
