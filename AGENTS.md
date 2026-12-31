@@ -45,7 +45,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 |---|---|
 | `src/` | The engine; `b_*.blood` are the built-ins, `node_*.blood` the native half of the runtime |
 | `src/node_bind.blood` | Table of the `sys.*` functions that `lib/` calls. Each module has its own range of ids |
-| `src/node_sys.blood` | libc calls. New symbols also go in `package.blood` under `ffi.symbols` |
+| `src/node_sys.blood` | libc calls. New symbols also go in `package.blood` under `ffi.symbols`, and in `tools/glibc/symbols.txt` with the version that they have in glibc 2.28 |
 | `lib/` | Node's modules in JavaScript, wrapped as `(exports, require, module, process, sys)` |
 | `lib/internal/loop.js` | The event loop |
 | `lib/internal/moment.js` | What a module keeps of the process or the moment, for heaps that go on elsewhere: images, snapshots, copied workers |
@@ -71,6 +71,7 @@ node tools/cachetest.mjs                                  # byte code in the com
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
+tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
