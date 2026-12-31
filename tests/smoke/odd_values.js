@@ -33,3 +33,7 @@ console.log([new TextDecoder('latin1'), new (class Own extends TextDecoder {})()
 const child = (args, code) => require('child_process').spawnSync(process.execPath, [...args, '-e', `Error.stackTraceLimit = 0; ${code}`], { encoding: 'utf8' }).stderr;
 for (const r of ['Object.create(new Error("i"))', '({ toString() { return 1; } })', 'new Date(0)', '(() => { const e = new Error("n"); delete e.stack; return e; })()']) console.log(r, /the reason (.*)\]/.exec(child([], `Promise.reject(${r})`))?.[1]);
 console.log(child(['--unhandled-rejections=warn'], 'Promise.reject({ get stack() { throw 1; } })').replace(/\(node:\d+\)/g, '(PID)').split('\n')[0]);
+{
+  let shown = ''; const timer = setTimeout(() => {}, 1); for (const key in timer) if (!key.startsWith('_')) shown += key; clearTimeout(timer); console.log(shown);
+  try { process._linkedBinding('none'); } catch (err) { console.log(err.code, err.message); }
+}
