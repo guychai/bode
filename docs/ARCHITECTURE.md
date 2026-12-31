@@ -1118,23 +1118,30 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and
   in base64 (English is a plain object), and each regional variant is only what differs from the base or from another
   variant. `shared.js` has what is the same everywhere. `node tools/gen_intl.mjs de fr shared` makes some of the
-  files anew. V8 crashes on a few patterns that lose the year; the generator avoids those.
+  files anew.
 - **Which locales there are**, their likely scripts and regions, week and hour rules and collations are in `tags.js`
   (`node tools/gen_intl.mjs tags`). The classes do not have the same locales: `resolveLocale` and `supportedLocalesOf` are
   told which class asks.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
   Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
-- **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.
+- **Dates:** which fields a program asks for, and how a language writes them, is decided as in ICU, by ICU's own patterns. `tools/gen_dates.mjs` takes them from the data
+  in Node's binary: `dates/<language>.js` has them for the language and its regions, each only with what differs from what it inherits (`usual` for the Gregorian calendar,
+  the default one and the names of fields, `others` for the rest, unpacked when first asked for); `dates/root.js` also has who inherits from whom, the periods of the day and the
+  first days of the Japanese eras. `patterns.js` does what ICU's DateTimePatternGenerator and DateIntervalFormat do: the nearest of the known skeletons, its fields made longer or
+  shorter, missing ones added, dates and times joined; for ranges the pattern for the largest field that differs, or both dates in full. `datetime.js` does what V8 adds:
+  skeletons out of options, hour cycles, styles, the kinds of Temporal and which part of a range comes from which end.
   `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
-  most) and joins the language's data for it, `calendars/<language>.js`, written by `node tools/gen_intl.mjs calendars`,
-  with the data of the language. Each language is asked of in a process of its own, as V8 crashes on some patterns; the
-  generator then starts again without them.
+  most); names, patterns and eras of the calendars come from `dates/`, too.
+  `tools/datefuzz.mjs` compares all of this with Node, in all locales. Some things stay different, as test262 wants what the standard says and V8 does not do it: Chinese and Korean
+  dates are those of Temporal (see below), and objects of Temporal before 1582 are shown in the calendar that they are in, where V8 takes the days for Julian ones. The others are marked
+  with "STANDARD" in `datetime.js`, one line each, and left out by `standard()` in the fuzzer: for objects of Temporal, `era` alone comes with the usual fields, `hour12` and `hourCycle`
+  count without `hour`, too, a style without fields that the object lacks is shown as it is, and a date with time that the time zone skips stays what it is; for all values, `hour12: true` in `en-US-u-hc-h23` gives a time style the width it has in `en-US`.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation** (`src/collation.blood`, tables in `src/collation.bin`, 2.6 MB, made by `tools/gen_collation.mjs` from the data in Node's binary): ICU's own tables, in a section `.bode_collation`
   of the binary that is mapped when a text first needs it. `collator.js` chooses the table for a language and a way to sort, and puts it and the options into one number, the
-  key; `sys.collate(key, a, b)` does the rest. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
+  key; `sys.collate(key, a, b)` does the rest. `localeCompare` is a native that calls the library only until it has the key of the usual collator (`sys.sortBy`), as the way there took most of its time. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
   whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
