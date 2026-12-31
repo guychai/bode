@@ -22,6 +22,15 @@ for (const signDisplay of ['auto', 'always', 'never', 'exceptZero', 'negative'])
 for (const useGrouping of ['auto', 'always', 'min2', false]) for (const locale of ['es', 'pl', 'en-IN']) for (const notation of ['standard', 'compact']) show(locale, { useGrouping, notation }, 1234, 12345, 1e16);
 for (const options of [{ roundingIncrement: 5, maximumFractionDigits: 2, minimumFractionDigits: 2 }, { maximumSignificantDigits: 3 }, { trailingZeroDisplay: 'stripIfInteger', minimumFractionDigits: 2 }, { roundingMode: 'halfEven', maximumFractionDigits: 0 }, { maximumSignificantDigits: 2, maximumFractionDigits: 1, roundingPriority: 'morePrecision' }]) show('en', options, 1.125, 2.5, 100, 1234.567);
 show('en', { maximumFractionDigits: 20 }, 12345678901234567890n, '1234567890.12345678901234567891');
+show('tok', {}, 999, 99, 1234567);
+show('en', { style: 'currency', currency: 'USD', currencyDisplay: 'code', numberingSystem: 'hanidec' }, 1, -1); // (Han digits are letters, which need no space)
+show('en', { style: 'currency', currency: 'USD', currencyDisplay: 'code' }, 1, -1);
+show('ru', { style: 'unit', unit: 'meter', unitDisplay: 'long' }, 12345678901234567890n, 12345678901234567891n, 100000000000000000001n, 21, 1.5);
+for (const [locale, options, ...ends] of [
+  ['ko', { style: 'unit', unit: 'gram-per-second', unitDisplay: 'long', signDisplay: 'always', numberingSystem: 'arab' }, 4, 7],
+  ['ru', { style: 'unit', unit: 'meter', notation: 'compact', signDisplay: 'always' }, 4000, 7000],
+  ['en', { signDisplay: 'never' }, -Infinity, Infinity], ['en', { signDisplay: 'never' }, -0, 0],
+]) console.log(locale, new Intl.NumberFormat(locale, options).formatRange(...ends));
 // plurals: the digits that are shown decide, not the number alone
 for (const locale of ['en', 'tr', 'es', 'fr', 'pt', 'pl', 'ru', 'ar', 'lv', 'mk', 'be', 'cy', 'sl', 'he', 'da', 'ga', 'fil', 'ksh']) {
   for (const options of [{}, { minimumFractionDigits: 1 }, { type: 'ordinal' }, { notation: 'compact' }]) {
