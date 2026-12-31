@@ -9,9 +9,9 @@ const val = (v) => (v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v
 function setup(seed) {
   let x = seed * 2654435761 >>> 0 || 1;
   const rnd = (n) => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n; };
-  const file = `${dir}/${kind}${process.pid}.db`, other = `${dir}/${kind}o${process.pid}.db`;
+  const file = `${dir}/${kind}.db`, other = `${dir}/${kind}-o.db`;
   const clean = () => { for (const f of [file, other]) for (const e of ['', '-journal', '-wal', '-shm']) fs.rmSync(f + e, { force: true }); };
-  const note = (what, r) => { r = JSON.stringify(r).replaceAll(dir, '').replaceAll(String(process.pid), ''); lines.push(`${what.replaceAll(dir, '').replaceAll(String(process.pid), '').slice(0, 170)} -> ${r.length > 160 ? `${sha(r)} ${r.slice(0, 150)}` : r}`); };
+  const note = (what, r) => { r = JSON.stringify(r).replaceAll(dir, ''); lines.push(`${what.replaceAll(dir, '').slice(0, 170)} -> ${r.length > 160 ? `${sha(r)} ${r.slice(0, 150)}` : r}`); };
   const go = (db, sql) => { let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; } note(sql, r); };
   const say = (db, sql, of = (rows) => rows) => { let r; try { r = of(db.prepare(sql).all().map((o) => Object.values(o).map(val))); } catch (e) { r = e.message; } note(sql, r); };
   const whole = (db) => { const w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
