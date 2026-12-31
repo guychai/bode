@@ -254,7 +254,7 @@ priv fn Vm.jit_place_for(vm: Vm, i: u64, key: u64) -> u64 {
 pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool needs { Units } {
     // (a string, a number or a boolean value is looked for in its prototype)
     let plain = match v { .Str(_) => I_STRING_PROTO, .Num(_) => I_NUMBER_PROTO, .Bool(_) => I_BOOLEAN_PROTO, _ => 0 }
-    if plain != 0 && (sets || a >= NAME_SYMBOL || a == A_LENGTH || vm.intr[plain] == NONE) { return false }
+    if plain != 0 && (sets || a & NAME_INDEX != 0 || a == NAME_NOWHERE || a == A_LENGTH || vm.intr[plain] == NONE) { return false }
     let .Obj(o) = (if plain != 0 { Value.Obj(vm.intr[plain]) } else { v }) else { return false }
     if a == NONE { return false }
     let oi = o.to_u64()
@@ -1941,10 +1941,19 @@ pub fn Jc.any_object(mut c: Jc, i: u64, slow: u32) {
     }
 }
 
+/// `x[KEY]` where KEY is always the same name or symbol, for whatever `x` is: as `jit_get_any`. NONE, with nothing done, for other keys.
+priv fn Vm.jit_get_named(mut vm: Vm, mut c: Jc, i: u64, k: u64, keep: bool) -> u32 needs { Units } {
+    if c.slots[k].at != AT_CONST || c.slots[i].ty == TY_OBJ { return NONE }
+    let name = match c.slots[k].k { .Str(s) => if vm.strs[s.to_u64()].atom { vm.jit_place_name(c.slots[k].k) } else { NONE }, .Sym(_) => vm.jit_place_name(c.slots[k].k), _ => NONE }
+    if name == NONE || name == NAME_NOWHERE || name & NAME_INDEX != 0 || name == A_LENGTH { return NONE }
+    if name & NAME_SYMBOL == 0 && !vm.jit.names.contains(name) { vm.jit.names.push(name) }
+    vm.jit_get_any(mut c, name, keep, 1)
+}
+
 /// Reads property `a` of the top value, whatever its shape.
-pub fn Vm.jit_get_any(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs { Units } {
-    let i = c.top()
-    let text = a != A_LENGTH && vm.intr[I_STRING_PROTO] != NONE && vm.intr[I_NUMBER_PROTO] != NONE && vm.intr[I_BOOLEAN_PROTO] != NONE && vm.key_of_atom(a) is .Atom(_)
+pub fn Vm.jit_get_any(mut vm: Vm, mut c: Jc, a: u32, keep: bool, over: u64) -> u32 needs { Units } {
+    let i = c.top() - over
+    let text = a != A_LENGTH && vm.intr[I_STRING_PROTO] != NONE && vm.intr[I_NUMBER_PROTO] != NONE && vm.intr[I_BOOLEAN_PROTO] != NONE && (a & NAME_SYMBOL != 0 || vm.key_of_atom(a) is .Atom(_))
     // what finds the properties of a prototype
     let plain = match c.slots[i].ty { TY_STR => I_STRING_PROTO, TY_NUM | TY_INT => I_NUMBER_PROTO, TY_BOOL => I_BOOLEAN_PROTO, _ => 0 }
     if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ && !(text && plain != 0) { return c.step() }
@@ -1978,8 +1987,8 @@ pub fn Vm.jit_get_any(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs { 
     c.a.mov(p, RAX)
     let sample = Value.Empty
     let o = c.object(i)
-    if o != NONE { if vm.objs[o.to_u64()].kind is .Array { len, .. } && a == A_LENGTH { sample = .Num(len.to_f64()) } else { sample = vm.jit_sample(o, .Atom(a)) } }
-    if !keep { c.pop() }
+    if o != NONE { if vm.objs[o.to_u64()].kind is .Array { len, .. } && a == A_LENGTH { sample = .Num(len.to_f64()) } else { sample = vm.jit_sample(o, place_key(a)) } }
+    c.pops(if keep { over } else { over + 1 })
     c.push_cell(TY_SOME, p, 0, sample)
     // where the length of an array is told is used again
     if a == A_LENGTH { let t = c.top(); c.box_up(t) }
@@ -2080,8 +2089,8 @@ priv fn Jc.look_for_key(mut c: Jc, i: u64, k: u64, sets: bool) -> u32 {
     let s = c.slots[k]
     if s.ty == TY_INT && (s.at == AT_REG || s.at == AT_HALF || s.at == AT_CONST) {
         c.any_object(i, slow)
-        // (the upper half of a register is not always what it should be. A negative number becomes a large one so, and both are none for the shared code)
-        if s.at == AT_CONST { if s.k is .Num(x) { c.a.imm(RCX, x.to_i64()) } else { c.give_up(11) } } else if s.at == AT_HALF { c.a.mov32(RCX, s.reg) } else { c.a.mov(RCX, s.reg) }
+        // (the upper half of a register is not always what it should be)
+        if s.at == AT_CONST { if s.k is .Num(x) { c.a.imm(RCX, x.to_i64()) } else { c.give_up(11) } } else if s.at == AT_HALF { c.a.extend32(RCX, s.reg) } else { c.a.mov(RCX, s.reg) }
         c.a.call_to(if sets { c.set_index } else { c.get_index })
     } else if s.ty == TY_STR && s.at == AT_REG {
         c.any_object(i, slow)
@@ -2175,6 +2184,8 @@ pub fn Vm.jit_reflect(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u
 pub fn Vm.jit_get_key(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units } {
     let k = c.top()
     let i = k - 1
+    let named = vm.jit_get_named(mut c, i, k, keep)
+    if named != NONE || c.failed { return named }
     if (c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ) || !c.can_be_key(k) { return c.step() }
     let p = c.take()
     let slow = c.look_for_key(i, k, false)
