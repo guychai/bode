@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // What deflate, gzip and raw streams give, byte for byte: bode and Node compress many texts and numbers, with all settings, at once and in pieces,
-// and take them apart again step by step.
+// and take them apart again step by step. Also many calls one after the other, of sizes that go up and down.
 //
 //   node tools/zlibfuzz.mjs [--count N] [--seed N] [--size N] [--only N] [--bin PATH] [--node PATH] [--show N]
 //
@@ -15,6 +15,8 @@ import zlib from 'node:zlib';
 
 const args = process.argv.slice(2), option = (name, value) => { const i = args.indexOf(name); return i === -1 ? value : args[i + 1]; };
 const count = Number(option('--count', 2000)), seed = Number(option('--seed', 1)), most = Number(option('--size', 300000)), show = Number(option('--show', 10)), only = Number(option('--only', -1));
+// (what a process keeps from one call to the next no longer changes after some long inputs: so each has only a few)
+const first = Number(option('--first', 0)), AT_ONCE = 50;
 
 /** Random numbers of one input, whatever the inputs before it took. */
 function dice(n) {
@@ -74,7 +76,7 @@ function steps({ below, pick }, name, packed, dictionary) {
 
 async function* results() {
   const { Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_SYNC_FLUSH, Z_FULL_FLUSH, Z_FINISH, Z_BLOCK } = zlib.constants;
-  for (let i = 0; i < count; i++) {
+  for (let i = first; i < Math.min(count, first + AT_ONCE); i++) {
     if (only >= 0 && i !== only) continue;
     const d = dice(i), { below, pick } = d, bytes = data(d, Math.floor((most + 1) ** (below(1001) / 1000)) - 1 + below(2));
     const options = () => {
@@ -118,6 +120,20 @@ async function* results() {
     })();
     const end = await Promise.race([whole, failed]);
     yield `${i} ${type} of ${bytes.length} ${tell(o)} in pieces ${done.join(' ').slice(0, 200)}: ${end}`;
+    // one call after the other with the same settings, longer and shorter ones, as the synchronous ones without any keep their tables from one to the next; a stream is open meanwhile
+    const p = below(2) ? undefined : options(), turns = [], name = pick(['deflate', 'deflateRaw', 'gzip']);
+    if (name === 'gzip') delete p?.dictionary;
+    const store = data(d, 70000), open = zlib[`create${name[0].toUpperCase()}${name.slice(1)}`](p), parts = [];
+    const over = new Promise((resolve) => { open.on('data', (b) => parts.push(b)).on('end', () => resolve(short(Buffer.concat(parts)))).on('error', (e) => resolve(`${e.code} ${e.message}`)); });
+    for (let k = 3 + below(8); k > 0; k--) {
+      const n = Math.min(store.length, pick([below(100), 900 + below(6000), 16370 + below(24), 16385 + below(16000), 32758 + below(20), 65526 + below(20), below(store.length)]));
+      const from = below(store.length - n + 1), piece = store.subarray(from, from + n), how = below(6);
+      if (how === 0) turns.push(`${n} by itself ${await new Promise((resolve) => { zlib[name](piece, p, (e, b) => resolve(e ? `${e.code} ${e.message}` : short(b))); })}`);
+      else if (how === 1) { turns.push(`${n} to the stream`); await new Promise((resolve) => { open.write(piece, resolve); }); }
+      else turns.push(`${n} ${attempt(() => zlib[`${name}Sync`](piece, p))}`);
+    }
+    open.end();
+    yield `${i} ${name} ${p ? tell(p) : 'without settings'} in turn: ${turns.join(', ')}; the stream: ${await over}`;
   }
 }
 
@@ -128,12 +144,20 @@ if (args.includes('--results')) {
 } else {
   const own = fileURLToPath(import.meta.url), bode = path.resolve(option('--bin', './bode'));
   const [right, got] = [option('--node', process.execPath), bode].map((bin) => {
-    const from = performance.now(), r = spawnSync(bin, [own, ...args, '--results'], { encoding: 'utf8', maxBuffer: 2 ** 30, stdio: ['ignore', 'pipe', 'inherit'] });
-    console.log(`${path.basename(bin)}: ${((performance.now() - from) / 1000).toFixed(1)} s${r.status === 0 ? '' : `, ended with ${r.signal ?? r.status}`}`);
-    return { ...r, lines: r.stdout.split('\n') };
+    const from = performance.now(), lines = [];
+    let ended;
+    for (let at = only >= 0 ? only - only % AT_ONCE : 0; at < (only >= 0 ? only + 1 : count); at += AT_ONCE) {
+      const r = spawnSync(bin, [own, ...args, '--results', '--first', `${at}`], { encoding: 'utf8', maxBuffer: 2 ** 30, stdio: ['ignore', 'pipe', 'inherit'] });
+      // (a process that ends early says less: what is missing then must not move the others)
+      const said = r.stdout.split('\n').slice(0, -1), due = only >= 0 ? 8 : 8 * Math.min(AT_ONCE, count - at);
+      if (r.status !== 0) ended ??= `, ended with ${r.signal ?? r.status} in the inputs from ${at} on`;
+      for (let k = 0; k < due; k++) lines.push(said[k]);
+    }
+    console.log(`${path.basename(bin)}: ${((performance.now() - from) / 1000).toFixed(1)} s${ended ?? ''}`);
+    return { ended, lines };
   });
   const bad = right.lines.flatMap((line, i) => (line === got.lines[i] ? [] : [`${line}\n  bode: ${got.lines[i]}`]));
   for (const line of bad.slice(0, show)) console.log(line);
-  console.log(`${right.lines.length - 1} results, ${bad.length} differ (--seed ${seed})`);
-  process.exitCode = bad.length > 0 || right.status !== 0 || got.status !== 0 ? 1 : 0;
+  console.log(`${right.lines.length} results, ${bad.length} differ (--seed ${seed})`);
+  process.exitCode = bad.length > 0 || right.ended || got.ended ? 1 : 0;
 }
