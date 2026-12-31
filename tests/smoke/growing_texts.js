@@ -26,6 +26,10 @@ const ways = {
   numbers(t) { let r = 0; for (let i = 0; i < 20; i++) r += i; r += t.slice(0, 2); r += 1.5; r += null; r += true; r += undefined; return r; },
   param(t) { const f = (r, n) => { for (let i = 0; i < n; i++) r += t.slice(i, i + 2); return r; }; const a = linked('a', 'b' + t[0]); return f(a, 20) + '|' + f(a, 9) + '|' + f('', 3) + '|' + a; },
   sloppy: Function('t', 'var r = arguments[0].slice(0, 5); for (var i = 0; i < 30; i++) { r += t.slice(i, i + 2); t += "x"; } return r + arguments[0].length + t.length;'),
+  // as programs that make others small write it, with a last sum of a variable that nobody reads again
+  small(t) { var m, r = '', i = 0, last = 0; for (; i < t.length; i++) { switch (t.charCodeAt(i)) { case 34: m = '&quot;'; break; case 38: m = '&amp;'; break; default: continue; } last !== i && (r += t.slice(last, i)); last = i + 1; r += m; } t = last !== i ? r + t.slice(last, i) : r; return t; },
+  lastSum(t) { let all = ''; for (let i = 0; i < 9; i++) { let r = ''; for (let k = 0; k < i; k++) r += t.slice(k, k + 3); const a = r + t.slice(i, i + 4) + i + t.slice(1, 3); let q = 'q'; for (let k = 0; k < i; k++) q += t.slice(k, k + 30); const b = q + '', c = b; const d = b + 'd'; q += 'more'; kept.push(a, b, d); i & 1 ? all += a : all += c; i > 4 || (all += q); } const s = kept.join('|'); kept = []; return s + all; },
+  readAgain(t) { let r = ''; for (let i = 0; i < 20; i++) { r += t.slice(i, i + 5); const a = r + t.slice(i, i + 2); const b = r + '!' + t.slice(0, 4); r += '-'; kept.push(a, b); if (i % 8 === 7) { const e = r + ''; r = ''; r += e + 'e'; kept.push(e); } } const s = kept.join('|'); kept = []; return s + r; },
   returned(t) { const f = () => { let r = ''; for (let i = 0; i < 9; i++) r += t.slice(i, i + 9); kept.push(r); return r; }; let x = f(); const y = x; x += t.slice(0, 3); x += 'z'; return x + y + kept.pop(); },
   destructured(t) { let r = ''; for (let i = 0; i < 20; i++) { r += t.slice(i, i + 4); const { length, [0]: first } = r; const o = { r }, [c] = r; r += '.'; kept.push(o.r); if (c !== first || length !== o.r.length) return 'no'; } const all = kept.join(''); kept = []; return all + r; },
 };
@@ -57,6 +61,8 @@ const waits = async (t) => { let r = ''; const all = []; for (let i = 0; i < 20;
   for (let i = 0; i < 300; i++) same((await Promise.all([waits(src), waits(src)]))[1], w, 'async');
   // changed methods, in code that is warm
   const { slice, substring, substr, charAt } = String.prototype;
+  const ends = (n) => { let r = 'x'; for (let i = 0; i < n; i++) r += 'ab'; const e = n & 1 ? r + '' : r + src.slice(5, 5); const was = e; let g = e; g += 'more'; g += 'and'; if (was !== e || e.length !== 1 + 2 * n || g.length !== e.length + 7) assert.fail(`${was} ${g}`); return e; };
+  for (let i = 0; i < 6000; i++) same(ends(i % 70), 'x' + 'ab'.repeat(i % 70), 'ends');
   const cut = (t) => { let r = ''; for (let i = 0; i < 5; i++) { r += t.slice(i, i + 1); r += t.substring(i, i + 1); r += t.charAt(i); r += t.substr(i, 1); r += `<${t.slice(i, i + 1)}>`; } return r; };
   const cuts = cut('abcdef'); for (let i = 0; i < 3000; i++) same(cut('abcdef'), cuts, 'cut');
   const other = (name, mark) => { String.prototype[name] = function(...a) { return mark; }; };

@@ -138,7 +138,7 @@ priv fn result_type(op: Op) -> u8 {
 }
 
 /// What `Op.AddPart` says about the sum there, which is `.Add` for all others; 0 for any other instruction.
-pub fn Vm.jit_part_at(vm: Vm, at: u64) -> u8 { if vm.code[at] is .AddPart(p) { p } else { 0 } }
+pub fn Vm.jit_part_at(vm: Vm, at: u64) -> u8 { if vm.code[at] is .AddPart(p) { (p & ((1 << SUM_BITS) - 1)).to_u8() } else { 0 } }
 
 // ---------------------------------------------------------------- looking a function over
 
@@ -306,7 +306,7 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
             _ => if t == NONE { NONE } else if t.to_u64() <= i || ends_path(ops[i]) { t | READS_ON } else { READS_MAYBE },
         })
     }
-    let shares = vm.jit_shares(start, ops.view_of())
+    let shares = vm.jit_shares(start, ops.view_of(), live)
     let p = vm.protos[pi].args_in_place
     .Some(JitFun {
         proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived, is_generator: vm.protos[pi].is_generator,
@@ -316,13 +316,15 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
 }
 
 /// `JitFun.shares` of the function whose instructions begin at `start`.
-priv fn Vm.jit_shares(vm: Vm, start: u64, ops: [Op]) -> Vec<bool> {
+priv fn Vm.jit_shares(vm: Vm, start: u64, ops: [Op], live: Vec<u64>) -> Vec<bool> {
     let grow: Vec<u32> = []
     let own: Vec<u64> = []
     for i in 0..ops.len() {
-        if !(ops[i] is .Add) || vm.jit_part_at(start + i) != SUM_STAYS || i + 1 >= ops.len() { continue }
-        let (.SetLocal(s) | .SetLocalChecked { slot: s, .. }) = ops[i + 1] else { continue }
-        grow.push(s)
+        let .AddPart(p) = vm.code[start + i] else { continue }
+        let s = p >> SUM_BITS
+        let part = vm.jit_part_at(start + i)
+        if part < SUM_STAYS || (part >= SUM_LEAVES && read_later(live, i + 1, s)) { continue }
+        if !grow.contains(s) { grow.push(s) }
         // the left operand: nothing between the two reads that variable
         let k = i
         while k > 0 && !local_is(ops[k], s) { k -= 1 }
@@ -336,6 +338,17 @@ priv fn Vm.jit_shares(vm: Vm, start: u64, ops: [Op]) -> Vec<bool> {
     }
     for k in own { shares[k] = false }
     shares
+}
+
+/// Whether local `s` may be read from instruction `at` on.
+priv fn read_later(live: Vec<u64>, at: u64, s: u32) -> bool { s >= 63 || live[at] & 1u64 << s.to_u64() != 0 }
+
+/// `Vm.jit_part_at` in the function that is compiled: SUM_LEAVES only if the variable is not read again.
+pub fn Vm.jit_sum_part(vm: Vm, c: Jc, at: u64) -> u8 {
+    let .AddPart(p) = vm.code[c.at.start + at] else { return 0 }
+    let part = vm.jit_part_at(c.at.start + at)
+    if part < SUM_LEAVES || !read_later(c.f.live, at + 1, p >> SUM_BITS) { return part }
+    if part == SUM_LEAVES_ON { SUM_GOES_ON } else { 0 }
 }
 
 priv fn local_is(op: Op, s: u32) -> bool { match op { .GetLocal(t) | .GetLocalChecked { slot: t, .. } => s == t, _ => false } }
@@ -816,7 +829,7 @@ priv fn Vm.jit_ways(mut vm: Vm, mut c: Jc) needs { Units } {
 /// A way that begins with the present instruction.
 priv fn Vm.jit_step_way(mut vm: Vm, mut c: Jc, how: u8, fills: bool) needs { Units } {
     c.op = vm.jit_op_at(c.at.start + c.pc.to_u64())
-    c.part = vm.jit_part_at(c.at.start + c.pc.to_u64())
+    c.part = vm.jit_sum_part(c, c.pc.to_u64())
     let next = if how == WAY_GETTER { if c.op is .Call(_) { vm.jit_reflected_getter(mut c) } else { c.call_getter() } } else if how == WAY_KEY { vm.jit_set_key(mut c) } else if how == WAY_APPEND { vm.jit_append_way(mut c) } else if how == WAY_AWAIT { c.wait() } else { if fills && how == WAY_STEP { vm.jit_leave_proxy(mut c) }; c.step() }
     if fills { c.exits[c.exits.len() - 1].fills = true }
     if c.op is .NewObject && next == c.pc + 1 { vm.jit_was_new(mut c) }
@@ -866,7 +879,7 @@ pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
         c.a.bind(begin)
         if !l.step { c.take_operands(l.pops, l.undef, l.how == WAY_TEXT); c.pc = l.to }
         c.op = vm.jit_op_at(c.at.start + c.pc.to_u64())
-        c.part = vm.jit_part_at(c.at.start + c.pc.to_u64())
+        c.part = vm.jit_sum_part(c, c.pc.to_u64())
         c.cold()
         at = vm.jit_end(move c, begin, false)
         if at == 0 { code_does_not_fit() }
@@ -1059,7 +1072,7 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
         let near = vm.jit.fused_near
         c.op = vm.jit_op_by(c.at.start + pc.to_u64(), mut near)
         vm.jit.fused_near = near
-        c.part = vm.jit_part_at(c.at.start + pc.to_u64())
+        c.part = vm.jit_sum_part(c, pc.to_u64())
         if c.big && c.at.base != 0 { c.taken += 1 }
         c.hands = 0
         if vm.protos[c.f.proto.to_u64()].is_async && c.at.base == 0 {
