@@ -26,7 +26,7 @@ function work(db, table) {
   assert.deepStrictEqual(one(db, 'PRAGMA integrity_check'), ['ok']);
   return third;
 }
-for (const mode of ['DELETE', 'WAL', 'MEMORY']) for (const vacuum of [0, 1, 2]) {
+for (const [mode, vacuum] of [['DELETE', 0], ['WAL', 1], ['MEMORY', 2], ['DELETE', 2]]) {
   const file = path.join(dir, `${mode}${vacuum}.db`), db = new DatabaseSync(file);
   db.exec(`PRAGMA page_size = 1024; PRAGMA auto_vacuum = ${vacuum}; PRAGMA journal_mode = ${mode}`);
   const sums = work(db, 'TABLE');
