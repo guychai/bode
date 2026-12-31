@@ -80,12 +80,15 @@ const LF_INDEXED: u32 = 0x200
 const LF_VTAB: u32 = 0x400
 const LF_IN_ABLE: u32 = 0x800
 const LF_ONE_ROW: u32 = 0x1000
-const LF_OR: u32 = 0x2000
+pub const LF_OR: u32 = 0x2000
 const LF_AUTO: u32 = 0x4000
 const LF_SKIP: u32 = 0x8000
 const LF_UNQ_WANTED: u32 = 0x10000
 const LF_PARTIAL: u32 = 0x20000
 const LF_IN_EARLY: u32 = 0x40000
+/// NULLs come in the other place than usual: two rounds over the index, one of them over the NULLs.
+const LF_NULLS_APART: u32 = 0x80000
+const LF_PART_AUTO: u32 = 0x100000
 
 /// One way of going over a table.
 pub struct Loop {
@@ -144,6 +147,12 @@ pub struct Level {
     rj_sub: i32 = 0
     rj_end: i32 = 0
     like_rep: i32 = 0
+    /// Two rounds, one over NULLs: the register that counts them down, and where a round ends.
+    rounds: i32 = 0
+    round_end: i32 = 0
+    /// A filter that tells of most keys that they are not in the index, and whether texts may be equal without having the same bytes.
+    filter: i32 = 0
+    rough: u16 = 0
 }
 pub struct Where {
     src: u32 = 0
@@ -161,9 +170,14 @@ pub struct Where {
     levels: Vec<Level> = []
     /// How many terms of the order the loops keep to; more than there are if one row is all.
     ordered: u64 = 0
+    /// Groups come in the order that ORDER BY wants.
+    sorted: bool = false
     distinct: u8 = 0
+    /// Nothing but whether a row is another one matters: those that are like the last one may be left out.
+    may_skip: bool = false
     brk: i32 = 0
     cont: i32 = 0
+    /// UPDATE and DELETE change rows while the loop goes on: 1 for a single row, 2 for several.
     one_pass: u8 = 0
     one_cur: i32 = -1
     one_ix: i32 = -1
@@ -172,6 +186,8 @@ pub struct Where {
     routines0: u64 = 0
     top: i32 = 0
     n_base: u64 = 0
+    /// The estimate of the loops around, to go back to.
+    outer0: i32 = 0
     or_sub: bool = false
     sub_term: i32 = -1
     aux_cur: i32 = -1
@@ -1114,8 +1130,10 @@ fn Gen.all_loops(mut g: Gen, mut w: Where) needs { Sys } fails { SqlErr } {
         if after_right || (it.jt & (JT_OUTER | JT_CROSS | JT_LTORJ)) != 0 {
             if (it.jt & (JT_LTORJ | JT_CROSS)) != 0 { after_right = true }
             prereq |= prior
+        } else if it.from_exists {
+            // not before what its conditions look at
+            for t in w.terms { if (t.all & 1u64 << i) != 0 { prereq |= t.all & ((1u64 << i) - 1) } }
         } else { prereq = 0 }
-        if (it.jt & JT_CROSS) != 0 { }
         if g.table_kind(it.tab) == 'x' {
             // later outer joins also keep their place
             g.vtab_loops(mut w, i, prereq)?
@@ -1232,13 +1250,14 @@ fn Gen.satisfies(mut g: Gen, w: Where, path: Path, order: u32, flags: u32, n_loo
                     if ok { match_ = k.to_i64(); break }
                     if (flags & (W_GROUP | W_DISTINCT_BY)) == 0 { break }
                 }
-                if match_ >= 0 && (flags & (W_GROUP | W_SORT_ORDER)) != W_GROUP && (flags & W_DISTINCT_BY) == 0 {
+                if match_ >= 0 && (flags & (W_GROUP | W_DISTINCT_BY)) == 0 {
                     // the direction has to be the same, or the other one throughout
                     let s = g.a.item(order, match_.to_u64()).sort
                     let want = (s & 1) != 0
                     if rev_set { if (rev != desc) != want { match_ = -1 } }
                     else { rev = desc != want; if rev { rev_mask |= 1u64 << i }; rev_set = true }
-                    if match_ >= 0 && (s & 2) != 0 { match_ = -1 }
+                    // the first column after the equalities can have them apart, in two rounds
+                    if match_ >= 0 && (s & 2) != 0 { if j == w.loops[li].n_eq { g.nulls_apart.push(li) } else { match_ = -1 } }
                 }
                 if match_ >= 0 {
                     if col == -1 { dist_col = true }
@@ -1324,7 +1343,7 @@ fn Gen.solve(mut g: Gen, mut w: Where, rows_est: i32) -> Option<Path> needs { Sy
     let choices: u64 = if n_loop <= 1 { 1 } else if n_loop == 2 { 5 } else { 12 }
     let order = if rows_est == 0 { 0u32 } else { w.order }
     let n_order = if order == 0 { 0u64 } else { g.a.len(order) }
-    let from: Vec<Path> = [Path { ordered: if n_order > 0 { if n_loop > 0 { -1 } else { n_order.to_i64() } } else { 0 } }]
+    let from: Vec<Path> = [Path { rows: std.num.min(g.outer_rows, 48), ordered: if n_order > 0 { if n_loop > 0 { -1 } else { n_order.to_i64() } } else { 0 } }]
     let sort_costs: Vec<i32> = Vec.filled(n_order + 1, 0)
     for depth in 0..n_loop {
         let to: Vec<Path> = []
@@ -1372,13 +1391,13 @@ fn Gen.solve(mut g: Gen, mut w: Where, rows_est: i32) -> Option<Path> needs { Sy
                 to[slot] = Path { mask, rev, rows: out, cost, unsorted: uns, ordered, loops: move loops }
             }
         }
-        if to.len() == 0 { return .None }
+        if to.len() == 0 { g.nulls_apart.clear(); return .None }
         from = move to
     }
     let best: u64 = 0
     for j in 1..from.len() { if from[j].cost < from[best].cost { best = j } }
     let p = from[best].clone()
-    if (w.flags & W_WANT_DISTINCT) != 0 && (w.flags & W_GROUP) == 0 && w.distinct == 0 && rows_est > 0 && n_loop > 0 && w.result != 0 {
+    if (w.flags & W_WANT_DISTINCT) != 0 && (w.flags & W_DISTINCT_BY) == 0 && w.distinct == 0 && rows_est > 0 && n_loop > 0 && w.result != 0 {
         let r: u64 = 0
         let last = p.loops[n_loop - 1]
         let rc = g.satisfies(w, p, w.result, W_DISTINCT_BY, n_loop - 1, last, mut r)?
@@ -1398,8 +1417,16 @@ fn Gen.solve(mut g: Gen, mut w: Where, rows_est: i32) -> Option<Path> needs { Sy
                 if rc == g.a.len(w.order).to_i64() { w.ordered = rc.to_u64(); w.rev = r }
             } else if p.ordered < 0 { let all = true; for q in p.loops { if (w.loops[q].flags & LF_ONE_ROW) == 0 { all = false } }; if all { w.ordered = n_order } }
         }
-        if (w.flags & (W_MIN | W_MAX)) != 0 && n_loop > 1 && w.ordered > 0 { }
+        // groups come in order, but in the one that ORDER BY wants?
+        if (w.flags & W_SORT_ORDER) != 0 && w.ordered == n_order && n_loop > 0 {
+            let r: u64 = 0
+            let last = p.loops[n_loop - 1]
+            let rc = g.satisfies(w, p, w.order, 0, n_loop - 1, last, mut r)?
+            if rc == n_order.to_i64() { w.sorted = true; w.rev = r }
+        }
     }
     w.rows = p.rows
+    for i in g.nulls_apart { w.loops[i].flags |= LF_NULLS_APART }
+    g.nulls_apart.clear()
     .Some(p)
 }
