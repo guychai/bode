@@ -40,6 +40,18 @@ const states = [[[], {}], [[], { LANG: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', HOME: di
   [['--stack-trace-limit=2', '--no-deprecation'], {}], [['--trace-deprecation', '--unhandled-rejections=warn'], {}], [['--throw-deprecation'], {}], [['--max-old-space-size=99', '--enable-source-maps'], {}], [['--use-strict', '--no-warnings'], {}], [['--expose-internals'], {}],
   [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--pending-deprecation'], {}], [['--use-strict'], {}], [[`--localstorage-file=${dir}/storage`], {}], [['--experimental-web-worker'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
 const plainly = (r) => ({ ...r, stderr: r.stderr.replace(/(\[?node:|\[|[xX] |MODULE_TIMER |process |\()\d+(?=\)|:|\]| )/g, '$1N').replace(/[\d.]+ ?ms/g, 'T') });
+// and what the modules of the network and their like find out when they are loaded, which is while the image is made
+const loaded = file('loaded.cjs', 'const tls = require("tls"), http = require("http"), https = require("https"), { constants } = require("crypto"); const proxy = (a) => a.options.proxyEnv && [a.options.proxyEnv.http_proxy, a.options.proxyEnv.https_proxy]; ' +
+  'console.log(tls.DEFAULT_CIPHERS === constants.defaultCipherList, constants.defaultCipherList, tls.DEFAULT_MIN_VERSION, tls.DEFAULT_MAX_VERSION, proxy(http.globalAgent), proxy(https.globalAgent), http.globalAgent === http.globalAgent, Object.keys(http), Object.keys(https), ' +
+  'http.maxHeaderSize, require("cluster").schedulingPolicy, tls.getCACertificates("extra").length, require("dns").getDefaultResultOrder(), Object.keys(require("vm")), require("net").getDefaultAutoSelectFamily()); ' +
+  'http.createServer((q, r) => r.end("x")).listen(0, "127.0.0.1", async function() { const { port } = this.address(); process.env.NODE_USE_ENV_PROXY || console.log(await (await fetch(`http://127.0.0.1:${port}/`)).text()); this.close(); this.closeAllConnections(); });');
+const proxies = { http_proxy: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:8' };
+for (const [args, env] of [[[], {}], [['--tls-min-v1.3'], {}], [['--tls-max-v1.2', '--tls-min-v1.0'], {}], [['--tls-cipher-list=TLS_AES_128_GCM_SHA256'], {}], [['--experimental-vm-modules'], {}], [['--dns-result-order=ipv4first'], {}], [['--max-http-header-size=9999'], {}],
+  [['--no-network-family-autoselection'], {}], [['--use-env-proxy'], proxies], [[], { NODE_USE_ENV_PROXY: '1', ...proxies }], [[], { NODE_USE_ENV_PROXY: '1', http_proxy: 'http://a b' }], [[], proxies], [[], { NODE_CLUSTER_SCHED_POLICY: 'none' }],
+  [[], { NODE_EXTRA_CA_CERTS: '/nowhere.pem' }], [[], { NODE_DEBUG: 'fetch' }], [[], { NODE_DEBUG: 'http,net' }]]) {
+  const have = (how) => { const r = run([...args, loaded], { ...env, BODE_IMAGE: how }); return { ...r, stderr: r.stderr.replace(/^    at .*\n/gm, '').replace(/\d+/g, 'N') }; };
+  assert.deepStrictEqual(have('need'), have('off'), JSON.stringify([args, env]));
+}
 for (const [args, env] of states) assert.deepStrictEqual(plainly(run([...args, state], env)), plainly(run([...args, state], { ...env, BODE_IMAGE: 'off' })), JSON.stringify([args, env]));
 // these are common, or cost little to be told of later, so programs with them are to start as fast as others
 for (const args of [['--max-old-space-size=99'], ['--stack-size=900'], ['--expose-gc'], ['--enable-source-maps'], ['--permission'], ['--conditions=x'], ['--no-deprecation'], ['--pending-deprecation'], ['--use-strict'], ['--experimental-eventsource'],
