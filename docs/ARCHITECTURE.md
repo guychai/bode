@@ -1148,6 +1148,8 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
   operation, input and room for output, and answers with what is left of both. Asynchronous writes are
   jobs of the thread pool, one at a time for each stream.
+  - A decoder keeps a copy of its input and gives back what it has not read when the room for output is used up. So a write hands it 32 KB at a time: with all of a
+    large input, each of the many calls of `gunzipSync()` would copy what is left of it (npm unpacks packages that way).
   - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
     dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
     of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
@@ -1612,7 +1614,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
 
 `tools/addontest.mjs` runs our own addons in `tests/addons` and compares with Node: one of them counts what it makes and frees in many workers that end in all possible ways.
-`tools/threadstress.mjs` uses it, too.
+`tools/threadstress.mjs` uses it, too. `leaks` makes and drops one thing after the other, of nearly 70 kinds, and looks whether the process grows; with names of kinds, as
+`./bode tests/addons/leaks/test.js napi.wrap`, it says by how much. What is new in Node-API or V8's API gets a kind there.
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
@@ -1667,6 +1670,9 @@ Rules:
 - **Samples come with a signal.** While an addon takes a profile, the engine sends SIGPROF to its own thread for each sample, as V8's sampler does: such addons put a handler of
   theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample. The event loop sends one when it has slept.
   pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
+- **Samples of allocations live as long as what was allocated**, as in V8, whoever asked for them. One object or string stands for each sample (`Allocated` in `profile.blood`), and a
+  collection that finds it dead drops the sample. Otherwise the samples of a program that is watched all day would never end, and tell nothing about what fills its memory. While
+  the profile itself is made nothing is sampled, and what that leaves behind is collected at once if it is much (`v8_profile_made`).
 - A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
   (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
