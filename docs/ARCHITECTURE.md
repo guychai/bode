@@ -1714,6 +1714,8 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
+- **A program with more rights than whoever starts it** (a set-user-ID bit, capabilities of its file) takes no orders from their environment: a variable that says what is loaded, whom to trust or where to
+  write is read with `safeEnv` of `lib/internal/safe_env.js`, which does not see it then, as in Node. `BODE_DEV_LIB` and `BODE_IMAGE` have no effect either.
 - **Two ways past `--permission` stay, as Node has them.** An asynchronous write to a relative path is checked against the folder of the moment, but the system resolves it when a thread gets to it, so
   `process.chdir()` right after the call can lead it to a folder without permission. And with `--allow-worker` a program can start a worker with `execArgv: []`, which has no restrictions at all.
 
