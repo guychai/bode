@@ -26,12 +26,16 @@ pub struct VCur {
     target: i64 = 0
     /// The record under the cursor and where its columns are, as far as they were looked for.
     row: Vec<u8> = []
+    /// It had one of more than 64 KB, whose memory is not kept.
+    big: bool = false
     fresh: bool = false
     types: Vec<u64> = []
     offs: Vec<u64> = []
     at: u64 = 0
     head: u64 = 0
     body: u64 = 0
+    /// How long the record is; `row` is shorter where the pages with the rest are damaged.
+    size: u64 = 0
     seq: i64 = 0
     /// Rows of a sorter.
     rows: Vec<Vec<Val>> = []
@@ -39,7 +43,46 @@ pub struct VCur {
     limit: i32 = 0
     /// Register with the record of a pseudo table.
     reg: u64 = 0
-    vt: VtCur = VtCur {}
+    /// One, if it is of a virtual table.
+    vt: Vec<VtCur> = []
+}
+/// As a new one, but with the memory of the old one: a statement that runs again needs as much.
+fn VCur.clear(mut u: VCur) {
+    u.kind = CK_NONE
+    u.bt = 0
+    u.own = false
+    u.eph = false
+    u.null_row = false
+    u.deferred = false
+    u.target = 0
+    u.fresh = false
+    if u.big { u.row = []; u.big = false } else { u.row.clear() }
+    u.types.clear()
+    u.offs.clear()
+    u.at = 0
+    u.head = 0
+    u.body = 0
+    u.size = 0
+    u.seq = 0
+    u.rows = []
+    u.pos = 0
+    u.limit = 0
+    u.reg = 0
+    u.vt = []
+    u.c.root = 0
+    u.c.index = false
+    u.c.write = false
+    u.c.state = CU_INVALID
+    u.c.path.clear()
+    u.c.skip = 0
+    u.c.version = 0
+    u.c.rowid = 0
+    u.c.key = []
+    u.c.near = 0
+    u.c.info.coll.clear()
+    u.c.info.order.clear()
+    u.c.info.n = 0
+    u.c.info.enc = UTF8
 }
 struct Frame { pc: u64, base: u64, cbase: u64, obase: u64, arg: i64, sub: i32, last_rowid: i64, n_change: i64, changes: i64, skip: i32 }
 
@@ -87,6 +130,8 @@ pub struct Vdbe {
     rows: Vec<Val> = []
     /// What a pragma gave, and the next row of that.
     prag: Option<Vec<Vec<Val>>> = .None
+    /// What comes after the last of these rows.
+    prag_err: Option<SqlErr> = .None
     prag_at: u64 = 0
     /// Work done, for stat(): full scan steps, sorts, automatic indexes, steps, reprepares, runs.
     stat: [i64; 8] = [0; 8]
@@ -138,7 +183,7 @@ fn Conn.close_cursor(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
     if v.cur[i].kind == CK_NONE { return }
     if v.cur[i].kind == CK_TREE && v.cur[i].own { c.drop_bt(v.cur[i].bt) }
     if v.cur[i].kind == CK_VTAB { c.vt_close(mut v, i) }
-    v.cur[i] = VCur {}
+    v.cur[i].clear()
 }
 /// Goes to the row a DeferredSeek has put off.
 fn Conn.finish_seek(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr } {
@@ -160,53 +205,64 @@ fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr 
             // the row is gone
             if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true; v.cur[i].row = move row; return }
         }
-        c.bts[b].data(mut v.cur[i].c, mut row)?
-    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) } }
+        v.cur[i].size = c.bts[b].data_part(mut v.cur[i].c, mut row)?
+    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) }; v.cur[i].size = row.len() }
     v.cur[i].types.clear()
     v.cur[i].offs.clear()
     if row.len() == 0 { v.cur[i].head = 0; v.cur[i].at = 0; v.cur[i].body = 0 }
     else {
         let (h, at) = varint(row.view_of(), 0)
-        if h > row.len() || h > 98307 { v.cur[i].row = move row; fail corrupt() }
+        if h > row.len() || h > 98307 { v.cur[i].row = move row; fail torn() }
         v.cur[i].head = h
         v.cur[i].at = at
         v.cur[i].body = h
     }
+    if row.len() > 65536 { v.cur[i].big = true }
     v.cur[i].row = move row
     v.cur[i].fresh = true
 }
+/// Fails if a part of the record could not be read.
+fn VCur.whole(u: VCur) fails { SqlErr } { if u.row.len() < u.size { fail corrupt() } }
 /// Finds out where column `k` of the record is; false if the record is shorter.
 @inline
-fn VCur.find_col(mut u: VCur, k: u64) -> bool {
-    while u.types.len() <= k {
-        if u.at >= u.head { return false }
+fn VCur.find_col(mut u: VCur, k: u64) -> bool fails { SqlErr } {
+    if u.types.len() > k { return true }
+    if u.at >= u.head { if u.types.len() == 0 && (u.head == 1 || u.size == 0 && u.kind == CK_TREE && u.c.state == CU_VALID) { fail torn() }; return false }
+    while u.types.len() <= k && u.at < u.head {
         let b = u.row[u.at]
         let t = b.to_u64()
         if b < 0x80 { u.at += 1 } else { let (x, next) = varint(u.row.view_of(), u.at); t = x; u.at = next }
         u.types.push(t)
         u.offs.push(u.body)
-        u.body += serial_len(t)
+        u.body = u.body.saturating_add(serial_len(t))
     }
-    true
+    // the header has to end where it says, and the columns with the record
+    if if u.at >= u.head { u.at > u.head || u.body != u.size } else { u.body > u.size } { fail torn() }
+    u.types.len() > k
 }
-fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64) -> Option<Val> needs { Sys } fails { SqlErr } {
+/// Puts column `k` of the row of a cursor into register `to`: written there at once, since a value that is handed on goes through
+/// the memory twice. `other`: the constant for records that end before.
+fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64, to: u64, other: u64) needs { Sys } fails { SqlErr } {
     if v.cur[i].kind == CK_ROWS {
         let p = v.cur[i].pos
-        if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { return .Some(.Null) }
-        return .Some(v.cur[i].rows[p][k].clone())
+        v.r[to] = if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { .Null } else { v.cur[i].rows[p][k].clone() }
+        return
     }
-    if v.cur[i].null_row && !(v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0) { return .Some(.Null) }
-    if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { return .Some(.Null) } }
-    if !v.cur[i].find_col(k) { return .None }
-    .Some(decode(v.cur[i].row.view_of(), v.cur[i].types[k], v.cur[i].offs[k], v.cur[i].c.info.enc))
+    if v.cur[i].null_row && !(v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0) { v.r[to] = .Null; return }
+    if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { v.r[to] = .Null; return } }
+    if !v.cur[i].find_col(k)? { v.r[to] = if other != 0 { v.prog.vals[other].clone() } else { .Null }; return }
+    let t = v.cur[i].types[k]
+    let at = v.cur[i].offs[k]
+    let fits = at.saturating_add(serial_len(t)) <= v.cur[i].row.len()
+    if t > 0 && t < 10 && t != 7 && fits { v.r[to] = .Int(decode_int(v.cur[i].row.view_of(), t, at)); return }
+    if !fits && v.cur[i].row.len() < v.cur[i].size { fail corrupt() }
+    v.r[to] = decode(v.cur[i].row.view_of(), t, at, v.cur[i].c.info.enc)
 }
 /// The rowid at the end of an index entry.
 fn Conn.index_rowid(mut c: Conn, mut v: Vdbe, i: u64) -> i64 needs { Sys } fails { SqlErr } {
     if !v.cur[i].fresh { c.load_row(mut v, i)? }
-    let _ = v.cur[i].find_col(1000000)
-    let n = v.cur[i].types.len()
-    if n == 0 { fail corrupt() }
-    match decode(v.cur[i].row.view_of(), v.cur[i].types[n - 1], v.cur[i].offs[n - 1], UTF8) { .Int(x) => x, _ => fail corrupt() }
+    v.cur[i].whole()?
+    last_rowid(v.cur[i].row.view_of()) ?? fail corrupt()
 }
 fn Conn.move_next(mut c: Conn, mut v: Vdbe, i: u64, back: bool) -> bool needs { Sys } fails { SqlErr } {
     if v.cur[i].null_row && !v.cur[i].fresh && v.cur[i].c.state == CU_INVALID { return false }
@@ -245,6 +301,11 @@ fn arith(op: Op, a: Val, b: Val) -> Val {
     let s = y.to_real()
     let z = match op { .Add => r + s, .Subtract => r - s, .Multiply => r * s, _ => { if s == 0.0 { return .Null }; r / s } }
     if std.f64.is_nan(z) { .Null } else { .Real(z) }
+}
+/// Whether a sum or difference is an integer.
+@inline
+fn fits(op: Op, p: i64, q: i64) -> bool {
+    if op == .Add { let s = p.wrapping_add(q); ((p ^ s) & (q ^ s)) >= 0 } else { let s = p.wrapping_sub(q); ((p ^ q) & (p ^ s)) >= 0 }
 }
 pub fn mul_ok(a: i64, b: i64) -> bool {
     if a == 0 || b == 0 { return true }
@@ -335,7 +396,12 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let x = b + o.p1.to_u64()
                 let y = b + o.p2.to_u64()
                 let z: Val = .Null
-                if !(v.r[x] is .Null) && !(v.r[y] is .Null) {
+                if v.prog.enc != UTF8 && (v.r[x] is .Blob(_) || v.r[y] is .Blob(_)) && !(v.r[x] is .Null) && !(v.r[y] is .Null) {
+                    let s = as_bytes(v.r[y], v.prog.enc)
+                    s.push_bytes(as_bytes(v.r[x], v.prog.enc).view_of())
+                    if s.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
+                    z = .Text(from_utf16(s.view_of(), v.prog.enc == UTF16BE))
+                } else if !(v.r[x] is .Null) && !(v.r[y] is .Null) {
                     let s = v.r[y].bytes()
                     match v.r[x] { .Text(t) | .Blob(t) | .Json(t) => s.push_bytes(t.view_of()), _ => { let t = v.r[x].bytes(); s.push_bytes(t.view_of()) } }
                     if s.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
@@ -343,7 +409,13 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 }
                 v.r[b + o.p3.to_u64()] = move z
             },
-            .Add | .Subtract | .Multiply | .Divide | .Remainder => { let z = arith(o.op, v.r[b + o.p2.to_u64()], v.r[b + o.p1.to_u64()]); v.r[b + o.p3.to_u64()] = move z },
+            .Add | .Subtract | .Multiply | .Divide | .Remainder => {
+                let x = b + o.p2.to_u64()
+                let y = b + o.p1.to_u64()
+                if (o.op == .Add || o.op == .Subtract) && v.r[x] is .Int(p) && v.r[y] is .Int(q) && fits(o.op, p, q) {
+                    v.r[b + o.p3.to_u64()] = .Int(if o.op == .Add { p.wrapping_add(q) } else { p.wrapping_sub(q) })
+                } else { let z = arith(o.op, v.r[x], v.r[y]); v.r[b + o.p3.to_u64()] = move z }
+            },
             .BitAnd | .BitOr | .ShiftLeft | .ShiftRight => { let z = bit_op(o.op, v.r[b + o.p2.to_u64()], v.r[b + o.p1.to_u64()]); v.r[b + o.p3.to_u64()] = move z },
             .AddImm => { let z = v.r[b + o.p1.to_u64()].to_int(); if !(v.r[b + o.p1.to_u64()] is .Null) || o.p2 != 0 { v.r[b + o.p1.to_u64()] = .Int(z.wrapping_add(o.p2.to_i64())) } else { v.r[b + o.p1.to_u64()] = .Int(0) } },
             .MustBeInt => {
@@ -355,7 +427,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 }
             },
             .RealAffinity => { if v.r[b + o.p1.to_u64()] is .Int(x) { v.r[b + o.p1.to_u64()] = .Real(x.to_f64()) } },
-            .Cast => cast(mut v.r[b + o.p1.to_u64()], o.p2.to_u8()),
+            .Cast => if v.prog.enc == UTF8 { cast(mut v.r[b + o.p1.to_u64()], o.p2.to_u8()) } else { cast16(mut v.r[b + o.p1.to_u64()], o.p2.to_u8(), v.prog.enc) },
             .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
                 let x = b + o.p3.to_u64()
                 let y = b + o.p1.to_u64()
@@ -430,8 +502,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .IfNotOpen => { if v.cur[v.cbase + o.p1.to_u64()].kind == CK_NONE { v.pc = o.p2.to_u64() } },
             .Column => {
                 let i = v.cbase + o.p1.to_u64()
-                let x = c.column(mut v, i, o.p2.to_u64())?
-                v.r[b + o.p3.to_u64()] = match move x { .Some(q) => move q, .None => if o.p4 != 0 { v.prog.vals[o.p4.to_u64()].clone() } else { .Null } }
+                c.column(mut v, i, o.p2.to_u64(), b + o.p3.to_u64(), o.p4.to_u64())?
             },
             .TypeCheck => c.type_check(mut v, o)?,
             .Affinity => { for i in 0..o.p2.to_u64() { let a = v.prog.affs[o.p4.to_u64()][i]; if a > AFF_BLOB { apply_affinity(mut v.r[b + o.p1.to_u64() + i], a) } } },
@@ -469,11 +540,17 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 if o.op == .ReopenIdx && v.cur[i].kind == CK_TREE && v.cur[i].c.root == root && !v.cur[i].eph { v.cur[i].stale(); continue }
                 if v.expired { fail plain_err(ABORT_ROLLBACK) }
                 c.close_cursor(mut v, i)
-                let u = VCur { kind: CK_TREE, bt: c.dbs[d].bt }
-                u.c.root = root
-                if o.p4 != 0 { u.c.index = true; u.c.info = v.prog.keys[o.p4.to_u64()].clone() }
-                u.c.info.enc = v.prog.enc
-                v.cur[i] = move u
+                v.cur[i].kind = CK_TREE
+                v.cur[i].bt = c.dbs[d].bt
+                v.cur[i].c.root = root
+                if o.p4 != 0 {
+                    let k = o.p4.to_u64()
+                    v.cur[i].c.index = true
+                    v.cur[i].c.info.coll.push_bytes(v.prog.keys[k].coll.view_of())
+                    v.cur[i].c.info.order.push_bytes(v.prog.keys[k].order.view_of())
+                    v.cur[i].c.info.n = v.prog.keys[k].n
+                }
+                v.cur[i].c.info.enc = v.prog.enc
             },
             .OpenDup => {
                 let i = v.cbase + o.p1.to_u64()
@@ -580,7 +657,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let next: i64 = 1
                 let random = false
                 if c.bts[bt].last(mut v.cur[i].c)? {
-                    let x = c.bts[bt].rowid(mut v.cur[i].c)?
+                    let x = v.cur[i].c.mark
                     if x == std.i64.MAX { random = true } else { next = x + 1 }
                 }
                 if o.p3 != 0 {
@@ -632,6 +709,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let i = v.cbase + o.p1.to_u64()
                 if v.cur[i].kind == CK_ROWS { v.r[b + o.p2.to_u64()] = .Null; continue }
                 if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                v.cur[i].whole()?
                 v.r[b + o.p2.to_u64()] = .Blob(v.cur[i].row.clone())
             },
             .Rowid => {
@@ -722,8 +800,10 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .IdxLE | .IdxGT | .IdxLT | .IdxGE => {
                 let i = v.cbase + o.p1.to_u64()
                 if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                v.cur[i].whole()?
                 let k = b + o.p3.to_u64()
                 let r = record_cmp(v.cur[i].row.view_of(), v.r[k..k + o.p4.to_u64()], v.cur[i].c.info, 0)
+                if r == CMP_BAD { fail corrupt() }
                 let yes = match o.op { .IdxLE => r <= 0, .IdxGT => r > 0, .IdxLT => r < 0, _ => r >= 0 }
                 if yes { v.pc = o.p2.to_u64() }
             },
@@ -937,17 +1017,24 @@ pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
     v.base = 0
     v.cbase = 0
     v.obase = 0
-    v.r = Vec.filled(v.prog.n_mem.to_u64() + 1, .Null)
-    v.once = Vec.filled(v.prog.n_once.to_u64(), false)
-    v.cur = []
-    for _ in 0..v.prog.n_cur.to_u64() { v.cur.push(VCur {}) }
-    v.frames = []
-    v.aggs = []
-    v.free_aggs = []
-    v.sets = []
+    // what it had in its last run is used again
+    let n = v.prog.n_mem.to_u64() + 1
+    v.r.truncate(n)
+    for i in 0..v.r.len() { v.r[i] = .Null }
+    while v.r.len() < n { v.r.push(.Null) }
+    v.once.clear()
+    for _ in 0..v.prog.n_once.to_u64() { v.once.push(false) }
+    let k = v.prog.n_cur.to_u64()
+    v.cur.truncate(k)
+    for i in 0..v.cur.len() { v.cur[i].clear() }
+    while v.cur.len() < k { v.cur.push(VCur {}) }
+    v.frames.clear()
+    v.aggs.clear()
+    v.free_aggs.clear()
+    v.sets.clear()
     v.n_change = 0
     v.fk = 0
-    v.marks = []
+    v.marks.clear()
     v.conf = OE_ABORT.to_i32()
     v.writes = false
     v.answer = .None
@@ -959,11 +1046,16 @@ pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
     v.stat[5] += 1
 }
 
+/// Takes a statement out of the list while it runs. An empty one stands there meanwhile; those are kept, since making and
+/// freeing one takes as long as a small instruction or two.
+fn Conn.take_out(mut c: Conn, s: u64) -> Vdbe { let empty = c.empties.pop() ?? Vdbe {}; std.mem.replace(mut c.stmts[s], move empty) }
+fn Conn.put_back(mut c: Conn, s: u64, move v: Vdbe) { let empty = std.mem.replace(mut c.stmts[s], move v); if c.empties.len() < 4 { c.empties.push(move empty) } }
+
 /// Runs statement `s` until its next row. After an error or the end it can be run again.
 pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
-    let v = std.mem.replace(mut c.stmts[s], Vdbe {})
+    let v = c.take_out(s)
     if !v.running {
-        if v.born != c.expired { c.stmts[s] = move v; fail plain_err(SCHEMA) }
+        if v.born != c.expired { c.put_back(s, move v); fail plain_err(SCHEMA) }
         if c.active == 0 { c.interrupted = false }
         c.start(mut v)
     }
@@ -976,16 +1068,16 @@ pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
         .Ok(x) => { out = x; if x == ST_DONE { let h = try c.halt(mut v, .None); if move h is .Err(e) { bad = .Some(e) } } },
         .Err(e) => { let h = try c.halt(mut v, .Some(e)); if move h is .Err(e2) { bad = .Some(e2) } },
     }
-    c.stmts[s] = move v
+    c.put_back(s, move v)
     if move bad is .Some(e) { fail e }
     out
 }
 /// Ends a statement that has not come to its end. What it did is kept, unless that fails.
 pub fn Conn.reset(mut c: Conn, s: u64) needs { Sys } fails { SqlErr } {
     if !c.stmts[s].running { return }
-    let v = std.mem.replace(mut c.stmts[s], Vdbe {})
+    let v = c.take_out(s)
     let r = try c.halt(mut v, .None)
-    c.stmts[s] = move v
+    c.put_back(s, move v)
     r?
 }
 pub fn Conn.finalize(mut c: Conn, s: u64) needs { Sys } { let _ = try c.reset(s); c.stmts[s] = Vdbe {}; c.free_stmts.push(s) }
