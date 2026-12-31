@@ -50,7 +50,11 @@ for (const name of [':memory:', path.join(dir, 'short.db')]) {
   assert(one(db, 'PRAGMA page_count')[0] < pages);
   db.exec('ROLLBACK TO s');
   assert.deepStrictEqual([one(db, 'PRAGMA page_count')[0], one(db, 'PRAGMA integrity_check')[0], ...one(db, 'SELECT count(*), sum(length(x)) FROM b')], [pages, 'ok', 300, 271090]);
-  db.exec('COMMIT'); db.close();
+  db.exec('COMMIT');
+  // and the next transaction works after one that is given up
+  db.exec('SAVEPOINT s; DELETE FROM a; SAVEPOINT t; PRAGMA incremental_vacuum; ROLLBACK; UPDATE b SET x = x || 1');
+  assert.deepStrictEqual([one(db, 'PRAGMA integrity_check')[0], ...one(db, 'SELECT count(*), sum(length(x)) FROM b')], ['ok', 300, 271390]);
+  db.close();
 }
 
 // memory does not grow with a transaction
