@@ -34,3 +34,7 @@ for (const f of [plain, same, mixed, stack, callback, subclass, setter, closed, 
   delete Array.prototype[7]; delete Array.prototype[5];
 }
 console.log(out.join('\n'));
+// a literal that has grown already when a hole ends the short way of `...v`
+{ let n = 0; const grow = (v, m) => { for (let i = 0; i < m; i++) { v = [-i, ...v]; n += v[v.length - 1] === i ? 1 : 0; } return v; };
+  for (let k = 0; k < 300; k++) { let v = [1, , 3]; for (const m of [1, 1, 1, 5]) v = grow(v, m); n += v.length + (1 in v ? 1 : 0); }
+  console.log(n); }
