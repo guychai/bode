@@ -192,7 +192,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   of the object's shape. Whoever changes properties, `proto` or `extensible` has to use `push_prop`,
   `remove_prop`, `set_flags`, `put` or `change_proto`. Storing a value (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
   Every object with a property has a shape. Shapes along one line of added properties share a table of keys; each knows how many are its own. A dictionary, and a
-  prototype that changes, has a shape and a table to itself, changed in place.
+  prototype that changes, has a shape and a table to itself, changed in place. An object becomes a dictionary with its 129th property (`SHAPE_PROPS`), unless its last ones are
+  indexes that go on one by one below 1024: machine code finds such a run by the object's shape in one table (`Vm.enter_run`), whatever the index.
   Deleting from an object with more than 24 properties (`PROPS_LINEAR`) moves nothing: the key becomes `SYM_GONE`, a private symbol, with no flags and the value undefined,
   and when more than half are such gaps, `close_gaps` moves the others together. What goes through all properties passes over private symbols, or has to look for this one.
 - **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
