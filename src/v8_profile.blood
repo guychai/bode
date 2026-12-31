@@ -39,7 +39,88 @@ priv fn Vm.v8_cpu_start(mut vm: Vm, profiler: u64, title: u64, interval: u32, ma
     let .Obj(o) = r else { return 0 }
     let id = vm.to_uint32_v(vm.get_index(o, 0)?)?
     let status = vm.to_uint32_v(vm.get_index(o, 1)?)?
+    if status == 0 { vm.v8_count_profiles(true, 1) }
     id.to_u64() | (status.to_u64() << 32)
+}
+
+// ---- samples by a signal
+
+/// V8 takes a sample in its handler of SIGPROF. Addons that want to know more about each sample put a handler of theirs before it, which looks at the clock before and after
+/// (@datadog/pprof). So while an addon takes a profile there is such a handler, and it says when the sample was. The thread sends itself the signal at a place
+/// where native code may call us: that handler of the addon does.
+///
+/// The block, which is also the value of the signal: the time in nanoseconds, or 0 while there is none; a timespec; and from 64 on a siginfo_t.
+priv const SIGPROF: i32 = 27
+/// si_code of ours. All below 0 are free for programs.
+priv const SAMPLE_CODE: u32 = 0x80626F64
+
+@export("bode_napi_profile_signal")
+pub fn profile_signal(sig: i32, info: u64, context: u64) {
+    provide { std.Unsafe } { provide { Native } {
+        let _ = (sig, context)
+        if peek32(info + 8) != SAMPLE_CODE { return }
+        let b = peek64(info + 24)
+        let _ = Native.clock_gettime(1, b + 8)
+        poke64(b, peek64(b + 8) * 1000000000 + peek64(b + 16))
+    } }
+}
+
+/// Sends the signal to the thread that calls this. It has come when this returns.
+@export("bode_napi_profile_raise")
+pub fn profile_raise(b: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let info = b + 64
+        // getpid(), gettid(), then rt_tgsigqueueinfo()
+        let (pid, tid) = (Native.system_call(39, 0, 0, 0).cast_unsigned(), Native.system_call(186, 0, 0, 0).cast_unsigned())
+        for w in 0..16u64 { poke64(info + w * 8, 0) }
+        poke32(info, SIGPROF.cast_unsigned())
+        poke32(info + 8, SAMPLE_CODE)
+        poke64(info + 24, b)
+        let _ = try Native.system_call_all(297, pid, tid, SIGPROF.to_u64(), info, 0, 0)
+        0
+    } }
+}
+
+/// One profile of an addon more, or `n` less. The first one in the process brings the handler, and with the last one the handler before it comes back.
+priv fn Vm.v8_count_profiles(mut vm: Vm, more: bool, n: u32) needs { Io } {
+    let before = vm.prof.addons
+    vm.prof.addons = if more { before + n } else { before - std.num.min(n, before) }
+    if (before > 0) == (vm.prof.addons > 0) { return }
+    let np = vm.native_process()
+    native_lock(np)
+    let had = peek64(np + NP_SAMPLERS)
+    poke64(np + NP_SAMPLERS, if more { had + 1 } else { had - 1 })
+    if peek64(np + NP_SAMPLED) == 0 { poke64(np + NP_SAMPLED, Native.calloc(1, 152)) }
+    if more && had == 0 {
+        let at = Native.calloc(1, 152)
+        poke64(at, std.ffi.CFn.raw(Native.at_profile_signal()))
+        // SA_SIGINFO | SA_RESTART | SA_ONSTACK
+        poke32(at + 136, 0x18000004)
+        let _ = Native.sigaction(SIGPROF, at, peek64(np + NP_SAMPLED))
+        Native.free(at)
+    } else if !more && had == 1 { let _ = Native.sigaction(SIGPROF, peek64(np + NP_SAMPLED), 0) }
+    native_unlock(np)
+}
+
+/// The engine ends.
+pub fn Vm.v8_end_profiles(mut vm: Vm) needs { Io } {
+    vm.v8_count_profiles(false, vm.prof.addons)
+    Native.free(std.mem.replace(mut vm.prof.signal, 0))
+}
+
+/// Takes the sample that is due. There is none if the addon's handler keeps the signal from ours, as in V8.
+@inline(never)
+pub fn Vm.sample_signalled(mut vm: Vm) needs { Io } {
+    vm.prof.due = false
+    if vm.prof.addons == 0 || !vm.prof.cpu { return }
+    if vm.prof.signal == 0 { vm.prof.signal = Native.calloc(1, 192) }
+    let b = vm.prof.signal
+    poke64(b, 0)
+    let (node, place) = vm.sample_place()
+    vm.prof.last = std.perf.now_ns()
+    let _ = try vm.v8_into(std.ffi.CFn.raw(Native.at_profile_raise()), b, 0, 0, 0)
+    let at = peek64(b)
+    if at != 0 && node.to_u64() < vm.prof.nodes.len() { vm.add_sample_of(node, place, at) }
 }
 
 /// Copies the bytes of a value into a block of its own; 0 for undefined.
@@ -78,7 +159,7 @@ priv fn Vm.v8_allocations(mut vm: Vm) -> u64 needs { Io } fails { Throw } {
 pub fn Vm.v8_profile(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
     match id {
         V_CPU_PROFILER_NEW => { let p = Native.calloc(1, 16); poke32(p, 1000); p },
-        V_CPU_PROFILER_DISPOSE => { vm.v8_host("profileDispose", [])?; Native.free(a.at(0)); 0 },
+        V_CPU_PROFILER_DISPOSE => { vm.v8_count_profiles(false, vm.prof.addons); vm.v8_host("profileDispose", [])?; Native.free(a.at(0)); 0 },
         V_CPU_PROFILER_SET_SAMPLING_INTERVAL => { poke32(a.at(0), std.num.max(a.uint32(1), 1)); 0 },
         V_CPU_PROFILER_SET_USE_PRECISE_SAMPLING | V_CPU_PROFILER_USE_DETAILED_SOURCE_POSITIONS_FOR_PROFILING => 0,
         V_CPU_PROFILER_COLLECT_SAMPLE => { if vm.prof.cpu { vm.sample_now() }; 0 },
@@ -94,8 +175,8 @@ pub fn Vm.v8_profile(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_CPU_PROFILER_START_TITLE => vm.v8_cpu_start(a.at(0), a.at(1), 0, 0xFFFFFFFF, a.at(2) & 255 != 0)?,
         V_CPU_PROFILER_START_PROFILING => vm.v8_cpu_start(a.at(0), a.at(1), 0, 0xFFFFFFFF, a.at(2) & 255 != 0)? >> 32,
         // (this, number), (this, title)
-        V_CPU_PROFILER_STOP => { let r = vm.v8_host("profileStop", [.Num(a.uint32(1).to_f64())])?; vm.v8_block(r)? },
-        V_CPU_PROFILER_STOP_PROFILING => { let r = vm.v8_host("profileStop", [vm.v8_value(a.at(1))])?; vm.v8_block(r)? },
+        V_CPU_PROFILER_STOP => { let r = vm.v8_host("profileStop", [.Num(a.uint32(1).to_f64())])?; if !(r is .Undef) { vm.v8_count_profiles(false, 1) }; vm.v8_block(r)? },
+        V_CPU_PROFILER_STOP_PROFILING => { let r = vm.v8_host("profileStop", [vm.v8_value(a.at(1))])?; if !(r is .Undef) { vm.v8_count_profiles(false, 1) }; vm.v8_block(r)? },
         // (this, mode, most samples, interval, context, source)
         V_CPU_PROFILING_OPTIONS_MAKE => {
             let p = a.at(0)
