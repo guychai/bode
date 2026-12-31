@@ -393,6 +393,8 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `array_species_create`, `to_*` conversions.
 
 **Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
+`new Map(list)` and `new Set(list)` of an array are filled in machine code (`jit_new_filled`), but only in memory that is there already: what the interpreter fills gives memory to the next 16 as well
+(`warm_maps`), and a place without any is not taken, or half of them would stay without for ever. What goes wrong in the middle, as a pair that is none, begins anew in the interpreter: nobody has seen the first map.
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
 
@@ -579,7 +581,7 @@ nothing else could run in between, nobody can tell whether that happened, so the
   each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
-- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. The record of what is still to come has its memory from the free blocks: it lives for a moment, and to give it back cost a fifth of a `Promise.all`. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
 - The state of a DisposableStack is held by classes that all realms share (`I_STACK_HOLDERS`, made in the first), so that the methods of one context work with the stacks of another, as with all
   other objects that have an inner state.
@@ -2502,6 +2504,7 @@ A native whose argument was a parameter with a default (`decode(input = undefine
 The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`),
 and so is `list[Symbol.iterator].call(list)`, which TypeScript makes of `for (… of list)`.
 An `instanceof` that has met several classes asks the table for `Symbol.hasInstance`, which must be that of Function.prototype, and for `prototype` (`jit_instance_any`).
+So does one that has met values of too many types, or a variable that callbacks share, of whose type nothing is known; `typeof` of such a variable compares the tags (`type_of_any`).
 What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
 `isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
