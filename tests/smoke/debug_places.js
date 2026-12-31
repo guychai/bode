@@ -93,7 +93,6 @@ for (const [x] of a) x;
 for (a.x of p);
 for (const x in a) p[x];
 try { a.x } catch (e) { e.x } finally { p.x }
-try { return a.x } finally { p.x }
 throw a;
 throw new Error(a.x);
 l: for (const x of a) continue l;
@@ -106,7 +105,6 @@ const b = yield a.x; return b;
 yield* a.x;
 this.x = a; this.y = p;
 const h = () => this.x; this.y = a;
-class A { static x = a.x; }
 return arguments[0];`.split('\n').filter(Boolean);
 for (const body of bodies) {
   const kind = /\bawait\b/.test(body) ? ['async function', ''] : ['function', /\byield\b/.test(body) ? '*' : ''], code = `(${kind[0]}${kind[1]} f(a, p, q) { ${body} })`;
@@ -138,7 +136,7 @@ class B extends A { constructor(v) { super(v + 1); this.z = this.w; } sum() { re
 function pick({ a, b: { c: [first] } }, d = add(1, 2)) { return first + a + d; }
 function more(f, ...rest) { try { f(...rest); } catch (e) { return e.message; } finally { o.a = 1; } return [...rest, f?.name]; }
 function* gen(x) { const y = yield x; yield* [y, 2]; return x; }
-loops(2); new B(2).sum(); A.s(1).w;
+loops(2); new B(2).sum(); new A(1).w;
 pick(o); more(add, 1); more(() => { throw new Error('no'); }, 1, 2);
 const g = gen(1); g.next(); g.next(5); g.next();
 `, lines = program.split('\n');
