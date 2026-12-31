@@ -19,7 +19,7 @@ order=sorted(hits,key=lambda i:-sum(hits[i].values()))
 for i in order:
     a,p,b=parts[i]; name=names.get(p,'#'+p); s=sum(hits[i].values())
     if want and name not in want: continue
-    if s*us/n<0.4: continue
+    if s*us/n<0.35: continue
     print('######## %s #%s at %x, %d bytes: %.2f us'%(name,p,a,len(b),s*us/n))
     open('/tmp/x.bin','wb').write(b)
     d=subprocess.run(['objdump','-D','-b','binary','-m','i386:x86-64','-M','intel','--no-show-raw-insn','--adjust-vma=0x%x'%a,'/tmp/x.bin'],capture_output=True,text=True).stdout.split('\n')
@@ -29,7 +29,7 @@ for i in order:
         if q: ins.append((int(q.group(1),16),q.group(2)))
     show=set()
     for k,(ad,t) in enumerate(ins):
-        if hits[i].get(ad,0)*us/n>=0.12: show.update(range(max(0,k-9),k+3))
+        if hits[i].get(ad,0)*us/n>=max(0.08,us*0.0012): show.update(range(max(0,k-7),k+2))
     last=-1
     for k in sorted(show):
         if last>=0 and k!=last+1: print('   ...')
