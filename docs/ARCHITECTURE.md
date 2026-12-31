@@ -1007,6 +1007,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   Limits exist for the size of chains, for empty records, warnings and key updates in a row, and for each type of message
   (`kMostMessage`, as in OpenSSL). Type and size are looked at before the rest of a message is there, and one that comes in
   many pieces costs no more than in one.
+- **Hellos and errors are OpenSSL's**: the same extensions in the same order, checks in the same order, and the code of the error is that of the first thing wrong. So a peer
+  cannot tell bode from Node by them, and `tools/tlsfuzz.mjs` can damage the same byte in both; what stays different is in its `known()`, with the reasons. Where OpenSSL lets pass what
+  a standard forbids (a server's answer with an extension that nobody knows), the standard counts. `tests/smoke/tls_damaged.js` has 170 changed messages with what Node says of each.
 - **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
   branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
   decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
