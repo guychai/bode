@@ -61,6 +61,13 @@ const uses = {
   'counts under numbers': ['(x) => { const o = {}; for (const k of x) o[k] = (o[k] || 0) + 1; return o; }', () => [3, 1, 3]],
   'class of lists': ['(x) => { class A extends Array {} const a = new A(); a.push(x); return a; }', () => 1],
   'class of maps': ['(x) => { class A extends Map {} const a = new A(); a.set(x, 2); return a; }', () => 1],
+  'loop over matches': ['(x) => { const r = []; for (const m of x) { r.push(m[0]); if (r.length > 4) break; } return r; }', () => 'a1b22c333'.matchAll(/\d+/g)],
+  'first of the matches': ['(x) => { for (const m of x) return m[0]; }', () => 'a1b22c333'.matchAll(/\d+/g)],
+  'spread matches': ['(x) => [...x].map((m) => m[0])', () => 'a1b22c333'.matchAll(/\d+/g)],
+  'matches of a text': ['(x) => { const r = []; for (const m of x.matchAll(/(?:)|z/g)) r.push(m.index); return r; }', () => 'abc'],
+  'replaceAll': ['(x) => x.replaceAll(/b|z/g, "-")', () => 'abcb'],
+  'split by a pattern': ['(x) => x.split(/b|z/)', () => 'abcb'],
+  'matches at once': ['(x) => x.match(/b|z/g)', () => 'abcb'],
   'delete and set': ['(x) => { x.delete(1); x.set(1, 2); return [...x.keys()]; }', () => new Map([[1, 1], [3, 3]])],
 };
 // (Node's own code goes through lists with the iterators of the program here, which is no more than how it is made)
@@ -69,7 +76,7 @@ globalThis.same = (a, b) => { const r = isDeepStrictEqual(a, b); seen.length = 0
 function* steps() { yield 1; yield 2; }
 class Walk { constructor() { this.n = 0; } [Symbol.iterator]() { return this; } next() { return { done: this.n++ > 1, value: this.n }; } }
 
-const ofArrays = Object.getPrototypeOf([][Symbol.iterator]()), ofSets = Object.getPrototypeOf(new Set().values()), ofMaps = Object.getPrototypeOf(new Map().entries()), ofAll = Object.getPrototypeOf(ofArrays), ofGenerators = Object.getPrototypeOf(steps.prototype);
+const ofArrays = Object.getPrototypeOf([][Symbol.iterator]()), ofSets = Object.getPrototypeOf(new Set().values()), ofMaps = Object.getPrototypeOf(new Map().entries()), ofAll = Object.getPrototypeOf(ofArrays), ofMatches = Object.getPrototypeOf(''.matchAll(/a/g)), ofGenerators = Object.getPrototypeOf(steps.prototype);
 /** Puts property `key` of `o` in for as long as the use lasts. */
 const put = (o, key, value) => { const was = Object.getOwnPropertyDescriptor(o, key); Object.defineProperty(o, key, { ...value, configurable: true }); return () => { if (was) Object.defineProperty(o, key, was); else delete o[key]; }; };
 const seen = [], method = (f) => ({ value: f, writable: true }), getter = (f) => ({ get: f });
@@ -89,6 +96,16 @@ const hooks = {
   'next of sets': [() => put(ofSets, 'next', method(once('next')))],
   'next of maps': [() => put(ofMaps, 'next', method(once('next')))],
   'next of generators': [() => put(ofGenerators, 'next', method(once('next')))],
+  'next of matches': [() => put(ofMatches, 'next', method(once('next')))],
+  'iterator of matches': [() => put(ofMatches, Symbol.iterator, method(mine))],
+  'return of iterators': [() => put(ofAll, 'return', method(() => { seen.push('return'); return {}; }))],
+  'exec of patterns': [() => { let n = 0; return put(RegExp.prototype, 'exec', method(function (text) { seen.push(`exec ${text}`); return n++ < 2 ? [`my ${n}`] : null; })); }],
+  'flags of patterns': [() => put(RegExp.prototype, 'flags', getter(() => { seen.push('flags'); return 'gy'; }))],
+  'match of patterns': [() => put(RegExp.prototype, Symbol.match, getter(() => { seen.push('match'); return undefined; }))],
+  'matchAll of patterns': [() => put(RegExp.prototype, Symbol.matchAll, method(() => { seen.push('matchAll'); return [{ index: 'mine' }]; }))],
+  'replace of patterns': [() => put(RegExp.prototype, Symbol.replace, method(() => { seen.push('replace'); return 'mine'; }))],
+  'split of patterns': [() => put(RegExp.prototype, Symbol.split, method(() => { seen.push('split'); return 'mine'; }))],
+  'species of patterns': [() => put(RegExp, Symbol.species, getter(() => { seen.push('species'); return RegExp; }))],
   'next of steps': [() => put(Walk.prototype, 'next', method(once('next')))],
   'species': [() => put(Array, Symbol.species, getter(() => { seen.push('species'); return Other; }))],
   'constructor of arrays': [() => put(Array.prototype, 'constructor', method({ [Symbol.species]: Other }))],
@@ -174,5 +191,5 @@ for (const [use, [text, make]] of Object.entries(uses)) {
 }
 if (process.argv[2] === 'show') console.log(lines.join('\n'));
 // (what Node says to all of them)
-assert.strictEqual(`${lines.length} ${require('node:crypto').createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)}`, '205 386c8071ecc7c1b5');
+assert.strictEqual(`${lines.length} ${require('node:crypto').createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)}`, '247 c0d8e7007dadf961');
 console.log('changed_hooks: ok');

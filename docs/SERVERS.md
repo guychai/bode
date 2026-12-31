@@ -352,7 +352,7 @@ HTTP/2 on an EPYC 7763, which is older and without 52-bit multiplication, before
 | 10 streams | 198 / 208 / 152 | 285 / 300 / 238 | 206 / 206 / 192 | 328 / 331 / 264 |
 | 100 streams | 221 / 237 / 166 | 304 / 311 / 240 | 205 / 206 / 252 | 328 / 312 / 297 |
 
-What is sure of it: the handshakes and https. For HTTP/2 this run shows no difference that is more than the noise.
+What is sure of it: the handshakes and https. For HTTP/2 these differences are noise; what was changed there was measured alone, see below.
 
 What was changed, and what it brings alone:
 
@@ -362,7 +362,8 @@ What was changed, and what it brings alone:
 - **ML-KEM**: 46 µs to close are 31, 55 to open are 35 (Node 22 and 31), by sixteen numbers of 16 bits at a time. A third of the rest is Keccak.
 - **AES-GCM** takes sixteen blocks at a time where the processor does (VAES, VPCLMULQDQ): 16 KB in 10.9 µs instead of 14.0 (Node 9.3).
 - **Handshakes**: the hash of what was said runs along instead of beginning anew each time, messages are put together with one copy, and lines for a key log are made only if somebody listens.
-- **Memory of sealed records and of the output of HTTP/2** is given back as soon as the system has it, instead of at the next collection.
+- **Memory of sealed records and of the output of HTTP/2** is given back as soon as the system has it, instead of at the next collection: 5 %
+  of an answer of 100 KB over HTTP/2, in 35 of 36 comparisons on three machines (run 52926363069).
 - **`https.Agent`** remembers the name of the connection that it worked out last, which each request asks for three times.
 
 What was looked at and left:
