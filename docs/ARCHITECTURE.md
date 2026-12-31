@@ -683,6 +683,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   `connection_h2.js` (over `node:http2`), as the server chose by ALPN. `proxy.js` has the agents for proxies: forwarding, tunnels, SOCKS5, and what
   the environment says. `node:http` is not involved. `channels.js` holds the diagnostics channels. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
+- **Names of hosts** (`lib/internal/dns/`): a question goes out over one UDP socket for each lookup and server, which the questions for A and AAAA share (`Sockets` in `cares.js`). An error of the socket, as
+  that nobody listens there, comes out of whichever call is next, so it is told to all who wait for that socket, and they go on with the next server.
 - **What strangers send or could foresee**: `trimOf()` of `internal/util.js` trims texts in linear time, where `/[ ]+$/` starts
   over at each space. `randomBelow()` is for numbers that others must not guess (boundaries of forms, DNS queries, names of
   blobs and temporary folders), which `Math.random()` gives away.

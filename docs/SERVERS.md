@@ -1,6 +1,6 @@
 # Where the time of a request goes
 
-How things stand is in the last section, "What a connection costs"; before it, in the order of time, what was found and changed.
+How things stand is in the last two sections, "What a connection costs" and "Whole applications"; before them, in the order of time, what was found and changed.
 
 Taken on 2026-12-27 at the head of `feat/speed4`, before phase 5 of the work on speed. Three servers, 16 connections that stay open, a request at a time on each: `hello` (`res.end('hello world')`), `express` (JSON in and out) and
 `proxy` (undici in front of another server). The profiles were taken on a machine that was busy with other work, and scaled to the CPU time measured when it was quiet: shares count, not the last digit.
@@ -372,3 +372,42 @@ What was looked at and left:
 - **Small answers over HTTP/2** make the same system calls, bytes and frames as in Node. The time is spread over streams, events and frames, without a single cause.
 - **Large answers over HTTP/2** are copied once into frames, and once more when they are sealed.
 - **WebSockets with compression**: steps of zlib's streams, which work in other threads and are waited for.
+
+# Whole applications
+
+Taken on 2026-12-31 with `tools/bench/apps.mjs` on GitHub's machines (EPYC 9V74, run 52929493003): nine small applications with the packages that people use, each over 16 connections, with a mix of requests that a user makes one after
+the other. bode / Node. The percentiles are at a steady load, the same for both: half of what the slower one can do.
+
+| | CPU of a request, µs | 50th, ms | 99th, ms | first answer from a cold start, ms | memory at most, MB | after 10 s of rest, MB |
+|---|---|---|---|---|---|---|
+| `shop`: Express, EJS, sessions | 203 / 149 | 0.42 / 0.26 | 8.72 / 7.49 | 110 / 98.9 | 68.5 / 123 | 67.2 / 102 |
+| `notes`: Koa, Pug | 91.2 / 47.7 | 0.16 / 0.10 | 4.66 / 4.39 | 215 / 195 | 103 / 61.9 | 77.8 / 49.1 |
+| `nest`: NestJS, compiled | 126 / 73.8 | 0.21 / 0.13 | 6.38 / 5.93 | 384 / 351 | 115 / 89.8 | 89.5 / 54.9 |
+| `accounts`: Fastify, schemas, JWT | 67.3 / 51.3 | 0.09 / 0.08 | 3.93 / 3.66 | 186 / 175 | 82.5 / 57.9 | 68.8 / 35.2 |
+| `graph`: Apollo, GraphQL | 307 / 175 | 0.64 / 0.26 | 9.91 / 7.26 | 216 / 202 | 107 / 183 | 75.1 / 48.8 |
+| `chat`: socket.io, compression | 243 / 204 | 0.40 / 0.32 | 6.20 / 4.52 | 75.7 / 75.4 | 85.2 / 58.5 | 67.6 / 44.6 |
+| `passage`: http-proxy, 4 MB each way | 703 / 721 | 1.08 / 0.67 | 11.1 / 9.81 | 39.9 / 44.3 | 45.7 / 144 | 38.4 / 90.1 |
+| `pages`: React, as a stream | 579 / 251 | 0.60 / 0.29 | 5.68 / 5.12 | 51.8 / 56.3 | 52.1 / 100 | 35.4 / 100 |
+| `stock`: Hono, node:sqlite | 176 / 101 | 0.22 / 0.13 | 3.74 / 3.41 | 47.2 / 69.0 | 49.4 / 54.9 | 32.4 / 42.7 |
+
+So single requests are at 1.1 to 1.3 times the time of Node, and whole applications at 1.0 to 2.3. The network has little part in it: the same functions of `http`, `net` and streams are at the top of both profiles, with close
+to the same time. What takes longer is what the applications do between the request and the answer:
+
+- **Strings made of pieces**, in templates (EJS, Pug), in React's streams and in what GraphQL prints: joined ones are made flat when the next function looks into them.
+- **`in` with names that are inherited**, getters on prototypes (Koa's `ctx`, Hono's `c.req`), and `filter` with small functions.
+- **Statements of `node:sqlite`**: from the call to the first row.
+- **`Reflect.apply` with a native function**: 135 ns, Node 15 to 70. And an object of a class that extends `Uint8Array`: 200 ns, Node 40.
+
+These lie in the engine. What lay in the library, and is repaired (ns, on a busy machine):
+
+| | before | now | Node |
+|---|---|---|---|
+| `crypto.timingSafeEqual` (JWT, sessions) | 1,520 | 220 | 75 |
+| `headers.forEach` with four names | 1,670 | 180 | 220 |
+| `new Headers({ … })` with four names | 2,590 | 1,730 | 1,830 |
+| `tracingChannel.hasSubscribers` (Fastify asks for each request) | 114 | 18 | 5 |
+
+- **`url.parse`** asks whether a package calls it, for a warning. That took 15 µs, as it made a list of all call sites; now the frames are asked. http-proxy, Apollo and others call it for each request.
+- **The first lookup of a name**: `require('dns')` and a name that does not exist took 7.9 ms and take 2.6 (Node 3.4). All questions of a lookup go through one socket, as in the C library, and names are looked at without patterns.
+
+`node tools/bench/apps.mjs --each NAME` has the cost of each kind of request, and `--profile 30` the functions in which the time goes, with those of Node beside them.
