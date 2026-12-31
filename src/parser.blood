@@ -1260,7 +1260,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             if lexical && id == KW_LET { fail p.err_let(named) }
             p.order_leaf(id, named)?
             p.note_variable(id)
-            let t = p.add(N.Ident(id), ps)
+            let t = p.add(N.Ident(id), named)
             let r = p.add(N.Prop { kind: PROP_SPREAD, key: NONE, computed: false, value: t, is_static: false }, ps)
             p.scratch.push(r)
             if p.is_punct(P_ASSIGN) { p.advance()?; let _ = p.parse_assign(false)?; fail p.err_since(named, "`...` must be followed by an identifier in declaration contexts") }
@@ -2722,9 +2722,9 @@ priv fn Parser.parse_import_expr(mut p: Parser) -> u32 needs { Stack } fails { S
 }
 
 /// Where V8 reports a call from: the callee's name, or the parenthesis when it has none, or one that is a keyword or private.
-priv fn Parser.call_pos(p: Parser, callee: u32) -> u32 {
+priv fn Parser.call_pos(p: Parser, callee: u32, name_at: u32) -> u32 {
     match p.node(callee) {
-        .Member { name, .. } => if is_reserved_word(name, false) && name != KW_SUPER { p.tok.start } else { p.nodes[callee.to_u64()].pos },
+        .Member { name, .. } => if is_reserved_word(name, false) && name != KW_SUPER { p.tok.start } else if name_at == NONE { p.nodes[callee.to_u64()].pos } else { name_at },
         .Ident(_) => p.nodes[callee.to_u64()].pos,
         _ => p.tok.start,
     }
@@ -2735,9 +2735,12 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
     let in_chain = false
     // V8 keeps the names of computed properties only up to the first call
     let called = false
+    // where the name of the last property is: behind a call V8 reports properties at their dot
+    let name_at: u32 = NONE
     loop {
         if p.ts && p.ts_postfix() { continue }
         if p.is_punct(P_DOT) {
+            let dot = p.tok.start
             p.advance()?
             if p.tok.kind == TK_PRIVATE {
                 let id = p.tok.sval
@@ -2747,7 +2750,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
                 p.advance()?
                 p.see_private(id)
                 p.note_private(id)
-                e = p.add(N.PrivateMember { obj: e, name: id, optional: false }, at)
+                e = p.add(N.PrivateMember { obj: e, name: id, optional: false }, if called { dot } else { at })
                 continue
             }
             if p.tok.kind != TK_NAME { fail p.err_token() }
@@ -2755,7 +2758,8 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
             let at = p.tok.start
             p.advance()?
             p.see_property(id)
-            e = p.add(N.Member { obj: e, name: id, optional: false }, at)
+            name_at = at
+            e = p.add(N.Member { obj: e, name: id, optional: false }, if called { dot } else { at })
         } else if p.is_punct(P_LBRACK) {
             let at = p.tok.start
             p.advance()?
@@ -2765,12 +2769,13 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
             e = p.add(N.Index { obj: e, prop, optional: false }, at)
         } else if p.is_punct(P_OPTCHAIN) {
             if !allow_call { fail p.err("Invalid optional chain from new expression") }
+            let mark = p.tok.start
             p.advance()?
             in_chain = true
             called = true
             if p.ts { let _ = p.ts_call_types() }
             if p.is_punct(P_LPAREN) {
-                let at = p.call_pos(e)
+                let at = p.tok.start
                 p.name_no_callee(e)
                 let args = p.parse_arguments()?
                 p.name_not()
@@ -2788,7 +2793,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
                 p.advance()?
                 p.see_private(id)
                 p.note_private(id)
-                e = p.add(N.PrivateMember { obj: e, name: id, optional: true }, at)
+                e = p.add(N.PrivateMember { obj: e, name: id, optional: true }, mark)
             } else {
                 if p.tok.kind == TK_TEMPLATE { fail p.err("Invalid tagged template on optional chain") }
                 if p.tok.kind != TK_NAME { fail p.err_token() }
@@ -2796,10 +2801,11 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
                 let at = p.tok.start
                 p.advance()?
                 p.see_property(id)
-                e = p.add(N.Member { obj: e, name: id, optional: true }, at)
+                name_at = at
+                e = p.add(N.Member { obj: e, name: id, optional: true }, mark)
             }
         } else if p.is_punct(P_LPAREN) && allow_call {
-            let at = p.call_pos(e)
+            let at = p.call_pos(e, name_at)
             p.name_no_callee(e)
             let args = p.parse_arguments()?
             p.name_not()
@@ -2820,8 +2826,12 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
     e
 }
 
+/// Those that do something, in the order of their numbers behind N_HOST + 6.
+pub const NATIVE_NAMES: [str; 3] = ["CollectGarbage", "HaveSameMap", "DebugPrint"]
+
 /// `%Name(…)` for the functions that only tell V8's compilers what to do. There are none here: the arguments are
 /// evaluated and the result is undefined, but `%ActiveTierIsTurbofan(f)` is always true. `%IsSmi(x)` works for a number or a variable, as `(x | 0) === x`.
+/// What does something here is a function under a name that no program can write (`Vm.install_natives`).
 priv fn Parser.parse_native(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
@@ -2837,6 +2847,12 @@ priv fn Parser.parse_native(mut p: Parser) -> u32 needs { Stack } fails { Syntax
         let zero = p.add(number_node(0.0), start)
         let int = p.add(N.Binary { op: P_PIPE, l: arg, r: zero }, start)
         return p.add(N.Binary { op: P_SEQ, l: int, r: arg }, start)
+    }
+    if name == NATIVE_NAMES[0] || name == NATIVE_NAMES[1] || name == NATIVE_NAMES[2] {
+        let f = p.add(N.Ident(p.l.pool.intern(utf16_of("%$name"))), start)
+        p.advance()?
+        let args = p.parse_arguments()?
+        return p.add(N.Call { callee: f, args: args_of(args, false) }, start)
     }
     if !(name == "PrepareFunctionForOptimization" || name == "OptimizeFunctionOnNextCall" || name == "OptimizeMaglevOnNextCall" || name == "OptimizeOsr"
         || name == "NeverOptimizeFunction" || name == "DeoptimizeFunction" || name == "ClearFunctionFeedback" || name == "WaitForBackgroundOptimization" || name == "FinalizeOptimization"

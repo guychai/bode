@@ -177,7 +177,7 @@ pub const WORDS_LAST_JOIN: u64 = 326
 pub const WORDS_SUMS: u64 = 616
 pub const SUMS: u64 = 8
 /// The same for one string in a variable that functions share (SUM_SHARED), or 0. Each read of any such variable forgets it.
-pub const WORDS_SHARED_SUM: u64 = 620
+pub const WORDS_SHARED_SUM: u64 = 652
 /// So many arguments a call may have (`most_args`).
 pub const WORDS_ARGS: u64 = 327
 /// The scopes of functions that have no frame, by how many calls lead there: INLINE_DEEPEST + 2 words.
@@ -205,7 +205,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 621] = [0; 621]
+    words: [u64; 653] = [0; 653]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -517,6 +517,8 @@ pub struct JitState {
     /// One more than the exit by which a batch was left for the next job, or 0. (0 is an exit too, the first after all code was dropped.)
     went_on: u64 = 0
     async_out: u64 = 0
+    /// Shared code: whether an object is known to have no `then` (`jit_shared_plain`).
+    thenless: u64 = 0
     ended: u64 = 0
     outdated: bool = false
     /// Taken exits by instruction, for the log.
@@ -548,7 +550,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w.starts_with("serve:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.serve = n.to_u64() } }
         else if w.starts_with("budget:") { if (try std.num.parse_f64(w[7..w.len()])) is .Ok(n) { vm.jit.budget = n.to_u64() * 1000 } }
         else if w.starts_with("long:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.long = n.to_u64() * 1000 } }
-        else if w == "check" || w == "check:2" { vm.jit.checked = true; vm.jit.checking = if w == "check" { 1 } else { 2 } }
+        else if w == "check" || w == "check:2" { vm.jit.checked = true; vm.jit.checking = if w == "check" { 1 } else { 2 }; vm.jit.checks.room() }
         else if w.starts_with("check:tell") {
             vm.jit.telling = 100
             if w.len() > 11 { vm.jit.tell_to = std.bytes.of_str("${w[11..w.len()]}\0") }
@@ -1473,30 +1475,33 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) -> u64 {
         a.jcc(CC_B, more)
         a.bind(all)
     }
-    if locals - placed <= 12 { for i in placed..locals { a.store64_i(mem(R14, (i * 16).to_i32()), l.undef.to_i32()) } } else {
-        // two in each step, of which many are done in a loop; programs that others wrote together and made small have functions with hundreds
-        a.zero_wide(0)
-        let i = placed
-        if locals - placed > CLEARED_IN_LINE {
-            let more = a.label()
-            let rounds = (locals - placed) / 8
-            a.lea(RCX, mem(R14, (placed * 16).to_i32()))
-            a.lea(RAX, mem(R14, ((placed + rounds * 8) * 16).to_i32()))
-            a.bind(more)
-            for k in 0..4i32 { a.store_wide(RCX, k * 32, 0) }
-            a.add_i(RCX, 128)
-            a.cmp(RCX, RAX)
-            a.jcc(CC_B, more)
-            i += rounds * 8
-        }
-        while i + 2 <= locals { a.store_wide(R14, (i * 16).to_i32(), 0); i += 2 }
-        if i < locals { a.store64_i(mem(R14, (i * 16).to_i32()), l.undef.to_i32()) }
-    }
+    clear_slots(mut a, l, placed.to_u64(), locals.to_u64())
     door
 }
 
-/// So many locals become undefined without a loop where a function begins.
-const CLEARED_IN_LINE: u32 = 32
+/// Makes the slots of a frame from `from` up to `to` undefined. Functions that a tool made of many have a hundred locals and more, and to clear one after the other took a tenth of the time
+/// of a page by React.
+fn clear_slots(mut a: Asm, l: JitLayout, from: u64, to: u64) {
+    if l.undef != 0 || to < from + 3 { for i in from..to { a.store64_i(mem(R14, (i * 16).to_i32()), l.undef.to_i32()) }; return }
+    let i = from
+    a.wide_zero()
+    if to - from > 32 {
+        let more = a.label()
+        let rounds = (to - from) / 8
+        a.lea(RCX, mem(R14, (from * 16).to_i32()))
+        a.lea(RAX, mem(R14, ((from + rounds * 8) * 16).to_i32()))
+        a.bind(more)
+        for at in [0i32, 32, 64, 96] { a.wide_m(WIDE_STORE, 0, 0, RCX, at) }
+        a.add_i(RCX, 128)
+        a.cmp(RCX, RAX)
+        a.jcc(CC_B, more)
+        i += rounds * 8
+    }
+    while i + 2 <= to { a.wide_m(WIDE_STORE, 0, 0, R14, (i * 16).to_i32()); i += 2 }
+    if i < to { a.store64_i(mem(R14, (i * 16).to_i32()), 0) }
+}
+/// vmovdqu [m], ymm, for `Asm.wide_m`.
+const WIDE_STORE: u32 = 0x2017F
 
 /// Room on the machine's stack for the values in registers, in units of 16 bytes.
 const ROOM_X: i32 = 18
@@ -2213,7 +2218,18 @@ priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) -> bool needs { Units } {
         .DefineProp(a) | .DefinePropSeen(a) | .DefinePropIc { atom: a, .. } => vm.jit_enter_place(vm.stack[n - 2], a, true),
         .SetElem | .DefineElem => { let k = vm.jit_place_name(vm.stack[n - 2]); if k != NAME_NOWHERE { vm.jit_may_spread(vm.stack[n - 3], k) }; k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
         .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
+        // (of a class that says itself what its objects are, only the interpreter asks that)
+        .InstanceOf => {
+            let f = vm.stack[n - 1]
+            f is .Obj(o) && vm.builtin_id(vm.jit_sample(o, .Sym(SYM_HAS_INSTANCE))) == N_FUNCTION + 6 && vm.jit_enter_place(f, NAME_SYMBOL | SYM_HAS_INSTANCE, false) && vm.jit_enter_place(f, A_PROTOTYPE, false)
+        },
         .In => { let k = vm.jit_place_name(vm.stack[n - 2]); let o = vm.jit_behind(vm.stack[n - 1], A_HAS); vm.jit_enter_place(o, k, false) },
+        .DynProbe { hops, name } => {
+            let e = vm.env_at(hops)
+            let o = vm.env_get(e, 0)
+            let hidden = vm.jit_place_name(.Sym(SYM_UNSCOPABLES))
+            vm.jit_enter_place(o, hidden, false) && vm.jit_enter_place(o, name, false)
+        },
         // Reflect.get, Reflect.has and Reflect.set of an object, a key and what comes after that
         .Call(2) | .Call(3) | .Call(4) => {
             let at = n - (match op { .Call(argc) => argc.to_u64(), _ => 0 })

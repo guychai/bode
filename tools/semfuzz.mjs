@@ -393,6 +393,9 @@ const STAYS = [
     const name = /^\((?:async )?function\*? ?\([^)]*\.\.\.(\w+)\)/.exec(text)?.[1];
     return name !== undefined && new RegExp(`eval\\(.*var ${name}\\b`).test(text) && entries(a).length === entries(b).length;
   },
+  // `arguments` declared by a sloppy eval among the parameters is there already: a SyntaxError (test262: language/eval-code/direct/func-decl-no-pre-existing-arguments-bindings-are-present-declare-arguments.js
+  // and its like). V8 declares it once more
+  (a, b, text) => /eval\(.*(var|function\*?) arguments\b/s.test(text) && b.includes("SyntaxError:Identifier 'arguments' has already been declared") && !a.includes("'arguments' has already"),
   // `yield*` of something that cannot be iterated, in what a call gets: V8 says of the function that is called that it cannot be iterated, or is no function
   (a, b, text) => {
     const but = (line) => line.replaceAll(/TypeError:[^=]+? is not (a function|iterable( \(cannot read property Symbol\(Symbol\.iterator\)\))?)/g, '');
