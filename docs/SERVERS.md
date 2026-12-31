@@ -372,3 +372,19 @@ What was looked at and left:
 - **Small answers over HTTP/2** make the same system calls, bytes and frames as in Node. The time is spread over streams, events and frames, without a single cause.
 - **Large answers over HTTP/2** are copied once into frames, and once more when they are sealed.
 - **WebSockets with compression**: steps of zlib's streams, which work in other threads and are waited for.
+
+# After the headers that come again
+
+Counted on 2026-12-31: of the 45,000 instructions that a request of `hello` takes outside of the kernel, reading its head took 7,000, and these read the same bytes as for the request before. What clients send again
+and again is kept now ("Heads that come again" in `ARCHITECTURE.md`), names are found in small dictionaries without a call to the engine, and streams tell from the bits of their state whether they are
+writable or destroyed. What it brings, µs of processor time, the least of 10 rounds (run 52947621768):
+
+| | before | now | Node | now / Node |
+|---|---|---|---|---|
+| `hello` | 9.6 | 9.3 | 7.8 | 1.19 |
+| `json` | 16.0 | 15.0 | 14.2 | 1.06 |
+| `proxy` | 44.2 | 45.1 | 32.5 | 1.39 |
+| `fetch` | 63.2 | 62.9 | 85.1 | 0.74 |
+
+3 % of `hello`, perhaps 6 % of `json`, and nothing that could be told from the noise for the others. The rest is flat: four ticks take 260 instructions each, writing the text of an answer 1,300, and telling the
+listeners 1,300. `proxy` reads and writes two heads for each request and has the most left.
