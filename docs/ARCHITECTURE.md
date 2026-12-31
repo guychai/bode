@@ -2309,6 +2309,7 @@ code asks that already. What runs without a JIT still needs the layout of object
 | The library's image | mapped where objects need it | copied unless pages have 4 KB; its sections lie at multiples of 64 KB | `Sheet.spread`, `tools/gen_image.mjs` |
 | Addresses | 47 bits | 48 bits, or 39 with some kernels | `WASM_SPAN`, `STACK_FROM` |
 | Calls of C | System V | AAPCS64 | `napi_arm64.blood`, `node_ffi.blood` |
+| `char` of C | with a sign | without | `lib/ffi.js` |
 | `uv_loop_t`, numbers of calls for sockets | 848 bytes | 856 bytes, others | `addons_uv.js`, `addons_udp.js` |
 
 Structs that the C library fills are read at the same places otherwise: `stat` is not used (`statx` is the same everywhere), and those of sockets, directories, times and signals do not differ.
