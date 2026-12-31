@@ -2,18 +2,18 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5830 / 5885 passed.** 152 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5854 / 5889 passed.** 148 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
-| http | 436 | 437 | 0 | 2 |
+| http | 437 | 437 | 0 | 2 |
 | fs | 368 | 368 | 11 | 22 |
 | http2 | 327 | 327 | 1 | 1 |
-| tls | 253 | 258 | 3 | 6 |
-| es-module | 243 | 245 | 1 | 5 |
+| tls | 254 | 258 | 3 | 6 |
+| es-module | 245 | 245 | 1 | 5 |
 | stream | 236 | 236 | 0 | 4 |
-| net | 176 | 178 | 0 | 3 |
-| crypto | 163 | 167 | 11 | 6 |
+| net | 178 | 178 | 0 | 3 |
+| crypto | 168 | 171 | 7 | 6 |
 | worker | 148 | 148 | 0 | 7 |
 | vfs | 124 | 124 | 0 | 3 |
 | child | 117 | 117 | 2 | 3 |
@@ -37,7 +37,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | addons | 71 | 71 | 1 | 11 |
 | diagnostics | 71 | 71 | 1 | 0 |
 | whatwg | 71 | 71 | 0 | 11 |
-| pummel | 55 | 69 | 3 | 1 |
+| pummel | 61 | 69 | 3 | 1 |
 | timers | 58 | 58 | 0 | 3 |
 | js-native-api | 56 | 56 | 0 | 0 |
 | async | 54 | 54 | 0 | 3 |
@@ -66,9 +66,9 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | promise | 20 | 20 | 0 | 0 |
 | readline | 20 | 20 | 0 | 2 |
 | fastutf8stream | 17 | 17 | 0 | 0 |
-| trace | 14 | 17 | 1 | 0 |
+| trace | 15 | 17 | 1 | 0 |
 | trace_events | 17 | 17 | 0 | 0 |
-| internal | 15 | 16 | 0 | 14 |
+| internal | 16 | 16 | 0 | 14 |
 | path | 16 | 16 | 1 | 0 |
 | url | 15 | 15 | 0 | 0 |
 | webstreams | 15 | 15 | 0 | 1 |
