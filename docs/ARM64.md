@@ -113,3 +113,12 @@ Two things are not as on x86-64:
 (`0xFFF90006` takes two). With three of these tags in x25 to x27, which nothing else uses, each such comparison was one instruction instead of three. tsc, webpack, eslint, prettier and babel took as
 long as before (+0.1 and +0.7 %, where the same binary twice differed by 0.2 %): the processor makes constants beside other work, and what looks like their time is that of the load before them. So fewer
 instructions alone are no reason for a change here; what waits for memory or has no machine code at all is.
+
+## What comes next
+
+1. *Batch 13 has to be merged in.* This branch has batch 12. A trial had conflicts in 16 files, five of them generated. To be done there besides:
+   - `src/v8_profile.blood` calls the system by the numbers of x86-64: 39, 186 and 297 (`getpid`, `gettid`, `rt_tgsigqueueinfo`) are 172, 178 and 240 on arm64;
+   - `Asm.wide…` and `Asm.evex…` (32 bytes at once, for AES and for comparing texts) and the new `crypto_fine.blood` have to stay off there: `Vm.cpu_features` asks the processor by `cpuid`;
+   - the new machine code for texts and tables (`jit_text.blood`, `jit_table.blood`) has to be tried with `asmtest`, `BODE_JIT=check` and `jitfuzz`: what the assembler does not know is not used, and named by the check.
+2. *Machine code that is still missing:* the long numbers of RSA (2.3 times what Node takes), ChaCha20 (2.2), MD5 (2).
+3. *Calls through a table, and jumps by one, in WebAssembly* take 3 to 3.5 times what Node takes.
