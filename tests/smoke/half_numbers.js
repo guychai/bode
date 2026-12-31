@@ -1,6 +1,6 @@
 // Half-precision numbers: all 65,536 of them as values and back, and the rounding of others, near the middle between two and at both ends above all.
 'use strict';
-let h = 0; const add = (n) => { h = Math.imul(h ^ n, 16777619) >>> 0; }, view = new DataView(new ArrayBuffer(8)), bits = (x) => { view.setFloat64(0, x); add(view.getUint32(0)); add(view.getUint32(4)); };
+let h = 0; const add = (n) => { h = Math.imul(h ^ n, 16777619) >>> 0; }, view = new DataView(new ArrayBuffer(8)), bits = (x) => { view.setFloat64(0, x === x ? x : -1.5); /* (which bits NaN has is not said) */ add(view.getUint32(0)); add(view.getUint32(4)); };
 const u = new Uint16Array(65536).map((_, i) => i), f = new Float16Array(u.buffer), back = new Uint16Array(1), into = new Float16Array(back.buffer);
 let same = 0;
 for (let i = 0; i < 65536; i++) { bits(f[i]); into[0] = f[i]; if (back[0] === i || (f[i] !== f[i] && back[0] === 0x7e00)) same++; view.setUint16(0, i); if (Object.is(view.getFloat16(0), f[i])) same++; }
