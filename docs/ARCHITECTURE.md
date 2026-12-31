@@ -21,6 +21,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `compile_eval.blood` | Direct/indirect eval, global declaration instantiation, tagged templates |
 | `scope_dynamic.blood` | `with` and sloppy-eval scopes, name references, completion values, Annex B functions, mapped arguments |
 | `parse_early.blood` | Early errors about redeclared names |
+| `parse_order.blood` | Which error is the first in a text that is refused |
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
@@ -538,6 +539,17 @@ An error of syntax is the one that V8 finds first, which is not always the first
 ends, so the error of a name that nobody declares is weighed against the one that ended the class: the earlier place wins. Texts of a program that are only a part of
 what is parsed, as for `Function(...)`, `vm.compileFunction()` and CommonJS files, come with a `Wrap`, which says where the program's own part is: nothing in
 there can end the parameters or the body early, and errors name no place outside of it. `tools/syntaxfuzz.mjs` and `tools/semfuzz.mjs` compare with Node.
+
+**The first error.** A text with several errors is refused for the one that stands first in it, as in V8. The parser finds most of them in order, but names that are declared twice only at the end of
+a block or function, where it is cheap. So `Parser.first_error` reads a refused text once more and notes each declaration as it comes (`parse_order.blood`): that finds `let a; let a` before what is
+wrong behind it, and after an error it still looks at the blocks and functions that are open. A sound text costs nothing of this.
+
+**Mistakes of V8 that bode does not make.** `tools/semfuzz.mjs` leaves them out (`STAYS`), each with its test of test262 or its place in the standard:
+
+- `yield*` and `for await` in async functions over an iterator that is not async, and `Iterator.concat`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
+- `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
+- An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
+- What a class extends is looked at before the keys of its members are evaluated, not after.
 
 **Lengths** that a program can choose are checked before memory is taken: `Vm.fits` refuses a text that is too long before its pieces are put together, and not at the
 end, when all memory may be gone.

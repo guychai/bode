@@ -346,10 +346,33 @@ const run = (bin, texts, env, limit = 60000) => new Promise((done) => {
 });
 const MODES = [['always', { BODE_JIT: 'always' }], ['plain', {}], ['gc', { BODE_JIT: 'always', BODE_GC: 'always,7' }]];
 
-/** What differs and stays, with the reason: see docs/ARCHITECTURE.md, "What differs from Node on purpose". */
+const entries = (line) => line.split(' ');
+/** What differs and stays, with the reason: V8's own mistakes, by the standard and by test262. See "Mistakes of V8 that bode does not make" in docs/ARCHITECTURE.md. */
 const STAYS = [
   // V8 looks at what a class extends after it has evaluated the keys of its members; the standard does so before
   (a, b) => b.includes('Class extends value') && !a.includes('Class extends value'),
+  // V8 closes an iterator that failed itself (`next`, `done`, `value` or what they give) in `yield*` and `for await` of an async function and in Iterator.concat. By the standard only what goes
+  // wrong with a value that came closes it (test262: Iterator/concat/underlying-iterator-not-closed-when-step-throws.js, and `? IteratorStepValue`, AsyncFromSyncIteratorContinuation in the text)
+  (a, b, text) => {
+    if (!/yield\*|for await|Iterator\.concat/.test(text)) return false;
+    const x = entries(a), y = entries(b);
+    let k = 0, last = '';
+    for (const e of x) {
+      if (e === y[k]) k++;
+      else if (!/^return=/.test(e) || !/^(next|throw)=/.test(last)) return false;
+      last = e;
+    }
+    return k === y.length;
+  },
+  // more than Number.MAX_SAFE_INTEGER is a RangeError for `take` and `drop` since 2025 (test262: Iterator/prototype/drop/limit-rangeerror.js), which V8 does not have yet
+  (a, b, text) => /2 \*\* 53/.test(text) && b.includes('RangeError:9007199254740992 must be positive') && !a.includes('RangeError:9007199254740992'),
+  // in a `with`, V8 looks for the variable that is assigned to only when it has the value; the standard does so before and then once more
+  // (test262: language/statements/with/set-mutable-binding-idref-with-proxy-env.js). So a proxy there is asked more often, and in another order
+  (a, b, text) => {
+    if (!text.includes('has(t, k)')) return false;
+    const other = (line) => entries(line).filter((e) => !/^has=/.test(e)).join(' '), asked = (line) => entries(line).filter((e) => /^has=/.test(e)), more = asked(b);
+    return other(a) === other(b) && asked(a).every((e) => { const k = more.indexOf(e); if (k >= 0) more.splice(k, 1); return k >= 0; });
+  },
 ];
 const same = (a, b, text) => a === b || STAYS.some((f) => f(a, b, text));
 
