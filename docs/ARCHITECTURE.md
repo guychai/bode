@@ -412,6 +412,8 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   what is freed long before its memory is used again is no longer in the cache then. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
+- **Before a program sleeps** (`give_back` in `node_bind.blood`) it collects once if blocks of 32 MB and more in all were made since the last time and are more than the rest of the heap (`Vm.large_waits`).
+  The collection that such a block brings on finds it in use, mostly, and the next one is far away. It looks only at what the program can reach, as `gc()` does, since the stack still has numbers of what was in use.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
   are used only after the next collection.
 - **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
@@ -839,6 +841,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 
 - **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
   that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
+  time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
+  such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.
 - **Descriptors.** An engine closes those it opened and no others, as a number that is closed twice may be a file of another engine by then. Every descriptor
   that a native opens for JavaScript goes through `Vm.fd_num` or `fd_opened`, and every one that it closes through `fd_close` or `fd_closing`; a worker's are closed
   with its engine. Closing one of another thread gives `EBADF`, and `BODE_THREADS=log` prints a line for it: such a line without
@@ -1027,6 +1032,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   Limits exist for the size of chains, for empty records, warnings and key updates in a row, and for each type of message
   (`kMostMessage`, as in OpenSSL). Type and size are looked at before the rest of a message is there, and one that comes in
   many pieces costs no more than in one.
+- **Hellos and errors are OpenSSL's**: the same extensions in the same order, checks in the same order, and the code of the error is that of the first thing wrong. So a peer
+  cannot tell bode from Node by them, and `tools/tlsfuzz.mjs` can damage the same byte in both; what stays different is in its `known()`, with the reasons. Where OpenSSL lets pass what
+  a standard forbids (a server's answer with an extension that nobody knows), the standard counts. `tests/smoke/tls_damaged.js` has 170 changed messages with what Node says of each.
 - **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
   branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
   decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
