@@ -143,6 +143,11 @@ fn Gen.names_in(mut g: Gen, db: u32, sql: str) needs { Sys } fails { SqlErr } {
             let t = TabRef { db, no: no.to_u32() }
             let tb = g.table(t)
             g.hit(t, s.at)
+            if g.ren.plain {
+                // (what other tables refer to changes where foreign keys count)
+                if g.c.flag(CF_FK) { for k in s.cons { if k.kind == 'f' { let to = g.c.dbs[d].table(g.a.text(k.to)); if to >= 0 { g.hit(TabRef { db, no: to.to_u32() }, k.to_at) } } } }
+                return
+            }
             for i in 0..s.cols.len() { g.found(t, i.to_i32(), s.cols[i].at, -1) }
             for i in 0..s.cols.len() { if s.cols[i].gen_e != 0 { g.self_names(s.cols[i].gen_e, t, NF_GEN_COL)? } }
             for k in s.cons {
@@ -159,10 +164,11 @@ fn Gen.names_in(mut g: Gen, db: u32, sql: str) needs { Sys } fails { SqlErr } {
             if no < 0 { fail logic_err("no such table: ${g.db_name(db)}.${g.a.text(s.table)}") }
             let t = TabRef { db, no: no.to_u32() }
             g.hit(t, s.table_at)
+            if g.ren.plain { return }
             for i in 0..g.a.len(s.cols) { g.self_names(g.a.item(s.cols, i).e, t, NF_INDEX)? }
             g.self_names(s.where_, t, NF_PARTIAL)?
         },
-        .CreateView(s) => { g.fix_db(s.sel, db); g.resolve_select(s.sel)? },
+        .CreateView(s) => { if !g.ren.plain { g.fix_db(s.sel, db); g.resolve_select(s.sel)? } },
         .CreateTrigger(s) => g.trigger_names(s, db)?,
         _ => (),
     }
@@ -183,6 +189,7 @@ fn Gen.trigger_names(mut g: Gen, s: CreateTrigger, db: u32) needs { Sys } fails 
     if db != 1 { let k = g.c.dbs[db.to_u64()].table(tname); if k < 0 { fail logic_err("no such table: ${g.db_name(db)}.$tname") }; r = TabRef { db, no: k.to_u32() } }
     else { r = g.locate(tname, g.opt(s.table_db), false)? }
     g.hit(r, s.table_at)
+    if g.ren.plain { return }
     g.hit_list(r, s.cols)
     let of = r
     if g.table_kind(r) == 'v' { let v = g.columns_of(r)?; v.kind = 'v'; of = g.add_eph(move v) }
@@ -279,6 +286,19 @@ fn Conn.test_schema(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr
         if d == 1 { break }
     }
 }
+/// With `legacy_alter_table` views and triggers are not tested, but SQLite looks for texts in double quotes in them, and fails without a reason if one is wrong.
+fn Conn.test_quotes(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
+    if !c.flag(CF_LEGACY_ALTER) { return }
+    for i in [d, 1u64] {
+        for (_, row) in c.schema_rows(i)? {
+            let kind = row[0].to_text()
+            if kind != "view" && kind != "trigger" { continue }
+            let r = try c.find_names(i, kind, row[4].to_text(), move Ren {})
+            if move r is .Err(_) { fail plain_err(ERROR) }
+        }
+        if d == 1 { break }
+    }
+}
 /// The indexes first, as they are made when the schema is read. An index is made with the computed columns and checks of its table: if that is wrong too, it is the error.
 /// A name in double quotes that is not found is a text at that time: test_schema() says so afterwards, in the order of the schema.
 fn Conn.test_indexes(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr } {
@@ -306,7 +326,7 @@ fn Conn.alter_step(mut c: Conn, k: Native) needs { Sys } fails { SqlErr } {
     if no < 0 { fail plain_err(CORRUPT) }
     let t = c.dbs[d].tabs[no.to_u64()].clone()
     if k.n == 1 || k.n == 2 { c.rename(d, k, t, no.to_u32())?; return }
-    if k.n == 4 { c.test_schema(d, "")? }
+    if k.n == 4 { c.test_schema(d, "")?; c.test_quotes(d)? }
     let some = c.bts[bt].count(t.root)? > 0
     if some { for m in k.list { fail logic_err(m.clone()) } }
     let z: [u8] = t.sql
@@ -453,6 +473,7 @@ fn Conn.drop_values(mut c: Conn, d: u64, t: Table, col: i32) needs { Sys } fails
 }
 fn Conn.rename(mut c: Conn, d: u64, k: Native, t: Table, no: u32) needs { Sys } fails { SqlErr } {
     c.test_schema(d, "")?
+    if k.n != 1 { c.test_quotes(d)? }
     let legacy = c.flag(CF_LEGACY_ALTER)
     let me = TabRef { db: d.to_u32(), no }
     let col: i32 = if k.n == 1 { -2 } else { t.find(k.b) }
@@ -472,9 +493,9 @@ fn Conn.rename(mut c: Conn, d: u64, k: Native, t: Table, no: u32) needs { Sys } 
                 }
             } else {
                 let sql = row[4].to_text()
-                let f = try c.find_names(i, kind, sql, move Ren { on: true, tab: me, col })
+                let f = try c.find_names(i, kind, sql, move Ren { on: true, plain: legacy && k.n == 1, tab: me, col })
                 let hits: Vec<i32> = []
-                match move f { .Ok(l) => hits = move l, .Err(e) => { if !legacy { fail logic_err("error in $kind ${row[1].to_text()}: ${e.msg}") } } }
+                match move f { .Ok(l) => hits = move l, .Err(e) => { if !legacy { fail logic_err("error in $kind ${row[1].to_text()}: ${e.msg}") } else if k.n != 1 { fail plain_err(ERROR) } } }
                 if hits.len() > 0 { r[4] = text_val(replace_names(sql, hits, k.c, quoted)) }
             }
             if k.n == 1 && i == d && eq_name(row[2].to_text(), t.name) {
