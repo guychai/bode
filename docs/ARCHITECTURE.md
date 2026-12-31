@@ -95,6 +95,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
   lie like the values of properties, but it has no shape.
+  An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
+  and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`).
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
@@ -197,7 +199,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   of the object's shape. Whoever changes properties, `proto` or `extensible` has to use `push_prop`,
   `remove_prop`, `set_flags`, `put` or `change_proto`. Storing a value (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
   Every object with a property has a shape. Shapes along one line of added properties share a table of keys; each knows how many are its own. A dictionary, and a
-  prototype that changes, has a shape and a table to itself, changed in place.
+  prototype that changes, has a shape and a table to itself, changed in place. An object becomes a dictionary with its 129th property (`SHAPE_PROPS`), unless its last ones are
+  indexes that go on one by one below 1024: machine code finds such a run by the object's shape in one table (`Vm.enter_run`), whatever the index.
   Deleting from an object with more than 24 properties (`PROPS_LINEAR`) moves nothing: the key becomes `SYM_GONE`, a private symbol, with no flags and the value undefined,
   and when more than half are such gaps, `close_gaps` moves the others together. What goes through all properties passes over private symbols, or has to look for this one.
 - **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
