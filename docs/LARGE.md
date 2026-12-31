@@ -364,6 +364,54 @@ webpack 3.3 times. More than half are in functions that are a part of others, as
 - **Other limits** make no difference beyond chance in five large programs, with eleven rounds in turns: fewer versions where paths meet (2 or 1 for 3), none beyond that in loops, 4,000 instructions of other functions instead of 12,000,
   exits that get a piece after 4 or 12 times instead of 6.
 
+## Shorter ways: counted, and not built
+
+Would it save anything to stop translating a way after some instructions, and to go on where that is reached? Simulated on what was translated, with a mark for each instruction that ran (`tools/count/short.mjs` of
+`wip/shares`, runs 52912614003 and 52914208552), at 8 µs for a piece and 0.8 for an instruction with its exits. In part of the time that all pieces take:
+
+| | tsc | babel | eslint | webpack | prettier |
+|---|---|---|---|---|---|
+| Nothing that never ran, known beforehand | 17 % | 18 | 17 | 20 | 16 |
+| A stop every 16 instructions | -3 to 1 | -9 to -1 | -9 to 1 | -9 to -2 | -9 to -3 |
+| Every 32 | 3 to 5 | 2 to 6 | 2 to 6 | 2 to 6 | 1 to 4 |
+| Every 48 | 4 to 5 | 4 to 6 | 4 to 7 | 5 to 8 | 2 to 4 |
+
+- That is 1 % of tsc at best, as pieces are a quarter of its time.
+- **Not at forks either**: four fifths of what never ran are behind a comparison or a branch, but only 10 to 24 % of what is behind one never runs. A stop saves 14 to 24 µs then, and takes 9 in all other cases:
+  it does not pay behind any kind of instruction.
+- What is left is the 8 µs that each of 48,600 pieces takes. 7,400 of the ways of tsc translate nothing, they lead to code there is.
+
+## Calls of built-in functions from machine code
+
+A call of a function that does next to nothing (`Object.is`, `isFinite`) takes 32 ns, in Node 0.5 to 12: 12 ns of machine code (what is in registers goes home, out, in again), 8 in `jit_through`, 3 in `call_native`, the
+rest in the function. No single place is more than 2 ns. Machine code cannot call them itself, as C cannot be handed the Vm.
+
+| | tsc | babel | eslint | webpack | prettier | serve |
+|---|---|---|---|---|---|---|
+| Such calls from machine code | 73,000 | 71,000 | 36,000 | 17,000 | 129,000 | 560,000 |
+| If each took 10 ns less | 0.03 % | 0.10 | 0.04 | 0.02 | 0.09 | 0.18 |
+
+So a shorter way for all of them is worth nothing to a program; what programs call most is done in machine code already. It is worth to look at what such a function does itself: the most in prettier was `repeat`.
+
+## Sorting short lists
+
+Nanoseconds for a copy and its `sort`, least of several rounds (run 52926818363, before and now with the same Blood; the profile did not know the new code):
+
+| Elements | 2 | 5 | 10 | 20 | 50 | 200 |
+|---|---|---|---|---|---|---|
+| Numbers, no function: before | 237 | 607 | 1,807 | 5,054 | 17,583 | 102,902 |
+| now | 125 | 209 | 282 | 781 | 2,115 | 13,139 |
+| Node | 100 | 209 | 461 | 920 | 4,050 | 22,897 |
+| Texts, no function: before | 147 | 270 | 403 | 686 | 3,016 | 21,962 |
+| now | 114 | 151 | 324 | 776 | 3,697 | 22,926 |
+| Node | 92 | 146 | 307 | 691 | 3,896 | 23,871 |
+
+- Without a function numbers were made to texts anew for each comparison. A whole number has a key now that is in the order of the texts (`text_key`), and other values get their text once. Up to 16 numbers or texts are
+  sorted where they are (`sort_few`).
+- With a function, lists up to 63 are one run, and need no lists of runs: 8 to 16 % less for 2 to 50 elements (run 52927984553). Longer ones take the same time when a program sorts only those; after many short ones it was
+  anything from 13 % more to 38 % less, by which code was made first.
+- `(a, b) => a.localeCompare(b)` takes 2.1 to 3 times Node's time: each comparison is a call of a built-in function (see above).
+
 ## JSON.stringify by kinds of values
 
 Nanoseconds for a call, least of four rounds in turn, bode built without a profile, on GitHub's machines (`tools/count/json_kinds.js` of the branch `wip/shares`):
