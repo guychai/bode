@@ -1053,7 +1053,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 | `lib/internal/tls/engine.js` | `Connection`: one side as a machine that is given bytes and gives bytes. Records, alerts, key changes, renegotiation |
 | `lib/internal/tls/client.js`, `server.js` | The handshakes, as generators that ask for one message at a time |
 | `lib/internal/tls/peer.js`, `verify.js`, `roots.js` | Certificates and signatures of the other side; chains, name constraints, revocation lists; the trusted roots |
-| `lib/internal/tls/context.js`, `session.js`, `ciphers.js`, `groups.js`, `schemes.js` | `SecureContext`, sessions and tickets, and what can be negotiated |
+| `lib/internal/tls/context.js`, `session.js`, `ciphers.js`, `groups.js`, `schemes.js` | `SecureContext`, sessions and tickets, and what can be negotiated. Lists of ciphers may name suites without encryption and SRP, as in Node, but these are never offered or taken, at no level of security |
 | `lib/internal/tls/wrap.js` | `TLSWrap`, the handle: a `Connection` between a socket and the stream below it |
 | `lib/internal/tls/socket.js`, `common.js` | `TLSSocket`, `Server`, `connect()`, `createSecureContext()` |
 | `lib/internal/js_stream_socket.js` | A socket over any Duplex, so that TLS can run over it, or over other TLS |
