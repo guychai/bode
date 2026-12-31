@@ -36,20 +36,32 @@ fn Bt.make_cell(mut b: Bt, intkey: bool, rowid: i64, data: [u8]) -> Vec<u8> need
 /// saved with its key.
 pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) needs { Sys } fails { SqlErr } {
     b.relieve()
-    let end = !c.index && side < 0 && c.near == NEAR_END && rowid > c.mark && b.still(c)
+    let end = side < 0 && b.still(c) && (if c.index { c.near == NEAR_KEY && c.last } else { c.near == NEAR_END && rowid > c.mark })
     b.changes(mut c)
     if c.state == CU_INVALID && c.path.len() == 0 { c.path.push(Step { no: c.root }) }
     else if c.state == CU_INVALID { c.path.truncate(1); c.path[0] = Step { no: c.root } }
     let d = c.path.len() - 1
     let i = b.node(c.path[d].no)?
     let at = c.path[d].at
-    if side != 0 && b.pages[i].leaf && b.auto_vacuum == 0 && data.len() <= b.max_local(!c.index) {
-        // the usual case: a new entry that fits is written into the page at once
+    if b.pages[i].leaf && b.auto_vacuum == 0 && data.len() <= b.max_local(!c.index) {
+        // the usual case: an entry that fits is written into the page at once
         let n = varint_len(data.len()) + (if c.index { 0 } else { varint_len(rowid.cast_unsigned()) }) + data.len()
-        if std.num.max(n, 4) + 2 <= b.free_bytes(i)? {
-            b.touch(i)
-            if b.pages[i].ncell > 0 && side < 0 { at += 1; c.path[d].at = at }
-            let p = b.new_cell(i, at, std.num.max(n, 4))?
+        let size = std.num.max(n, 4)
+        let p: u64 = 0
+        if side != 0 {
+            if size + 2 <= b.free_bytes(i)? {
+                b.touch(i)
+                if b.pages[i].ncell > 0 && side < 0 { at += 1; c.path[d].at = at }
+                p = b.new_cell(i, at, size)?
+            }
+        } else {
+            let old = b.cell(i, at)?
+            if old.overflow != 0 { }
+            else if old.size == size { b.touch(i); p = b.cell_at(i, at)?; if p + size > b.usable { fail corrupt() } }
+            else if size <= b.free_bytes(i)? + old.size { b.touch(i); b.drop_cell(i, at, old.size)?; p = b.new_cell(i, at, size)? }
+            // (a page that a shorter entry leaves emptier stays as it is, as in SQLite)
+        }
+        if p != 0 {
             p = put_varint(mut b.pages[i].data, p, data.len())
             if !c.index { p = put_varint(mut b.pages[i].data, p, rowid.cast_unsigned()) }
             b.pages[i].data.copy_from_slice(p, data, 0, data.len())
@@ -57,7 +69,7 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
             c.version = b.version
             c.skip = 0
             c.state = CU_VALID
-            if end { b.know(mut c, NEAR_END, rowid, -1) }
+            if end { b.know(mut c, if c.index { NEAR_KEY } else { NEAR_END }, if c.index { -1 } else { rowid }, -1) }
             return
         }
     }
@@ -95,8 +107,7 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
     i = b.node(c.path[d].no)?
     if cell.len() + 2 <= b.free_bytes(i)? {
         b.put_cell(i, at, cell.view_of())?
-        // (a page that a shorter entry leaves emptier stays as it is, as in SQLite)
-        if end { b.know(mut c, NEAR_END, rowid, -1) }
+        if end && !c.index { b.know(mut c, NEAR_END, rowid, -1) }
         return
     }
     if c.index { c.key.clear(); c.key.push_bytes(data) } else { c.rowid = rowid }
@@ -282,6 +293,7 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
         let from = b.cell_at(p, first + k)?
         dividers.push(b.pages[p].data.slice(from, from + cell.size))
     }
+    let most = b.small_most()
     for k in 0..count {
         let i = b.node(old[k])?
         if k == 0 { leaf = b.pages[i].leaf; intkey = b.pages[i].intkey; kind = b.pages[i].data[b.pages[i].hdr] }
@@ -292,6 +304,9 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
         let c: u64 = 0
         let total = b.pages[i].ncell + (if mine { over.len() } else { 0 })
         let o: u64 = 0
+        // the page as a whole, and where its cells are in it
+        let base = buf.len()
+        buf.push_bytes(b.pages[i].data[0..b.usable])
         for x in 0..total {
             if mine && o < over.len() && over[o].at == x {
                 ats.push(buf.len())
@@ -302,11 +317,10 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
                 continue
             }
             let from = b.cell_at(i, c)?
-            let size = b.read_cell(b.pages[i].data.view_of(), from, leaf, intkey).size
+            let size = b.size_at(b.pages[i].data.view_of(), from, leaf, intkey, most)
             if from + size > b.usable { fail corrupt() }
-            ats.push(buf.len())
+            ats.push(base + from)
             lens.push(size)
-            buf.push_bytes(b.pages[i].data[from..from + size])
             extra += size + 2
             c += 1
         }
@@ -396,13 +410,25 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
         let to = cnt[j]
         let top = b.usable
         let cells = b.pages[i].cells
-        for x in from..to {
-            top -= lens[x]
-            b.pages[i].data.copy_from_slice(top, buf.view_of(), ats[x], lens[x])
-            b.pages[i].data.put_u16_be(cells + (x - from) * 2, top.to_u16())
+        let x = from
+        while x < to {
+            // cells that lay one before the other go there together
+            let start = ats[x]
+            let n = lens[x]
+            b.pages[i].data.put_u16_be(cells + (x - from) * 2, (top - n).to_u16())
+            x += 1
+            while x < to && ats[x] + lens[x] == start {
+                start = ats[x]
+                n += lens[x]
+                b.pages[i].data.put_u16_be(cells + (x - from) * 2, (top - n).to_u16())
+                x += 1
+            }
+            top -= n
+            b.pages[i].data.copy_from_slice(top, buf.view_of(), start, n)
         }
         if top < cells + (to - from) * 2 { fail corrupt() }
         b.pages[i].ncell = to - from
+        b.pages[i].free = -1
         b.pages[i].data.put_u16_be(b.pages[i].hdr + 3, (to - from).to_u16())
         b.pages[i].data.put_u16_be(b.pages[i].hdr + 5, (top & 0xFFFF).to_u16())
         from = to
