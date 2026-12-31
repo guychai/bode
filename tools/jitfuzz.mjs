@@ -237,7 +237,7 @@ class Maker {
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
     if (!KINDS && r.chance(SCOPES && d < 2 ? 0.6 : 0.02)) return this.scopes(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
-    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154, 166, 166, 167, 167, 169, 169, 170, 170, 173, 173]) : BOUND && d < 2 && r.chance(0.5) ? r.of([164, 175, 175]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162, 171, 171, 177, 177]) : r.int(d > 2 ? 15 : 180);
+    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154, 166, 166, 167, 167, 169, 169, 170, 170, 173, 173]) : BOUND && d < 2 && r.chance(0.5) ? r.of([164, 175, 175]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162, 171, 171, 177, 177]) : r.int(d > 2 ? 15 : 181);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -732,6 +732,19 @@ class Maker {
         return `${pad}if (TURN) { const sy = Symbol('sy'), e = [], q = { '-1': 'q', 0: 'n' }, at = (l, i) => l[i], vs = [1, 0, 'a', 'b' + String('c'), sy, e, 1.5, null, true, 7n, -0, undefined, NaN]; let z, t = 'abca';
 ${pad}  const ls = [[1, 0, 'a', 'bc', sy, e, 1, 0, 'a'], [], [1.5, 2, , 3], ['a', 'bc', 'a'], [-0, NaN, null, undefined, true], Array.from({ length: 30 }, (_, i) => i % 7), Object.freeze([1, 0, 1]), Object.assign([1], { '-1': 'own' })]; let l = ls[${r.int(6)}];
 ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally { for (const p of [Array, String, Object]) delete p.prototype[-1]; } }\n`;
+      }
+      case 180: { // short lists joined, with elements and separators of all kinds, while lists, elements, prototypes and `join` itself change, also within the toString of an element
+        const x = () => r.of(['vs[j % vs.length]', 'vs[j % 5]', 'vs[j % 5]', 'j', 'j & 7', '-j', 'j / 4', '"k" + (j & 3)', 'long', 'rope', 's', 'undefined', 'null', '""', '"é"', 'j < 60 ? j : o', 'j * 1e20', '[j, 2]', 'l']);
+        const sep = () => r.of(['', '', '"."', '"."', '", "', '""', 's2', 'j < 50 ? "-" : 5', 'undefined', 'j % 30 ? "/" : { toString: () => (l.push(j), "+") }', 'rope', 'long']);
+        const list = () => r.of([() => `[${x()}, ${x()}, ${x()}]`, () => `[${x()}, ${x()}]`, () => `[${x()}]`, () => 'l', () => 'l', () => 'ls[j % ls.length]', () => `ls[${r.int(4)}]`, () => 'l.slice(j & 1)', () => `[${x()}, , ${x()}]`, () => '[]'])();
+        const amid = (e) => !e ? e : r.of([e, e, e, e, `(j === ${30 + r.int(60)} ? (${r.of(['l.length = 1', 'l[1] = o', 'l.push("p")', 'delete l[0]', 'Object.freeze(l)', 'Array.prototype[1] = "up"', 'Array.prototype.join = mine'])}, ${e}) : ${e})`]);
+        const use = () => r.of([() => `z = ${list()}.join(${amid(sep())})`, () => `z = ${list()}.join(${amid(sep())})`, () => `z = ${list()}.join(${sep()})`, () => `s = ${list()}.join(${sep()}).slice(0, 50); z = s`, () => `z = m[[j & 1, "a"].join("_")]`, () => `z = [s, j].join(${sep()}).length`, () => `z = \`\${${list()}}\``, () => `z = ${list()}.join(${sep()}) === ${list()}.join(${sep()})`, () => `z = [].join.call(${list()}, ${sep()})`]);
+        const change = () => r.of(['', '', '', '', `if (j === ${20 + r.int(70)}) l = ls[${r.int(5)}]`, `l[j % 5] = ${x()}`, `if (j % 25 === 24) l = ['n', j]`, `if (j === 70) { Array.prototype.join = join; delete Array.prototype[1]; }`]);
+        const body = Array.from({ length: 2 + r.int(4) }, () => `try { ${change()}; ${use()()}; log(typeof z === 'string' && z.length > 60 ? z.length + z.slice(0, 20) + z.slice(-20) : z); } catch (e) { log(e.name); } `).join('');
+        return `${pad}if (TURN) { const join = Array.prototype.join, mine = function (s) { return 'mine' + this.length + s; }, m = { '0_a': 'first', '1_a': 'second' }; let deep = 0, z, s = 'st', s2 = '; ', rope = 'r'.repeat(70) + deep; const long = 'lo'.repeat(300);
+${pad}  let l = ['a', 1, 'b']; const o = { toString() { if (deep > 2) return 'o'; deep++; try { return 'o' + l.join('|') + [1, 'x'].join('*'); } finally { deep--; } } };
+${pad}  const vs = ['a', 'bc', 1, 25, '', 0.5, null, undefined, true, -0, 1e21, NaN, o, 7n, Symbol('q'), [1, [2]]], ls = [['one', 'two'], [1, 2, 3], ['x', 1.5, null], [], Array.from({ length: ${r.of([31, 32, 33, 60])} }, (_, i) => i), Object.freeze(['f', 0]), [o, 'k'], [, 'h']];
+${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally { Array.prototype.join = join; delete Array.prototype[1]; } }\n`;
       }
       case 178: { // collections of all four kinds, made and filled one by one, with keys of all kinds, some of them kept, while the collector works and their methods change
         const k = () => r.of(['ks[j % ks.length]', 'ks[j % ks.length]', '{ j }', 'ks[0]', 'last', 'j', '"t" + (j & 3)', 'j % 9 ? ks[1] : 5']), v = () => r.of(['j', '{ j }', 'c', '"v" + j', 'last', 'undefined']);
