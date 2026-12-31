@@ -280,6 +280,8 @@ fn Conn.f5_set(mut c: Conn, mut f: F5, k: str, v: Val, counted: bool) needs { Sy
         c.f5_put_structure(f, s)?
     }
 }
+/// The lower half of a number, as SQLite takes an int from a value.
+fn low_int(i: i64) -> i64 { (i << 32) >> 32 }
 fn Conn.f5_load(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
     let l = c.sql("SELECT k, v FROM ${f.t_config}", [])?
     f.pgsz = 4050
@@ -292,7 +294,7 @@ fn Conn.f5_load(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
     f.rank = "bm25"
     f.rank_args = ""
     f.version = 0
-    for r in l { if r[0].to_text() == "version" { f.version = r[1].to_int() } else { let _ = f.setting(r[0].to_text(), r[1]) } }
+    for r in l { if r[0].to_text() == "version" { f.version = low_int(r[1].to_int()) } else { let _ = f.setting(r[0].to_text(), r[1]) } }
     if f.version != 4 && f.version != 5 { fail logic_err("invalid fts5 file format (found ${f.version}, expected 4 or 5) - run 'rebuild'") }
     let b = c.sql("SELECT block FROM ${f.t_data} WHERE id = ?1", [.Int(F5_STRUCTURE)])?
     if b.len() > 0 { let x = b[0][0].bytes(); if x.len() >= 4 { f.cookie = be32(x, 0) } }
@@ -337,6 +339,9 @@ fn Conn.forget_fts(mut c: Conn) {
 
 fn Conn.f5_totals(mut c: Conn, f: F5) -> (i64, Vec<i64>) needs { Sys } fails { SqlErr } {
     if f.totals is .Some((n, l)) { return (n, l.clone()) }
+    c.f5_totals_stored(f)?
+}
+fn Conn.f5_totals_stored(mut c: Conn, f: F5) -> (i64, Vec<i64>) needs { Sys } fails { SqlErr } {
     let b = c.f5_block(f, F5_AVERAGES)?
     let l: Vec<i64> = Vec.filled(f.cols.len(), 0)
     if b.len() == 0 { return (0, l) }
@@ -426,7 +431,7 @@ fn Conn.f5_delete(mut c: Conn, mut f: F5, row: i64, given: Option<Vec<Val>>) nee
             let i: u64 = 0
             if f.totals is .Some((n, t)) {
                 let u = t.clone()
-                for k in 0..u.len() { if i < b.len() { let (v, j) = varint(b.view_of(), i); u[k] -= v.cast_signed(); i = j } }
+                for k in 0..u.len() { if i < b.len() { let (v, j) = varint(b.view_of(), i); u[k] = u[k].wrapping_sub(v.cast_signed()); i = j } }
                 f.totals = .Some((n - 1, u))
             }
         }
@@ -497,8 +502,13 @@ fn Conn.f5_insert(mut c: Conn, mut f: F5, id: Val, vals: [Val]) -> i64 needs { S
 }
 /// INSERT, UPDATE and DELETE. `kept` has a bit for each column that an UPDATE does not name.
 fn Conn.f5_update(mut c: Conn, mut f: F5, args: Vec<Val>, conf: u8, kept: u32) -> Option<i64> needs { Sys } fails { SqlErr } {
-    if !f.dirty && f.pend.len() == 0 { let _ = c.f5_fresh(mut f)? }
     let n = f.cols.len()
+    if !f.dirty && f.pend.len() == 0 {
+        // these two make a damaged index anew
+        let what = if args.len() > 1 && args[0] is .Null { lower_name(args[2 + n].to_text()) } else { "" }
+        let anew = what == "rebuild" || what == "delete-all"
+        if (try c.f5_fresh(mut f)) is .Err(e) && !anew { fail e }
+    }
     if args.len() > 1 && args[0] is .Null && !(args[2 + n] is .Null) {
         let cmd = lower_name(args[2 + n].to_text())
         if cmd == "delete" && f.content != C_OWN {
@@ -569,11 +579,11 @@ fn Conn.f5_command(mut c: Conn, mut f: F5, cmd: str, v: Val) needs { Sys } fails
             c.f5_empty(mut f)?
             f.totals = .Some((0, Vec.filled(f.cols.len(), 0)))
             f.dirty = true
-            let at: Option<i64> = .None
+            let p = Pieces { fixed: true }
             loop {
-                let l = c.f5_rows(f, at, .None, false, 100) catch { e => fail plain_err(e.code) }
+                let l = c.f5_rows(f, mut p, 100) catch { e => fail plain_err(e.code) }
                 if l.len() == 0 { break }
-                for r in l { let row = r[0].to_int(); c.f5_index(mut f, row, r[1..r.len()])?; at = .Some(row) }
+                for r in l { c.f5_index(mut f, r[0].to_int(), r[1..r.len()])? }
             }
             c.f5_flush(mut f)?
         },
@@ -605,15 +615,13 @@ fn Conn.f5_empty(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
     f.version = 4
     c.f5_load(mut f)?
 }
-/// Some rows behind `after`, or before `before` when they are wanted from the end: rowid and columns.
-fn Conn.f5_rows(mut c: Conn, f: F5, after: Option<i64>, before: Option<i64>, desc: bool, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
-    let .Some(from) = f.rows_in() else { fail logic_err("${f.name}: table does not support scanning") }
-    let id = f.id_name()
-    let l: Vec<str> = []
-    if after is .Some(_) { l.push("$id > ?1") }
-    if before is .Some(_) { l.push("$id < ?2") }
-    let cond = if l.len() > 0 { "WHERE ${join_strs(l, " AND ")} " } else { "" }
-    c.sql("SELECT $id, ${f.select_list()} FROM $from T ${cond}ORDER BY $id ${if desc { "DESC" } else { "ASC" }} LIMIT ?3", [.Int(after ?? 0), .Int(before ?? 0), .Int(n)])?
+/// The next `n` rows of the whole table, or all of them if they have no numbers: rowid and columns.
+fn Conn.f5_rows(mut c: Conn, f: F5, mut p: Pieces, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    if f.rows_in() is .None { fail logic_err("${f.name}: table does not support scanning") }
+    if !(f.content == C_USER && c.no_row_numbers(f.db, f.c_name, f.c_rowid)) { return c.f5_scan(f, mut p, n)? }
+    if p.end { return [] }
+    p.end = true
+    c.sql("SELECT ${f.id_name()}, ${f.select_list()} FROM ${f.rows_in() ?? ""} T", [])?
 }
 fn mix64(h: u64, x: u64) -> u64 { let v = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15); v ^ (v >> 29) }
 fn entry_sum(row: i64, col: i64, at: i64, kind: u8, w: [u8]) -> u64 {
@@ -626,17 +634,16 @@ fn entry_sum(row: i64, col: i64, at: i64, kind: u8, w: [u8]) -> u64 {
 fn Conn.f5_check(mut c: Conn, f: F5, outside: bool) needs { Sys } fails { SqlErr } {
     let whole = f.content == C_OWN || (f.content == C_USER && outside)
     let want: u64 = 0
-    let (total, sums) = c.f5_totals(f)?
+    let (total, sums) = c.f5_totals_stored(f)?
     if whole {
         let have: Vec<i64> = Vec.filled(f.cols.len(), 0)
         let n: i64 = 0
-        let at: Option<i64> = .None
+        let p = Pieces { fixed: true }
         loop {
-            let l = c.f5_rows(f, at, .None, false, 100) catch { e => fail plain_err(e.code) }
+            let l = c.f5_rows(f, mut p, 100) catch { e => fail plain_err(e.code) }
             if l.len() == 0 { break }
             for r in l {
                 let row = r[0].to_int()
-                at = .Some(row)
                 n += 1
                 let sz: Vec<u8> = []
                 let seen: Map<Vec<u8>, bool> = Map.new()
@@ -671,12 +678,12 @@ fn Conn.f5_check(mut c: Conn, f: F5, outside: bool) needs { Sys } fails { SqlErr
         if f.columnsize { let d = c.sql("SELECT count(*) FROM ${f.t_docsize}", [])?; if d[0][0].to_int() != total { fail f5_corrupt() } }
     }
     let s = c.f5_read_structure(f)?
+    for l in s.levels { for g in l.segs { c.f5_check_segment(f, g)? } }
     let m = c.f5_merged(f, s, [])?
     let got: u64 = 0
     let last: Vec<u8> = []
     while c.f5_next_docs(f, mut m, [], F5_ALL, std.i64.MIN, std.i64.MAX)? {
-        if m.term.len() == 0 { fail f5_corrupt() }
-        if last.len() > 0 && last.view_of().cmp(m.term.view_of()) != .Less { fail f5_corrupt() }
+        if m.term.len() == 0 || last.len() > 0 && last.view_of().cmp(m.term.view_of()) != .Less { fail f.bad_sum() }
         let d = docs_places(f, m.docs, .None)?
         let w: [u8] = m.term
         for i in 0..d.ids.len() {
@@ -685,5 +692,39 @@ fn Conn.f5_check(mut c: Conn, f: F5, outside: bool) needs { Sys } fails { SqlErr
         }
         last = m.term.clone()
     }
-    if whole && got != want { fail f5_corrupt() }
+    if whole && got != want { fail f.bad_sum() }
+}
+fn F5.bad_sum(f: F5) -> SqlErr { SqlErr { code: CORRUPT_VTAB, msg: "fts5: checksum mismatch for table \"${f.name}\"" } }
+/// Whether the table that says where terms begin is right for a segment: its pages are there, their first terms are not less than
+/// what it has, and there are no terms on the pages between.
+fn Conn.f5_check_segment(mut c: Conn, f: F5, g: FSeg) needs { Sys } fails { SqlErr } {
+    let next = g.first
+    for r in c.sql("SELECT term, pgno >> 1 FROM ${f.t_idx} WHERE segid=?1 ORDER BY term", [.Int(g.id)])? {
+        let page = low_int(r[1].to_int())
+        if page < g.first { continue }
+        c.f5_check_empty(f, g, next, page - 1)?
+        let t = FIter { seg: g, page: page - 1 }
+        if page > g.last || !c.f5_page(f, mut t)? { fail f.bad_blob(seg_row(g.id, page)) }
+        let key = r[0].bytes()
+        if t.next == 0 {
+            // deleting entries at once can leave the first page of a segment empty
+            if key.len() > 0 || f.version != 5 || t.leaf.len() != 4 { fail f.bad_blob(seg_row(g.id, page)) }
+        } else {
+            let first = be16(t.leaf, 0).to_u64()
+            if first >= t.next { fail f.bad_blob(seg_row(g.id, page)) }
+            c.f5_term(f, mut t)?
+            if t.term.view_of().cmp(key.view_of()) == .Less { fail f.bad_blob(seg_row(g.id, page)) }
+        }
+        next = page + 1
+    }
+    c.f5_check_empty(f, g, next, g.last)?
+}
+fn Conn.f5_check_empty(mut c: Conn, f: F5, g: FSeg, from: i64, to: i64) needs { Sys } fails { SqlErr } {
+    let p = from
+    while p <= to {
+        let t = FIter { seg: g, page: p - 1 }
+        if !c.f5_page(f, mut t)? { return }
+        if t.next != 0 { fail f.bad_blob(seg_row(g.id, p)) }
+        p += 1
+    }
 }
