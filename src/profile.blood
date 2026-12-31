@@ -77,8 +77,9 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
         vm.lower_threshold()
         if vm.prof.cpu {
             // a long one has a sample, from its begin to the next one; and what came due meanwhile, which the collector has overwritten, is there at once
+            // (an addon gets a sample only with the signal, which it may refuse, and that cannot be sent here: it has the one that is due, at the next safepoint)
             let now = std.perf.now_ns()
-            if now - from >= vm.prof.interval / 2 { vm.add_sample_of(vm.child_node(vm.node_at_root(), PN_GC), NONE, from) }
+            if now - from >= vm.prof.interval / 2 && vm.prof.addons == 0 { vm.add_sample_of(vm.child_node(vm.node_at_root(), PN_GC), NONE, from) }
             if now - vm.prof.last >= vm.prof.interval { vm.gc_threshold = 0 }
         }
         return
@@ -399,6 +400,7 @@ const HN_CLOSURE: u32 = 5
 const HN_REGEXP: u32 = 6
 const HN_NUMBER: u32 = 7
 const HN_NATIVE: u32 = 8
+const HN_CODE: u32 = 4
 const HN_SYNTHETIC: u32 = 9
 const HN_SYMBOL: u32 = 12
 const HN_BIGINT: u32 = 13
@@ -425,6 +427,9 @@ struct Snapshot {
     count: u32 = 0
     /// Numbers get nodes as well (exposeNumericValues).
     numbers: bool = false
+    /// What stands behind objects outside of the heap (lib/internal/natives.js): the node of the first, and by object which of them.
+    natives: u32 = 0
+    behind: Map<u32, u32> = Map.new()
 }
 
 priv fn Snapshot.name(mut s: Snapshot, move text: Vec<u8>) -> u32 {
@@ -571,6 +576,24 @@ priv fn Vm.heap_edges(mut vm: Vm, o: u32, variables: Map<u32, (u32, u32, u32)>, 
         s.edge(if weak { HE_WEAK } else { HE_INTERNAL }, name, to)
         at += 1
     }
+    if s.behind.lookup(o) is .Some(n) { let name = s.text("javascript_to_native"); s.edge(HE_INTERNAL, name, n) }
+}
+
+/// Node `row` of lib/internal/natives.js: [name, bytes, object, edge, target ...]. A number as an edge is one of a list, as a target the place of another row.
+priv fn Vm.outer_node(mut vm: Vm, row: [Value], id: u32, mut s: Snapshot) needs { Units } {
+    s.count = 0
+    if row[2] is .Obj(_) { let name = s.text("native_to_javascript"); s.edge(HE_INTERNAL, name, s.node_of(row[2])) }
+    let i: u64 = 3
+    while i + 1 < row.len() {
+        let to = if row[i + 1] is .Num(n) { s.natives + n.to_u32() } else { s.node_of(row[i + 1]) }
+        match row[i] { .Num(n) => s.edge(HE_ELEMENT, n.to_u32(), to), .Str(x) => { let name = s.name(vm.units_name(x)); s.edge(HE_INTERNAL, name, to) }, _ => {} }
+        i += 2
+    }
+    let .Str(x) = row[0] else { return }
+    let label = vm.str_to_utf8(x)
+    let kind = if label.starts_with("Node / ") { HN_NATIVE } else { HN_CODE }
+    let size = if row[1] is .Num(n) { n.to_u64() } else { 0 }
+    s.nodes.push((kind, s.text(label), id, size, s.count))
 }
 
 /// Which variables the environments of living closures hold: environment -> (function, first variable, number).
@@ -622,17 +645,26 @@ priv fn push_json(mut out: Vec<u8>, text: [u8]) {
     out.push(34)
 }
 
-/// The heap as a .heapsnapshot file, on request with the numbers in it. `head` is its first member, with a hole for the counts.
-pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Vec<u8> needs { Io } {
+/// The heap as a .heapsnapshot file, on request with the numbers in it. `head` is its first member, with a hole for the counts; `natives` the rows of outer_node(),
+/// which are only made for this and not told themselves.
+pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool, natives: Value) -> Vec<u8> needs { Io } {
     vm.gc()
     if vm.profiling() { vm.prof.seen = 0; vm.lower_threshold() }
     let s = Snapshot { numbers }
     let live: Vec<u32> = []
+    let rows: Vec<Vec<Value>> = []
+    let hidden: Set<u32> = Set.new()
+    if natives is .Obj(list) {
+        let _ = hidden.insert(list)
+        for r in vm.elems_copy(list.to_u64()) { if r is .Obj(o) { let _ = hidden.insert(o); rows.push(vm.elems_copy(o.to_u64())) } }
+    }
     for i in 0..vm.objs.len() {
-        if !vm.in_use(i) { s.objects.push(NONE) } else { s.objects.push(live.len().to_u32() + 2); live.push(i.to_u32()) }
+        if !vm.in_use(i) || hidden.contains(i.to_u32()) { s.objects.push(NONE) } else { s.objects.push(live.len().to_u32() + 2); live.push(i.to_u32()) }
     }
     // the last entry says where the leaves begin
-    s.objects.push(live.len().to_u32() + 2)
+    s.natives = live.len().to_u32() + 2
+    s.objects.push(s.natives + rows.len().to_u32())
+    for i in 0..rows.len() { if rows[i][2] is .Obj(o) { s.behind.insert(o, s.natives + i.to_u32()) } }
     let empty = s.text("")
     s.edge(HE_ELEMENT, 1, 1)
     let global = s.text("global")
@@ -649,6 +681,8 @@ pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Ve
         s.edge(HE_ELEMENT, n, to)
         n += 1
     }
+    // the first is the environment, on which the others hang
+    if rows.len() > 0 { s.edge(HE_ELEMENT, n, s.natives) }
     let gc_name = s.text("(GC roots)")
     s.nodes.push((HN_SYNTHETIC, gc_name, 3, 0, s.count))
     let variables = vm.scope_names()
@@ -663,6 +697,7 @@ pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Ve
         s.nodes.push((kind, name, o * 2 + 5, size, s.count))
     }
     let ids = vm.objs.len().to_u32() * 2 + 5
+    for r in rows { vm.outer_node(r.view_of(), ids, mut s); ids += 2 }
     let i: u64 = 0
     // the text of a number is one more
     while i < s.leaves.len() {

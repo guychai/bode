@@ -78,6 +78,17 @@ pub struct FinallyRec {
     exits: Vec<Exit>
 }
 
+/// The position that V8 noted last: that of the statement for its first instruction, then those of reads of names and properties, calls, `new` and operators.
+/// A call of a name that there is not is reported there (`at_mark`).
+@derive(Copy)
+pub struct Mark {
+    pos: u32 = 4294967295
+    /// Code length when it was noted: the instructions since then have not been looked at (`noted`).
+    from: u32 = 0
+    /// Is the instruction there the first of its statement, which notes nothing?
+    first: bool = false
+}
+
 pub struct FnState {
     code: Vec<Op>
     pos: Vec<u32>
@@ -105,11 +116,8 @@ pub struct FnState {
     /// Code length and position at the start of a statement whose first operation is reported there.
     first_at: u32 = 4294967295
     first_pos: u32 = 0
-    /// The position that V8 noted last: that of the statement for its first instruction, then those of reads of names and properties, calls, `new` and operators.
-    /// A call of a name that there is not is reported there (`at_mark`).
-    mark: u32 = 4294967295
-    /// Is the next instruction the first of its statement?
-    mark_first: bool = false
+    /// What was noted in the function around this one (`Compiler.mark`).
+    outer_mark: Mark = Mark {}
     /// Local holding the dispose scope of the innermost block with `using` declarations.
     dispose_slot: u32 = 4294967295
     /// Top-level script code: var/function declarations become global object properties.
@@ -119,8 +127,8 @@ pub struct FnState {
     args_direct: bool = false
     /// Register holding the completion value (scripts and eval code), else NONE.
     cv: u32
-    /// What FuncProto has for debuggers, and where the last `return` statement ends.
-    stops: Vec<u32> = []
+    /// What FuncProto has for debuggers, and where the last `return` statement ends. For each stop its instruction in the upper half and its place in the lower one.
+    stops: Vec<u64> = []
     debug_scopes: Vec<DebugScope> = []
     debug_vars: Vec<Binding> = []
     return_end: u32 = 0
@@ -171,6 +179,10 @@ pub struct Compiler {
     debug: bool = false
     /// The program is only the wrapper around a function: nothing to stop at.
     wrapped: bool = false
+    /// Where its text begins then.
+    starts: u32 = 0
+    /// What was noted last in the function being compiled.
+    mark: Mark = Mark {}
     /// What `__call`, `__push`, `__part` and `__trapped` are in stand_in.blood.
     call_name: u32 = NONE
     push_name: u32 = NONE
@@ -231,7 +243,7 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
         ast, atoms: [], protos: [], proto_base: base, scopes: [], fns: [], script, num_atoms: Map.new(), big_atoms: Map.new(),
         lang: vm.next_lang_tables(), annexb: Set.new(), names: NameTable {}, any_dyn: false,
         is_library: false, of_library: vm.scripts[script.to_u64()].library, deferred: DeferredFns {},
-        marks: vm.coverage_marks(script), debug: vm.dbg.enters || !vm.scripts[script.to_u64()].library, wrapped: vm.scripts[script.to_u64()].prefix > 0,
+        marks: vm.coverage_marks(script), debug: vm.dbg.enters || !vm.scripts[script.to_u64()].library, wrapped: vm.scripts[script.to_u64()].prefix > 0, starts: vm.scripts[script.to_u64()].prefix,
         floor: vm.stack_floor,
     }
     // (coverage looks at the text)
@@ -284,7 +296,6 @@ pub fn Compiler.emit(mut c: Compiler, op: Op) -> u32 {
             c.fns[fi].pos.push(p)
         }
     }
-    if c.fns[fi].mark_first { c.fns[fi].mark_first = false } else if is_marked(op) { c.fns[fi].mark = p }
     c.fns[fi].code.push(op)
     c.fns[fi].pos.push(p)
     (c.fns[fi].code.len() - 1).to_u32()
@@ -299,13 +310,38 @@ priv fn is_marked(op: Op) -> bool {
         _ => false,
     }
 }
+/// The position noted last. Few ask for it, so nothing is done for it with each instruction: what came since the last time is looked through here.
+pub fn Compiler.noted(mut c: Compiler) -> u32 {
+    let fi = c.f()
+    let n = c.fns[fi].code.len()
+    let from = c.mark.from.to_u64()
+    if n > from {
+        if c.mark.first { from += 1 }
+        let i = n
+        while i > from {
+            i -= 1
+            let op = c.fns[fi].code[i]
+            if !is_marked(op) { continue }
+            // a sign before a number is part of it, and what makes a text of a part of a template notes nothing
+            if op is .Neg | .Plus | .BitNot && i > 0 && c.fns[fi].code[i - 1] is .Num(_) { continue }
+            if op is .Call(0) && i + 1 < n && c.fns[fi].code[i + 1] is .TextDone { continue }
+            c.mark.pos = c.fns[fi].pos[i]
+            break
+        }
+        c.mark.from = n.to_u32()
+        c.mark.first = false
+    }
+    c.mark.pos
+}
 /// A statement begins, or what V8 takes for one, which it reports at `pos`.
-pub fn Compiler.marks_from(mut c: Compiler, pos: u32) { let fi = c.f(); c.fns[fi].mark = pos; c.fns[fi].mark_first = true }
+pub fn Compiler.marks_from(mut c: Compiler, pos: u32) { let from = c.here(); c.mark = Mark { pos, from, first: true } }
 pub fn Compiler.put_pos(mut c: Compiler, pos: u32) { let fi = c.f(); c.fns[fi].cur_pos = pos }
 /// Notes a position.
-pub fn Compiler.mark_at(mut c: Compiler, pos: u32) { let fi = c.f(); c.fns[fi].mark = pos; c.fns[fi].mark_first = false }
+pub fn Compiler.mark_at(mut c: Compiler, pos: u32) { let from = c.here(); c.mark = Mark { pos, from, first: false } }
 /// Goes to the position noted last.
-pub fn Compiler.at_mark(mut c: Compiler) { let fi = c.f(); if c.fns[fi].mark != NONE { c.fns[fi].cur_pos = c.fns[fi].mark } }
+pub fn Compiler.at_mark(mut c: Compiler) { let at = c.noted(); if at != NONE { c.put_pos(at) } }
+/// Will the next instruction be the first of its statement, for what is noted?
+pub fn Compiler.notes_nothing(c: Compiler) -> bool { c.mark.first && c.mark.from == c.here() }
 
 /// Whether the code at hand is strict.
 pub fn Compiler.strict_here(c: Compiler) -> bool { let fi = c.f(); c.fns[fi].strict || c.fns[fi].head }
@@ -856,10 +892,12 @@ pub fn Compiler.new_fn(mut c: Compiler, fnode: u32, proto_idx: u32) {
     if once { c.know_depths() }
     let captured = if once { Set.new() } else { c.captured_names(fnode) }
     let has_eval = captured.contains(NONE)
+    let around = c.mark
+    c.mark = Mark { pos: if f.paren != 0 { f.paren } else { f.start } }
     c.fns.push(FnState {
         code: [], pos: [], nlocals: 0, scope_base: c.scopes.len(), captured, ctl: [], finallies: [],
         patches: [], labels: [], pending_labels: [], fnode, proto_idx, strict: f.strict,
-        is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, mark: if f.paren != 0 { f.paren } else { f.start }, is_script_top: false,
+        is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, outer_mark: around, is_script_top: false,
         has_eval, cv: NONE, once, depth: f.depth,
     })
 }
@@ -952,14 +990,15 @@ pub fn Compiler.finish_fn(mut c: Compiler, fnode: u32, idx: u32, has_env: bool) 
     if c.debug { while c.scopes.len() > base { c.close_scope() } }
     let st = c.fns.pop() ?? FnState { code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [], pending_labels: [], fnode: 0, proto_idx: 0, strict: false, is_arrow: false, kind: 0, cur_pos: 0, is_script_top: false, has_eval: false, cv: NONE }
     c.scopes.truncate(st.scope_base)
-    let FnState { code, pos, nlocals, strict, kind, stops, debug_scopes, debug_vars, outer, outer_pc, .. } = move st
+    let FnState { code, pos, nlocals, strict, kind, stops, debug_scopes, debug_vars, outer, outer_pc, outer_mark, .. } = move st
+    c.mark = outer_mark
     let p = c.described_proto(fnode, kind)
     p.code = code
     p.pos = pos
     p.nlocals = nlocals
     p.strict = strict
     p.has_env = has_env
-    p.notes = pack_notes(Notes { stops, scopes: debug_scopes, vars: debug_vars })
+    p.notes = pack_notes(Notes { scopes: debug_scopes, vars: debug_vars }, stops)
     p.outer = outer
     p.outer_pc = outer_pc
     p.env_size = env_size
@@ -1187,7 +1226,11 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
             c.exit_scope_runtime()
             c.close_scope()
         }
-        if c.falls_through() { c.stop_at(std.num.max(f.end, 1) - 1, true) }
+        if c.falls_through() {
+            // (what is wrapped as a module ends where its text does, before the `\n}` that was added)
+            let end = if c.wrapped && c.fns.len() == 2 { std.num.max(f.end, c.starts + 3) - 2 } else { std.num.max(f.end, 1) }
+            c.stop_at(end - 1, true)
+        }
         let _ = c.emit(Op.Undef)
         c.class_before_return()
         let _ = c.emit(Op.Return)
@@ -1235,9 +1278,9 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
     let fi = c.f()
     c.fns[fi].first_at = NONE
     let from = c.fns[fi].cur_pos
-    if !(c.node(s) is .ClassDecl(_)) { c.marks_from(from) }
     if c.debug { c.stop_at_stmt(s) }
-    if c.node(s) is .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .With { .. } { c.begins_statement(c.fns[fi].cur_pos) }
+    if c.node(s) is .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .With { .. } { c.begins_statement(from) }
+    else if !(c.node(s) is .ClassDecl(_)) { c.marks_from(from) }
     match c.node(s) {
         .ExprStmt(e) => { if c.fns[c.f()].cv == NONE { c.compile_unused(e)? } else { c.compile_expr(e)?; c.cv_store() } },
         .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
@@ -1291,7 +1334,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             c.cv_reset()
             let bi = c.push_breakable(labels, true)
             let top = c.here()
-            c.stop_at_expr(cond)
+            c.stop_at_condition(cond)
             let no: Vec<u32> = []
             c.compile_condition(cond, false, mut no)?
             c.mute_after(body)
@@ -1312,7 +1355,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             c.compile_stmt(body)?
             let ct = c.here()
             c.patch_continues(bi, ct)
-            c.stop_at_expr(cond)
+            c.stop_at_condition(cond)
             let yes: Vec<u32> = []
             c.compile_condition(cond, true, mut yes)?
             for j in yes { c.patch(j, top) }
@@ -1528,6 +1571,8 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
         .Continue(ci) => ci.to_u64() + 1,
     }
     let is_return = exit is .Return
+    // (V8 has no place for a return that closes an iterator on its way)
+    let closes = false
     let i = c.fns[fi].ctl.len()
     while i > stop {
         i -= 1
@@ -1541,10 +1586,12 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
                 }
             },
             .Iter => {
+                closes = true
                 if is_return { let _ = c.emit(Op.Rot3) }
                 c.emit_iter_close()
             },
             .AsyncIter => {
+                closes = true
                 if is_return { let _ = c.emit(Op.Rot3) }
                 c.emit_async_iter_close()
             },
@@ -1563,7 +1610,7 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
         }
     }
     match exit {
-        .Return => { c.class_before_return(); c.stop_at(c.fns[fi].return_end, true); let _ = c.emit(Op.Return) },
+        .Return => { c.class_before_return(); if c.fns[fi].return_end != NONE && !closes { c.stop_at(c.fns[fi].return_end, true) }; let _ = c.emit(Op.Return) },
         .Break(ci) => {
             let Ctl.Breakable { brk, .. } = c.fns[fi].ctl[ci.to_u64()] else { return }
             let j = c.emit(Op.Jmp(0))
@@ -1602,7 +1649,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
         c.compile_var_decl(kind, decls)?
     } else if init != NONE {
         if c.node(init) is .VarDecl { kind, decls } { c.compile_var_decl(kind, decls)? }
-        else { c.stop_at_expr(init); c.compile_unused(init)? }
+        else { c.stop_at_init(init); c.compile_unused(init)? }
     }
     let per_iter = lexical && c.scopes[c.scopes.len() - 1].has_env
     if per_iter { let _ = c.emit(Op.CopyEnv) }
@@ -1610,7 +1657,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     let top = c.here()
     let no: Vec<u32> = []
     if cond != NONE {
-        c.stop_at_expr(cond)
+        c.stop_at_condition(cond)
         c.compile_condition(cond, false, mut no)?
     }
     c.mute_after(body)
@@ -1868,7 +1915,11 @@ pub fn Compiler.leave_finalizer(mut c: Compiler, rec: u32) fails { SyntaxError }
         let _ = c.emit(Op.Pop)
         let ex = exits[k]
         if !(ex is .Return) { let _ = c.emit(Op.Pop) }
+        // (V8 has no place for a return that `finally` held up)
+        let end = c.fns[fi].return_end
+        c.fns[fi].return_end = NONE
         c.emit_exit(ex)?
+        c.fns[fi].return_end = end
     }
     c.patch_here(jnormal)
     let _ = c.emit(Op.Pop)
@@ -1940,8 +1991,24 @@ pub fn Compiler.begins_statement(mut c: Compiler, pos: u32) {
 }
 
 /// What we have done so far for an expression V8 does later: `was_first` tells whether that began a statement, as what comes next then does.
-priv fn Compiler.still_first(mut c: Compiler, was_first: bool) {
-    if was_first { let h = c.here(); c.fns[c.fns.len() - 1].first_at = h }
+priv fn Compiler.still_first(mut c: Compiler, was_first: bool, noted_nothing: bool) {
+    let fi = c.f()
+    if was_first { c.fns[fi].first_at = c.here() }
+    if noted_nothing { c.mark.from = c.here(); c.mark.first = true }
+}
+
+/// Goes on with a part that depends on `cond`, before which nothing was noted if `nothing`.
+priv fn Compiler.goes_on(mut c: Compiler, cond: u32, nothing: bool) { if nothing && c.is_known_value(cond) { c.still_first(false, true) } }
+
+/// A value that V8 knows while it compiles, so that it makes no code that asks for it.
+pub fn Compiler.is_known_value(c: Compiler, e: u32) -> bool {
+    match c.node(c.unparen(e)) {
+        .Num { .. } | .Str(_) | .BigInt(_) | .Null | .True | .False => true,
+        .Ident(id) => c.atom(id) == A_UNDEFINED,
+        .Unary { op, arg } => (op == P_BANG || op == P_MINUS || op == P_PLUS || op == P_TILDE) && c.is_known_value(arg),
+        .Logical { l, r, .. } => c.is_known_value(l) && c.is_known_value(r),
+        _ => false,
+    }
 }
 
 /// Does the next instruction begin a statement?
@@ -1966,9 +2033,9 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         .Ident(id) => {
             let nm = c.atom(id)
             c.at_statement()
-            let first = c.fns[c.f()].mark_first
+            let first = c.notes_nothing()
             c.emit_get_name(nm, false)
-            if !first { let fi = c.f(); c.fns[fi].mark = c.fns[fi].cur_pos }
+            if !first { c.mark_at(c.fns[c.f()].cur_pos) }
         },
         .Paren(inner) => c.compile_expr(inner)?,
         .Regex { body, flags } => { let _ = c.emit(Op.Regex { body: c.atom(body), flags: c.atom(flags) }) },
@@ -1976,9 +2043,13 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             let exprs = between(quasis, exprs)
             let q0 = c.item(quasis, 0)
             let N.TemplateElem { cooked, .. } = c.node(q0) else { return }
-            let first = c.is_first() && c.atom(cooked) == A_EMPTY
+            let bare = c.atom(cooked) == A_EMPTY
+            let first = c.is_first() && bare
+            let nothing = c.notes_nothing()
             let _ = c.emit(Op.Str(c.atom(cooked)))
-            c.still_first(first)
+            // (one without parts is a text like others)
+            if !nothing && exprs.len > 0 { c.mark_at(c.fns[c.f()].cur_pos) }
+            c.still_first(first, nothing && bare)
             for i in 0..exprs.len {
                 c.compile_expr(c.item(exprs, i))?
                 c.set_pos(c.item(exprs, i))
@@ -1997,15 +2068,16 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             }
         },
         .Array(l) => {
-            let first = c.is_first() && l.len > 0 && c.item(l, 0) != NONE && c.node(c.item(l, 0)) is .Spread(_)
+            let spreads = l.len > 0 && c.item(l, 0) != NONE && c.node(c.item(l, 0)) is .Spread(_)
+            let (first, nothing) = (spreads && c.is_first(), spreads && c.notes_nothing())
             let _ = c.emit(Op.NewArray(l.len))
-            c.still_first(first)
+            c.still_first(first, nothing)
             for i in 0..l.len {
                 let el = c.item(l, i)
                 if el == NONE { let _ = c.emit(Op.ArrayHole); continue }
                 if c.node(el) is .Spread(inner) {
                     if i > 0 { c.mark_at(start_of(c.ast.nodes, inner)) }
-                    c.compile_spread(inner, c.ast.nodes[inner.to_u64()].pos)?
+                    c.compile_spread(inner, c.ast.nodes[inner.to_u64()].pos, false)?
                     c.set_pos(e)
                     continue
                 }
@@ -2029,11 +2101,14 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             while c.node(at) is .Cond { cond, cons, alt } {
                 c.set_pos(at)
                 let no: Vec<u32> = []
+                let nothing = c.notes_nothing()
                 c.compile_condition(cond, false, mut no)?
+                c.goes_on(cond, nothing)
                 c.count_from_token(cond, cons)
                 c.compile_expr(cons)?
                 ends.push(c.emit(Op.Jmp(0)))
                 c.patch_all(no)
+                c.goes_on(cond, nothing)
                 c.count_from_token(cons, alt)
                 at = alt
             }
@@ -2043,7 +2118,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         .Assign { op, target, value } => c.compile_assign(op, target, value)?,
         .Seq(l) => {
             for i in 0..l.len {
-                if i > 0 { c.mark_at(start_of(c.ast.nodes, c.item(l, i))) }
+                if i > 0 { c.mark_at(start_of(c.ast.nodes, c.item(l, i))); c.stop_at_part(c.item(l, i), i + 1 == l.len) }
                 if i + 1 < l.len { c.compile_unused(c.item(l, i))? } else { c.compile_expr(c.item(l, i))? }
             }
         },
@@ -2119,10 +2194,12 @@ priv fn Compiler.compile_condition(mut c: Compiler, e: u32, when: bool, mut out:
         .Logical { op, l, r } if (op == P_AND || op == P_OR) && c.is_short(l) => {
             // what the left side has to be for the right one not to count: then all of it is just that
             let decides = op == P_OR
+            let nothing = c.notes_nothing()
             if decides == when { c.compile_condition(l, when, mut out)? }
             let past: Vec<u32> = []
             if decides != when { c.compile_condition(l, decides, mut past)? }
             c.count_from_token(l, r)
+            c.goes_on(l, nothing)
             c.compile_condition(r, when, mut out)?
             c.patch_all(past)
             return
@@ -2156,6 +2233,7 @@ priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fail
             _ => break,
         }
     }
+    let nothing = c.notes_nothing()
     if first != e && c.number_of(first, 6) is .None { c.compile_expr(first)? }
     else if c.number_of(first, 6) is .Some(x) { let _ = c.emit(Op.Num(x)) }
     while around.len() > 0 {
@@ -2165,6 +2243,7 @@ priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fail
             .Logical { op, l, r } => {
                 let j = if op == P_AND { c.emit(Op.JmpIfFalseKeep(0)) } else if op == P_OR { c.emit(Op.JmpIfTrueKeep(0)) } else { c.emit(Op.JmpIfNotNullishKeep(0)) }
                 c.count_from_token(l, r)
+                c.goes_on(l, nothing)
                 c.compile_expr(r)?
                 c.patch_here(j)
             },
@@ -2375,7 +2454,9 @@ priv fn Compiler.compile_unused(mut c: Compiler, e: u32) needs { Stack } fails {
             .Logical { op, l, r } if op == P_AND || op == P_OR => {
                 let past: Vec<u32> = []
                 c.set_pos(e)
+                let nothing = c.notes_nothing()
                 c.compile_condition(l, op == P_OR, mut past)?
+                c.goes_on(l, nothing)
                 c.compile_unused(r)?
                 c.patch_all(past)
                 return
@@ -2383,10 +2464,13 @@ priv fn Compiler.compile_unused(mut c: Compiler, e: u32) needs { Stack } fails {
             .Cond { cond, cons, alt } => {
                 let no: Vec<u32> = []
                 c.set_pos(e)
+                let nothing = c.notes_nothing()
                 c.compile_condition(cond, false, mut no)?
+                c.goes_on(cond, nothing)
                 c.compile_unused(cons)?
                 let end = c.emit(Op.Jmp(0))
                 c.patch_all(no)
+                c.goes_on(cond, nothing)
                 c.compile_unused(alt)?
                 c.patch_here(end)
                 return
@@ -2592,13 +2676,17 @@ pub fn Compiler.has_spread(c: Compiler, args: List) -> bool {
 pub fn Compiler.compile_args_array(mut c: Compiler, args: List) needs { Stack } fails { SyntaxError } {
     let _ = c.emit(Op.NewArray(args.len))
     let pos = c.fns[c.fns.len() - 1].cur_pos
+    // V8 has an instruction for calls whose last argument alone is spread, and makes an array for others
+    let several = false
+    for i in 0..args.len { if i + 1 < args.len && c.node(c.item(args, i)) is .Spread(_) { several = true } }
     for i in 0..args.len {
         let a = c.item(args, i)
         if c.node(a) is .Spread(inner) {
+            if several { c.mark_at(start_of(c.ast.nodes, inner)) }
             if c.of_library {
                 c.compile_expr(inner)?
                 let _ = c.emit(Op.ArraySpread)
-            } else { c.compile_spread(inner, pos)? }
+            } else { c.compile_spread(inner, pos, several)? }
         } else {
             c.compile_expr(a)?
             let _ = c.emit(Op.ArrayPush)
@@ -2607,9 +2695,10 @@ pub fn Compiler.compile_args_array(mut c: Compiler, args: List) needs { Stack } 
 }
 
 /// `...inner` in a literal or a call: adds all that it gives to the array on top.
-/// (`pos` is the place for its errors: that of `inner` in a literal, and of the call.)
-priv fn Compiler.compile_spread(mut c: Compiler, inner: u32, pos: u32) needs { Stack } fails { SyntaxError } {
+/// (`pos` is the place for its errors: that of `inner` in a literal, and of the call. `quiet`: V8 notes nothing for the steps of the iterator.)
+priv fn Compiler.compile_spread(mut c: Compiler, inner: u32, pos: u32, quiet: bool) needs { Stack } fails { SyntaxError } {
     c.compile_expr(inner)?
+    let mark = if quiet { c.noted() } else { NONE }
     let f = c.fns.len() - 1
     c.fns[f].cur_pos = pos
     // (a loop of the function's own needs no other interpreter for each value of a generator)
@@ -2630,6 +2719,7 @@ priv fn Compiler.compile_spread(mut c: Compiler, inner: u32, pos: u32) needs { S
     c.patch_here(jplain)
     let _ = c.emit(Op.ArraySpread)
     c.patch_iter_step(jdone)
+    if quiet { c.mark_at(mark) }
 }
 
 /// Calls: pushes [callee this args...] then Call. `opt_jumps` collects optional-chain exits.
@@ -2663,6 +2753,8 @@ priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain
         if c.atom(id) == c.atom(KW_EVAL) { return c.compile_eval_args(args)? }
     }
     if c.has_spread(args) {
+        let f = c.unparen(callee)
+        if c.node(f) is .Ident(id) && !(c.resolve(c.atom(id)) is .Global) { c.mark_at(c.ast.nodes[f.to_u64()].pos) }
         c.compile_args_array(args)?
         let _ = c.emit(Op.CallSpread)
     } else {
@@ -2704,7 +2796,6 @@ priv fn Compiler.compile_callee_at(mut c: Compiler, callee: u32) needs { Stack }
         },
         .Ident(id) => {
             c.at_statement()
-            c.at_mark()
             c.emit_name_callee(c.atom(id), c.ast.nodes[cn.to_u64()].pos)
         },
         .OptChain(inner) => {
@@ -2846,6 +2937,7 @@ priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: V
         .Member { obj, name, optional: mopt } => {
             c.compile_chain_part(obj, mut exits, mut exits2)?
             if mopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+            c.set_pos(c.unparen(callee))
             let _ = c.emit(Op.GetPropKeep(c.atom(name)))
             let _ = c.emit(Op.Swap)
         },
@@ -2853,10 +2945,11 @@ priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: V
             c.compile_chain_part(obj, mut exits, mut exits2)?
             if iopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
             c.compile_expr(prop)?
+            c.set_pos(c.unparen(callee))
             let _ = c.emit(Op.GetElemKeep)
             let _ = c.emit(Op.Swap)
         },
-        .Ident(id) => { c.at_mark(); c.emit_name_callee(c.atom(id), c.ast.nodes[c.unparen(callee).to_u64()].pos) },
+        .Ident(id) => { c.emit_name_callee(c.atom(id), c.ast.nodes[c.unparen(callee).to_u64()].pos) },
         _ => {
             c.compile_chain_part(callee, mut exits, mut exits2)?
             let _ = c.emit(Op.Undef)
@@ -2865,17 +2958,20 @@ priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: V
 }
 
 priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails { SyntaxError } {
-    let first = false
-    if l.len > 0 && c.is_first() { if c.node(c.item(l, 0)) is .Prop { kind, .. } { first = kind == PROP_SPREAD } }
+    let spreads = l.len > 0 && c.node(c.item(l, 0)) is .Prop { kind: PROP_SPREAD, .. }
+    let (first, nothing) = (spreads && c.is_first(), spreads && c.notes_nothing())
     let _ = c.emit(Op.NewObject)
-    c.still_first(first)
+    c.still_first(first, nothing)
     let has_proto = false
     for i in 0..l.len {
         let p = c.item(l, i)
         let N.Prop { kind, key, computed, value, .. } = c.node(p) else { continue }
         c.set_pos(p)
         if kind == PROP_SPREAD {
+            if i > 0 { c.mark_at(start_of(c.ast.nodes, value)) }
             c.compile_expr(value)?
+            // (what a getter throws comes from the object, not from the dots)
+            c.set_pos(value)
             let _ = c.emit(Op.CopyDataProps)
             continue
         }
@@ -2912,6 +3008,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
         if computed {
             c.compile_expr(key)?
             let _ = c.emit(Op.ToPropertyKey)
+            if kind == PROP_INIT { c.mark_at(start_of(c.ast.nodes, value)) }
         } else {
             let _ = c.emit(Op.Str(c.static_key_atom(key)?))
         }
