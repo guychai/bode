@@ -49,9 +49,7 @@ function* pairs(seed, at, locale) {
     const letters = Array.from({ length: 2 + below(5) }, () => of(of(SETS))), marks = Array.from({ length: 1 + below(3) }, () => of(of(MARKS))), often = below(4) ? 6 : 2;
     if (below(3) === 0) letters.push(of(SETS[2]), of(SETS[2]), of(SETS[2]));
     const part = () => (below(often) ? of(letters) : of(marks)), text = () => Array.from({ length: below(9) === 0 ? 20 + below(60) : below(9) }, part);
-    // (With `numeric`, ICU forgets in languages with rules of their own that a text that both have before the first difference may end in digits, if they are not those of
-    // ASCII: 1 and 10 written in Arabic are then compared as nothing and 0. bode does not.)
-    const form = (t) => { let s = t.join(''); if (o.numeric && locale !== 'en') s = s.replace(/(?![0-9])\p{Nd}/gu, '7'); return below(3) ? s : s.normalize(of(['NFC', 'NFD'])); };
+    const form = (t) => { const s = t.join(''); return below(3) ? s : s.normalize(of(['NFC', 'NFD'])); };
     const a = text(), next = () => {
       if (below(4) === 0) return text();
       const b = [...a];
