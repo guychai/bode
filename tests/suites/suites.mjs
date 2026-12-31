@@ -36,7 +36,7 @@ const UVU_MARKS = /^ *(?<id>\S[^\n•✘]*?) +[•✘ ]*\((?:(?<pass>(\d+) \/ \3
 const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?(?: \((?:retry|repeat) x\d+\))?$/gm;
 
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
-// Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
+// Of noble-curves, the files that take Node less than five seconds each. The others take it more than six minutes, bode up to twice as long, and both more than fifteen for slow-curves, which has tests of a million rounds.
 const NOBLE = ['basic', 'ed', 'ed25519', 'info', 'misc', 'montgomery', 'options', 'poseidon', 'property', 'rfc9380-hash-to-curve', 'rfc9496-ristretto-decaf'];
 const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|(?<pass>pass:|fail:)) (?:\d+ failed, )?(?<id>.*?)(?: \(run \d+.*\))?$/gm;
 
