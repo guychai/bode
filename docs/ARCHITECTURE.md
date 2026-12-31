@@ -24,6 +24,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
+| `decimal.blood` | Decimal digits: the shortest that mean a number, so many as are asked for, and the number that digits mean; `power_tables.blood` (made by `tools/gen_powers.mjs`) has the powers of ten for that |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | The collector: when, and what is reachable |
 | `heap.blood` | Places for objects, and what becomes of the dead |
@@ -129,6 +130,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   each part. The compiler marks such additions (`Op.AddPart`: `SUM_OURS` for one whose left operand is a sum itself, `SUM_GOES_ON` for one whose result is), and
   `WORDS_LAST_JOIN` names the string that such a join made last, if only the one who asked for it has it. A string that somebody else may get (a remembered join, an operand that is the result as
   the other one is empty) must never be noted there. `tests/smoke/join_chains.js` holds on to what goes between in all ways there are.
+- **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
+  new string with the same buffer (`tests/smoke/pieces_added.js`).
 - Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
   no such code yet (`vm.jit.flat == 0`), no links and parts are made.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
@@ -1893,6 +1896,13 @@ every store go through `replace_prop_at`, which reshapes the prototype and so ad
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
 To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
+
+**Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
+`toExponential` ask for with one, and `nearest` the number that digits mean, also with one or two. Where 128 bits cannot tell, `scaled` and `nearest` give nothing, and all digits are worked out
+(`exact_decimal`, `parse_f64` of Blood's library): that is rare, except for what is asked for with more than 18 digits. Machine code has the same way in assembler for numbers with a fraction from
+10^-6 to 2^53 (`jit_shared_fraction`), where the powers of ten are exact: for templates, `+` with a string, `String(x)` and `x.toString()`. Those texts are remembered until the next collection like
+those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact product by a power of ten there (`jit_shared_fixed`), as long as it has 17 digits at most. The other way, `Number(text)`, `+text`, `parseFloat` and `parseInt` read digits with a point in machine code, up to 19 characters (`jit_shared_number`,
+which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
 
 **Names of the library.** `Math`, `Map` or `Array` are found on the global object, which cannot be reshaped for them: names of programs come and go there. Those of its properties that are not enumerable
 and hold an object are pinned as they are met (`jit_fix_global`), and are constants from then on; whoever replaces or removes a pinned property of an object that no code watches advances `vm.epoch`
