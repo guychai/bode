@@ -49,4 +49,12 @@ Set.prototype.add = function (x) { seen.push(x); return add.call(this, x); };
 new Set(gen(2));
 Set.prototype.add = add;
 assert.strictEqual(took(), '0,1,end');
+// arrays, sets, maps and iterators of the engine whose steps a program has changed, once these are gone through so often
+for (const [make, proto, key] of [[() => [5], Array.prototype, Symbol.iterator], [() => new Set([5]), Set.prototype, Symbol.iterator], [() => new Map([[5, 6]]), Map.prototype, Symbol.iterator], [() => [5].values(), Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), Symbol.iterator]]) {
+  const x = make(), y = make(), z = make(), was = Object.getOwnPropertyDescriptor(proto, key);
+  let got;
+  Object.defineProperty(proto, key, { value: function* () { yield 'mine'; }, configurable: true, writable: true });
+  try { got = [Array.from(x), Array.from(y, (v) => `${v}!`), new Set(z).has('mine')]; } finally { Object.defineProperty(proto, key, was); }
+  assert.strictEqual(JSON.stringify(got), '[["mine"],["mine!"],true]');
+}
 console.log('ok');

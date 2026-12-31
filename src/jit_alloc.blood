@@ -587,7 +587,19 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
     let t = c.guess(i)
     if t == TY_UNKNOWN { return c.unknown() }
-    if t == TY_UNDEF || t == TY_NULL { if !c.need(i, t) { return c.step() }; c.pop(); return c.pc + 1 }
+    // (`...(more && { a })`)
+    let nothing = t == TY_UNDEF || t == TY_NULL || t == TY_BOOL || t == TY_INT || t == TY_NUM
+    if !nothing && t != TY_OBJ { return c.step() }
+    if c.slots[i].ty <= TY_SOME {
+        // options are often left out
+        if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return c.step() }
+        let t = if t == TY_INT { TY_NUM } else { t }
+        let other = vm.jit_look_again(mut c)
+        c.compare_tag(i, c.tag(t))
+        c.a.jcc(CC_NE, other)
+        c.learn(i, t)
+    }
+    if nothing { c.pop(); return c.pc + 1 }
     if !vm.jit_copy_from(mut c, i, i - 1, []) { return c.step() }
     c.pop()
     c.pc + 1
@@ -625,15 +637,31 @@ pub fn Vm.jit_copy_rest(mut vm: Vm, mut c: Jc, names: u32) -> u32 needs { Units 
 /// Copies the properties of the object in slot `i`, except for those in `skip`, to the one just made in slot `to`. False, with nothing changed,
 /// if that takes more than this.
 priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>) -> bool {
-    let t = c.guess(i)
     let o = c.object(i)
-    if t != TY_OBJ || o == NONE || c.slots[to].ty != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return false }
-    let oi = o.to_u64()
+    if c.guess(i) != TY_OBJ || c.slots[to].ty != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return false }
     let l = c.l
-    let shape = vm.shape_of(o)
-    let n = vm.prop_count(oi)
-    if shape <= DICT_SHAPE || !(vm.objs[oi].kind is .Ordinary) || n > 16 { return false }
-    for k_ in 0..vm.prop_count(oi) { let p = vm.prop_at(oi, k_); if p.key is .Idx(_) || p.flags != F_DEFAULT || vm.is_private_key(p.key) { return false } }
+    let shape = NONE
+    let from: Vec<Known> = []
+    if o == NONE {
+        // one that this code has made itself
+        let at = vm.jit_known(mut c, i)
+        if at == NONE { return false }
+        shape = c.known[at.to_u64()].shape
+        while at != NONE { let before = c.known[at.to_u64()].before; if c.known[at.to_u64()].count > 0 { from.push(c.known[at.to_u64()].clone()) }; at = before }
+        from.reverse()
+    } else {
+        let oi = o.to_u64()
+        shape = vm.shape_of(o)
+        if shape <= DICT_SHAPE || !(vm.objs[oi].kind is .Ordinary) || vm.prop_count(oi) > 16 { return false }
+        for j in 0..vm.prop_count(oi) {
+            let p = vm.prop_at(oi, j)
+            let name = match p.key { .Atom(a) => a, .Sym(y) => SYM_NAME | y, _ => return false }
+            from.push(Known { shape: NONE, before: NONE, name, flags: p.flags, count: 0, sample: p.value, proto: NONE })
+        }
+    }
+    let n = from.len()
+    if n > 16 { return false }
+    for p in from { if p.name == NONE || p.flags != F_DEFAULT || vm.is_private_key(name_key(p.name)) { return false } }
     let k = vm.jit_known(mut c, to)
     if k == NONE { return false }
     // where each goes
@@ -641,8 +669,8 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
     let count = e.count
     let after = e.shape
     let places: Vec<u32> = []
-    for k_ in 0..vm.prop_count(oi) { let p = vm.prop_at(oi, k_)
-        let a = match p.key { .Atom(a) => a, .Sym(s) => SYM_NAME | s, _ => return false }
+    for p in from {
+        let a = p.name
         if skip.contains(a) { places.push(NONE); continue }
         let old = c.find_known(k, a)
         if old != NONE {
@@ -652,7 +680,7 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
         }
         places.push(count)
         count += 1
-        after = vm.next_shape(after, p.key, F_DEFAULT)
+        after = vm.next_shape(after, name_key(a), F_DEFAULT)
     }
     if after <= DICT_SHAPE || count.to_u64() >= PROPS_PLAIN { return false }
     if !c.need(i, TY_OBJ) { return false }
@@ -706,14 +734,13 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
         let grown = e.shape
         for j in 0..n {
             if places[j] == NONE || places[j] < e.count { continue }
-            let q = vm.prop_at(oi, j)
-            let a = match q.key { .Atom(a) => a, .Sym(s) => SYM_NAME | s, _ => continue }
-            grown = vm.next_shape(grown, q.key, F_DEFAULT)
+            let q = from[j]
+            grown = vm.next_shape(grown, name_key(q.name), F_DEFAULT)
             let there = NONE
             for x in 0..c.known.len() { if c.known[x].shape == grown { there = x.to_u32() } }
             if there == NONE {
                 there = c.known.len().to_u32()
-                c.known.push(Known { shape: grown, before: at, name: a, flags: F_DEFAULT, count: places[j] + 1, sample: q.value, proto: e.proto })
+                c.known.push(Known { shape: grown, before: at, name: q.name, flags: F_DEFAULT, count: places[j] + 1, sample: q.sample, proto: e.proto })
             }
             at = there
         }
