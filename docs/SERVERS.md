@@ -447,3 +447,44 @@ What remains is spread out. A page by React is 3 to 4 million instructions with 
 1,400 small pieces into the buffer of a stream (or 6 % joining them to a text), and the rest lies all over React's functions. A request to Koa without the network is 80,000, of which a setter that is called by a
 computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) took 4 %, as the interpreter did it, `Object.create` 2 % and the memory of
 closures and lists 5 %. (The first two stay in machine code since: such a setter takes 33 ns instead of 200 and more. In the whole application with its server that is less than the measurements differ by.) In Pug, a third is appending 2,000 short texts to the page.
+
+# Caches, and what they are not to blame for
+
+A request to NestJS takes 1.2 to 1.8 times the processor time of Node's in bode, by the processor. What was looked for is why, with a simulator of caches (cachegrind), a trace of all addresses that a warm server reads and writes, and
+trials on GitHub's machines. Per request to NestJS, after 30,000 of them:
+
+| | bode | Node |
+|---|---|---|
+| instructions | 341,000 to 347,000 | 246,000 to 421,000, mostly about 330,000 |
+| branches that were guessed wrong | 6,800 | 6,200 |
+| code not in 32 KB | 15,600 | 9,600 |
+| code not in 1 MB, 2 MB | 5,100, 380 to 560 | 600 to 670, 70 to 115 |
+| data not in 1 MB, 2 MB, 8 MB | 3,000, 1,900, 1,700 | 1,150, 700, 200 |
+
+So bode does not run more instructions, but fetches more code and data from farther away. 84 to 89 % of the missing code is machine code of functions, 2.8 MB for NestJS.
+
+**Fewer copies of functions: not built.** With less merging (`BODE_JIT=ops:N`) the code shrinks to 2.0 MB, and neither the misses nor the time do. One copy of each function would bring about 5 % where the second cache has
+1 MB, and 1 to 2 % with 2 MB. That is what a model gives, not a measurement.
+
+**Code that lies closer together: open.** All machine code was dropped once in a warm server, so that only what is hot was made again, side by side. Processor time against processes that kept theirs, on six machines:
+GraphQL 4 to 11 % less, each time; NestJS 2 to 5 % less, about 3 % in the mean, where two processes of one binary are up to 5 % apart. But in the simulator neither instructions nor misses are fewer, only those of
+the first level of pages in GraphQL (1,390 to 1,070). So nobody knows yet what the gain comes from: what the simulator does not know, as the processor's memory of where branches go, is a guess. Making the code again
+takes 1.2 to 1.9 billion instructions once, by estimate half a second.
+
+**The memory of new objects: not worth a change of the collector.** Of 1,900 lines of data a request that were not among the last 1 MB touched, about 850 are fetched when places for new objects are taken: what dead
+objects own is freed just before (`next_group`). A place comes round once for each collection, after 36 MB of others. About 560 are the collector's marking, which reads all that lives, 56,000 objects, every 460 to 520 requests. But little
+time goes there: taking places is 3.1 % of the time with all the work in it, marking 3.1 %. And a smaller heap, in which the same memory comes round sooner, does not make the rest of the request faster.
+Microseconds without collections (of the collections), Xeon 8370C and EPYC 7763:
+
+| allocations between two collections (`BODE_GC=N`) | NestJS | GraphQL |
+|---|---|---|
+| 2,000 | 184 (642), 171 (621) | 406 (1,596), 381 (1,522) |
+| 10,000 | 141 (146), 149 (140) | 309 (350), 346 (336) |
+| 30,000 | 135 (55), 143 (51) | 291 (137), 315 (123) |
+| 80,000 | 134 (23), 141 (21) | 300 (58), 333 (54) |
+| as it is, about 320,000 to 450,000 | 132 (9), 143 (9) | 276 (24), 310 (23) |
+| 600,000 | 133 (5), 156 (4) | 310 (12), 302 (11) |
+
+The smallest heaps also lose what the caches had with each collection, so this cannot show what a small area for new objects would do that needs no marking of the rest. It could save hardly more than those 3.1 %.
+
+**Ruled out before that:** calls (a merged one saves 11 to 17 ns), and functions that take others into them earlier (no steady gain, 7 to 34 % more memory).
