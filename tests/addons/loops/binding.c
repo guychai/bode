@@ -92,7 +92,7 @@ static int start(uv_loop_t *loop, uv_process_t *p, char **args, char **env, cons
   o.file = args[0]; o.args = args; o.env = env; o.cwd = folder; o.exit_cb = ended; o.stdio = stdio; o.stdio_count = 3; o.flags = flags;
   return uv_spawn(loop, p, &o);
 }
-static void kills(uv_timer_t *t) { printf("kill %s\n", name_of(uv_process_kill(t->data, SIGKILL))); uv_close((uv_handle_t *)t, closed); }
+static void kills(uv_timer_t *t) { printf("kill %s\n", name_of(uv_process_kill(t->data, SIGKILL))); }
 
 static napi_value processes(napi_env env, napi_callback_info info) {
   uv_loop_t loop;
@@ -116,6 +116,9 @@ static napi_value processes(napi_env env, napi_callback_info info) {
   t.data = &p;
   uv_timer_start(&t, kills, 5, 0);
   printf("spawn %s\n", name_of(start(&loop, &p, sleeps, NULL, NULL, UV_PROCESS_DETACHED)));
+  say("run", uv_run(&loop, UV_RUN_DEFAULT));
+  // (not where it kills: whether the child is gone in the same round is up to the kernel)
+  uv_close((uv_handle_t *)&t, closed);
   say("run", uv_run(&loop, UV_RUN_DEFAULT));
   printf("close %s\n", name_of(uv_loop_close(&loop)));
   fflush(stdout);
