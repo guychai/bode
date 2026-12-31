@@ -198,6 +198,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
+- **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
+  numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
