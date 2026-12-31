@@ -1724,6 +1724,11 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **It is a block** with the tables of an engine, at an address that is the same in every process (`IMAGE_BASE`), since its
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
   only when it is written to. What each engine needs for itself is packed behind the block. All functions of the modules in it are compiled.
+- **What is in it** is a list, `modules` in `image.js`: what every program needs, and what nearly every server or tool loads at once (`net`, `http`, `https`, `tls`, `crypto`, `zlib`, `child_process`, `vm`,
+  `fetch` and others), whose loading was more than a third of the time to the first answer of a small server. These made the binary 12 MB larger, and take little memory where they are not used, as nobody
+  reads their pages. Not in it: `http2`, `dgram`, `v8` and what few programs load. A new module there has to be looked through for what it asks for while it loads (below).
+- **Scripts of the runtime in it** keep their text there (`internal/stand_in`, by which modules of packages are made), and `vm.fused_first` says how many of the fused instructions are the image's: these stay a constant,
+  and each engine has a list of its own for those that come after.
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
@@ -1731,7 +1736,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
-  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables have little room.
 - **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
   `need` ends the program if the image is not used, `check` compares the tables, those of each thread as well, with a sum of those that were written.
