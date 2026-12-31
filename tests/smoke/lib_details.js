@@ -55,6 +55,14 @@ now('getDiffieHellman(1)', () => getDiffieHellman(1));
 now('options of an agent', () => new http.Agent({ timeout: 5 }).options);
 later('address of a server that could not listen', () => new Promise((resolve) => { const s = net.createServer(); s.on('error', () => resolve(s.address())); s.listen('./no/such/folder'); }));
 
+const message = () => new http.OutgoingMessage();
+now('appendHeader, the name first', () => message().appendHeader('a b', undefined));
+now('setHeaders, a list of no cookies', () => message().setHeaders(new Map([['set-cookie', []]])).getHeaders());
+now('isValidHeaderValue, reads the option once', () => { let n = 0; http.isValidHeaderValue('a', { get httpValidation() { n++; return 'relaxed'; } }); return n; });
+later('options for a connection of ones own', () => new Promise((resolve) => {
+  http.get({ host: 'a', createConnection(o) { resolve(['path' in o, o.host, o.port]); return new net.Socket(); } }).on('error', () => {}).destroy();
+}));
+
 // zlib
 for (const f of ['createZstdCompress', 'createZstdDecompress']) {
   for (const v of ['x', null, 1.5, -1, 0]) now(`${f}, pledgedSrcSize ${v}`, () => typeof zlib[f]({ pledgedSrcSize: v }));
