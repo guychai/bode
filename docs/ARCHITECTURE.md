@@ -194,7 +194,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
-  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
+  those of their shape (proxies, typed arrays), and those whose prototypes show something, get a list of their own each time. Indexes are in the lists as numbers, sorted, before all names, and an
+  array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -1789,6 +1790,19 @@ are no atom share one name, `NAME_NOWHERE`, since no object can have such a prop
 **Getters of the library that are answered without a call** are `buffer`, `byteLength`, `byteOffset` and `length` of typed arrays, those of DataViews, `byteLength` of an ArrayBuffer and `size` of a Map or Set; each such way
 compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
 the length of a typed array, is left to its getter (`not_typed_length`).
+
+**Numbers added to plain objects** (`o[7] = v`) go through the table like names. Their place among the values is that of the moment they came; who lists the keys puts them first.
+A string that says a number has the flag `JsStr.number`, so that `o['7']` in machine code does not take it for a name.
+
+**The day of a date.** `getFullYear`, `getHours` and their kind, local and UTC, ask for the same day again and again. `Vm.day_words` keeps what there is of the last one: from when to when it is, its midnight, and its date.
+Machine code compares the time with these two and reads the rest, or divides what is left since midnight. A day on which clocks are set counts as two. A change of `TZ` empties the words; in other threads
+only the native functions use those of local time, as the main thread may change the zone at any moment.
+
+**Deep equality** of plain data (`sys.samePlain`) is one native function: primitive values, dense arrays, and ordinary objects of one shape with enumerable values under texts. No code of the program can
+run then, so nobody sees the order. At the first of anything else it gives up, and `lib/internal/comparisons.js` begins anew.
+
+**Short ways and hooks.** Each short way for a method of the library relies on hooks that a program may change: the iterator of a prototype, `next`, `Symbol.species`, `Symbol.toPrimitive`, own properties, a
+subclass. `tests/smoke/changed_hooks.js` has a table of uses and changes all of these for each, before and after the code is warm. A new short way belongs into its table.
 
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine

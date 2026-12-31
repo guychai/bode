@@ -49,8 +49,23 @@ const uses = {
   parseFloat: ['(x) => parseFloat(x)', () => '1.5'],
   concat: ['(x) => "a".concat(x, 1, true)', () => 'b'],
   toFixed: ['(x) => x.toFixed(2)', () => 1.005],
+  'Object.fromEntries': ['(x) => Object.fromEntries(x)', () => [['a', 1], ['b', 2]]],
+  'Object.fromEntries map': ['(x) => Object.fromEntries(x)', () => new Map([['a', 1], ['b', 2]])],
+  'Array.from map.values()': ['(x) => Array.from(x.values())', () => new Map([[1, 2], [3, 4]])],
+  'spread map.keys()': ['(x) => [...x.keys()]', () => new Map([[1, 2], [3, 4]])],
+  'names of a list': ['(x) => { const r = []; for (const k in x) r.push(k); return r; }', () => [1, 2]],
+  'keys and entries of a list': ['(x) => [Object.keys(x), Object.entries(x)]', () => [1, 2]],
+  'day of a date': ['(x) => [x.getUTCFullYear(), x.getUTCHours()]', () => new Date(5)],
+  'same plain data': ['(x) => same(x, { a: 1, b: [2] })', () => ({ a: 1, b: [2] })],
+  'same lists': ['(x) => same(x, [1, 2])', () => [1, 2]],
+  'counts under numbers': ['(x) => { const o = {}; for (const k of x) o[k] = (o[k] || 0) + 1; return o; }', () => [3, 1, 3]],
+  'class of lists': ['(x) => { class A extends Array {} const a = new A(); a.push(x); return a; }', () => 1],
+  'class of maps': ['(x) => { class A extends Map {} const a = new A(); a.set(x, 2); return a; }', () => 1],
   'delete and set': ['(x) => { x.delete(1); x.set(1, 2); return [...x.keys()]; }', () => new Map([[1, 1], [3, 3]])],
 };
+// (Node's own code goes through lists with the iterators of the program here, which is no more than how it is made)
+const { isDeepStrictEqual } = require('node:util');
+globalThis.same = (a, b) => { const r = isDeepStrictEqual(a, b); seen.length = 0; return r; };
 function* steps() { yield 1; yield 2; }
 class Walk { constructor() { this.n = 0; } [Symbol.iterator]() { return this; } next() { return { done: this.n++ > 1, value: this.n }; } }
 
@@ -95,6 +110,7 @@ const hooks = {
   'hole that the prototype fills': [() => put(Array.prototype, 1, { value: 'up', writable: true }), (x) => { if (Array.isArray(x) && x.length > 1) delete x[1]; return x; }],
   'number in Object.prototype': [() => put(Object.prototype, 7, { value: 'seven', writable: true })],
   'setter in Object.prototype': [() => put(Object.prototype, 'b', { get() { return 'up'; }, set(v) { seen.push('set b'); } })],
+  'setter under a number in Object.prototype': [() => put(Object.prototype, 3, { get() { return 'up'; }, set(v) { seen.push('set 3'); } })],
   'add of sets': [() => { const { add } = Set.prototype; return put(Set.prototype, 'add', method(function (v) { seen.push(`add ${v}`); return add.call(this, v); })); }],
   'set of maps': [() => { const { set } = Map.prototype; return put(Map.prototype, 'set', method(function (k, v) { seen.push(`set ${k}`); return set.call(this, k, v); })); }],
   'tag of all objects': [() => put(Object.prototype, Symbol.toStringTag, { value: 'All' })],
@@ -113,7 +129,7 @@ const hooks = {
   'toJSON of numbers': [() => put(Number.prototype, 'toJSON', method(() => 'n'))],
   'own toJSON': [, (x) => { if (isObject(x)) Object.defineProperty(x, 'toJSON', { value: () => 'own' }); return x; }],
   'the functions themselves': [() => {
-    const back = [[Array, 'from'], [Array.prototype, 'slice'], [Array.prototype, 'flatMap'], [Array.prototype, 'filter'], [Array.prototype, 'splice'], [Array.prototype, 'pop'], [Array.prototype, 'shift'], [Object.prototype, 'toString'], [JSON, 'stringify'], [Object, 'is'], [globalThis, 'parseFloat'], [globalThis, 'String'], [String.prototype, 'concat'], [Number.prototype, 'toFixed'], [Map.prototype, 'delete']]
+    const back = [[Object, 'fromEntries'], [Object, 'keys'], [Map.prototype, 'values'], [Date.prototype, 'getUTCHours'], [Array, 'from'], [Array.prototype, 'slice'], [Array.prototype, 'flatMap'], [Array.prototype, 'filter'], [Array.prototype, 'splice'], [Array.prototype, 'pop'], [Array.prototype, 'shift'], [Object.prototype, 'toString'], [JSON, 'stringify'], [Object, 'is'], [globalThis, 'parseFloat'], [globalThis, 'String'], [String.prototype, 'concat'], [Number.prototype, 'toFixed'], [Map.prototype, 'delete']]
       .map(([o, name]) => put(o, name, method(() => `my ${name}`)));
     return () => back.forEach((f) => f());
   }],
@@ -158,5 +174,5 @@ for (const [use, [text, make]] of Object.entries(uses)) {
 }
 if (process.argv[2] === 'show') console.log(lines.join('\n'));
 // (what Node says to all of them)
-assert.strictEqual(`${lines.length} ${require('node:crypto').createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)}`, '162 0fb76af36abca8cb');
+assert.strictEqual(`${lines.length} ${require('node:crypto').createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)}`, '205 386c8071ecc7c1b5');
 console.log('changed_hooks: ok');
