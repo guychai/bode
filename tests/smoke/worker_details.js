@@ -3,14 +3,14 @@ const { Worker, MessageChannel } = require('worker_threads');
 const url = require('url');
 process.noDeprecation = true;
 const forWorker = 'const { parentPort: port, resourceLimits, workerData } = require("worker_threads");';
-/** Runs a worker to its end and prints what came of it. */
-const run = (name, options, code = '', more) => new Promise((resolve) => {
+/** Runs a worker to its end and prints what came of it, as it came or as `order` puts it. */
+const run = (name, options, code = '', more, order = (log) => log) => new Promise((resolve) => {
   let worker;
   try { worker = new Worker(forWorker + code, { eval: true, ...options }); } catch (e) { console.log(name, 'throws', e.name, e.code, e.message); resolve(); return; }
   const log = [];
   worker.on('message', (m) => log.push(m));
   worker.on('error', (e) => log.push(`error ${e?.code ?? e?.message}, thread ${worker.threadId === -1 ? 'gone' : 'there'}`));
-  worker.on('exit', (exitCode) => { log.push(`exit ${exitCode}`); setImmediate(() => { console.log(name, ...log, 'listeners left:', worker.eventNames().length); resolve(worker); }); });
+  worker.on('exit', (exitCode) => { log.push(`exit ${exitCode}`); setImmediate(() => { console.log(name, ...order(log), 'listeners left:', worker.eventNames().length); resolve(worker); }); });
   more?.(worker, log);
 });
 const attempt = (name, f) => { try { f(); console.log(name, 'accepted'); } catch (e) { console.log(name, e.name, e.code, e.message); } };
@@ -35,7 +35,9 @@ const attempt = (name, f) => { try { f(); console.log(name, 'accepted'); } catch
   await run('process of a worker', { argv: ['a', undefined] }, `port.postMessage([typeof process._eval, Object.getOwnPropertyDescriptor(process, '_eval').writable, process.argv.slice(1)]);
     for (const name of ['abort', 'chdir', 'umask', 'cwd', 'setuid']) port.postMessage([name, process[name].name, process[name].length, process[name].disabled]);`);
 
-  await run('throws', {}, 'process.on("exit", (code) => port.postMessage(["at exit", code, process.exitCode])); throw new Error("first")');
+  // (its last message and its error take two ways, and either may be there first, in Node too; both are there before 'exit')
+  const messageFirst = (log) => { const end = log.findIndex((x) => /^exit/.test(x)), before = log.slice(0, end); return [...before.filter(Array.isArray), ...before.filter((x) => !Array.isArray(x)), ...log.slice(end)]; };
+  await run('throws', {}, 'process.on("exit", (code) => port.postMessage(["at exit", code, process.exitCode])); throw new Error("first")', undefined, messageFirst);
   await run('handler throws', {}, 'process.on("exit", (code) => port.postMessage(["at exit", code])); process.on("uncaughtException", () => { throw new Error("in the handler"); }); throw new Error("first")');
   await run('exit handler throws', {}, 'process.on("exit", () => { throw new Error("at exit"); }); throw new Error("first")');
 })();

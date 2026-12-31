@@ -97,6 +97,7 @@ node tools/jitfuzz.mjs --every --count 100                # the same, where mach
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
+node tools/withfuzz.mjs --count 200                       # random programs with names inside of `with`, likewise; after any change of scope_dynamic.blood or `jit_probe`
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
@@ -127,6 +128,7 @@ node tools/wycheproof.mjs                                 # the published vector
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
+node tools/bench/apps.mjs --bin ./old --bin ./bode --bin node   # the same for whole applications: cold start, throughput, times under steady load, memory; --each and --profile say where it goes. Installs npm packages: on GitHub
 node tools/bench/connections.mjs --bin ./old --bin ./bode --bin node   # what connections cost at both ends: handshakes of TLS, answers over https and HTTP/2, messages of WebSockets
 node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
 node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a request waits for the collector where many objects live, at work and at rest
