@@ -2563,7 +2563,8 @@ A pattern in there only counts if its programs show a fault that is there: try a
 all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
+`BODE_JIT` is how many may be made. `map` prints address, length and function of each piece, for a profiler, and `ops` also where each
+instruction begins: `tools/bench/apps.mjs --layers` reads both.
 
 ## The event loop
 
