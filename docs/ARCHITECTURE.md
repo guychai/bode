@@ -1092,8 +1092,13 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   generator then starts again without them.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
-  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, without the
-  dictionaries that split Chinese, Japanese and Thai into words.
+  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
+  as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
+- **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
+  unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
+  dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
+  `tools/gen_image.mjs` adds the file to the binary as a section `.bode_words`, beside the library's image. It is mapped when a text first needs it, so other programs read
+  nothing of it. (As a literal in Blood, 2 MB took a gigabyte of memory to compile.)
 - `Date.prototype.toString` names the local zone from a table in the engine; for zones that are not in it, and if the
   environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
 
@@ -1573,7 +1578,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
-  one works the same and starts slower.
+  one works the same and starts slower. The dictionaries of words get in the same way; a binary without those takes a run of one script for a word.
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
