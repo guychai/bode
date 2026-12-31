@@ -118,7 +118,8 @@ async function fail(seed, dir) {
   let x = seed * 48271 % 2147483647 || 1; const rnd = (n) => (x = x * 48271 % 2147483647) % n; rnd(2);
   const mode = [...MODES, 'MEMORY'][seed % 5], calls = Object.keys(CALLS)[rnd(7)], nth = 1 + rnd(CALLS[calls]), error = calls.startsWith('pwrite64') && rnd(2) ? 'ENOSPC' : 'EIO'; fs.mkdirSync(dir, { recursive: true });
   await run(process.execPath, [crash, 'new', dir, mode, seed]);
-  const only = ['a.db', 'a.db-journal', 'a.db-wal', 'b.db', 'b.db-journal'].flatMap((f) => ['-P', path.join(dir, f)]), when = `${nth}..${nth + (seed % 5 === 4 ? 0 : [0, 0, 2, 5][rnd(4)])}`;
+  // now and then also in the temporary files, which have no name
+  const only = calls === 'pwrite64' && rnd(3) === 0 ? [] : ['a.db', 'a.db-journal', 'a.db-wal', 'b.db', 'b.db-journal'].flatMap((f) => ['-P', path.join(dir, f)]), when = `${nth}..${nth + (seed % 5 === 4 ? 0 : [0, 0, 2, 5][rnd(4)])}`;
   const r = await run('strace', ['-f', '-qq', '-o', '/dev/null', ...only, '-e', `trace=${calls}`, '-e', `inject=${calls}:error=${error}:when=${when}`, writer, crash, 'go-on', dir, mode, seed]);
   let said; try { said = JSON.parse(r.out); } catch { said = { bad: [r.err.slice(-600) || r.signal], log: [] }; }
   if (said.errors) failed++;

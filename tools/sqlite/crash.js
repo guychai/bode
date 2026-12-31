@@ -36,6 +36,8 @@ if (what === 'new') {
     const l = dbs.map((d) => attempt(`${who} reads`, () => c.prepare(`SELECT c.*, (SELECT total(a * 7 + b + length(v)) FROM ${d}.t) ts, (SELECT count(*) FROM ${d}.t) tk FROM ${d}.c`).get(), 20));
     if (l.includes(undefined)) bad.push(`${who} cannot read`); else if (l.some((r) => r.s !== r.ts || r.k !== r.tk || r.n !== l[0].n || !may.has(r.n))) bad.push(`${who} sees ${JSON.stringify(l)}, may be ${[...may]}`); else return l[0].n;
   };
+  // (a log that could not be synced has the transaction, which counts for whoever reads the log anew if nothing was written over it)
+  const anew = () => { if (mode === 'WAL' && left) may.add(left); };
   open();
   for (let n = 1; n <= 10 && !bad.length; n++) {
     let stage = 'BEGIN';
@@ -57,11 +59,10 @@ if (what === 'new') {
     if (bad.length) { bad[0] = `${n}: ${bad[0]}`; break; }
     if (n % 6 === 0 && mode === 'WAL') attempt('checkpoint', () => db.exec('PRAGMA wal_checkpoint(TRUNCATE)'));
     if (n === 7) attempt('VACUUM', () => db.exec('VACUUM'));
-    if (n === 8) { attempt('close', () => db.close()); open(); }
+    if (n === 8) { attempt('close', () => db.close()); open(); anew(); }
   }
   attempt('close', () => db.close());
-  // (a log that could not be synced has the transaction, which counts for whoever reads the log anew if nothing was written over it)
-  if (mode === 'WAL' && left) may.add(left);
+  anew();
   console.log(JSON.stringify({ may: [...may], errors, bad, log: log.slice(0, 6) }));
 } else {
   // how far each file is, and whether it is whole; the order in which they are opened matters for a journal that counts for both
