@@ -1,7 +1,7 @@
 # bode architecture
 
 bode is a JavaScript engine plus (later) a Node.js 26–compatible runtime, written entirely
-in Blood v0.0.27. This page covers how the engine fits together and the Blood details that
+in Blood v0.0.28. This page covers how the engine fits together and the Blood details that
 are easy to get wrong.
 
 ## Pipeline
@@ -334,6 +334,8 @@ take very different amounts:
   the same moment, as those are that machine code relies on; the first change of one puts what was there aside, and from then on the library's functions, and built-in functions that they
   call (`get_here`), ask for that name there first. Until a program does that, it costs nothing. What a program *adds* to `Object.prototype` does reach the library: tables that are
   asked with a program's keys, and objects of options, therefore have `__proto__: null`. Classes that are written in JavaScript are not protected, as programs patch those of Node, too.
+  Functions that modules export are taken when the library is loaded (`const { setTimeout } = require('timers')`), except where programs count on Node looking them up each time, as `exec()` does with
+  `child_process.execFile`; the smoke test `replaced_functions` has these.
 - **Texts of dates** (`date_text.blood`): `Date.parse` tries the format of the standard first, and then reads everything else after the rules of V8's old parser.
 
 A native function is `Kind.Native { id }`. Ids are grouped in ranges of 100 (`N_OBJECT=100`,
@@ -438,10 +440,15 @@ without a limit and runs in a container of 370. It did so before, too, when the 
 ### At rest
 
 A server that has done its work, or a program that waits for a second, holds the garbage since the last collection, and the places of all the garbage before: nothing asks for a collection when nothing is
-allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took: a request that comes meanwhile waits), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
+allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took, so that this is no more than a twentieth of the work), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
 the last rest. It frees all that is dead at once instead of when its place is taken, drops the lists of blocks that machine code keeps, gives pages of the object table on which nothing lives back to the
 system (`release_pages`; never those of the library's image, which other threads share), and then what `malloc` has free. A small server that had 35 MB of its own has 14 after that, for 9 ms once; those of
 `tools/bench/memory.mjs` have a fifth to a third less.
+
+With a million living objects marking takes 15 ms or more, and a request that comes then must not wait for that. So all of it goes in steps of about a third of a millisecond, between which `Vm.asked`
+looks whether one of the things that the program sleeps for has come. If so while objects are marked, that is given up: the marks of the last collection come back (`Vm.give_up`), nothing was freed, and the next
+long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the next sleep (`Heap.unfreed`). What comes between marking and freeing (weak references, the tables of names) is one step.
+`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came; `tools/bench/pauses.mjs` measures how long requests wait.
 
 ### Large pages
 
@@ -476,7 +483,7 @@ an addon refers to one, even weakly: it could see that.
 
 `BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
 then shows soon: run the test suites with it after changes here. With `dead` the dead are overwritten with references to nobody, so that whoever still uses one fails at once.
-`log` tells how long each part of a collection took, and the stops before it.
+`log` tells how long each part of a collection took, and the stops before it. `rest` is about sleeping programs ("At rest"), and goes with the others: `BODE_GC=rest,dead`.
 
 ## Generators, async functions and promises
 
@@ -1165,14 +1172,20 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   (`node tools/gen_intl.mjs tags`). The classes do not have the same locales: `resolveLocale` and `supportedLocalesOf` are
   told which class asks.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
-  Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
+  How a language writes them is decided as in ICU, by ICU's own data, which `tools/gen_numbers.mjs` takes out of Node's binary: `numbers/<language>.js` has signs, patterns, short
+  forms and currencies for the language and its regions, each only with what differs from what it inherits (`parents.js`; `chains.js` goes along these). `numerals.js` looks up what
+  a number needs, `number.js` does what ICU's `number_*.cpp` and V8 do: rounding, patterns, affixes, spaces and what the two ends of a range share. Names of units and currencies are in `locales/`.
+  `rules.js` has the rules for plurals and their ranges as ICU has them; `plurals.js` makes functions of them, when a language is first asked for.
+  `tools/numfuzz.mjs` compares numbers, plural forms and relative times with Node, in all locales. Left out there, as Node gives garbage: doubles of more than 14 digits with a `roundingIncrement`, which it cuts before it rounds, exponents in digits of two code units (Adlam, Chakma), which it takes apart, ranges in
+  Persian, Arabic or Marathi with Latin digits asked for as an option, whose digits it writes as if they had not been, and names of currencies in patterns that a region has for its currency.
 - **Dates:** which fields a program asks for, and how a language writes them, is decided as in ICU, by ICU's own patterns. `tools/gen_dates.mjs` takes them from the data
   in Node's binary: `dates/<language>.js` has them for the language and its regions, each only with what differs from what it inherits (`usual` for the Gregorian calendar,
   the default one and the names of fields, `others` for the rest, unpacked when first asked for); `dates/root.js` also has who inherits from whom, the periods of the day and the
   first days of the Japanese eras. `patterns.js` does what ICU's DateTimePatternGenerator and DateIntervalFormat do: the nearest of the known skeletons, its fields made longer or
   shorter, missing ones added, dates and times joined; for ranges the pattern for the largest field that differs, or both dates in full. `datetime.js` does what V8 adds:
   skeletons out of options, hour cycles, styles, the kinds of Temporal and which part of a range comes from which end.
-  `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
+  `zones.js` finds the names of zones as ICU's TimeZoneNames and TimeZoneGenericNames do, in ICU's own data, which `tools/gen_zone_names.mjs` takes out of Node's binary: `zones/<language>.js` has the
+  names and cities, `places.js` the country of each zone and which names it had in common with others at which times. Zones themselves are those of Temporal. So that `Date` agrees,
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
   most); names, patterns and eras of the calendars come from `dates/`, too.
@@ -1190,8 +1203,10 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
 - **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
-- **Usual numbers** go a short way: `formatSimple` in `number.js` writes those without an exponent for the kinds where only digits, groups and what stands around them count; what stands around is
-  taken from the long way. `toLocaleString('en')` keeps the settings of the last language. `numbers_of_languages` holds both ways against each other, and against Node.
+- **Usual numbers** go a short way: `usual` in `number.js` writes numbers below 10^15 as texts, without parts, if a program asks for no other rounding or signs than the usual: plain ones, money, percentages,
+  units and compact ones. What stands around the digits is taken from the long way. Whole numbers find their plural form in a list that each language fills when it is first asked
+  (`selectWhole`), and those from 2,000 on share it with smaller ones where only their last three digits count. `toLocaleString` keeps the settings of each locale if it gets no options. `numbers_of_languages` and `short_ways_of_intl` hold both ways against each other, and against Node.
+  `PluralRules` takes BigInts and decimals as texts exactly, as the standard and test262 have it ("STANDARD" in `number.js`); V8 refuses the ones and makes doubles of the others.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
   dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
@@ -1214,8 +1229,7 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   `total()` divides integers and rounds once.
 - **Time zones** (`temporal_zone.blood`) come with bode, as Node's come with ICU: what a container has below `/usr/share/zoneinfo`, if anything, does not
   matter. `tools/gen_zones.mjs` asks Node for the names, the changes of the clocks, what each time is called and the zones of the regions, and writes
-  `zone_names.blood` and `zone_data.blood` (its head describes the format); after it, `tools/gen_intl.mjs` has to run, as the locales have the names by
-  number. A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
+  `zone_names.blood` and `zone_data.blood` (its head describes the format). A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
   gave is kept, and equality follows the links.
 - **The zone of the environment** is one for `Date`, Intl and Temporal: `vm.here_zone()`, found again after `TZ` changed. The rules for `TZ` are ICU's, not
   those of the C library (`Zones.environment`). `Date` remembers between which two changes of the clocks it was last, and so rarely looks anything up. The C
@@ -1229,7 +1243,8 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   the same results. `Intl.DateTimeFormat` in Node.js uses ICU's own astronomy for Chinese and Korean dates, which gives
   other days than its Temporal for some dates, mostly far away; here both use Temporal's, as test262 wants.
 - **Strings:** V8 takes text after the brackets of a month and day or a year and month (`0127[UTC]x`), and refuses times
-  with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
+  with an offset that begin like a month (`0809+05`). It takes any last character in the name of a zone, where only the zone of the text is not needed (`[Asia/Calcutta ]`, `[A/]`), a digit after its `/`,
+  and refuses notes whose key or value has a single character (`[x=yy]`). A duration may have a part twice there (`P1Y2M3M`). We follow the standard. Error messages are V8's, also for the texts that only bode refuses.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
 `lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`, of which only those that changed are compiled again.
@@ -1672,6 +1687,8 @@ CPU time, one large file loads in half of the time, and what then runs for long 
   that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
 - **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
   is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is not V8's format.** `bytenode`, which ships programs as the cached data of V8 without their text, writes into the head of such data at places that it knows, and so does not work: bode's needs the text,
+  for functions that nobody had called yet and for `toString`.
 - **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
   only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
   read and write the same ones at the same time.
@@ -1775,6 +1792,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
+| `jit_rx_ahead` | What a pattern looks at before it tries anything: alternations by table, searches that pass over places, characters in a row |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
@@ -2096,6 +2114,8 @@ bits in a floating point register; `store_cell` writes one, `unpack_value` and `
 
 **One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
 (typed arrays, `DataView`, messages, addons, `node:ffi`, WebAssembly) and through `Jc.one_nan` in machine code. A new source of doubles has to do the same: without it a program can make up references.
+So the bytes of a NaN that a program writes into a buffer and reads as something else can differ from Node's, where they depend on how the NaN was made: `undefined` as a number has a sign there, `0 / 0` in a
+constant has none, `5 % 0` has one again. The standard leaves them open; `tools/apifuzz.mjs` finds it now and then.
 
 **Values on the stack** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).
@@ -2336,7 +2356,12 @@ calculated and one is taken. Views whose length follows the buffer, immutable bu
 of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. Both stacks have a limit (`RX_DEEPEST`), behind which V8's RangeError comes. It leaves
 to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
 entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
-leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
+leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. `jit_rx_ahead` looks further:
+it knows for each of the next three units which ones a way can go on with. An alternation of many ways, or of ways that begin alike, looks these up in tables with a bit for each way (all of four or more do with `BODE_JIT=always`), and jumps straight to the
+first one that is possible; if another one is possible too, an entry on the stack has the bits of those that are left. A search uses the same sets as two tables of 16 bytes for each unit
+(`sift`), or goes one by one when so many places are worth a try that skipping would not pay (`cost_of`; how often units come up is a guess, `RX_OFTEN`). Units from 128 on count as one:
+the tables only ever let through too much, never too little. A pattern that always ends with the text and has no loops, like `\.[jt]s$`, is searched only where so little is left of it
+(`farthest_start`). A test in `jit_regexp` runs patterns over texts that lie against a page without access, before and behind. What the
 compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
 2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
 A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match`, `matchAll` and `search`: no result objects, no properties looked up.

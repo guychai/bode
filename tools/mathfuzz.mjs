@@ -131,7 +131,7 @@ function child(names, seed, count, one) {
 }
 
 const args = process.argv.slice(2);
-if (args[0] === '--child') { child(args[1].split(','), +args[2], +args[3], args[4] && +args[4]); process.exit(0); }
+if (args[0] === '--child') { child(args[1].split(','), +args[2], +args[3], args[4] && +args[4]); await new Promise((written) => process.stdout.write('', written)); process.exit(0); }
 
 // ---------------------------------------------------------------- comparing
 
