@@ -947,9 +947,11 @@ Node's tests find out whether there is cryptography.
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
   all of them, or measured it, so a compiler may have made a branch of one.
 - **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), the multiplication under RSA, Diffie-Hellman and the prime curves
-  (`mont_kit`), and SHA-384 and SHA-512 where data are hashed or a password is stretched (`sha_kit`; signatures and TLS take Blood's). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
+  (`mont_kit`), and SHA-384 and SHA-512 where data are hashed or a password is stretched (`sha_kit`; signatures and TLS take Blood's), and ChaCha20 from eight blocks on (`crypto_chacha.blood`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
   secret, only on lengths. After a change compare random input with Node, with and without `--jitless` (`tests/smoke/long_numbers.js`).
+  SHA-512 and ChaCha20 have 16 KB of memory of their own (`ShaKit`), mapped without a file. It is written, and only then made readable and executable, never both writable and executable;
+  where the system refuses that, or the JIT is off, there is none and the Blood code does the work.
   From 16 words on (RSA, Diffie-Hellman) products are made in blocks of eight by eight words, whose sums stay in registers, and squares have code of their own.
 - **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`), found by all numbers
   of the curve, since one given by its parameters may share its base point with another. `mul_base` reads every entry of a

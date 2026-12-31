@@ -21,6 +21,20 @@ for (const [name, start] of [['zero', 0], ['before the counter ends', 0xfffffff5
   }
 }
 {
+  // the vectors of RFC 8439, 2.4.2 and 2.8.2, the first also at the start of a text that is long enough for eight blocks at once
+  const words = Buffer.from("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+  const k = Buffer.from(Array.from({ length: 32 }, (_, i) => i)), iv = Buffer.from('01000000000000000000004a00000000', 'hex');
+  const want = '6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d';
+  for (const more of [0, 1000, 5000]) {
+    const out = crypto.createCipheriv('chacha20', k, iv).update(Buffer.concat([words, Buffer.alloc(more)]));
+    say('RFC 8439, 2.4.2', more, out.toString('hex', 0, words.length) === want);
+  }
+  const c = crypto.createCipheriv('chacha20-poly1305', Buffer.from(Array.from({ length: 32 }, (_, i) => 128 + i)), Buffer.from('070000004041424344454647', 'hex'), { authTagLength: 16 });
+  c.setAAD(Buffer.from('50515253c0c1c2c3c4c5c6c7', 'hex'), { plaintextLength: words.length });
+  const e = Buffer.concat([c.update(words), c.final()]);
+  say('RFC 8439, 2.8.2', e.toString('hex').startsWith('d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6'), c.getAuthTag().toString('hex') === '1ae10b594f09e26a7e902ecbd0600691');
+}
+{
   const h = crypto.createHash('sha256');
   for (let n = 0; n < 1300; n += 37) {
     const c = crypto.createCipheriv('chacha20-poly1305', key, bytes(12, n), { authTagLength: 16 });
