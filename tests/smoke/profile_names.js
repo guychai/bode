@@ -20,6 +20,15 @@ if (process.argv[2] === 'log') { often(); return; }
 const s = new Session();
 s.connect();
 const post = (method, params) => { let r; s.post(method, params, (err, v) => { if (err) throw err; r = v; }); return r; };
+if (process.argv[2] === 'deep') {
+  const kept = [], many = Array.from({ length: 5000 }, (_, i) => new Function('list', 'next', `list.push({ a${i}: [${i}] }, {}, {}, {}); next?.();`));
+  post('HeapProfiler.startSampling', { samplingInterval: 128 });
+  for (let i = 0; i < many.length; i += 100) many.slice(i, i + 100).reduceRight((next, f) => () => f(kept, next), undefined)();
+  const before = process.cpuUsage().user;
+  post('HeapProfiler.stopSampling');
+  console.log(process.cpuUsage().user - before < 5e6);
+  return;
+}
 post('HeapProfiler.startSampling', { samplingInterval: 256 });
 all();
 show('allocations', flat(post('HeapProfiler.stopSampling').profile.head));
@@ -40,10 +49,6 @@ const lines = fs.readFileSync(log, 'utf8');
 console.log(['testCjs', 'testVm', 'testVmPlain', 'testVmUrl'].map((name) => new RegExp(`^code-creation,.*,(${name} .*?),`, 'm').exec(lines)?.[1].replace(place, 'HERE/')).join('\n'));
 fs.rmSync(dir, { recursive: true });
 
-// 50 stacks, each 100 functions deep: the time does not grow with the square of the depth (0.8 s in Node)
-const kept = [], many = Array.from({ length: 5000 }, (_, i) => new Function('list', 'next', `list.push({ a${i}: [${i}] }, {}, {}, {}); next?.();`));
-post('HeapProfiler.startSampling', { samplingInterval: 128 });
-for (let i = 0; i < many.length; i += 100) many.slice(i, i + 100).reduceRight((next, f) => () => f(kept, next), undefined)();
-const before = process.cpuUsage().user;
-post('HeapProfiler.stopSampling');
-console.log(process.cpuUsage().user - before < 5e6);
+// 50 stacks, each 100 functions deep: the time does not grow with the square of the depth (0.8 s in Node). In a process without collections by force, which take half a minute there.
+const { BODE_GC, ...env } = process.env;
+console.log(`${spawnSync(process.execPath, [__filename, 'deep'], { env }).stdout}`.trim());
