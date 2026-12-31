@@ -1530,6 +1530,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   channel. Workers of workers make themselves known to the main thread.
 - **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
+  They come due at fixed times, one interval apart, and none is lost: what ran until somebody looked gets all that came due meanwhile, and so does what ran until the
+  thread waits or collects. A thread has as many samples as it was busy for intervals, also if it waits thousands of times a second; a long wait has two.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
