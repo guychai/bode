@@ -1994,6 +1994,10 @@ would throw each other out again and again. Strings, numbers and boolean values 
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
 
+**Whole texts as keys** (`found[text]`). To find the atom of a text all of it is hashed, which for one that is long costs more than everything else. `Vm.long_names` has the last eight strings of 48 units
+or more that were keys, with their atoms, until the next collection, as numbers of strings then come back; the length is kept beside them, since what machine code still writes on has another one each time. An equal text in another string is
+hashed once more.
+
 **Getters of the library that are answered without a call** are `buffer`, `byteLength`, `byteOffset` and `length` of typed arrays, those of DataViews, `byteLength` of an ArrayBuffer and `size` of a Map or Set; each such way
 compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
 the length of a typed array, is left to its getter (`not_typed_length`).
