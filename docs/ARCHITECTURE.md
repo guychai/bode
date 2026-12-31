@@ -797,6 +797,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
   them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
   message and are not written into the frame. A message only waits (`Link.output`) while its descriptors do not fit into the socket.
+- **Broadcasts** (`src/broadcast.blood`) go straight from the sender to all threads that listen, whatever the threads between them do: workers hear each other while the main thread waits.
+  The process has one list of who listens to which name, and each engine one inbox for all of its channels, with an `eventfd` that wakes its loop only if it was not woken yet. A message is serialized once and
+  copied for each inbox; the mutex is held only while the copies are handed out. A channel gets what is sent after it was made. `receiveMessageOnPort()` looks into the inbox, too.
 - **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex. `Atomics.waitAsync` (`src/waits.blood`): the process has one list of all who
   wait so, by the number of the buffer, which stands in its memory, since each engine has it at another address. `notify` takes them from there and wakes their loops.
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
@@ -845,6 +848,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
   | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
   | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
+  | Who listens to which channel, and the inboxes (`broadcast.blood`) | One mutex for all. An engine leaves the list before its inbox is freed (`hub_end`) |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
   | Loaded addons, the tables that C calls, pins of a `BackingStore` | See the head of `napi_process.blood` and "Several engines"; pins change hands with one `xchg` |
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
@@ -1005,10 +1009,11 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `signedBits()`, which knows the hash inside RSA-PSS; what it does not know has no strength. A revocation list counts only
   for certificates that it covers (`Crl.covers()`: issuer, key, kind, place), and one that is limited in ways not known here for none.
 - **A name of a key agreed on elsewhere is a text.** Tickets come in the same field; bytes that are no text never reach `pskCallback`.
-- **bode has no list of root certificates.** Node carries Mozilla's; bode reads the system's: the file of
-  `SSL_CERT_FILE` and the folders of `SSL_CERT_DIR`, else `/etc/ssl/certs/ca-certificates.crt` and the other usual places, plus
-  `NODE_EXTRA_CA_CERTS`. So `tls.rootCertificates` and the lists `bundled` and `system` are the same here, and
-  on a system without such a file nothing is trusted until `ca` is given.
+- **The root certificates are Mozilla's**, as in Node, and not the system's: `root_certs.js` has those that Mozilla trusts for servers, in the order and the version of NSS that Node
+  has. `tools/gen_roots.mjs` makes it, and has to be run with the new version when Node takes one. The file is only read when something asks for the roots, so it costs a start nothing. What else
+  counts is in `roots.js`: `--use-system-ca` adds the file of `SSL_CERT_FILE` and all files of the folder `SSL_CERT_DIR` (else `/etc/ssl/cert.pem` and `/etc/ssl/certs`), `--use-openssl-ca` takes what OpenSSL finds
+  there *instead* of Mozilla's, `NODE_EXTRA_CA_CERTS` always comes on top, and `tls.setDefaultCACertificates()` replaces all. A file is read up to its first damaged certificate.
+  Mozilla distrusts some roots only for certificates made after a certain day; like Node, bode knows nothing of these days. `tests/smoke/tls_roots.js` has the rules, with what Node prints.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
 - **Certificates are read once** (`certOf()`, and `Recent` for the texts of `ca`): the same ones come with every connection, and in a short program
@@ -1758,7 +1763,8 @@ nobody knows what comes, and then it is the register that was used longest ago. 
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
 share it. Who reads just 32 bits asks `Jc.low` or `Jc.int32` instead, and must not use the result for addresses, comparisons or arithmetic of 64 bits, for calls, or for what others read later. A new place that
-matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers. The words
+matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers: that a sum
+of 32 bits goes round a loop as a half was tried and gained nothing in 16 positions of the code, where one position alone had shown half the time. The words
 of `AT_RAW` follow the same rule by their type: of a value of up to 31 bits the lower half counts alone (`Slot.is_wide`). A value of 31 bits always fits 32 bits with its sign; a result that can be 2^31
 has 32 of them (`up_to`). The assembler
 looks at this too: it knows which registers hold halves (`Asm.halves`), and one that is used as a whole or in an address makes the code unfit (`Asm.misused`), whether that path is ever
@@ -1783,6 +1789,10 @@ the length of a typed array, is left to its getter (`not_typed_length`).
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
 ajv's compiler about a quarter faster, and its whole test suite takes half the time. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
+
+**Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is
+room. The shared code answers all of it for each element (`jit_shared_key`). Where a place adds elements, the code for it asks once (`jit_append_at`, the fact `CA_GROWS`), and after that only
+whether the index is the number of elements and whether there is room, until something is called.
 
 **Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
 After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
@@ -2160,6 +2170,10 @@ than there are registers. So `put_beside` writes both into `vm.jit.words` when t
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
 What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+Programs read past the end of typed arrays, as parsers do that look at the next byte. Such a read left machine code, and after three of them that place never came back to it. Where it happened twice,
+the code now makes undefined itself (`jit_get_outside`), a store outside goes past the store, and the shared code for places that meet many kinds of objects reads every kind of typed array
+(`jit_shared_typed`). Keys that are no indexes at all, as -1 or 1.5, are never looked up on prototypes there.
 
 **Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
 it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is
