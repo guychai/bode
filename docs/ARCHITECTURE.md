@@ -494,7 +494,7 @@ system (`release_pages`; never those of the library's image, which other threads
 With a million living objects marking takes 15 ms or more, and a request that comes then must not wait for that. So all of it goes in steps of about a third of a millisecond, between which `Vm.asked`
 looks whether one of the things that the program sleeps for has come. If so while objects are marked, that is given up: the marks of the last collection come back (`Vm.give_up`), nothing was freed, and the next
 long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the next sleep (`Heap.unfreed`). What comes between marking and freeing (weak references, the tables of names) is one step.
-`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came; `tools/bench/pauses.mjs` measures how long requests wait.
+`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came, whereupon the loop turns once and the next rest goes to its end; `tools/bench/pauses.mjs` measures how long requests wait.
 
 ### Large pages
 
@@ -1547,6 +1547,7 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   They come due at fixed times, one interval apart, and none is lost: what ran until somebody looked gets all that came due meanwhile, and so does what ran until the
   thread waits or collects. A thread has as many samples as it was busy for intervals, also if it waits thousands of times a second; a long wait has two.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
+  The engine names functions and scripts there (`profile_label`, `profile_file`), as V8 does in profiles and nowhere else: scripts as they were loaded, whatever a comment says.
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
 - **`node inspect`** is `lib/internal/debugger/`, a client like any other.
@@ -1708,7 +1709,9 @@ Rules:
   pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
 - **Samples of allocations live as long as what was allocated**, as in V8, whoever asked for them. One object or string stands for each sample (`Allocated` in `profile.blood`), and a
   collection that finds it dead drops the sample. Otherwise the samples of a program that is watched all day would never end, and tell nothing about what fills its memory. While
-  the profile itself is made nothing is sampled, and what that leaves behind is collected at once if it is much (`v8_profile_made`).
+  the profile itself is made nothing is sampled. There may be a sample for each object of the program, so the engine makes the profile for an addon itself, as one block in
+  the layout of `v8::AllocationProfile` (`v8_allocations`): only the names are values of the heap. A profile of time is made by JavaScript, and what that leaves behind is
+  collected at once if it is much (`v8_profile_made`).
 - A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
   (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
@@ -1846,6 +1849,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   `lib/internal/bootstrap/realm.js`). From then on its objects are like all others. Which objects these are is found when the image is made, by marking without the door; what they refer to outside is a list of roots.
   Two rules follow. Nothing in Blood may know such an object by its number, except from a list that `collect_roots` marks: then it is awake, and so is what it knows. And a module of `modules` must not keep something of
   one in `asleep`: what it knows is awake in every program, and no image is written if that is the door itself.
+- **What is told of**: a program is not to notice that a module is in the image. While one is made, the library's `require` notes in the order asked for what each module needs as it loads. In a process with the
+  image the first `require` of a module tells of it and of these, in the order in which they would have been loaded: only then are they in `loaded` and in `process.moduleLoadList`, which is so the same as with
+  `BODE_IMAGE=off` (`tests/smoke/image_modules.js`). All later calls find the module at once, as ever. What a module takes out of another while it loads, and a program may have
+  changed by then (`buffer.kMaxLength`), it looks at again in `module.refresh`, which runs at that moment.
 - **What is shut**: the places of the table of objects that have no object in the image get none later. A new object there would take a page of the file for itself, as the free places are spread among
   the library's objects; behind the table new ones lie close together.
 - **What of it is never freed**: its strings, symbols, BigInts, programs of regular expressions and scripts, since that would give no memory back. So a thorough collection does not read the names in the code of the library.
