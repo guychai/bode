@@ -28,7 +28,7 @@ const FUNCTIONS = {
   '%7': (x, y, i) => whole(x, i) % 7, '%-7': (x, y, i) => whole(x, i) % -7, '%8': (x, y, i) => whole(x, i) % 8, '%1': (x) => x % 1, '%2**32': (x, y, i) => whole(x, i) % 4294967296, '%2**53': (x, y, i) => whole(x, i) % 9007199254740992,
 };
 const TEXTS = {
-  String: (x) => String(x), toString: (x, y, i) => x.toString(2 + i % 35), toFixed: (x, y, i) => x.toFixed(i % 101), toPrecision: (x, y, i) => x.toPrecision(1 + i % 100), toExponential: (x, y, i) => x.toExponential(i % 101),
+  String: (x) => String(x), toString: (x, y, i) => x.toString(2 + i % 35), toFixed: (x, y, i) => x.toFixed(i % 101), 'few toFixed': (x, y, i) => (x % 1e9).toFixed(i % 11), toPrecision: (x, y, i) => x.toPrecision(1 + i % 100), toExponential: (x, y, i) => x.toExponential(i % 101),
   Number: (x, y, i) => String(Number(x.toExponential(i % 21))), Date: (x) => { const d = new Date(x % 1e13); return d.getTime() + ' ' + (x === x && Math.abs(x) < 1 / 0 ? d.toISOString() : ''); },
 };
 // SQL has functions of the same names, which are others: in Node those of the C library, so the machine's own are right.
