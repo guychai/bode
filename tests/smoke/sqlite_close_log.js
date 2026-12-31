@@ -23,3 +23,18 @@ console.log(fs.existsSync(file + '-wal'))
 a.close()
 console.log(fs.existsSync(file + '-wal'), new DatabaseSync(file).prepare('SELECT count(*) n FROM t').get().n)
 fs.rmSync(dir, { recursive: true })
+// the log is copied back after a commit of one's own, not after reading, nor while something still reads
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-')), file = path.join(dir, 'b.db'), a = new DatabaseSync(file), b = new DatabaseSync(file)
+  a.exec('PRAGMA journal_mode=WAL; CREATE TABLE t(a); INSERT INTO t VALUES(1), (2)')
+  const same = (f) => { const was = fs.readFileSync(file); f(); return was.equals(fs.readFileSync(file)) }
+  a.exec('PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(3)')
+  b.exec('PRAGMA wal_autocheckpoint=1')
+  console.log(same(() => b.prepare('SELECT * FROM t').all()))
+  const rows = b.prepare('SELECT * FROM t').iterate()
+  rows.next()
+  console.log(same(() => b.exec('INSERT INTO t VALUES(4)')), same(() => { for (const _ of rows); }))
+  console.log(same(() => b.exec('INSERT INTO t VALUES(5)')))
+  a.close(); b.close()
+  fs.rmSync(dir, { recursive: true })
+}
