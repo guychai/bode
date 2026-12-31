@@ -18,6 +18,9 @@ priv const FILE_PIECE: u64 = 524288
 /// The largest file there is a Buffer for: 2 ** 31 - 1.
 priv const FILE_MAX: u64 = 0x7FFFFFFF
 
+/// A directory with what is left in it, and its name in the one where it is.
+pub struct OpenDir { fd: i32, name: Vec<u8>, path: Vec<u8>, left: Vec<(Vec<u8>, u8)> }
+
 pub struct FileCall {
     k: u32
     /// The arguments that are numbers, and up to two that are paths.
@@ -40,8 +43,8 @@ pub struct FileCall {
     size: u64 = 0
     /// Files to copy.
     names: Vec<Vec<u8>> = []
-    /// Directories to remove, with what is left in them.
-    dirs: Vec<(Vec<u8>, Vec<(Vec<u8>, u8)>)> = []
+    /// Directories to remove, each in the one before.
+    dirs: Vec<OpenDir> = []
 }
 
 pub fn Vm.file_args(vm: Vm, k: u32, base: u64, argc: u64) -> FileCall needs { Units } {
@@ -80,13 +83,20 @@ pub fn Vm.names_value(mut vm: Vm, move list: Vec<(Vec<u8>, u8)>, raw: bool) -> V
 
 /// The names in a directory with their types, sorted by their bytes as libuv does; or an errno.
 pub fn list_directory(path: [u8]) -> (i64, Vec<(Vec<u8>, u8)>) needs { Libc } {
-    let names: Vec<(Vec<u8>, u8)> = []
     let fd = sys_path(SP_OPEN, path, 0x10000, 0)
-    if fd < 0 { return (fd, names) }
+    if fd < 0 { return (fd, []) }
+    let r = list_open_directory(fd.to_i32())
+    let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
+    r
+}
+
+/// The same for an open directory, from where its descriptor stands.
+pub fn list_open_directory(fd: i32) -> (i64, Vec<(Vec<u8>, u8)>) needs { Libc } {
+    let names: Vec<(Vec<u8>, u8)> = []
     let buf: Vec<u8> = Vec.filled(65536, 0u8)
     let status: i64 = 0
     loop {
-        let n = sys_getdents(fd.to_i32(), mut buf)
+        let n = sys_getdents(fd, mut buf)
         if n <= 0 { status = n; break }
         let at: u64 = 0
         while at < n.to_u64() {
@@ -100,7 +110,6 @@ pub fn list_directory(path: [u8]) -> (i64, Vec<(Vec<u8>, u8)>) needs { Libc } {
             names.push((name, ty))
         }
     }
-    let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
     names.sort_by { a, b => a.0.cmp(b.0) }
     (status, names)
 }
@@ -198,6 +207,9 @@ priv fn FileCall.end(mut c: FileCall, move got: Got) -> bool needs { Libc } {
     c.got = move got
     true
 }
+
+/// Nobody asks for the next piece any more.
+pub fn FileCall.give_up(mut c: FileCall) needs { Libc } { let _ = c.end(.Nothing) }
 
 priv fn FileCall.read_file(mut c: FileCall, stop: bool) -> bool needs { Native, Libc, std.Unsafe } {
     if stop { return c.end(.Nothing) }
@@ -327,7 +339,7 @@ priv fn FileCall.copy_files(mut c: FileCall, mode: i64) -> bool needs { Native, 
 }
 
 /// Removes a file, or a directory with all that is in it; what others remove meanwhile is no error, but for the path itself when
-/// that is a file.
+/// that is a file. Each directory is opened in the one before, and no link is followed: somebody may put one there while this is at work.
 priv fn FileCall.remove_tree(mut c: FileCall) -> bool needs { Libc } {
     if !c.begun {
         c.begun = true
@@ -336,7 +348,7 @@ priv fn FileCall.remove_tree(mut c: FileCall) -> bool needs { Libc } {
             c.got = if r < 0 { .Failed(r, c.a.clone()) } else { .Num(0) }
             return true
         }
-        let r = c.enter_dir(c.a.clone())
+        let r = c.enter_dir(AT_FDCWD, c.a.clone(), c.a.clone())
         if r < 0 { c.got = .Failed(r, c.a.clone()); return true }
     }
     let left: u64 = 256
@@ -344,21 +356,30 @@ priv fn FileCall.remove_tree(mut c: FileCall) -> bool needs { Libc } {
         if left == 0 { return false }
         left -= 1
         let top = c.dirs.len() - 1
-        if c.dirs[top].1.try_pop() is .Some((name, ty)) {
-            let path = c.dirs[top].0.clone()
-            path.push(47u8)
-            path.push_bytes(name.view_of())
+        let within = c.dirs[top].fd
+        let r: i64 = 0
+        let path: Vec<u8> = []
+        if c.dirs[top].left.try_pop() is .Some((name, ty)) {
+            path = within_dir(c.dirs[top].path.view_of(), name.view_of())
             let dir = ty == 4
             if ty == 0 {
                 let st = StatxBuf { w: [0; 32] }
-                dir = sys_stat(1, path.view_of(), 0, mut st) >= 0 && file_kind(st) == KIND_DIR
+                dir = sys_stat_at(within, name.view_of(), mut st) >= 0 && file_kind(st) == KIND_DIR
             }
-            let r = if dir { c.enter_dir(path.clone()) } else { sys_path(SP_UNLINK, path.view_of(), 0, 0) }
-            if r < 0 && r != -2 { c.got = .Failed(r, move path); return true }
+            if dir { r = c.enter_dir(within, name.clone(), path.clone()) }
+            // (-20: it is no directory any more)
+            if !dir || r == -20 { r = sys_at(SA_UNLINK, within, name.view_of(), 0, 0, []) }
         } else {
-            let .Some((path, _)) = c.dirs.try_pop() else { break }
-            let r = sys_path(SP_RMDIR, path.view_of(), 0, 0)
-            if r < 0 && r != -2 { c.got = .Failed(r, move path); return true }
+            let .Some(d) = c.dirs.try_pop() else { break }
+            let _ = sys_fd(SF_CLOSE, d.fd, 0, 0)
+            r = sys_at(SA_RMDIR, if top == 0 { AT_FDCWD } else { c.dirs[top - 1].fd }, d.name.view_of(), 0, 0, [])
+            path = d.path
+        }
+        if r < 0 && r != -2 {
+            for d in c.dirs { let _ = sys_fd(SF_CLOSE, d.fd, 0, 0) }
+            c.dirs = []
+            c.got = .Failed(r, move path)
+            return true
         }
     }
     c.got = .Num(0)
@@ -366,10 +387,12 @@ priv fn FileCall.remove_tree(mut c: FileCall) -> bool needs { Libc } {
 }
 
 /// Goes into a directory; one that is gone is no error.
-priv fn FileCall.enter_dir(mut c: FileCall, move path: Vec<u8>) -> i64 needs { Libc } {
-    let (r, names) = list_directory(path.view_of())
-    if r == -2 { return 0 }
-    if r < 0 { return r }
-    c.dirs.push((path, names))
+priv fn FileCall.enter_dir(mut c: FileCall, within: i32, move name: Vec<u8>, move path: Vec<u8>) -> i64 needs { Libc } {
+    // O_DIRECTORY
+    let fd = sys_at(SA_OPEN, within, name.view_of(), 0x10000, 0, [])
+    if fd < 0 { return if fd == -2 { 0 } else { fd } }
+    let (r, left) = list_open_directory(fd.to_i32())
+    if r < 0 { let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0); return r }
+    c.dirs.push(OpenDir { fd: fd.to_i32(), name, path, left })
     0
 }

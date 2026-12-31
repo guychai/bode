@@ -11,9 +11,7 @@
 set -e
 cd "$(dirname "$0")/.."
 root=$PWD
-# that of the Clang which reads the result: newer ones write what older ones cannot read
-own=/usr/lib/llvm-$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')/bin/llvm-profdata
-merge=${LLVM_PROFDATA:-$([ -x "$own" ] && echo "$own" || command -v llvm-profdata || ls -d /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | sort -V | tail -1)}
+merge=${LLVM_PROFDATA:-$(command -v llvm-profdata || ls -d /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | sort -V | tail -1)}
 [ -x "$merge" ] || { echo "no llvm-profdata: set LLVM_PROFDATA" >&2; exit 1; }
 dir=$(realpath -m "${1:-$(mktemp -d)}")
 mkdir -p "$dir/raw" "$dir/logs"
