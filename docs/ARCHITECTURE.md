@@ -1531,6 +1531,9 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 - **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
+  The engine names functions and scripts there (`profile_label`, `profile_file`), as V8 does in profiles and nowhere else: scripts as they were loaded, whatever a comment says.
+  A sample belongs to what goes on when it comes due: to a wait of the event loop only if it does so within it, and a collection has one if it is long. None of the two
+  counts as the last one, or a program that often waits for a moment would have next to none of its own.
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
 - **`node inspect`** is `lib/internal/debugger/`, a client like any other.
@@ -1692,7 +1695,9 @@ Rules:
   pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
 - **Samples of allocations live as long as what was allocated**, as in V8, whoever asked for them. One object or string stands for each sample (`Allocated` in `profile.blood`), and a
   collection that finds it dead drops the sample. Otherwise the samples of a program that is watched all day would never end, and tell nothing about what fills its memory. While
-  the profile itself is made nothing is sampled, and what that leaves behind is collected at once if it is much (`v8_profile_made`).
+  the profile itself is made nothing is sampled. There may be a sample for each object of the program, so the engine makes the profile for an addon itself, as one block in
+  the layout of `v8::AllocationProfile` (`v8_allocations`): only the names are values of the heap. A profile of time is made by JavaScript, and what that leaves behind is
+  collected at once if it is much (`v8_profile_made`).
 - A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
   (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
