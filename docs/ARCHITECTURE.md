@@ -116,8 +116,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Reading changes the string.** `vm.chars` puts a link together (`make_flat`) although `vm` is not `mut`: only what vectors of the heap hold is written there,
   never a field of `Vm` itself, as Blood's compiler may keep those in registers. What was put together is counted in `vm.flat_units`, and `count_flat` adds
   it to `vm.allocs`. As this takes memory and raw addresses, functions that read strings declare `needs { Units }`, or `Io`, which contains it.
-- **Texts that branch** (`x + 'a'` and `x + 'b'`): the first one is appended to `x` in its buffer, the next ones are links to `x`, from 64 units on. That something came behind `x` already shows
-  that many texts begin with it. Other joins of less than 512 units are copies, as most of these are read soon. So a link can be short; a sum that goes on (`x + 'a' + c`) copies, to write on behind its copy.
+- **Texts that branch** (`x + 'a'` and `x + 'b'`): the first join copies `x`, or appends to it in its buffer, the next ones are links to `x`, from 64 units on. That something was added to `x`
+  before (`WAS_BEGUN`, or more in its buffer) shows that many texts begin with it. Other joins of less than 512 units are copies, as most of these are read soon. So a link can be short; a sum
+  that goes on (`x + 'a' + c`) copies, to write on behind its copy.
 - **What the ends decide leaves a link as it is.** `<`, `===` and their like first compare the first pieces of both strings (`order_of_starts`, `jit_shared_starts`), and
   `startsWith`, `endsWith`, `at` and `slice` look into the first or last one (`Vm.near`) if that suffices. They go down 32 links, and more only in huge strings: a program that joins and compares in
   turns would else have a longer way each time. Reading in the middle puts the string together, as who does it goes on there.

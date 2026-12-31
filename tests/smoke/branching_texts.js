@@ -49,6 +49,19 @@ for (let round = 0; round < 400; round++) {
   assert(p < q && q > p && p !== q && x + 'A' === p && new Map([[p, 1]]).get([text, 'A'].join('')) === 1);
 }
 
+// texts that are in no buffer: what is added again and again, short and long, in sums and alone, while it is a name as well
+for (const n of [40, 63, 64, 65, 200, 505, 511, 512, 600]) {
+  const x = ['n'.repeat(n - 3), 'abc'].join(''), names = { [x]: 0 }, all = [];
+  for (let i = 0; i < 300; i++) { all.push(x + i); if (i % 3 === 0) all.push(x + '/' + i + '.js'); if (i % 50 === 0) all.push(x + x, x + 'y'.repeat(200)); names[x]++; if (i % 7 === 0) assert.strictEqual(all.at(-1).slice(0, n), x); }
+  let k = 0;
+  for (let i = 0; i < 300; i++) {
+    assert.strictEqual(all[k++], [x, i].join(''));
+    if (i % 3 === 0) assert.strictEqual(all[k++], [x, '/', i, '.js'].join(''));
+    if (i % 50 === 0) { assert.strictEqual(all[k++], [x, x].join('')); assert.strictEqual(all[k++], [x, 'y'.repeat(200)].join('')); }
+  }
+  assert.strictEqual(names[x], 300);
+}
+
 // it takes no copy of the beginning for each: a million units of beginnings, 40,000 times, would be more memory than there is time for
 function chain(rounds, most) { let acc = ['']; for (let i = 0; i < rounds; i++) { const out = []; let n = 0; for (const x of acc) { if ((n += 2 * x.length) > most) break; out.push(x + 'a', x + 'b'); } acc = out; } return acc; }
 const made = chain(700, 400000);
