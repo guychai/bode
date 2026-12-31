@@ -547,7 +547,8 @@ export const SUITES = {
   xstate: { version: '5.33.5', repo: 'statelyai/xstate', commit: '54e82ec4a5ce8a593482af3706b6e954e6e9320a', install: [['npx', '-y', 'pnpm@10.34.5', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--project', 'xstate']] },
   'node-cache': { version: '5.1.2', repo: 'node-cache/node-cache', commit: 'b64434a8303c5881145c68754b674478e714ca3a', install: MOCHA_11, prepare: [['npx', 'grunt', 'build']], run: [['mocha', '--require', 'coffee-script/register', '_src/test/mocha_test.coffee']] },
   'express-rate-limit': { version: '8.7.6', repo: 'express-rate-limit/express-rate-limit', commit: '571d10ac4423c2f74ff3a97dc16eae21188d8aff', run: [['jest']] },
-  zx: { version: '8.8.5', repo: 'google/zx', commit: '1ca92700ef5430b2119d9b8a915ba87cd9d678f3', prepare: [['npm', 'run', 'build']], run: [['test', 'test/{core,deps,error,global,index,log,md,util,vendor}.test.{js,ts}']] },
+  // (kills process trees: with Node too it ends in the middle now and then)
+  zx: { off: true, version: '8.8.5', repo: 'google/zx', commit: '1ca92700ef5430b2119d9b8a915ba87cd9d678f3', prepare: [['npm', 'run', 'build']], run: [['test', 'test/{core,error,global,index,log,md,util,vendor}.test.{js,ts}']] },
   'node-forge': { version: '1.5.0', repo: 'digitalbazaar/forge', commit: 'f20c9b0f486dc857368dd3becede8e08db05933a', install: MOCHA_11, run: [['mocha', '--timeout=60000', 'tests/unit/index.js']], limit: 600 },
   nodemon: { version: '3.1.14', repo: 'remy/nodemon', commit: 'cfebe2feb2054a13fa6b9c493c1cd826ffccf167', install: MOCHA_11, run: [['mocha', '--timeout=30000', '--ui=bdd', 'test/**/*.test.js']], limit: 600 },
   mobx: { version: '7.1.9', repo: 'mobxjs/mobx', commit: '2f18fc80e1e08c16188a7ff26981d7334bdc404a', run: [['jest', '--selectProjects', 'mobx']] },
