@@ -1,6 +1,6 @@
 'use strict';
 // Details of several modules that no test of Node looks at. lib_details.txt is what Node prints.
-const assert = require('assert'), dns = require('dns'), http = require('http'), net = require('net'), util = require('util');
+const assert = require('assert'), dns = require('dns'), http = require('http'), net = require('net'), util = require('util'), zlib = require('zlib');
 const { Console } = require('console'), { getDiffieHellman } = require('crypto'), { postMessageToThread } = require('worker_threads'), { Readable, Writable } = require('stream');
 const lines = [], waiting = [];
 const show = (v) => (v instanceof Error ? `${v.name} [${v.code}] ${v.message}` : util.inspect(v, { breakLength: Infinity }));
@@ -54,6 +54,12 @@ now('write, text', () => Buffer.alloc(2).write(1, 0));
 now('getDiffieHellman(1)', () => getDiffieHellman(1));
 now('options of an agent', () => new http.Agent({ timeout: 5 }).options);
 later('address of a server that could not listen', () => new Promise((resolve) => { const s = net.createServer(); s.on('error', () => resolve(s.address())); s.listen('./no/such/folder'); }));
+
+// zlib
+for (const f of ['createZstdCompress', 'createZstdDecompress']) {
+  for (const v of ['x', null, 1.5, -1, 0]) now(`${f}, pledgedSrcSize ${v}`, () => typeof zlib[f]({ pledgedSrcSize: v }));
+  now(`${f}, the size before the parameters`, () => typeof zlib[f]({ params: { 101: 99 }, pledgedSrcSize: 'x' }));
+}
 
 // streams, dns, threads, locks
 for (const f of ['take', 'drop']) later(`${f}, aborted`, () => Readable.from([1])[f](1, { signal: AbortSignal.abort('why') }).toArray());
