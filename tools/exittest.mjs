@@ -132,6 +132,8 @@ const OTHERS = {
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
   'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
   'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
+  'instanceof of values of many types': 'let s = 0; class A {} const V = [1, "a", undefined, null, true, new A(), {}, [1], 1.5, 5n]; function is(v) { return v instanceof A; } function a(i) { if (is(V[i % 10])) s++; }',
+  'field of a class derived from Map': 'let s = 0; class Q extends Map { x = 1; y = 2; #z = 3; z() { return this.#z; } } function a(i) { const q = new Q(); s += q.x + q.y + q.z(); }',
   'instanceof of many classes': 'let s = 0; class A {} class B extends A {} class C {} function F() {} const V = [A, B, C, F, Map, Array, Object], O = new B(); function is(v, c) { return v instanceof c; } function a(i) { if (is(O, V[i % 7])) s++; }',
   'for…of over a derived map': 'let s = 0; class Q extends Map {} const M = new Q([["a", 1], ["b", 2]]); function a(i) { for (const [k, v] of M) s += v; }',
   'for…of over a derived set': 'let s = 0; class Q extends Set {} const M = new Q([1, 2]); function a(i) { for (const v of M) s += v; }',

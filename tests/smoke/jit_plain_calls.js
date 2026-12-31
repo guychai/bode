@@ -121,3 +121,27 @@ const hot = (f, ...args) => { let r; for (let i = 0; i < ROUNDS; i++) r = f(...a
   Object.defineProperty(C, Symbol.hasInstance, { value: () => true }); say(all()); Object.setPrototypeOf(B, { __proto__: Function.prototype, [Symbol.hasInstance]: () => false }); say(all());
   F.prototype = 1; say(one(new C(), F), one(1, F)); delete A[Symbol.hasInstance]; say(one(values[1], A));
 }
+
+// ---- instanceof of values of many types, and what they do when the class changes
+{
+  class A { } class B { } const V = [1, 'a', undefined, null, true, new A(), {}, [1], 1.5, 5n, Symbol('s'), new Proxy(new A(), {}), Object.create(null), () => 1], is = (v) => v instanceof A;
+  const all = () => { let r = 0; for (let i = 0; i < ROUNDS; i++) if (is(V[i % V.length])) r++; return r; };
+  say(all(), all()); Object.setPrototypeOf(V[6], A.prototype); say(all()); A.prototype.constructor = B; say(all());
+  Object.defineProperty(A, Symbol.hasInstance, { value: (v) => v === null }); say(all());
+}
+
+// ---- fields of classes derived from Map, Set and others
+{
+  class Q extends Map { x = 1; #z = this.size; 'a b' = [this.x]; w = 4; v = 5; z() { return this.#z; } } class S extends Set { x = 'x'; } class W extends WeakMap { x = 2; }
+  class E extends Error { code = 'E'; } class L extends Array { x = 3; y = 4; } class P extends Promise { x = 5; } class U extends Uint8Array { x = 6; }
+  const own = (o) => JSON.stringify(Object.getOwnPropertyDescriptors(o));
+  const q = hot(() => { const m = new Q([[1, 2]]); m.set(3, 4); return m; }); say(own(q), q.z(), q.size, [...q]);
+  say(own(hot(() => new S([1]))), own(hot(() => new W())), hot(() => new E('m')).code, own(hot(() => new L(2))), own(hot(() => new P(() => 0))), own(hot(() => new U(1))));
+  // a field that is there already, one that cannot be added, and an accessor above it
+  class Closed { constructor() { return Object.preventExtensions(new Map()); } } class C extends Closed { x = 1; } say(hot(() => attempt(() => new C())));
+  class Fixed { constructor() { return Object.defineProperty(new Map(), 'x', { value: 0 }); } } class F extends Fixed { x = 1; } say(hot(() => attempt(() => new F())));
+  Object.defineProperty(Map.prototype, 'x', { set() { say('never'); }, configurable: true }); say(own(hot(() => new Q()))); delete Map.prototype.x;
+  // the same fields for an object of another kind
+  let next; class Any { constructor() { return next; } } class N extends Any { x = 1; y = 2; } const make = (o) => { next = o; return own(new N()); };
+  hot(() => make(new Map())); for (const o of [{}, [], new Set(), () => 1, new Date(0), new Map([[1, 2]])]) say(attempt(() => make(o)));
+}
