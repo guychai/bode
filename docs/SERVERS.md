@@ -445,8 +445,8 @@ call (12 % of the joins of Pug), names of headers were made in lower case and lo
 
 What remains is spread out. A page by React is 3 to 4 million instructions with two exits: a tenth is writing
 1,400 small pieces into the buffer of a stream (or 6 % joining them to a text), and the rest lies all over React's functions. A request to Koa without the network is 80,000, of which a setter that is called by a
-computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) takes 4 %, as the interpreter does it, `Object.create` 2 % and the memory of
-closures and lists 5 %. In Pug, a third is appending 2,000 short texts to the page.
+computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) took 4 %, as the interpreter did it, `Object.create` 2 % and the memory of
+closures and lists 5 %. (The first two stay in machine code since: such a setter takes 33 ns instead of 200 and more. In the whole application with its server that is less than the measurements differ by.) In Pug, a third is appending 2,000 short texts to the page.
 
 # Caches, and what they are not to blame for
 
