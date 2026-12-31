@@ -147,6 +147,12 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   string is known only while machine code runs: `WORDS_SUMS` names the strings that such an addition made. Every other read of the variable (`JitFun.shares`) forgets them, unless it only looks at the
   length or compares, and so do the way into machine code, `Vm.concat` and collections; then the next addition makes a new string. So **whatever new way reads a local without `Op.GetLocal` has to call
   `Jc.shares_text`**. The interpreter never writes behind a text and needs to know nothing. Where the variable is not read again (`return r + x`, `SUM_LEAVES`), the last piece goes in there as well.
+- **And the text in a variable that functions share**, as in `const push = (s) => { out += s; }`: `SUM_SHARED`, only where what is added is a constant, another variable or a sum of these, so that nothing runs between the
+  read and the addition, and not in modules or where `eval` may read it. One such string at a time is known (`WORDS_SHARED_SUM`). As any function may read the variable, each read of any variable of a scope in
+  machine code forgets it (`Vm.jit_shares_out`), but for the reads of the addition itself (`JitFun.outs`), and so does the interpreter when it begins or goes on after machine code
+  (`Vm.forget_shared_sum`). **Whatever new way reads a variable of a scope has to do that too.** `tests/smoke/shared_texts.js`, pattern 167.
+- **A sum with an empty text is the other text itself**, no copy. With `a` empty, `a += b` gives `a` the string that `b` has, and the read of `b` forgot nothing, as it was for the addition. So a sum that gives its right
+  operand forgets what was known (`jit_shared_concat`, `add_texts`), or the next `b += x` writes into `a` too. `tests/smoke/sums_alias.js`, pattern 169.
 - **Pieces without a string.** `slice`, `substring` and `substr` whose result is the second operand of a sum are done together with it (`jit_shared_sum_piece`): the units go from where they are right behind the sum,
   or with a short first operand into the new string. `tests/smoke/growing_texts.js` and pattern 166 of `jitfuzz` have both, with others that hold on to what was there before.
 - **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
@@ -2181,7 +2187,9 @@ those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact p
 which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
 
 **Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
-`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Where the object has no such name, undefined stays a constant on the stack, so the
+`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Before that, where one shape of object came by, code looks only whether it is that shape (`jit_dyn_probe`),
+which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. That has a price: where six shapes take turns, or a
+dictionary comes after objects of other shapes, a loop takes a third to a half longer than with the table alone (about as long as in Node), since the code for the first shapes is still asked first. Where the object has no such name, undefined stays a constant on the stack, so the
 instructions for the other ways to the variable are no more than these ways. Proxies, getters, objects that hide names and the variables of `eval` are for the interpreter, and so is an assignment to a
 name that the object has. Such templates begin their sums with an empty text and put empty ones in between: `'' + x` and `x + ''` of a text are that text (`jit_known_join`), which counts as one that
 others have, so nothing is appended to it in place. The lower or upper case of up to 32 units is remembered like joins until the next collection (`jit_shared_case`): names of headers are written with
@@ -2542,6 +2550,8 @@ the same for patterns that look around and can match nothing (`RxProg.halves`). 
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
+A pattern in there only counts if its programs show a fault that is there: try a new one with a binary that has the fault. Patterns that cost much ask `TURN`, which gives each place ten turns of its own, `log` prints
+all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
