@@ -198,7 +198,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
 - **Captured variables** live in an environment, all others in registers. `names.blood` finds out which are captured: a name counts only for
   the functions around one that does not bind it itself, or minified code, which has the same few names everywhere, would have
   environments everywhere, and a new one in each round of a loop. The parser notes for each name in how many functions and classes the deepest variable
-  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`names_below`, `is_once`).
+  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`know_depths`, `is_once`).
+  There is one table of that for the whole program: a list for each function would cost functions times names, which bundles have thousands of.
 - **Parsing** is a large part of every program that loads much, so a token costs a few comparisons: names, spaces and comments are read in one go, and keywords are the first
   names of the pool, so that they are told by number. A node takes 24 bytes (`ast.blood`).
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
@@ -551,6 +552,8 @@ nothing else could run in between, nobody can tell whether that happened, so the
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
 - `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
+- The state of a DisposableStack is held by classes that all realms share (`I_STACK_HOLDERS`, made in the first), so that the methods of one context work with the stacks of another, as with all
+  other objects that have an inner state.
 - A context made with `microtaskMode: 'afterEvaluate'` has a queue of its own (`Realm.own_jobs`), drained after each of its scripts. A job goes where its function belongs to, bound functions
   and proxies followed to the end (`realm_behind`); without a function for the outcome to that of the other handler, else to the realm at work, which is therefore set before each job (`drain_jobs`).
   `WORDS_APART` says that there is such a realm; without one nothing of this is asked. `tests/smoke/contexts_own_jobs.js` compares with Node.
@@ -588,6 +591,8 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
 - `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
 - `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
+- `var a = delete a` in a sloppy `eval`: the value goes where `a` was found before the right side ran, and makes the variable anew there. V8 looks for the name again and assigns to one outside.
+  `tools/scopefuzz.mjs`, which compares hot functions with `eval`, `with` and `arguments`, leaves that out.
 
 **Strict parts of sloppy functions.** All of a class is strict, also what it extends and the computed keys of its members, which belong to the code of the function around it. There the compiler (`FnState.head`)
 puts `Op.Strictly` before each instruction that asks whether its function is strict; the interpreter does both as one. Ordinary code has none of that.
@@ -1177,6 +1182,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 `Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` have
 `Intl` and `WebAssembly` of their own: `lib/internal/context_library.js` runs in the realm of the context and loads these modules there
 again when they are first needed. Tables stay those of the main realm, and so do the objects that `internal/shared_objects.js` knows.
+The other way round, `Realm.temporal_locale` is the function behind `toLocaleString` of a context's Temporal objects, so that its errors are the context's own.
 Such modules may use nothing but names of the language, as `Buffer` and the timers do not exist there; `tools/lint_lib.mjs` looks.
 
 - **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
@@ -1373,6 +1379,8 @@ string builtins, promise integration). `sys` ids 300 to 339.
 - **Memories** are ordinary buffers, without the guard pages V8 reserves; `memory.grow` moves them and detaches
   the old ArrayBuffer. A shared memory gets room for its maximum, or as much as there is, when it is first
   sent to a worker, and its length lies beside it for all threads to see. `memory.buffer` compares its length with that each time.
+  A SharedArrayBuffer keeps the length that it was made with (`buffer_max`), also where machine code makes views of it (`jit_new_view`).
+- **What JavaScript may hold.** Caught exceptions (`exnref`) get neither out of tables and globals nor into them. `sys.wasmRefusal` says in V8's words why a value does not fit a type.
 - **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
   exports are live, and `wasm:js-string` and imported string constants work as in Node.
 - **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
@@ -1407,7 +1415,8 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 - **What stays with `wasm_ext`**: making objects, atomic operations other than loads, bulk operations, exceptions, memories after the first, casts to abstract types, a few vector
   instructions.
 - **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `always,small` has room for a few functions only, `BODE_JIT=log` tells what is compiled.
-  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found. `node tools/wasmdamage.mjs` does so with damaged modules of the suite.
+  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found. `node tools/wasmdamage.mjs` does so with damaged modules of the suite,
+  `node tools/wasmgcfuzz.mjs` with structs, arrays, casts and references that JavaScript holds and lets go, while the collector overwrites what it frees.
   Node runs with `--liftoff-only` there: V8's optimizing compiler joins equal calls, and its stack traces name the wrong one of them.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
