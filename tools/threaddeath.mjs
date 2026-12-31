@@ -4,7 +4,7 @@
 //
 // First it starts workers that sort, compile, collect, compute keys, ask databases and so on without end, and stops each after a random time: it has to end
 // soon, without an error. Then, one after the other: clones of shared memory that others write to, ports that travel between workers, broadcasts, locks,
-// Atomics.wait and waitAsync, large messages, workers in workers, and memories that grow under all of them. KIND names some of these or of that work.
+// Atomics.wait and waitAsync, large messages, workers in workers, memories that grow under all of them, and what lies in messages when their receiver is gone. KIND names some of these or of that work.
 // It fails when a result is wrong, a worker does not end, or threads or descriptors are left. Node passes too: `--bin node`.
 import { Worker, isMainThread, workerData, parentPort, MessageChannel, BroadcastChannel, receiveMessageOnPort, locks, SHARE_ENV } from 'node:worker_threads';
 import assert from 'node:assert';
@@ -344,6 +344,81 @@ const BETWEEN = {
         assert.strictEqual(all[n - 1], 1);
         assert.ok(words.length * 4 <= bytes.byteLength);
         if (i < 50) { inc(256, 1000); for (let k = 0; k < 1000; k++) Atomics.add(words, 5, 1); }
+      }
+    },
+  },
+
+  /** What lies in messages that nobody receives, or belonged to a thread that is gone: it is given back, and what did arrive is whole. */
+  leftovers: {
+    async main(until, start) {
+      const size = 1 << 20, spare = 2 * size + 65536;
+      const stuff = (n) => {
+        const own = new ArrayBuffer(size), shared = new SharedArrayBuffer(size), memory = new WebAssembly.Memory({ initial: 16, maximum: 17, shared: true });
+        for (const b of [own, shared, memory.buffer]) new Uint8Array(b).fill(n);
+        return { n, own, shared, memory, copied: new Uint8Array(65536).fill(n) };
+      };
+      const isWhole = ({ n, own, shared, memory, copied }) => { for (const b of [own, shared, memory.buffer, copied.buffer]) { const at = new Uint8Array(b); for (const i of [0, 1, rnd(at.length), at.length - 1]) assert.strictEqual(at[i], n); } };
+      const send = (to, ...more) => { const x = stuff(rnd(256)); to.postMessage([x, ...more], [x.own, ...more]); };
+      const over = (w) => new Promise((done) => w.once('exit', done));
+      const ways = [
+        // no end of the channel is held any longer
+        () => { const { port1 } = new MessageChannel(); send(port1); },
+        // each end of two channels lies in a message of the other one, or in one of its own
+        () => { const a = new MessageChannel(), b = new MessageChannel(); send(a.port1, b.port1); send(b.port2, a.port2); },
+        () => { const a = new MessageChannel(); send(a.port2, new MessageChannel().port1); a.port2.close(); },
+        // a worker is stopped before it has read them, with the port of a channel whose other end is here and learns of it
+        async () => {
+          const w = start({ how: 'busy' }), { port1, port2 } = new MessageChannel(), closed = new Promise((done) => port1.once('close', done));
+          await new Promise((done) => w.once('message', done));
+          send(w); send(w, port2); send(port1);
+          await sleep(rnd(10));
+          await Promise.all([w.terminate(), closed]);
+        },
+        // a worker ends right after it has given all away, or in the midst of it
+        async () => {
+          const w = start({ how: 'giving', stop: rnd(4) === 0 }), got = [], end = over(w);
+          w.on('message', (x) => got.push(x));
+          await end;
+          globalThis.gc?.();
+          got.forEach(isWhole);
+          assert.strictEqual(got.length, 6);
+        },
+        async () => { const w = start({ how: 'busy' }), got = []; w.on('message', (x) => got.push(x)); send(w); await sleep(rnd(60)); await w.terminate(); for (const x of got) if (x !== 'here') isWhole(x); },
+        // it dies with one end of a stream
+        async () => {
+          const w = start({ how: 'stream' }), end = over(w);
+          const from = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(1000)); } }), to = new WritableStream();
+          w.postMessage([from, to], [from, to]);
+          assert.strictEqual(await end, 0);
+        },
+        // finalizers that would run in a thread which ends
+        async () => { const w = start({ how: 'finalizers' }); assert.strictEqual(await over(w), 0); },
+      ];
+      let n = 0, most = 0;
+      for (; n < 3 * ways.length || Date.now() < until; n++) {
+        await ways[n % ways.length]();
+        if (n % ways.length !== 0) continue;
+        globalThis.gc?.();
+        await sleep(1);
+        if (n < 2 * ways.length) most = process.memoryUsage().rss; else assert.ok(process.memoryUsage().rss < most + 120 * spare, `${process.memoryUsage().rss >> 20} MB after ${n} rounds, and ${most >> 20} MB before`);
+      }
+      return n;
+    },
+    worker({ how, stop }) {
+      if (how === 'busy') { parentPort.on('message', () => {}); parentPort.postMessage('here'); for (;;); }
+      if (how === 'giving') {
+        for (let n = 1; n < 7; n++) {
+          const own = new ArrayBuffer(1 << 20), shared = new SharedArrayBuffer(1 << 20), memory = new WebAssembly.Memory({ initial: 16, maximum: 17, shared: true }), copied = new Uint8Array(65536);
+          for (const b of [own, shared, memory.buffer, copied.buffer]) new Uint8Array(b).fill(n);
+          parentPort.postMessage({ n, own, shared, memory, copied }, [own]);
+        }
+        if (stop) process.exit(0);
+      }
+      if (how === 'stream') parentPort.on('message', async ([from, to]) => { const r = from.getReader(), w = to.getWriter(); for (let i = 0; i < 5; i++) w.write((await r.read()).value); process.exit(0); });
+      if (how === 'finalizers') {
+        const r = new FinalizationRegistry((x) => { parentPort.postMessage(new Array(100).fill(x)); r.register({}, x); });
+        for (let i = 0; i < 1000; i++) r.register({ i }, i); const weak = new WeakRef([1]); setImmediate(() => weak.deref());
+        process.on('exit', () => { globalThis.gc?.(); for (let i = 0; i < 1000; i++) r.register([i], i); globalThis.gc?.(); });
       }
     },
   },
