@@ -24,6 +24,13 @@ if [ "$(uname -sm)" = 'Linux x86_64' ]; then
   # ("Old processors" in docs/ARCHITECTURE.md)
   export BLOOD_CPU="${BLOOD_CPU:-nehalem}"
 fi
+if [ "$(uname -sm)" = 'Linux aarch64' ]; then
+  # for all processors with arm64, as Node: Blood would take v8.2, which a Raspberry Pi 4 does not have
+  export BLOOD_CPU="${BLOOD_CPU:--march=armv8-a}"
+  # (src/target.blood says why)
+  sed -i 's/^pub const ARM64: bool = false$/pub const ARM64: bool = true/' src/target.blood
+  trap "sed -i 's/^pub const ARM64: bool = true$/pub const ARM64: bool = false/' src/target.blood" EXIT
+fi
 blood build -o "$out" "$@"
 "$out" tools/gen_image.mjs "$out"
 [ -z "${slow:-}" ] || echo "$slow" >&2

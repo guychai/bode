@@ -17,7 +17,7 @@ const args = process.argv.slice(2), check = args[0] === '--check';
 if (check) args.shift();
 const bin = path.resolve(args[0] ?? 'bode');
 const MARK = 64; // where the image has the number of the whole binary (IM_MARK)
-const TYPE = 0x80646f62, DATA = [['.bode_words', 0x80646f63, 'words.bin'], ['.bode_collation', 0x80646f64, 'collation.bin']], PAGE = 4096, SIZE = 64; // (types of those that are free for applications)
+const TYPE = 0x80646f62, DATA = [['.bode_words', 0x80646f63, 'words.bin'], ['.bode_collation', 0x80646f64, 'collation.bin']], SIZE = 64; // (types of those that are free for applications)
 const up = (n, to) => Math.ceil(n / to) * to;
 const fail = (text) => { console.error(`gen_image: ${text}`); process.exit(1); };
 
@@ -33,6 +33,7 @@ try {
 const exe = fs.readFileSync(bin), data = DATA.map(([name, type, file]) => [name, type, fs.readFileSync(path.join(import.meta.dirname, '../src', file))]);
 if (exe.readUInt32BE(0) !== 0x7f454c46 || exe[4] !== 2 || exe[5] !== 1 || exe.readUInt16LE(58) !== SIZE) fail(`${bin} is not an ELF file of 64 bits with sections`);
 const word = (b, at) => Number(b.readBigUInt64LE(at));
+const PAGE = exe.readUInt16LE(18) === 183 ? 65536 : 4096; // the largest that a system for this processor (183: arm64) may have
 const table = word(exe, 40), count = exe.readUInt16LE(60), named = exe.readUInt16LE(62);
 const sections = Array.from({ length: count }, (_, i) => Buffer.from(exe.subarray(table + i * SIZE, table + (i + 1) * SIZE)));
 
