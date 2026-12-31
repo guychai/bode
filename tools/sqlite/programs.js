@@ -239,6 +239,49 @@ const kinds = {
     }
     db.close(); s.clean();
   },
+  // columns that are added, renamed and dropped while rows from before are shorter than the table, in files with small pages; a copy of the file after each step, for the other program
+  alters(seed) {
+    const s = setup(seed), { rnd, file } = s, of = (l) => l[rnd(l.length)], keep = `${dir}/files`; fs.mkdirSync(keep, { recursive: true });
+    let n = 0, step = 0; const db = new DatabaseSync(file), run = (sql) => s.go(db, sql);
+    run(`PRAGMA page_size=${512 << rnd(3)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA encoding='${of(['UTF-8', 'UTF-8', 'UTF-16le'])}'; PRAGMA synchronous=0; PRAGMA foreign_keys=${rnd(2)}`);
+    const value = () => of(['NULL', 'NULL', "'w'", "'0" + rnd(9) + "'", "''", `${rnd(1000)}`, `-${1 + rnd(9)}`, '-1.5', '2.0', '1e3', "x'00ff'", 'word', 'true', '0x1f', '900719925474099', `'${'long '.repeat(1 + rnd(120))}'`]), type = () => of(['', '', ' INT', ' REAL', ' TEXT', ' BLOB', ' NUMERIC']);
+    const flat = rnd(4) === 0, strict = !flat && rnd(6) === 0, one = strict ? ' ANY' : '';
+    run(`CREATE TABLE t(${flat ? `${rnd(2) ? 'x, ' : ''}k PRIMARY KEY${rnd(2) ? ', y' : ''}) WITHOUT ROWID` : `${of([`x${one}`, `x${one}`, `x${one}, y${one}`, `id INTEGER PRIMARY KEY, x${one}`, `x${one}, g${one} AS (length(x))`, `x${one}, g${one} AS (x || 'g') STORED`, `x${one} UNIQUE, y${one}`])})${strict ? ' STRICT' : ''}`}`);
+    run("CREATE TABLE log(a, b); CREATE TABLE u(p, q)");
+    const cols = () => db.prepare('PRAGMA table_xinfo(t)').all(), names = (all) => cols().filter((c) => all || c.hidden === 0).map((c) => `"${c.name}"`);
+    const fill = (m) => { const c = names(); run(`${numbers(1 + rnd(500), m)} INSERT ${of(['', 'OR REPLACE', 'OR IGNORE'])} INTO t(${c.join()}) SELECT ${c.map((c) => (c === '"id"' ? 'NULL' : c === '"k"' ? 'i * 7919 % 1009' : of(['i', 'i', "'v' || i", 'NULL', 'i * 0.5']))).join()} FROM n`); };
+    fill(1 + rnd(of([4, 60])));
+    for (let i = 12 + rnd(12); i > 0; i--) {
+      const c = names(true), any = of(c), set = of(names());
+      switch (rnd(22)) {
+        case 0: case 1: case 2: case 3: case 4: run(`ALTER TABLE t ADD COLUMN c${n++}${strict ? of([' ANY', ' INT', ' TEXT', ' REAL']) : type()}${of(['', '', ' NOT NULL'])} DEFAULT ${value()}`); break;
+        case 5: run(`ALTER TABLE t ADD COLUMN c${n++}${one}${rnd(2) ? '' : ` AS (${any} || 'c')`}`); break;
+        case 6: case 7: case 8: case 9: case 10: run(`ALTER TABLE t DROP COLUMN ${of([c[0], c[0], any])}`); break;
+        case 11: run(`ALTER TABLE t RENAME COLUMN ${any} TO ${of([`c${n++}`, 'x', 'y'])}`); break;
+        case 12: fill(1 + rnd(30)); break;
+        case 13: run(`UPDATE t SET ${set} = ${of([any, 'NULL', '5', "'new'"])} WHERE ${flat ? '"k"' : 'rowid'} % 3 = ${rnd(3)}`); break;
+        case 14: run(`DELETE FROM t WHERE ${flat ? '"k"' : 'rowid'} % 4 = ${rnd(4)}`); break;
+        case 15: run(rnd(2) ? `CREATE INDEX i${rnd(3)} ON t(${any}, ${of(c)})` : `DROP INDEX IF EXISTS i${rnd(3)}`); break;
+        case 16: run(`BEGIN; ALTER TABLE t ADD COLUMN z${one} DEFAULT ${value()}; ALTER TABLE t DROP COLUMN ${any}; ${of(['ROLLBACK', 'COMMIT', "SAVEPOINT p; ALTER TABLE t DROP COLUMN z; ROLLBACK TO p; COMMIT"])}`); if (db.isTransaction) run('ROLLBACK'); break;
+        case 17: run(`DELETE FROM u; INSERT INTO u SELECT ${any}, ${of(c)} FROM t; ${of(['REINDEX', 'ANALYZE', 'SELECT 1'])}`); break;
+        case 18: run('VACUUM'); break;
+        case 19: run(rnd(2) ? `DROP TRIGGER IF EXISTS r; CREATE TRIGGER r AFTER ${of(['UPDATE', 'DELETE'])} ON t BEGIN INSERT INTO log VALUES (old.${any}, old.${of(c)}); END` : 'DROP TRIGGER IF EXISTS r'); break;
+        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { r = Buffer.from(g.changeset()).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
+        default: run(`CREATE TABLE copy AS SELECT * FROM t; ${of(['DROP TABLE copy', `DROP TABLE t; ALTER TABLE copy RENAME TO t`])}`);
+      }
+      for (const name of ['t', 'log', 'u']) s.say(db, `SELECT * FROM ${name}`); s.whole(db);
+      const to = `${seed}-${String(step++).padStart(3, '0')}.db`; fs.copyFileSync(file, `${keep}/${to}`); lines.push(`file ${to}`);
+    }
+    db.close(); s.clean();
+  },
 };
+/** What is in the copies that `alters` left in the folder of a program: said by Node of both. */
+function files() {
+  for (const f of fs.readdirSync(dir).sort()) {
+    const db = new DatabaseSync(`${dir}/${f}`, { readOnly: true }), ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };
+    const all = ask('SELECT type, name, sql FROM sqlite_schema ORDER BY 1, 2') + ['t', 'log', 'u'].map((t) => ask(`SELECT * FROM ${t}`)).join(), whole = ask('PRAGMA integrity_check'); db.close();
+    console.log(`${f} ${whole === '[["ok"]]' ? 'ok' : `DAMAGED ${whole.slice(0, 200)}`} ${sha(all)} ${all.slice(0, 200)}`);
+  }
+}
 
-for (const seed of seeds) { lines.length = 0; kinds[kind](+seed); console.log(`== ${seed}\n${lines.join('\n')}`); }
+if (kind === 'files') files(); else for (const seed of seeds) { lines.length = 0; kinds[kind](+seed); console.log(`== ${seed}\n${lines.join('\n')}`); }

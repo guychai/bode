@@ -1273,6 +1273,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
   repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
   Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses.
+- **Rows from before `ADD COLUMN`** are shorter than their table: `Gen.default_value()` and `Conn.added_value()` say what they have for the rest. Whoever writes a row
+  anew writes all columns, `DROP COLUMN` too: a record without any column counts as damaged.
 - **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
   files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
