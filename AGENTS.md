@@ -68,7 +68,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
 node tools/cachetest.mjs                                  # byte code in the compile cache: used, refused when damaged; after changes of the byte code, the compiler or src/code_cache.blood
-node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
+node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees; with --gc rest,dead after changes of what a sleeping program does (Vm.rest)
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub

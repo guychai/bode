@@ -435,10 +435,15 @@ without a limit and runs in a container of 370. It did so before, too, when the 
 ### At rest
 
 A server that has done its work, or a program that waits for a second, holds the garbage since the last collection, and the places of all the garbage before: nothing asks for a collection when nothing is
-allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took: a request that comes meanwhile waits), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
+allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took, so that this is no more than a twentieth of the work), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
 the last rest. It frees all that is dead at once instead of when its place is taken, drops the lists of blocks that machine code keeps, gives pages of the object table on which nothing lives back to the
 system (`release_pages`; never those of the library's image, which other threads share), and then what `malloc` has free. A small server that had 35 MB of its own has 14 after that, for 9 ms once; those of
 `tools/bench/memory.mjs` have a fifth to a third less.
+
+With a million living objects marking takes 15 ms or more, and a request that comes then must not wait for that. So all of it goes in steps of about a third of a millisecond, between which `Vm.asked`
+looks whether one of the things that the program sleeps for has come. If so while objects are marked, that is given up: the marks of the last collection come back (`Vm.give_up`), nothing was freed, and the next
+long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the next sleep (`Heap.unfreed`). What comes between marking and freeing (weak references, the tables of names) is one step.
+`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came; `tools/bench/pauses.mjs` measures how long requests wait.
 
 ### Large pages
 
@@ -473,7 +478,7 @@ an addon refers to one, even weakly: it could see that.
 
 `BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
 then shows soon: run the test suites with it after changes here. With `dead` the dead are overwritten with references to nobody, so that whoever still uses one fails at once.
-`log` tells how long each part of a collection took, and the stops before it.
+`log` tells how long each part of a collection took, and the stops before it. `rest` is about sleeping programs ("At rest"), and goes with the others: `BODE_GC=rest,dead`.
 
 ## Generators, async functions and promises
 
