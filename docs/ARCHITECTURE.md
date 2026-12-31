@@ -820,8 +820,10 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
-- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
-  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments, the place of the stack, and the descriptors it opened.
+- **Variables of the environment** (`src/thread_env.blood`). Each engine has a block of them with a mutex; that of the main thread stands for those of the C library, which a thread must
+  never read past the mutex (`Vm.env_var`). With `env: SHARE_ENV` a worker uses the block of its parent, so a change is seen at once, whatever the other thread is doing. `process.env` works on
+  a copy in JavaScript and, only while it is shared, compares the number of changes before each use.
 - **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
   time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
   such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.

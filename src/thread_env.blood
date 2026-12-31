@@ -1,0 +1,137 @@
+/// `process.env` of worker threads.
+///
+/// An engine has a block for its variables. That of the main thread stands for the variables of the C library, any other holds copies of its own. A worker with
+/// `env: SHARE_ENV` uses the block of its parent: what one of them changes is so for the other from that moment on. `process.env` keeps a copy in JavaScript, and
+/// while anybody shares it, it compares `envVersion()` before each use. While there is but one engine there is no block, and nobody to wait for.
+///
+/// The main thread changes the variables of the C library as its mutex allows; what the C library itself reads of them meanwhile is up to that, as in Node.
+///
+///     envVersion(): a number that is another one after each change
+namespace bode
+
+/// A block: a mutex, how many engines have it, the number of changes, whether it stands for the variables of the C library, and the names and values,
+/// each as its length in eight bytes and its bytes.
+priv const EV_REFS: u64 = 64
+priv const EV_VERSION: u64 = 72
+priv const EV_SYSTEM: u64 = 80
+priv const EV_AT: u64 = 88
+priv const EV_LEN: u64 = 96
+priv const EV_SIZE: u64 = 104
+
+/// A new block with the variables in `list`, a name and a value in turn.
+fn new_env(system: bool, list: Vec<Vec<u8>>) -> u64 needs { Native, std.Unsafe } {
+    let e = Native.calloc(1, EV_SIZE)
+    let _ = Native.mutex_init(e, 0)
+    poke64(e + EV_REFS, 1)
+    poke64(e + EV_SYSTEM, if system { 1 } else { 0 })
+    env_store(e, list)
+    e
+}
+priv fn env_store(e: u64, list: Vec<Vec<u8>>) needs { Native, std.Unsafe } {
+    let all: Vec<u8> = []
+    for t in list { all.push_u64_be(t.len()); all.push_bytes(t.view_of()) }
+    if peek64(e + EV_AT) != 0 { Native.free(peek64(e + EV_AT)) }
+    let at = Native.malloc(all.len() + 1)
+    if all.len() > 0 { let _ = Native.copy_in(at, all.view_of(), all.len()) }
+    poke64(e + EV_AT, at)
+    poke64(e + EV_LEN, all.len())
+}
+/// The names and values in turn.
+priv fn env_list(e: u64) -> Vec<Vec<u8>> needs { Native, std.Unsafe } {
+    let all = bytes_at(peek64(e + EV_AT), peek64(e + EV_LEN))
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i + 8 <= all.len() {
+        let n: u64 = 0
+        for k in 0..8u64 { n = (n << 8) | all[i + k].to_u64() }
+        i += 8
+        out.push(all.slice(i, i + n))
+        i += n
+    }
+    out
+}
+/// One more engine has the block.
+fn env_join(e: u64) -> u64 needs { Native, std.Unsafe } {
+    let _ = Native.mutex_lock(e)
+    poke64(e + EV_REFS, peek64(e + EV_REFS) + 1)
+    let _ = Native.mutex_unlock(e)
+    e
+}
+/// One less: the last one takes it along.
+fn env_leave(e: u64) needs { Native, std.Unsafe } {
+    let _ = Native.mutex_lock(e)
+    let left = peek64(e + EV_REFS) - 1
+    poke64(e + EV_REFS, left)
+    let _ = Native.mutex_unlock(e)
+    if left > 0 { return }
+    let _ = Native.mutex_destroy(e)
+    if peek64(e + EV_AT) != 0 { Native.free(peek64(e + EV_AT)) }
+    Native.free(e)
+}
+
+/// The value of a variable.
+pub fn Vm.env_bytes(vm: Vm, name: str) -> Option<Vec<u8>> needs { Io } {
+    let e = vm.node.own.env
+    if e == 0 { return std.os.env_bytes(name) }
+    let _ = Native.mutex_lock(e)
+    let out: Option<Vec<u8>> = .None
+    if peek64(e + EV_SYSTEM) != 0 { out = std.os.env_bytes(name) }
+    else {
+        let list = env_list(e)
+        let i: u64 = 0
+        while i + 1 < list.len() { if list[i].view_of() == std.bytes.of_str(name) { out = .Some(list[i + 1].clone()); break }; i += 2 }
+    }
+    let _ = Native.mutex_unlock(e)
+    out
+}
+pub fn Vm.env_var(vm: Vm, name: str) -> Option<str> needs { Io } {
+    let .Some(b) = vm.env_bytes(name) else { return .None }
+    let text = try b.to_str()
+    if text is .Ok(t) { .Some(t.clone()) } else { .None }
+}
+/// The names of all variables.
+pub fn Vm.env_names(vm: Vm) -> Vec<Vec<u8>> needs { Io } {
+    let e = vm.node.own.env
+    let out: Vec<Vec<u8>> = []
+    if e != 0 { let _ = Native.mutex_lock(e) }
+    if e == 0 || peek64(e + EV_SYSTEM) != 0 {
+        for v in std.os.environ_bytes() {
+            let n: u64 = 0
+            while n < v.len() && v[n] != 61 { n += 1 }
+            out.push(v.slice(0, n))
+        }
+    } else {
+        let list = env_list(e)
+        let i: u64 = 0
+        while i < list.len() { out.push(list[i].clone()); i += 2 }
+    }
+    if e != 0 { let _ = Native.mutex_unlock(e) }
+    out
+}
+/// Sets a variable or removes it. 0 or an errno.
+pub fn Vm.env_change(mut vm: Vm, move name: Vec<u8>, move value: Option<Vec<u8>>) -> i64 needs { Io } {
+    let e = vm.node.own.env
+    if e != 0 { let _ = Native.mutex_lock(e) }
+    let r: i64 = 0
+    if e == 0 || peek64(e + EV_SYSTEM) != 0 {
+        r = if value is .Some(v) { sys_path2(SP_SETENV, name.view_of(), v.view_of()) } else { sys_path(SP_UNSETENV, name.view_of(), 0, 0) }
+        if name == b"TZ" { vm.zone_changed() }
+    } else {
+        let list = env_list(e)
+        let i: u64 = 0
+        while i < list.len() && list[i] != name { i += 2 }
+        if move value is .Some(v) { if i < list.len() { list[i + 1] = move v } else { list.push(move name); list.push(move v) } }
+        else if i < list.len() { let _ = try list.remove(i); let _ = try list.remove(i) }
+        env_store(e, list)
+    }
+    if e != 0 { poke64(e + EV_VERSION, peek64(e + EV_VERSION) + 1); let _ = Native.mutex_unlock(e) }
+    r
+}
+pub fn Vm.env_version(vm: Vm) -> u64 needs { Io } {
+    let e = vm.node.own.env
+    if e == 0 { return 0 }
+    let _ = Native.mutex_lock(e)
+    let n = peek64(e + EV_VERSION)
+    let _ = Native.mutex_unlock(e)
+    n
+}

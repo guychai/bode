@@ -10,7 +10,7 @@
 /// A thread is not ended with its engine but waits for the next one: the allocator's pages of an ended thread would have no owner.
 ///
 ///     threadControl(): the descriptor of the thread's socket, or -1 in the main thread
-///     threadStart(arguments, environment as NAME=value, socket): [number for threadJoin(), descriptor that is readable at the end], or an errno
+///     threadStart(arguments, names and values of the environment in turn or undefined to share this one's, socket): [number for threadJoin(), descriptor that is readable at the end], or an errno
 ///     threadJoin(number, whether not to wait): [exit code, signal] as waitpid() has them, or undefined while it runs
 namespace bode
 
@@ -57,15 +57,15 @@ priv const TRIM_EVERY: u64 = 1000
 /// So long the last thread waits for another engine.
 priv const IDLE_SECONDS: u64 = 10
 
-// One engine: descriptors of its socket and its end, how it ended, and its arguments and environment, each ended by a zero.
+// One engine: descriptors of its socket and its end, how it ended, and its arguments, each ended by a zero.
 priv const EN_CONTROL: u64 = 0
 priv const EN_EVENT: u64 = 8
 priv const EN_CODE: u64 = 16
 priv const EN_SIGNAL: u64 = 24
 priv const EN_ARGS: u64 = 32
 priv const EN_ARGS_LEN: u64 = 40
+/// Its variables (thread_env.blood).
 priv const EN_ENV: u64 = 48
-priv const EN_ENV_LEN: u64 = 56
 /// 1 when it is to stop: its parent ends.
 priv const EN_STOP: u64 = 64
 /// 1 while its end of the socket is open. Changes under the mutex of all engines.
@@ -99,7 +99,8 @@ pub struct ThreadState {
     /// An address on its stack above the `Vm`, 0 for the main one.
     top: u64 = 0
     args: Vec<str> = []
-    env: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// The block of its variables (thread_env.blood), 0 while there is but one engine.
+    env: u64 = 0
     /// One bit for each descriptor that it opened.
     fds: Vec<u64> = []
     /// The threads that it started and has not joined, by their blocks. It must not end before them, see `end_threads`.
@@ -117,44 +118,21 @@ pub fn Vm.thread_options(mut vm: Vm) needs { Io } { vm.node.own.log = vm.env_var
 @inline
 pub fn Vm.in_thread(vm: Vm) -> bool { vm.node.own.job != 0 }
 
-/// A variable of the environment. A thread has a copy of its own: the main thread may be changing that of the C library.
-pub fn Vm.env_var(vm: Vm, name: str) -> Option<str> needs { Io } {
-    if !vm.in_thread() { return std.sys.Env.var(name) }
-    let .Some(i) = vm.env_find(name) else { return .None }
-    let text = try vm.node.own.env[i].1.to_str()
-    if text is .Ok(t) { .Some(t.clone()) } else { .None }
-}
-
 /// The variable TZ that counts: as in Node, the one of the process and not the thread's own.
 pub fn Vm.zone_var(vm: Vm) -> Option<str> needs { Io } {
-    if !vm.in_thread() { return std.sys.Env.var("TZ") }
+    if vm.node.own.process == 0 { return std.sys.Env.var("TZ") }
     let at = observe64(vm.node.own.process + PR_ZONE)
     if at == 0 { .None } else { .Some(text_at(at)) }
 }
 
 /// A number, never 0, that is another one after the variable was changed.
 @inline
-pub fn Vm.zone_key(vm: Vm) -> u64 needs { Io } { if vm.in_thread() { peek64(vm.node.own.process + PR_ZONE) + 2 } else { 1 } }
+pub fn Vm.zone_key(vm: Vm) -> u64 needs { Io } { if vm.node.own.process != 0 { peek64(vm.node.own.process + PR_ZONE) + 2 } else { 1 } }
 
-/// In the main thread, after a change of TZ: tells the others.
+/// After a change of TZ in the variables of the C library: tells all engines.
 pub fn Vm.zone_changed(mut vm: Vm) needs { Io } {
     vm.zones.here = HereZone {}
     if vm.node.own.process != 0 { publish64(vm.node.own.process + PR_ZONE, if std.sys.Env.var("TZ") is .Some(tz) { c_copy(tz) } else { 0 }) }
-}
-
-/// Where a variable is in the thread's copy.
-pub fn Vm.env_find(vm: Vm, name: str) -> Option<u64> {
-    let wanted = std.bytes.of_str(name)
-    for i in 0..vm.node.own.env.len() { if vm.node.own.env[i].0.view_of() == wanted { return .Some(i) } }
-    .None
-}
-
-/// Sets a variable in the thread's copy, or removes it.
-pub fn Vm.env_change(mut vm: Vm, move name: Vec<u8>, move value: Option<Vec<u8>>) {
-    let i: u64 = 0
-    while i < vm.node.own.env.len() && vm.node.own.env[i].0 != name { i += 1 }
-    if i < vm.node.own.env.len() { let _ = try vm.node.own.env.remove(i) }
-    if move value is .Some(v) { vm.node.own.env.push((name, v)) }
 }
 
 // ---------------------------------------------------------------- descriptors
@@ -334,11 +312,7 @@ priv fn Vm.begin_thread(mut vm: Vm, p: u64, job: u64, top: u64, size: u64) needs
     vm.node.own.job = job
     vm.node.own.top = top
     for a in zero_ended(peek64(job + EN_ARGS), peek64(job + EN_ARGS_LEN)) { vm.node.own.args.push(a.to_str() ?? "") }
-    for e in zero_ended(peek64(job + EN_ENV), peek64(job + EN_ENV_LEN)) {
-        let n: u64 = 0
-        while n < e.len() && e[n] != 61 { n += 1 }
-        if n < e.len() { vm.node.own.env.push((e.slice(0, n), e.slice(n + 1, e.len()))) }
-    }
+    vm.node.own.env = peek64(job + EN_ENV)
     vm.thread_options()
     vm.fd_opened(peek64(job + EN_CONTROL).to_i64())
     vm.jit_options()
@@ -484,6 +458,7 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         // the C library reads the variable now, and then only when the main thread changes it
         Libc.tzset()
         vm.zone_changed()
+        vm.node.own.env = new_env(true, [])
     }
     vm.node.own.process
 }
@@ -533,7 +508,7 @@ priv fn put_texts(list: Vec<Vec<u8>>, to: u64) needs { Native, std.Unsafe } {
 
 priv fn free_engine(job: u64) needs { Native, std.Unsafe } {
     Native.free(peek64(job + EN_ARGS))
-    Native.free(peek64(job + EN_ENV))
+    env_leave(peek64(job + EN_ENV))
     Native.free(job)
 }
 
@@ -575,7 +550,7 @@ priv fn Vm.new_thread(mut vm: Vm, p: u64, job: u64) -> bool needs { Io } {
 }
 
 /// The socket `fd` is the thread's from here on, unless it fails.
-priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i64) -> Value needs { Io } {
+priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Option<Vec<Vec<u8>>>, fd: i64) -> Value needs { Io } {
     let p = vm.process_block()
     // EFD_CLOEXEC | EFD_NONBLOCK
     let event = Native.eventfd(0, 0x80800)
@@ -586,7 +561,7 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
     poke64(job + EN_EVENT, event.to_u64())
     poke64(job + EN_HEARS, 1)
     put_texts(args, job + EN_ARGS)
-    put_texts(env, job + EN_ENV)
+    poke64(job + EN_ENV, if env is .Some(list) { new_env(false, list) } else { env_join(vm.node.own.env) })
     let _ = Native.mutex_lock(p + PR_MUTEX)
     let live = peek64(p + PR_LIVE) + 1
     poke64(p + PR_LIVE, live)
@@ -642,11 +617,13 @@ priv fn Vm.thread_join(mut vm: Vm, job: u64) -> Value needs { Io } {
 pub fn Vm.sys_thread(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
     match k {
         162 => {
-            let (args, env) = (vm.bytes_list(vm.arg(base, argc, 0)), vm.bytes_list(vm.arg(base, argc, 1)))
+            let args = vm.bytes_list(vm.arg(base, argc, 0))
+            let env: Option<Vec<Vec<u8>>> = if vm.arg(base, argc, 1) is .Undef { .None } else { .Some(vm.bytes_list(vm.arg(base, argc, 1))) }
             vm.thread_start(args, env, vm.int_arg(base, argc, 2))
         },
         163 => vm.thread_join(vm.int_arg(base, argc, 0).to_u64()),
         165 => { vm.end_threads(); .Undef },
+        166 => .Num(vm.env_version().to_f64()),
         _ => .Num(if vm.in_thread() { peek64(vm.node.own.job + EN_CONTROL).to_f64() } else { -1.0 }),
     }
 }
