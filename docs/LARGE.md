@@ -192,6 +192,60 @@ difference here. Elapsed seconds for the whole suite in one process of jest (`-i
 
 On the first of them 46 of the 53 seconds that are left are in the five files that start rollup, where TypeScript checks the types of 1253 files.
 
+## Memory: what programs take, and what they consist of
+
+The most memory of programs and servers, and that at the end (servers: ten seconds after a burst), in MB, by `tools/bench/memory.mjs` (2026-12-31, run 52905828112, medians of three). *Own* is what counts for
+the limit of a container: no files, and machine code once, though it is mapped twice. *Before* is without what is told below.
+
+| Own memory, MB | most: before | now | Node | at the end: before | now | Node |
+|---|---|---|---|---|---|---|
+| start | 5 | 5 | 10 | 5 | 5 | 10 |
+| load jsdom | 104 | 97 | 63 | 104 | 97 | 63 |
+| load typescript | 88 | 89 | 51 | 88 | 89 | 51 |
+| load eslint | 33 | 33 | 23 | 33 | 33 | 23 |
+| load babel | 58 | 55 | 46 | 58 | 55 | 46 |
+| jsdom | 123 | 117 | 89 | 123 | 117 | 88 |
+| webpack | 291 | 269 | 233 | 131 | 122 | 203 |
+| css | 148 | 144 | 88 | 148 | 144 | 88 |
+| misc | 96 | 93 | 75 | 96 | 93 | 75 |
+| jest | 96 | 94 | 72 | 96 | 94 | 72 |
+| tsc | 226 | 221 | 171 | 218 | 215 | 171 |
+| large eslint | 303 | 309 | 204 | 303 | 309 | 203 |
+| large prettier | 189 | 193 | 170 | 189 | 193 | 158 |
+| large babel | 211 | 211 | 173 | 211 | 211 | 171 |
+| large tsc | 477 | 482 | 271 | 477 | 482 | 271 |
+| large serve | 100 | 99 | 158 | 100 | 99 | 158 |
+| server hello | 76 | 76 | 47 | 76 | 52 | 47 |
+| server head | 76 | 75 | 46 | 76 | 51 | 46 |
+| server json | 85 | 84 | 48 | 85 | 54 | 48 |
+| server parts | 75 | 75 | 46 | 75 | 52 | 46 |
+| server page | 76 | 76 | 44 | 76 | 52 | 44 |
+| server file | 78 | 77 | 115 | 78 | 55 | 107 |
+| server proxy | 83 | 83 | 46 | 83 | 62 | 46 |
+| server fetch | 88 | 87 | 162 | 88 | 72 | 162 |
+| server express | 78 | 77 | 52 | 78 | 55 | 52 |
+| server fastify | 77 | 77 | 51 | 77 | 53 | 51 |
+| server, all kinds | 114 | 115 | 166 | 114 | 94 | 166 |
+
+The whole RSS is about level with Node's (Node has 1.03 times as much in the programs and 1.16 in the servers), since some 40 MB of Node's are its own file.
+
+What it consists of at the end, by `BODE_HEAP=parts`, in MB. The rest is mostly what `malloc` has free in between (14 to 25) and parts of large pages:
+
+| | own | objects (of these dead) | properties, elements, scopes | texts | machine code and its tables | bytecode, functions, positions, notes | sources, trees, names of scripts | Maps, buffers |
+|---|---|---|---|---|---|---|---|---|
+| large tsc | 478 | 220 (124) | 61 | 38 | 93 | 21 | 23 | 15 |
+| tsc | 227 | 68 (0) | 36 | 31 | 20 | 13 | 15 | 20 |
+| css | 144 | 19 (5) | 4 | 23 | 4 | 28 | 31 | 2 |
+| jsdom | 130 | 9 (0) | 2 | 17 | 10 | 23 | 40 | 1 |
+
+- **What helped**: a collection at rest (three tenths less for servers), notes for debuggers as packed bytes, and tables of names that go when nothing is parsed any more. Containers close to their limit got faster rather than smaller. See "At rest" and
+  "The limit of the heap" in `ARCHITECTURE.md`.
+- **Tried and dropped**: properties that grow by the next size of block instead of twice (2 % less memory in tsc for 1 % more time), and shorter longest steps between collections (`LONGEST_STEP`: no difference).
+- **Written down and not built**, as each brings less than 3 % or so: positions of instructions as differences (3 MB in jsdom), smaller blocks for short texts (4 to 6 MB in css and tsc), and
+  `malloc_trim` while a program works (2 to 9 MB).
+- **What is left is the size of an object**, 96 bytes: large tsc keeps a million of them, most with 13 to 64 values in a list beside them, where V8 needs 24 bytes and 8 for each property. A slot of 64 bytes, or
+  properties in one piece with the object, should save 10 to 20 % there (an estimate, not measured), and touches all of the JIT.
+
 ## How far the heap may grow: measured, and left as it is
 
 A collection is due after as many new objects as two times what lives (`Vm.gc`). TypeScript checking the types of immutable (`tsc -p` on 1253 files) takes 1.9 GB with that and Node 0.7, so
@@ -210,6 +264,17 @@ less was tried from 700,000 living objects on. Change of CPU time and of the mos
 Even the last step leaves 1.4 GB: most of the memory is not garbage, and more collections cost more than they save in misses of the cache. What helps is that less lives, or that it takes less room.
 An object takes 96 bytes here, whatever it has, with room for three properties, and a list outside for more or for elements; in V8 it is 24 and 8 for each property. With 3.3 million living objects
 of 9.5 million places that is 914 MB. The notes about machine code are another 130 MB, for 53 MB of code; before they were packed (`jit_pack.blood`) it was 367 MB.
+
+The same for programs and with all sizes of heaps (2026-12-31, on one machine each, medians of three to five runs, run 52901995572): change of CPU time and of the most memory against 2 times.
+
+| Next collection after | tsc | large eslint | large prettier | large babel | large tsc | large serve | webpack | css |
+|---|---|---|---|---|---|---|---|---|
+| 1.5 | +2.9 %, -2 % | +2.4 %, -1 % | -1.0 %, -25 % | +2.2 %, -15 % | -2.0 %, -9 % | -0.7 %, +1 % | +1.2 %, +2 % | -0.7 %, -3 % |
+| 1 | +5.8 %, -4 % | +4.9 %, -4 % | +3.1 %, -34 % | +3.5 %, -6 % | +1.6 %, -14 % | -1.1 %, +2 % | -0.3 %, +3 % | -1.0 %, -3 % |
+| 0.7 | +2.9 %, -5 % | +8.8 %, -1 % | +3.1 %, -36 % | +7.9 %, -17 % | +6.8 %, -19 % | -2.7 %, +2 % | +2.2 %, +2 % | -0.8 %, -3 % |
+
+(Large prettier takes 200 to 260 MB by where a collection falls: the same binary twice differed by 12 %.) So it stays at 2, but for a program in a container that would not have enough otherwise: see "The limit of the
+heap" in `ARCHITECTURE.md`.
 
 ## Other threads: counted, and not built for machine code
 
@@ -298,6 +363,29 @@ webpack 3.3 times. More than half are in functions that are a part of others, as
   0.4 for each instruction, 0.6 for each exit, 0.5 for 100 bytes. A page fault takes 1.8 µs, and all of them 17 ms of 836, 2 %.
 - **Other limits** make no difference beyond chance in five large programs, with eleven rounds in turns: fewer versions where paths meet (2 or 1 for 3), none beyond that in loops, 4,000 instructions of other functions instead of 12,000,
   exits that get a piece after 4 or 12 times instead of 6.
+
+## JSON.stringify by kinds of values
+
+Nanoseconds for a call, least of four rounds in turn, bode built without a profile, on GitHub's machines (`tools/count/json_kinds.js` of the branch `wip/shares`):
+
+| | bode | Node | | bode | Node |
+|---|---|---|---|---|---|
+| a number | 58 | 26 | 100 whole numbers | 1,130 | 796 |
+| `{}` | 104 | 38 | 100 doubles | 3,807 | 2,382 |
+| `{a:1}` | 119 | 52 | 100 short strings | 1,438 | 733 |
+| 5 whole numbers | 187 | 87 | 100 objects | 8,107 | 4,939 |
+| 5 objects | 310 | 232 | an order with its lines | 2,072 | 1,434 |
+| 5 strings of 40 | 276 | 311 | 1000 rows | 305,000 | 418,000 |
+| a string of 4000 | 1,135 | 1,540 | an object with `toJSON` | 1,364 | 490 |
+| 4000 units, not Latin | 1,161 | 4,597 | a dictionary of 200 names | 8,214, now a quarter less | 2,114 |
+
+- **Small texts** take 30 to 65 ns more than in Node, whatever is in them. No part of that stands out: going from machine code into the native and back is a quarter to a third, making
+  the string a fifth, `json_stringify` and `json_plain` a seventh each, the look for `toJSON` in `Object.prototype` a tenth. Large texts are level or faster.
+- **Dictionaries**, and all objects whose shape is their own, took a whole property out of the shape for each name, which was copied twice. Name, flags
+  and value are now read one after the other: 23 to 29 % less.
+- **Tried and left out**: one function for all small values in the three loops (lists of whole numbers 19 % slower, of strings 16 %), and a check of short texts with a comparison less
+  (strings 4 to 10 % slower).
+- **Doubles** are a quarter digits and a fifth the search for the shortest ones.
 
 ## What is left
 
