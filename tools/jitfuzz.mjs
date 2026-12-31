@@ -13,7 +13,7 @@
 //
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, with --scopes about functions that share variables, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
@@ -28,7 +28,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--scopes', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -37,7 +37,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'),
-  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), SCOPES = args.includes('--scopes'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -185,20 +185,44 @@ class Maker {
     const fill = r.of([`l.push(${what})`, `l.push(${what})`, `l[k] = ${what}`, `l[k * 2] = ${what}`, `l.push(k, ${what})`, `{ const w = ${what}; l.push(w) }`, `l = [${what}, ...l]`, `l.unshift(${what})`]), find = () => `l.${r.of(['indexOf', 'indexOf', 'includes', 'includes', 'lastIndexOf'])}(${r.chance(0.3) ? `l[${r.int(3)}]` : none().replaceAll('k', 'j')}${r.of(['', '', '', ', 1', ', -2'])})`;
     return `${pad}{ const fill = function (n) { let l = []; for (let k = 0; k < n; k++) { ${fill}; } return l; }; let h = 0; for (let j = 0; j < ${r.of([12, 40, 200])}; j++) { const l = fill(j % ${r.of([4, 6])} + 1); h = (h * 7 + Number(${find()})) | 0; h = (h * 7 + Number(${find()})) | 0; if (j < 6) log(${find()}); } log(h); }\n`;
   }
+  /** Arrays that a loop fills by index, from all sides, and what may come in between. */
+  filled(d, pad) {
+    const r = this.r, v = () => r.of(['i', 'i * 2', 'i / 2', '{ i }', '"s" + i', 'x', 'undefined', 'n', 'l.length', 'l[i - 1]']), at = () => r.of(['i', 'i', 'i', 'i', 'l.length', 'n - 1 - i', 'i + 1', 'i * 2', 'i - 1', 'i >> 1', '(j & 7) === 3 ? l.length : i', 'String(i)']);
+    const made = r.of(['[]', '[]', '[]', '[0]', 'new Array(n)', 'new Array(n)', 'new Array(n).fill(0)', 'Array.from({ length: n })', '[, 1]', 'new Rows()', 'new Rows()', 'WORDS[0]', '{ length: 0 }', '[1.5, 2.5]', 'Object.preventExtensions([1, 2])', 'Object.defineProperty([], "length", { writable: false })']);
+    const between = () => r.of(['', '', '', '', 'l.push(i);', 'if (i === 5) l.pop();', `if (i === ${r.int(9)}) l.length = ${r.int(12)};`, `if (i === 6 && j % 5 === 4) Object.${r.of(['freeze', 'seal', 'preventExtensions'])}(l);`, 'if (i === 3 && j % 7 === 6) Object.defineProperty(l, i + 2, { get() { return 9; }, set(v) { x = 1; }, configurable: true });', 'if (i === 4 && j % 11 === 10) Object.setPrototypeOf(l, { __proto__: Array.prototype, 6: "up" });', 'if (i === 2 && j === 25) { Array.prototype[7] = "far"; }', 'if (i === 8) { delete Array.prototype[7]; }', 'k = pass(l);', 'if (l[i] !== undefined) k++;', 'k += l.length;', '{ const m = l; l = other; other = m; }', 'other[i] = l[i];']);
+    const step = () => r.of([`l[${at()}] = ${v()};`, `l[${at()}] = ${v()};`, `l[i] = other[${at()}] = ${v()};`, `if (i % 3) l[${at()}] = ${v()};`, `l[l.length] = ${v()};`]);
+    return `${pad}{ class Rows extends Array {} const pass = (l) => l.length; const fill = function (n, j) { ${r.of(['', '"use strict"; '])}let l = ${made}, other = [], k = 0; try { for (let i = 0; i < n; i++) { ${Array.from({ length: 2 + r.int(3) }, () => r.chance(0.6) ? step() : between()).join(' ')} } } catch (e) { k = e.name; } return [l, other, k]; }; let h = 0; for (let j = 0; j < ${r.of([20, 60, 200])}; j++) { const [l, other, k] = fill(j % ${r.of([6, 14, 40])}, j); h = (h * 7 + l.length + other.length) | 0; if (j % 9 === 0) log(k, l.length, Object.keys(l).length, String(Object.values(l).slice(0, 12).map((v) => typeof v === "object" ? "o" : v)), String(other.slice(-4).map((v) => typeof v === "object" ? "o" : v))); } delete Array.prototype[7]; log(h); }\n`;
+  }
+  /** Typed arrays, one kind or many at the same place, read and written before their begin and past their end. */
+  beyond(d, pad) {
+    const r = this.r, kinds = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'Uint8Array', 'Float16Array'];
+    const at = () => r.of(['i', 'i', 'i', 'i - 1', 'i + 1', 'v.length', 'v.length - 1', '-1', 'i / 2', 'i * 2', '-i', '~i', 'i & 7', '"" + i', 'i + 0.5', 'NaN']), num = () => r.of(['i', 'i * 77', '-i', 'i / 3', 'x', '2 ** 31 + i', 't', 'v[i]', 'NaN']);
+    const use = () => r.of([() => `t = (t * 3 + (v[${at()}] | 0)) | 0;`, () => `if (v[${at()}] === undefined) gone++;`, () => `u = v[${at()}]; if (u !== undefined) t = (t + u) | 0;`, () => `v[${at()}] = ${num()};`, () => `gone += +(${at()} in v);`, () => `t ^= (v[${at()}] ?? ${r.int(9)}) + (v[${at()}] ?? 1);`, () => `v[${at()}] = v[${at()}];`, () => `sum += v[${at()}];`, () => `if (v[${at()}] > v[${at()}]) gone--;`,
+      () => `if (i === ${r.int(12)} && j % 13 === 12) { room.resize(${r.of([0, 9, 24, 40])}); }`, () => `if (i === 3 && j % 17 === 16) room.resize(24);`])();
+    // (no two kinds see a NaN of each other: which bits it has is up to the engine)
+    const buffer = (k) => (k.startsWith('Float') ? `(apart.${k} ??= new ArrayBuffer(24, { maxByteLength: 40 }))` : 'room');
+    const views = r.chance(0.4) ? [r.of(kinds)] : Array.from({ length: 2 + r.int(4) }, () => r.of(kinds));
+    return `${pad}{ const room = new ArrayBuffer(24, { maxByteLength: 40 }), apart = {}, views = [${views.map((k) => r.of([`new ${k}(${r.of([0, 5, 8, 16])}).fill(${r.int(300) - 90})`, `new ${k}(${buffer(k)}, 8, 1)`, `new ${k}(${buffer(k)})`, `${k}.from([1.5, -2, 300, 7e9])`])).join(', ')}${r.of(['', '', ', [1, , 3]', ', "text"', ', { 1: 5, "-1": 6 }'])}];\n`
+      + `${pad}  const go = (v, j) => { let t = 0, u, gone = 0, sum = 0; try { for (let i = ${r.of(['0', '0', '-2'])}; i < ${r.of(['v.length + 2', 'v.length + 1', '12', 'v.length'])}; i++) { ${Array.from({ length: 1 + r.int(4) }, use).join(' ')} } } catch (e) { gone = e.name; } return [t, String(u), gone, sum]; };\n`
+      + `${pad}  for (let j = 0; j < ${r.of([40, 120, 400])}; j++) { const v = views[j % views.length], a = go(v, j); if (j % 19 < 2) log(a.join(), typeof v === "object" ? Object.values(v).join() : v); } }\n`;
+  }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
     if (!KINDS && r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.25 : 0.01)) return this.madeViews(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
     if (!KINDS && r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
+    if (!KINDS && r.chance(LISTS && d < 2 ? 0.35 : 0.02)) return this.filled(d, pad);
     if (!KINDS && r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
     if (!KINDS && r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
     if (!KINDS && r.chance(SPREADS && d < 2 ? 0.6 : 0.02)) return this.spreads(d, pad);
+    if (!KINDS && r.chance(HASHES && d < 2 ? 0.3 : 0.02)) return this.beyond(d, pad);
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
     if (!KINDS && r.chance(PAIRS && d < 2 ? 0.6 : 0.02)) return this.pairs(d, pad);
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
+    if (!KINDS && r.chance(SCOPES && d < 2 ? 0.6 : 0.02)) return this.scopes(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
-    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162]) : r.int(d > 2 ? 15 : 163);
+    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162]) : r.int(d > 2 ? 15 : 164);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -625,6 +649,18 @@ class Maker {
         const change = r.chance(0.3) ? `if (j === ${r.of([4, 9])}) ${r.of(['Array.prototype[20] = "P"', 'Object.defineProperty(l, 30, { get() { c++; return 7; }, configurable: true, enumerable: true })', 'Object.setPrototypeOf(l, { __proto__: Array.prototype, 25: 7 })', 'Object.freeze(l)', 'l.name = 1', 'for (let q = 0; q < 200; q += 3) l[q * 5] = q', 'Object.defineProperty(l, 11, { value: 1 })'])}; ` : '';
         return `${pad}if (lists++ < 40) { const said = [], brief = (o) => Array.isArray(o) ? o.length + ':' + Object.entries(o).slice(0, 12).join(';') : typeof o === 'object' ? 'o' : String(o); let t = 0; const l = ${r.of(['[1, 2, 7]', '[, , 1]', '[]', 'new Array(50)'])}; l.length = ${r.of([90, 1500, 5000])}; l[${r.of([60, 1400, 4990, 8])}] = 7; ${r.of(['', 'for (let q = 0; q < 40; q++) l[q * 31] = q; '])}try { for (let j = 0; j < ${r.of([8, 20])}; j++) try { ${change}${use()}${use()}${use()}} catch (e) { said.push(e instanceof Error ? e.name : typeof e); } } finally { delete Array.prototype[20]; } log(c, t, said.length, brief(l), said.join().slice(-600)); }\n`;
       }
+      case 163: { // objects made and used at once: iterators of arrays, maps and sets stepped by hand, generators that begin with nothing or whose prototype is new each time, methods found by a symbol
+        const v = () => r.of(['j', 'j * 0.5', '"t"', 'undefined', 'null', '[j]', '{ j }', 'NaN']), src = () => r.of(['l', 'l', 'm', 'm', 'q', 'q', '[1, 2]', '[]', 'new Map([[j, 1]])', 'new Set([j, "a"])', 'new Uint8Array([3, 4])', '"ab"', '[, 5]']);
+        const how = (x) => r.of([`${x}[Symbol.iterator]()`, `${x}[Symbol.iterator]()`, `(${x}.keys ?? ${x}.at).call(${x})`, `(${x}.values ?? ${x}.at).call(${x})`, `(${x}.entries ?? ${x}.at).call(${x})`, 'g()', 'g()', 'inner()', 'new G().walk()', 'held']);
+        const tell = 'typeof e === "object" ? JSON.stringify(e) : String(e)';
+        const use = () => r.of([() => `{ const i = ${how(src())}; for (let u = i.next(), n = 0; !u.done && n < 5; u = i.next(), n++) { const e = u.value; said.push(${tell}); ${r.of(['', '', edit(), 'if (n === 1) break; '])}} } `, () => `{ const e = ${how(src())}.next().value; said.push(${tell}); } `, () => `{ const e = ${how(src())}.next(); said.push(Object.keys(e).join(), ${tell}); } `,
+          () => `for (const e of ${how(src())}) { said.push(${tell}); ${r.of(['', '', edit(), 'break; ', 'if (t++ % 5 === 4) continue all; '])}} `, () => `for (const [a1, a2] of ${r.of(['l', 'm', 'q', '[7, 8]', '[]'])}.entries()) { t += a1 + a2 === a1 ? 1 : 2; said.push(typeof a1 + typeof a2); } `, () => `for (const e of new On(${src()})) { t++; ${r.of(['', 'said.push(typeof e); ', 'break; '])}} `,
+          () => `said.push(count(${r.of(['', '0, '])}...${r.of([how(src()), `new On(${src()})`, 'g()', 'inner()'])}${r.of(['', '', ', 1', ', ...g()'])})); `, () => `said.push(new Own(${v()})[S](j), new Own(j)[Symbol.toPrimitive]?.(1)); `, () => `{ const i = ${how(src())}, w = ${r.of(['i.next', 'held.next', 'new Set().values().next', '[].values().next'])}; try { const e = w.call(i); said.push(${tell}); } catch (e) { said.push(e.name); } } `,
+          () => 'made.push(g(), l.values()); if (made.length > 6) { for (const i of made) said.push(typeof i.next().value); made.length = 0; } '])();
+        const edit = () => r.of(['l.push(j); ', 'l.length = 2; ', 'm.delete(1); ', `m.set(j, ${v()}); `, 'q.delete("x"); ', `q.add(${v()}); `, 'q.clear(); ', 'm.clear(); m.set(1, 1); ', 'delete l[1]; ', 'gc(); ']);
+        const change = r.chance(0.35) ? `if (j === ${r.of([9, 40, 70])}) { ${r.of(['Own.prototype[S] = function (x) { return [x, this.v]; }', 'Own.prototype[Symbol.toPrimitive] = (x) => x', 'Object.defineProperty(Own.prototype, S, { get() { c++; return () => 5; }, configurable: true })', 'delete Own.prototype[S]', 'g.prototype.next = () => ({ done: true, value: 3 })', 'g.prototype = null', 'g.prototype = { [Symbol.iterator]: () => [6].values() }', 'held.next = () => ({ value: 1, done: c++ % 3 === 2 })', 'held[Symbol.iterator] = () => [9].values()', 'gc()'])}; } ` : '';
+        return `${pad}if (lists++ < 40) { const said = [], S = Symbol('S'), l = ${r.of(['[1, 2, 3]', '[1.5, "a", null]', '[{}, 7n, true, undefined].slice(0, 1)', '[, 1, , 2]'])}, m = new Map([[1, 'a'], ['b', 2]]), q = new Set([1, 'x', 3]), made = [], count = (...a) => a.length + ':' + typeof a[0]; let t = 0, held = l.values(); class On { constructor(x) { this.x = x; } [Symbol.iterator]() { return this.x[Symbol.iterator](); } } class Own { constructor(v) { this.v = v; } [S](x) { return typeof this.v + x; } } class G { *walk() { yield 1; yield this; } } function* g() { ${r.of(['yield 1; yield 2; ', 'yield* [1, 2]; ', '', 'c++; yield c; return 4; ', 'try { yield 1; yield 2; } finally { c++; } '])}} all: for (let j = 0; j < ${r.of([60, 120])}; j++) { ${change}function* inner() { yield 5; yield 6; } try { ${use()}${use()}${r.chance(0.5) ? use() : ''}} catch (e) { said.push(e.name ?? typeof e); } if (j % 20 === 19) held = ${how('l')}; } log(t, c, said.length, said.join().slice(0, 900), said.join().slice(-300)); }\n`;
+      }
       case 154: { // keys and short texts that are made over and over, and texts that grow from them
         const p = () => r.of(['"k"', '"k"', 's', 'TEXTS[j % 12]', '"1"', '""', 'KEYED[j % 6]', 'j', '"some/longer/name/of/a/key"', 'part']), q = () => r.of(['(j & 3)', '(j & 7)', '(j % 40)', 'j', '-j', 'j * 0.5', '"," + (j & 3)', 's', 'TEXTS[j & 3]', '(2 ** 40 + (j & 1))', 'part']);
         const k = () => r.of([() => `${p()} + ${q()}`, () => `${p()} + ${q()} + ${q()}`, () => '`${' + p() + '},${' + q() + '}`'])();
@@ -758,6 +794,24 @@ class Maker {
     const inside = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
     return `${pad}${inside[0]} const listed = Object.getPrototypeOf([][Symbol.iterator]()); let told = 0, kept = null, near = { p: 3, q: 2 ** 31 }, far = { p: c, x: 1 }, list = [1, 2, 3, 4]; const small = (a, b) => a > b ? a - b : (a | 0) + 1;\n${makers}${pad}  let ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1', '0.5'])}`).join()};\n`
       + `${pad}  try { for (let j = 0; j < ${r.of([6, 40, 80])}; j++) { ${Array.from({ length: 1 + r.int(6) }, step).join(' ')}${r.chance(0.5) ? ` ${v()} |= 0;` : ''} } } catch (e) { log(String(e)); }\n${pad}  delete Object.prototype.none; delete listed.return; log(told, kept, ${Array.from({ length: n }, (_, i) => `h${i}`).join()}); ${inside[1]}\n`;
+  }
+  /** Small functions that share variables: of the function that calls them, of a scope around both, of other instances of the same function, and of the rounds of a loop. */
+  scopes(d, pad) {
+    const r = this.r, id = this.names++, vars = ['u', 'v', 'w'], fs = ['f', 'g', 'h', 'k'];
+    const e = (own, deep = 0) => { const a = () => deep > 1 || r.chance(0.5) ? r.of(own) : e(own, deep + 1); return r.of([a, a, a, () => `(${a()} + ${a()})`, () => `(${a()} + ${a()} | 0)`, () => `(${a()} - ${a()})`, () => `(${a()} * 3 % 1000)`, () => `(${a()} & 255)`, () => r.of(['1', '7', '0.5', '-1', '2 ** 30', 'text.length', 'text.charCodeAt(u & 7)']), () => `(${a()} > ${a()} ? ${a()} : 2)`])(); };
+    const calls = (own, i) => `${r.of(fs.slice(0, i))}(${e(own)})`;
+    const change = (own, i) => r.of([() => `${r.of(vars)} = ${e(own)};`, () => `${r.of(vars)} += ${e(own)};`, () => `${r.of(vars)}++;`, () => `${r.of(vars)} = ${e(own)} | 0;`, () => i > 0 ? `${r.of([...vars, 'x'])} = ${calls(own, i)};` : 'u--;', () => i > 0 ? `${calls(own, i)};` : 'v ^= 5;', () => `if (${e(own)} > ${e(own)}) ${r.of(vars)} -= ${e(own)};`,
+      () => `if (${r.of(vars)} === ${r.of([5, 40, 77])}) ${r.of(vars)} = ${r.of(['"t"', '1.5', 'undefined', '2 ** 31', '{ valueOf() { return u; } }'])};`, () => `if (other && (x & ${r.of([1, 7])}) === 1) { ${r.of(vars)} += other.${r.of(fs.slice(0, 2))}(${e(own)}); }`])();
+    const bodies = fs.map((f, i) => {
+      const own = [...vars, 'x'], inner = r.chance(0.25), head = r.chance(0.5) ? [`const ${f} = (x) => {`, '};'] : [`function ${f}(x) {`, '}'];
+      const more = inner ? `let ${r.of(['u', 'y'])} = x; const in${i} = () => { ${change([...own, 'x'], i)} }; in${i}(); ` : '';
+      return `${pad}      ${head[0]} ${more}${Array.from({ length: 1 + r.int(3) }, () => change(own, i)).join(' ')} return ${e(own)}; ${head[1]}\n`;
+    }).join('');
+    const own = [...vars, 'j'], step = () => r.of([() => change(own, 4).replace(/\bx\b/g, 'j'), () => change(own, 4).replace(/\bx\b/g, 'j'), () => `t += Number(${calls(own, 4)});`, () => `{ let u = j; const q = () => { u += 2; v += u; }; q(); ${r.of(['q();', 't += u;', ''])} }`, () => `{ const q = (x) => { ${r.of(vars)} += x; t += x; }; q(${e(own)}); }`,
+      () => `if (j % 9 === 4) kept.push(() => ${r.of(['j++', 'u += j', 'v', 't'])});`, () => `if (kept.length > 6) t += Number(kept.shift()());`, () => `list.forEach((x) => { ${r.of(vars)} += x; });`, () => `for (let m = 0; m < 3; m++) { ${change(own, 4).replace(/\bx\b/g, 'm')} }`])();
+    return `${pad}if (lists++ < 40) { const make = (text, other) => { let u = 0, v = 1, w = ${r.of(['2', '0.5', '2 ** 31 - 9', '"s"'])};\n${bodies}`
+      + `${pad}      const run = (n) => { let t = 0; const kept = [], list = [1, 2, 3]; for (let j = 0; j < n; j++) { ${Array.from({ length: 1 + r.int(4) }, step).join(' ')} if (typeof w === "string" && w.length > 90) w = 3; if (typeof v === "string" && v.length > 90) v = 4; if (typeof u === "string" && u.length > 90) u = 5; if (typeof t === "string") t = t.length; } return text + t + "," + kept.map((q) => q()); };\n`
+      + `${pad}      return { f, g, run, told: () => [u, v, w].map(String).join() }; };\n${pad}  try { const one = make("some text", null), two = make("another", one); for (let i = 0; i < ${r.of([3, 30])}; i++) { log(one.run(${r.of([5, 30])}), two.run(${r.of([4, 40])}), one.told(), two.told()); } } catch (e) { log(String(e)); } }\n`;
   }
   /** Variables that are read for the last time as an operand that has to live on: over what the interpreter does, over calls, and while registers are short. */
   lastReads(d, pad) {

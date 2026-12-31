@@ -45,7 +45,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 |---|---|
 | `src/` | The engine; `b_*.blood` are the built-ins, `node_*.blood` the native half of the runtime |
 | `src/node_bind.blood` | Table of the `sys.*` functions that `lib/` calls. Each module has its own range of ids |
-| `src/node_sys.blood` | libc calls. New symbols also go in `package.blood` under `ffi.symbols` |
+| `src/node_sys.blood` | libc calls. New symbols also go in `package.blood` under `ffi.symbols`, and in `tools/glibc/symbols.txt` with the version that they have in glibc 2.28 |
 | `lib/` | Node's modules in JavaScript, wrapped as `(exports, require, module, process, sys)` |
 | `lib/internal/loop.js` | The event loop |
 | `lib/internal/moment.js` | What a module keeps of the process or the moment, for heaps that go on elsewhere: images, snapshots, copied workers |
@@ -53,7 +53,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `tests/` | Baselines of both test suites, and smoke tests |
 
 Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/zone_names.blood`, `src/zone_data.blood`,
-`src/temporal_calendar_tables.blood`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
+`src/temporal_calendar_tables.blood`, `src/words.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
 
@@ -71,6 +71,7 @@ node tools/cachetest.mjs                                  # byte code in the com
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
+tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
@@ -88,6 +89,7 @@ node tools/jitfuzz.mjs --pairs --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --spreads --count 300              # the same, mostly with objects made of others: spreads, `Object.assign`, the rest in a pattern; after any change of how objects are made
 node tools/jitfuzz.mjs --lasts --count 300               # the same, mostly with variables read for the last time as operands of calls; after any change of what machine code holds in registers
 node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with loops whose variables change their type once they are hot; after any change of how machine code is entered
+node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
@@ -139,6 +141,18 @@ node tools/costfuzz.mjs --shard 1/6                       # functions that get t
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
   `systemd-run --user --scope -q -p MemoryMax=4G -- <command>` on Linux.
 - Split long runs with `--shard I/N` and `--out`, then `--merge`.
+
+## A new version of Node
+
+A change of its own, with all test suites. What belongs to the version, in this order:
+
+1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one).
+2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, after it `gen_intl`, and `gen_words`
+   (all in `tools/`; the head of each says how to run it). What has not changed there comes out the same.
+3. Root certificates: `NSS` and its sum in `tools/gen_roots.mjs`, which says where to find them. It leaves out what has expired on the day that it runs, where Node's list has what was valid when that was made:
+   made again later, it can have fewer. The smoke test `tls_roots` tells.
+4. The files that hold what Node prints (`tests/smoke/*.txt`), made anew only where the new Node prints something else, and `tests/surface/stays.txt`. Then the suites; what fails is the work.
+5. `NOTICE`, where it names versions of data.
 
 ## Traps
 
