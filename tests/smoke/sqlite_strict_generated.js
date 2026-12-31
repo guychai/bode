@@ -10,3 +10,12 @@ for (const kind of ['STORED', 'VIRTUAL', '']) for (const strict of [' STRICT', '
 }
 // what a generated column gives is looked at as well
 for (const kind of ['STORED', 'VIRTUAL']) { const d = new DatabaseSync(':memory:'); d.exec(`CREATE TABLE t(a ANY, g INT AS (a || 'x') ${kind}) STRICT`); try { d.exec('INSERT INTO t VALUES (1)'); console.log('ok'); } catch (e) { console.log(e.message); } }
+// the key, before and in triggers
+for (const strict of [' STRICT', '']) for (const trigger of ['', 'BEFORE', 'AFTER']) for (const keyless of ['', ' WITHOUT ROWID']) {
+  const d = new DatabaseSync(':memory:'); d.exec(`CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'd')${[strict, keyless].filter(Boolean).join()}; CREATE TABLE log(a, b, c)`);
+  if (trigger) d.exec(`CREATE TRIGGER x ${trigger} INSERT ON t BEGIN INSERT INTO log VALUES (typeof(new.a), new.b, typeof(new.b)); END; CREATE TRIGGER y ${trigger} UPDATE ON t BEGIN INSERT INTO log VALUES (typeof(new.a), new.b, typeof(new.b)); END`);
+  for (const sql of ["INSERT INTO t VALUES ('x', 1)", "INSERT INTO t VALUES ('1', 1)", 'INSERT INTO t VALUES (NULL, 2.5)', "INSERT OR IGNORE INTO t VALUES (7, x'00')", 'INSERT OR IGNORE INTO t VALUES (8, NULL)', "UPDATE t SET a = 'q'", "UPDATE t SET a = '3', b = x'31' WHERE a = 1", "UPDATE OR IGNORE t SET b = NULL"]) {
+    let r = 'ok'; try { d.exec(sql); } catch (e) { r = e.message; }
+    console.log(`${strict}${keyless} ${trigger}: ${sql}: ${r} ${JSON.stringify(d.prepare('SELECT a, b, typeof(b) AS t FROM t').all().map((o) => Object.values(o).map(String)))} ${d.prepare("SELECT group_concat(a || ' ' || coalesce(b, '-') || ' ' || c) AS l FROM log").get().l}`);
+  }
+}
