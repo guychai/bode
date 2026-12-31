@@ -41,6 +41,7 @@ assert.throws(() => bytes('file://h/y'), { code: 'ERR_INVALID_FILE_URL_HOST' });
 const windows = (path) => url.pathToFileURL(path, { windows: true }).href;
 assert.strictEqual(windows('/x/'), 'file:///x/');
 assert.strictEqual(windows('\\\\localhost\\x'), 'file:///x');
+assert.strictEqual(windows('//?/x/'), 'file:///x');
 assert.strictEqual(windows('\\\\?\\UNC\\s\\d'), 'file://s/d');
 assert.throws(() => windows('\\\\a b\\x'), { code: 'ERR_INVALID_URL' });
 console.log('ok');

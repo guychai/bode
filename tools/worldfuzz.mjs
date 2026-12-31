@@ -73,7 +73,7 @@ const eachPair = Map.prototype.forEach, eachOne = Set.prototype.forEach, is = Ob
 let undo = [];
 const swap = (o, k, d) => { define(undo, undo.length, { value: [o, k, describe(o, k)] }); define(o, k, { configurable: true, enumerable: false, ...('value' in d ? { writable: true } : {}), ...d }); };
 const zone = process.env.TZ;
-const back = () => { if (process.env.TZ !== zone) { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; } for (let i = undo.length - 1; i >= 0; i--) { const o = undo[i][0], k = undo[i][1], d = undo[i][2]; if (d) define(o, k, d); else if (k === protoOf) setProto(o, undo[i][3]); else drop(o, k); } undo = []; };
+const back = () => { if (process.env.TZ !== zone) { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; } for (let i = undo.length - 1; i >= 0; i--) { const o = undo[i][0], k = undo[i][1], d = undo[i][2]; try { if (d) define(o, k, d); else if (k === protoOf) setProto(o, undo[i][3]); else drop(o, k); } catch { /* what a deed made for good stays */ } } undo = []; };
 const reproto = (o, p) => { define(undo, undo.length, { value: [o, protoOf, undefined, protoOf(o)] }); setProto(o, p); };
 const ArrayStep = protoOf([][Symbol.iterator]()), MapStep = protoOf(new Map()[Symbol.iterator]()), SetStep = protoOf(new Set()[Symbol.iterator]()), TextStep = protoOf(''[Symbol.iterator]()), Typed = protoOf(Uint8Array.prototype), GenStep = protoOf((function* () {}).prototype);
 const makeFar = () => vm.runInNewContext('({ list: [7, 8, 9], obj: { x: 70, y: 71 }, map: new Map([["x", 1]]), fn: (v) => [v], re: /b/g, Array, bytes: new Int32Array(8) })');
@@ -313,7 +313,10 @@ const H = (r) => r.of(HOOKS);
 const program = (seed) => {
   const r = new Random(seed), text = [HEAD];
   for (let n = 0; n < cases; n++) {
-    const c = new Case(r), line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
+    let c = new Case(r);
+    // (a script that says the name `eval` may do anything with its variables, so nothing is taken for certain about these: that is so in one of four programs)
+    while (seed % 4 && /\beval\b/.test(c.text + c.deeds)) c = new Case(r);
+    const line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
     if (!only || line.includes(only)) text.push(line);
   }
   return text.join('');
