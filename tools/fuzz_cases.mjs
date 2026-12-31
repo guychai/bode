@@ -165,7 +165,7 @@ const work = async (seed) => {
     if (mild) texts++;
     const name = end ? `ends ${mask(b[i]).slice(0, 200)}` : `${mask(x[k] ?? 'nothing')}\n    ${mask(y[k] ?? 'nothing')}`, group = groups.get(name) ?? { mild, end, times: 0, list: [] };
     group.times++;
-    if (group.list.length < 3) group.list.push(`--- ${seed}:${i}\n${list[i]}\n  Node: ${x.slice(k, k + 3).join(' ; ').slice(0, 400)}\n  bode: ${y.slice(k, k + 3).join(' ; ').slice(0, 900)}`);
+    if (group.list.length < Math.max(each, 3)) group.list.push(`--- ${seed}:${i}\n${list[i]}\n  Node: ${x.slice(k, k + 3).join(' ; ').slice(0, 400)}\n  bode: ${y.slice(k, k + 3).join(' ; ').slice(0, 900)}`);
     groups.set(name, group);
   }
   fs.rmSync(file);
