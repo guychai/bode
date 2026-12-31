@@ -123,6 +123,9 @@ sorted.forEach((name, i) => { if (name.length > 23) fail(name); index.write(name
 fs.writeFileSync(path.resolve(import.meta.dirname, '../src/collation.bin'), Buffer.concat([index, ...tables]));
 // the languages that sort ASCII in another way than the root, whose order of it src/collation.blood knows by itself: lib/internal/intl/collator.js names them
 const ascii = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)), texts = [...ascii, ...ascii.flatMap((a) => ascii.map((b) => a + b))].sort(new Intl.Collator('en').compare);
-const own = [...new Set([...names.keys()].map((name) => name.split(/[_/]/)[0]))].filter((l) => l !== 'root' && ((c) => texts.some((t, i) => i > 0 && c(texts[i - 1], t) >= 0))(new Intl.Collator(l, { ignorePunctuation: false, caseFirst: 'false' }).compare));
+const differs = (l) => { const { compare } = new Intl.Collator(l, { ignorePunctuation: false, caseFirst: 'false' }); return texts.some((t, i) => i > 0 && compare(texts[i - 1], t) >= 0); };
+const tags = [...new Set([...names.keys()].map((name) => name.split('/')[0].replaceAll('_', '-')))].filter((l) => l !== 'root' && !/POSIX/i.test(l)), own = tags.filter((l) => !l.includes('-') && differs(l));
 console.log(`languages with an order of their own for ASCII: ${own.sort().join(' ')}`);
+// (scripts and regions can have one where the language has none, as Serbian in Latin letters, and the other way round)
+console.log(`others than their language there: ${tags.filter((l) => l.includes('-') && differs(l) !== own.includes(l.split('-')[0])).join(' ')}`);
 console.log(`the tables of ICU ${process.versions.icu}: ${tables.length} for ${sorted.length} names, ${size} bytes`);
