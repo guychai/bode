@@ -62,7 +62,8 @@ t npm-cache $NPM cache ls
 t npm-cache-verify $NPM cache verify
 LIMIT=200 t npm-native env npm_config_nodedir=/opt/node $NPM install native
 t npm-native-use node -p 'require("native")'
-t npm-rebuild $NPM rebuild
+# (bode finds the headers beside itself, Node would ask the network for them)
+LIMIT=200 t npm-rebuild env npm_config_nodedir=/opt/node $NPM rebuild
 spaces
 t npm-spaces $NPM install
 t npm-spaces-run $NPM run build --workspaces --include-workspace-root
