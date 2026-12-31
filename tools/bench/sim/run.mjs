@@ -3,7 +3,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import { spawn, spawnSync } from 'node:child_process';
 const HERE = import.meta.dirname, ROOT = path.resolve(HERE, '../../..'), DIR = path.join(ROOT, 'third_party/apps'), OUT = fs.mkdtempSync('/tmp/sim-');
 const [app, lengths, caches, ...bins] = process.argv.slice(2), L = lengths.split(',').map(Number);
-const CACHES = { l1: ['32768,8,64', '49152,12,64', '1048576,16,64'], l2: ['32768,8,64', '49152,12,64', '2097152,16,64'], tlb: ['524288,8,4096', '262144,4,4096', '8388608,16,4096'] };
+const CACHES = { w256: ['262144,16,64', '262144,16,64', '8388608,16,64'], w512: ['524288,16,64', '524288,16,64', '8388608,16,64'], w1m: ['1048576,16,64', '1048576,16,64', '8388608,16,64'], l1: ['32768,8,64', '49152,12,64', '1048576,16,64'], l2: ['32768,8,64', '49152,12,64', '2097152,16,64'], tlb: ['524288,8,4096', '262144,4,4096', '8388608,16,4096'] };
 fs.mkdirSync(DIR, { recursive: true }); fs.cpSync(path.join(ROOT, 'tools/bench/apps'), DIR, { recursive: true }); for (const f of ['plain', 'until', 'client']) fs.copyFileSync(path.join(HERE, `${f}.js`), path.join(DIR, `${f}.js`));
 if (app !== 'plain' && !fs.existsSync(path.join(DIR, 'node_modules'))) spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: DIR, stdio: 'inherit' });
 const which = (b) => fs.realpathSync(b.includes('/') ? b : spawnSync('which', [b], { encoding: 'utf8' }).stdout.trim());
