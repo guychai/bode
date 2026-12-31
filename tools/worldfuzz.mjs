@@ -73,7 +73,7 @@ const eachPair = Map.prototype.forEach, eachOne = Set.prototype.forEach, is = Ob
 let undo = [];
 const swap = (o, k, d) => { define(undo, undo.length, { value: [o, k, describe(o, k)] }); define(o, k, { configurable: true, enumerable: false, ...('value' in d ? { writable: true } : {}), ...d }); };
 const zone = process.env.TZ;
-const back = () => { if (process.env.TZ !== zone) { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; } for (let i = undo.length - 1; i >= 0; i--) { const o = undo[i][0], k = undo[i][1], d = undo[i][2]; if (d) define(o, k, d); else if (k === protoOf) setProto(o, undo[i][3]); else drop(o, k); } undo = []; };
+const back = () => { if (process.env.TZ !== zone) { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; } for (let i = undo.length - 1; i >= 0; i--) { const o = undo[i][0], k = undo[i][1], d = undo[i][2]; try { if (d) define(o, k, d); else if (k === protoOf) setProto(o, undo[i][3]); else drop(o, k); } catch { /* what a deed made for good stays */ } } undo = []; };
 const reproto = (o, p) => { define(undo, undo.length, { value: [o, protoOf, undefined, protoOf(o)] }); setProto(o, p); };
 const ArrayStep = protoOf([][Symbol.iterator]()), MapStep = protoOf(new Map()[Symbol.iterator]()), SetStep = protoOf(new Set()[Symbol.iterator]()), TextStep = protoOf(''[Symbol.iterator]()), Typed = protoOf(Uint8Array.prototype), GenStep = protoOf((function* () {}).prototype);
 const makeFar = () => vm.runInNewContext('({ list: [7, 8, 9], obj: { x: 70, y: 71 }, map: new Map([["x", 1]]), fn: (v) => [v], re: /b/g, Array, bytes: new Int32Array(8) })');
@@ -92,7 +92,8 @@ const pairs = (o, i) => { const p = { x: o.x, y: i }; return p; };
 class More extends Map { at(k) { return this.get(k); } }
 class Row extends Array { last() { return this[this.length - 1]; } }
 const tag = Object.prototype.toString;
-const lines = (e) => { const l = e.stack.split('\\n'); let t = ''; for (let i = 1; i < l.length && i < 9; i++) { const m = /^    at (?:new )?([\\w$.<>]+)(?: \\[as \\w+\\])? \\(/.exec(l[i]); t += (m ? m[1] : '-') + ','; } return t; };
+// (V8 leaves built-in functions, whose place is \`<anonymous>\`, out of a trace once their caller is optimised)
+const lines = (e, most = 6) => { const l = e.stack.split('\\n'); let t = ''; for (let i = 1; i < l.length && most > 0; i++) { if (l[i].endsWith(' (<anonymous>)')) continue; const m = /^    at (?:new )?([\\w$.<>]+)(?: \\[as \\w+\\])? \\(/.exec(l[i]); t += (m ? m[1] : '-') + ','; most--; } return t; };
 function world(k) {
   class Base {
     #p = 4;
@@ -253,7 +254,7 @@ const DEEDS = {
     'w.own.next = () => ({ done: true })', 'w.own.next = 5', "w.own.next = function () { return { get done() { hits++; return true; } }; }", 'w.own.return = null', "w.own.next = () => 1", 'w.own.i = 2', "swap(ArrayStep, 'next', { value: () => ({ done: true, value: 'an' }) })", "swap(protoOf(ArrayStep), 'map', { value: () => ({ toArray: () => 'ta' }) })", "swap(protoOf(ArrayStep), Symbol.iterator, { value: () => [3][Symbol.iterator]() })", "swap(protoOf('a'.matchAll(/a/g)), 'next', { value: () => ({ done: true }) })", "swap(String.prototype, 'matchAll', { value: () => [] })", "swap(RegExp.prototype, 'exec', { value() { hits++; return null; } })", 'w.re.lastIndex = 3', "swap(RegExp.prototype, 'flags', { get() { return 'g'; } })",
     "setProto(w.more, Map.prototype)", "swap(protoOf(w.more), 'get', { value: () => 'mg' })", "setProto(w.row, Array.prototype)", "swap(protoOf(w.more), 'at', { value: () => 'ma' })", "setProto(w.more.constructor, Set); setProto(w.more.constructor, Map)", 'w.more.clear()', 'w.row.length = 0', "define(w.row, 'constructor', { value: undefined, configurable: true })",
     'w.nums[1] = "ONE"', 'delete w.nums[1]', 'w.nums[0] = "zero"', "define(w.nums, 1, { get() { hits++; return 'g1'; }, configurable: true })", 'Object.freeze(w.nums)', "swap(Object.prototype, 1, { value: 'p1' })", "swap(Object.prototype, 4, { set(v) { hits++; } })", "swap(Object.prototype, 'seenIn', { value: 1, enumerable: true })", 'w.nums.later = 5', 'delete w.nums.x', 'delete w.few.w', 'w.few.more = 1', "define(w.few, 'w', { enumerable: false })", 'delete w.a[5]', "swap(Object, 'entries', { value: () => [['e', 1]] })", "swap(Object, 'fromEntries', { value: () => 'fe' })", "w.texts[0] = 'text'", "w.texts[0] = ' 7 '", 'w.texts[0] = 3', 'w.texts[0] = { toString() { hits++; return "2"; } }', "swap(globalThis, 'Boolean', { value: () => false })", "w.str = 'other'", 'w.big = 5', "swap(BigInt.prototype, 'toString', { value: () => 'bts' })", "swap(BigInt, 'asUintN', { value: () => 'au' })", "swap(BigInt.prototype, Symbol.toPrimitive, { value: () => 1n })",
-    'w.seen = lines(new Error())', 'w.seen = lines(new Error())', 'w.seen = lines(new Error())', "w.seen = text(w.again?.arguments?.length)", 'w.seen = text(w.given.caller === null)', 'Error.stackTraceLimit = 3; w.seen = lines(new Error()); Error.stackTraceLimit = 10', 'try { null.x } catch (e) { w.seen = lines(e); }',
+    'w.seen = lines(new Error())', 'w.seen = lines(new Error())', 'w.seen = lines(new Error())', "w.seen = text(w.again?.arguments?.length)", 'w.seen = text(w.given.caller === null)', 'Error.stackTraceLimit = 3; w.seen = lines(new Error(), 1); Error.stackTraceLimit = 10', 'try { null.x } catch (e) { w.seen = lines(e); }',
   ],
   others: [
     'w.m.clear()', "w.m.delete('x')", "w.m.set('x', 'new')", 'for (let i = 0; i < 50; i++) w.m.set("m" + i, i)', "w.m.delete('x'); w.m.set('x', 5)", 'w.m.get = () => "own get"', 'setProto(w.m, null)', 'setProto(w.s, { has: () => "h", add() { return this; }, size: 9 })', 'w.s.clear()', 'w.s.delete(1); w.s.add(1)', 'for (let i = 0; i < 50; i++) w.s.add("m" + i)', 'w.m[Symbol.iterator] = function* () { yield [1, 2]; }',
@@ -313,7 +314,10 @@ const H = (r) => r.of(HOOKS);
 const program = (seed) => {
   const r = new Random(seed), text = [HEAD];
   for (let n = 0; n < cases; n++) {
-    const c = new Case(r), line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
+    let c = new Case(r);
+    // (a script that says the name `eval` may do anything with its variables, so nothing is taken for certain about these: that is so in one of four programs)
+    while (seed % 4 && /\beval\b/.test(c.text + c.deeds)) c = new Case(r);
+    const line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
     if (!only || line.includes(only)) text.push(line);
   }
   return text.join('');

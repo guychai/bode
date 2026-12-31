@@ -17,9 +17,9 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 51,947 of the 51,968 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+- **Engine:** 51,948 of the 51,968 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 537 are skipped by feature (a few proposals).
-- **Runtime:** 5,830 of the 5,885 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Runtime:** 5,854 of the 5,889 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb, swc, onnxruntime and polars.
@@ -36,12 +36,13 @@ Pre-alpha: do not run anything important on it.
 - **Different:** each worker thread has a thread pool of its own.
 - **Speed**, against Node on one x86-64 machine: bode starts in a third of the time (`-e 0`: 10 ms, Node 26). Large programs such as
   TypeScript's checker, ESLint, webpack and Jest take 0.6 to 1.1 times Node's CPU time, but up to twice its elapsed time, as bode does on one
-  thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Servers take 0.8 to 1.6 times Node's CPU
-  time for a request ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
+  thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Small servers take 0.8 to 1.6 times Node's CPU
+  time for a request, whole applications such as those of NestJS, Apollo and React 1.1 to 1.9 times ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
   and the median takes 1.8 times as long; furthest behind are `Buffer.alloc`, comparing strings, regular expressions and
   private fields.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
+  Nor is `--permission` a wall against code that you do not trust, as in Node: with `--allow-worker` a program can start a worker without any restrictions.
 
 ## Build
 

@@ -59,12 +59,12 @@ const ends = {
   uncaught: `process.on('exit', () => { ${body} }); throw new Error('x');`,
   before: `process.nextTick(() => console.log('early')); Promise.resolve().then(() => console.log('pm')); process.on('exit', () => { ${body} }); process.exit(2);`,
   throws: `process.on('exit', () => { ${body} throw new Error('e'); });`,
+  undefined_later: `process.on('exit', async () => { await null; process.exitCode = undefined; }); process.exitCode = 5;`,
   tick: `process.on('exit', () => { process.nextTick(() => console.log('t')); console.log('e'); });`,
 };
 const inWorker = (code) => `const { Worker } = require('worker_threads'); const w = new Worker(${JSON.stringify(code)}, { eval: true }); w.on('exit', (c) => console.log('gone', c)); w.on('error', (e) => console.log('error', e.message));`;
 const all = [...Object.entries(programs), ...Object.entries(ends)];
-// (Node gives 0 for a worker that fails in 'exit')
-for (const [name, code] of Object.entries(ends)) if (!name.startsWith('throw') && name !== 'reject') all.push([`worker ${name}`, inWorker(code)]);
+for (const [name, code] of Object.entries(ends)) all.push([`worker ${name}`, inWorker(code)]);
 const run = ([name, code]) => new Promise((resolve) => {
   const child = spawn(process.execPath, ['--expose-gc', '-e', code]), out = ['', ''];
   [child.stdout, child.stderr].forEach((s, i) => s.setEncoding('utf8').on('data', (d) => { out[i] += d; }));

@@ -33,6 +33,8 @@ pub const RX_PUTS_TEXT: u64 = 5
 pub const RX_CUTS: u64 = 6
 pub const RX_CUTS_TEXT: u64 = 7
 pub const RX_ALL: u64 = 8
+pub const RX_PLACES: u64 = 10
+pub const RX_PLACES_TEXT: u64 = 11
 
 priv fn here(at: i32) -> Mem { mem(RSP, at) }
 
@@ -49,6 +51,8 @@ priv fn leave_found(mut a: Asm) {
 /// - RX_CUTS: `split` of string edx by RegExp eax; ecx tells whether the library asks for it.
 /// - RX_CUTS_TEXT: `split` of string eax by string edx.
 /// - RX_ALL: `match` of string edx with RegExp eax, a global one. RX_NOTHING if there is no match.
+/// - RX_PLACES: the array that `parts_to_put` gives for string edx and RegExp eax, and for `replaceAll` if ecx is 1. RX_NOTHING if there is no match.
+/// - RX_PLACES_TEXT: the same for string eax and the string edx in it.
 pub fn Vm.jit_shared_found(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     if vm.jit.found.len() == 0 { vm.jit.found = Vec.filled(FOUND_BYTES.to_u64() / 4, 0u64) }
@@ -74,6 +78,14 @@ pub fn Vm.jit_shared_found(mut vm: Vm, mut a: Asm) needs { Io } {
     a.align()
     let cuts_text = a.here()
     jit_shared_cut_text(mut a, l, vm.jit.flat, vm.jit.piece, vm.jit.list, found)
+    a.align()
+    let places = a.here()
+    vm.jit_shared_parts(mut a, found)
+    a.align()
+    let places_text = a.here()
+    vm.jit_shared_parts_text(mut a, found)
+    vm.jit.rx[RX_PLACES] = places
+    vm.jit.rx[RX_PLACES_TEXT] = places_text
     vm.jit.rx[RX_CUTS] = cuts
     vm.jit.rx[RX_ALL] = all
     vm.jit.rx[RX_CUTS_TEXT] = cuts_text
@@ -101,6 +113,13 @@ pub fn rx_ordinary(mut a: Asm, l: JitLayout, slow: u32, methods: bool) {
     a.load64(R9, mem(R8, 8))
     a.test(R10, R10)
     a.jcc(CC_E, slow)
+}
+
+/// Goes to `slow` if `lastIndex` of the RegExp at rbx is no number: turning that into one may run code of the program, also where nobody uses it. Changes xmm0.
+pub fn rx_plain_last(mut a: Asm, l: JitLayout, slow: u32) {
+    a.fload(0, mem(RBX, l.o_vals.to_i32()))
+    a.fcmp(0, 0)
+    a.jcc(CC_P, slow)
 }
 
 /// Goes to `slow` unless the object of one word has the shape in the other. Changes rax and rcx.
@@ -459,10 +478,14 @@ priv fn Vm.jit_shared_put(vm: Vm, mut a: Asm, build: u64, found: i64) {
     a.store64(here(FO_INFO), R9)
     subject(mut a, l, vm.jit.flat)
     let ready = a.label()
+    let global = a.label()
     a.store64_i(here(FO_ONE), 1)
     a.mov32(RAX, R9)
     a.and32_i(RAX, RI_GLOBAL.to_i32())
-    a.jcc(CC_E, ready)
+    a.jcc(CC_NE, global)
+    rx_plain_last(mut a, l, slow)
+    a.jmp(ready)
+    a.bind(global)
     a.store64_i(here(FO_ONE), 2)
     a.cmp32_mi(here(FO_TEXT), -1)
     a.jcc(CC_E, ready)
@@ -708,6 +731,128 @@ priv fn Vm.jit_shared_cut(vm: Vm, mut a: Asm, found: i64, all: bool) {
     leave_found(mut a)
 }
 
+/// The number in `r` as the next element at rdi. Changes xmm0.
+@inline
+priv fn cell_of_number(mut a: Asm, r: u8) {
+    a.from_int(0, r)
+    a.fstore(mem(RDI, 0), 0)
+    a.add_i(RDI, 8)
+}
+
+priv fn Vm.jit_shared_parts(vm: Vm, mut a: Asm, found: i64) {
+    let l = vm.jit.layout
+    let cells = found + FOUND_BYTES.to_i64()
+    for r in FOUND_SAVED { a.push(r) }
+    a.sub_i(RSP, FO_ALL)
+    let slow = a.label()
+    let none = a.label()
+    let out = a.label()
+    a.mov32(RBP, RDX)
+    a.mov32(RCX, RCX)
+    a.store64(here(FO_TEXT), RCX)
+    rx_ordinary(mut a, l, slow, true)
+    a.mov32(RAX, R9)
+    a.and32_i(RAX, (RI_STICKY | RI_NAMES).to_i32())
+    a.jcc(CC_NE, slow)
+    a.mov32(RAX, R9)
+    a.shr32_i(RAX, 8)
+    a.cmp_i(RAX, PLACES_GROUPS.to_i32() + 1)
+    a.jcc(CC_A, slow)
+    a.store64(here(FO_INFO), R9)
+    subject(mut a, l, vm.jit.flat)
+    let ready = a.label()
+    a.store64_i(here(FO_ONE), 0)
+    a.mov32(RAX, R9)
+    a.and32_i(RAX, RI_GLOBAL.to_i32())
+    a.jcc(CC_NE, ready)
+    // `replaceAll` throws there, and what is no number in `lastIndex` would be made one
+    a.cmp64_mi(here(FO_TEXT), 0)
+    a.jcc(CC_NE, slow)
+    a.fload(0, mem(RBX, l.o_vals.to_i32()))
+    a.fcmp(0, 0)
+    a.jcc(CC_P, slow)
+    a.store64_i(here(FO_ONE), 1)
+    a.bind(ready)
+    vm.rx_scan(mut a, found, slow, none)
+    // (a longer array is not to be had here)
+    a.mov(RAX, R9)
+    a.sub(RAX, R8)
+    a.cmp_i(RAX, ((BLOCK_CAPS - 1) * 8).to_i32())
+    a.jcc(CC_A, slow)
+    a.imm(RDI, cells)
+    a.mov(RAX, R10)
+    a.shr_i(RAX, 4)
+    a.sub_i(RAX, 1)
+    cell_of_number(mut a, RAX)
+    let next = a.label()
+    a.bind(next)
+    a.load64(RAX, mem(R8, 0))
+    a.add_i(R8, 8)
+    cell_of_number(mut a, RAX)
+    a.cmp(R8, R9)
+    a.jcc(CC_B, next)
+    array_of_cells(mut a, l, vm.jit.list, cells, slow)
+    let quiet = a.label()
+    a.cmp8_mi(mem(RBX, l.rx_quiet.to_i32()), 0)
+    a.jcc(CC_NE, quiet)
+    a.mov(RSI, R9)
+    a.sub(RSI, R10)
+    rx_show_last(mut a)
+    a.bind(quiet)
+    a.bind(out)
+    let kept = a.label()
+    a.load64(RCX, here(FO_INFO))
+    a.and32_i(RCX, RI_GLOBAL.to_i32())
+    a.jcc(CC_E, kept)
+    a.store64_i(mem(RBX, l.o_vals.to_i32()), 0)
+    a.bind(kept)
+    leave_found(mut a)
+    a.bind(none)
+    a.imm(RAX, RX_NOTHING)
+    a.jmp(out)
+    a.bind(slow)
+    a.imm(RAX, -1)
+    leave_found(mut a)
+}
+
+priv fn Vm.jit_shared_parts_text(vm: Vm, mut a: Asm, found: i64) {
+    let l = vm.jit.layout
+    let cells = found + FOUND_BYTES.to_i64()
+    for r in FOUND_SAVED { a.push(r) }
+    a.sub_i(RSP, FO_ALL)
+    let slow = a.label()
+    let some = a.label()
+    let out = a.label()
+    a.mov32(RBX, RCX)
+    a.mov32(R9, RDX)
+    a.imm(RCX, SEEK_ALL)
+    a.call_to(vm.jit.seek)
+    a.cmp_i(RAX, -1)
+    a.jcc(CC_G, some)
+    a.jcc(CC_L, slow)
+    a.imm(RAX, RX_NOTHING)
+    a.jmp(out)
+    a.bind(some)
+    // (all places of a text are for `parts_to_put`)
+    a.test32(RBX, RBX)
+    a.jcc(CC_NE, slow)
+    a.times(RCX, R9, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.load32(RDX, mem(RCX, l.s_len.to_i32()))
+    a.add(RDX, RAX)
+    a.imm(RDI, cells)
+    a.store64_i(mem(RDI, 0), 0)
+    a.add_i(RDI, 8)
+    cell_of_number(mut a, RAX)
+    cell_of_number(mut a, RDX)
+    array_of_cells(mut a, l, vm.jit.list, cells, slow)
+    a.bind(out)
+    leave_found(mut a)
+    a.bind(slow)
+    a.imm(RAX, -1)
+    a.jmp(out)
+}
+
 priv fn jit_shared_cut_text(mut a: Asm, l: JitLayout, flat: u64, piece: u64, list: u64, found: i64) {
     let cells = found + FOUND_BYTES.to_i64()
     for r in FOUND_SAVED { a.push(r) }
@@ -802,6 +947,7 @@ pub fn Vm.jit_change_text(vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     if c.guess(s) != TY_STR || (t != TY_STR && t != TY_OBJ) || c.noted(JR_TYPE) >= 2 { return NONE }
     let to = c.rx[if puts { if t == TY_STR { RX_PUTS_TEXT } else { RX_PUTS } } else if t == TY_STR { RX_CUTS_TEXT } else { RX_CUTS }]
     let with = if puts { c.guess(base + 3) } else { TY_STR }
+    if puts && with == TY_OBJ && vm.puts_by_stand_in(c, base, 2) { return NONE }
     if to == 0 || (with != TY_STR && with != TY_OBJ) || !c.need_native(base, id) || !c.need(s, TY_STR) || !c.need(by, t) { return NONE }
     if puts && !c.need(base + 3, with) { return NONE }
     // what a slot is still to be read from may be written
@@ -828,6 +974,41 @@ pub fn Vm.jit_change_text(vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.drop_held(0)
     c.pops(if puts { 4 } else { 3 })
     c.push_reg(if puts { TY_STR } else { TY_OBJ }, d)
+    c.pc + 1
+}
+
+/// `STRING_QUICK`: the shared code for that, with 0 if it leaves the text to `parts_to_put`. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.quick_places(mut c: Jc, base: u64) -> u32 {
+    let (s, by, all) = (base + 1, base + 2, base + 3)
+    let t = c.guess(by)
+    if c.guess(s) != TY_STR || (t != TY_STR && t != TY_OBJ) || c.slots[all].at != AT_CONST || c.noted(JR_TYPE) >= 2 { return NONE }
+    let every = c.slots[all].k is .Num(n) && n == 1.0
+    let to = c.rx[if t == TY_STR { RX_PLACES_TEXT } else { RX_PLACES }]
+    if to == 0 || !c.need_native(base, N_STRING + STRING_QUICK) || !c.need(s, TY_STR) || !c.need(by, t) { return NONE }
+    // (`lastIndex` may be what the value of a slot is still to be read from)
+    c.settle()
+    let x = c.reg(s)
+    let y = c.reg(by)
+    if t == TY_STR { c.a.mov32(RAX, x); c.a.mov32(RDX, y) } else { c.a.mov32(RAX, y); c.a.mov32(RDX, x) }
+    c.a.imm(RCX, if every { 1 } else { 0 })
+    c.call_found(to)
+    let some = c.a.label()
+    let done = c.a.label()
+    c.a.test32(RAX, RAX)
+    c.a.jcc(CC_NS, some)
+    c.a.cmp32_i(RAX, RX_NOTHING.to_i32())
+    c.a.imm(RAX, 0)
+    c.a.jcc(CC_NE, done)
+    c.a.imm(RAX, Cell.of(.Undef).bits.cast_signed())
+    c.a.jmp(done)
+    c.a.bind(some)
+    c.a.or64_m(RAX, mem(R15, WORDS_CELL_OBJ * 8))
+    c.a.bind(done)
+    let v = c.take_x()
+    c.a.from_bits(v, RAX)
+    c.drop_held(0)
+    c.pops(4)
+    c.push_pack(v, .Empty)
     c.pc + 1
 }
 

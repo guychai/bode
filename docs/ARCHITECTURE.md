@@ -147,6 +147,12 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   string is known only while machine code runs: `WORDS_SUMS` names the strings that such an addition made. Every other read of the variable (`JitFun.shares`) forgets them, unless it only looks at the
   length or compares, and so do the way into machine code, `Vm.concat` and collections; then the next addition makes a new string. So **whatever new way reads a local without `Op.GetLocal` has to call
   `Jc.shares_text`**. The interpreter never writes behind a text and needs to know nothing. Where the variable is not read again (`return r + x`, `SUM_LEAVES`), the last piece goes in there as well.
+- **And the text in a variable that functions share**, as in `const push = (s) => { out += s; }`: `SUM_SHARED`, only where what is added is a constant, another variable or a sum of these, so that nothing runs between the
+  read and the addition, and not in modules or where `eval` may read it. One such string at a time is known (`WORDS_SHARED_SUM`). As any function may read the variable, each read of any variable of a scope in
+  machine code forgets it (`Vm.jit_shares_out`), but for the reads of the addition itself (`JitFun.outs`), and so does the interpreter when it begins or goes on after machine code
+  (`Vm.forget_shared_sum`). **Whatever new way reads a variable of a scope has to do that too.** `tests/smoke/shared_texts.js`, pattern 167.
+- **A sum with an empty text is the other text itself**, no copy. With `a` empty, `a += b` gives `a` the string that `b` has, and the read of `b` forgot nothing, as it was for the addition. So a sum that gives its right
+  operand forgets what was known (`jit_shared_concat`, `add_texts`), or the next `b += x` writes into `a` too. `tests/smoke/sums_alias.js`, pattern 169.
 - **Pieces without a string.** `slice`, `substring` and `substr` whose result is the second operand of a sum are done together with it (`jit_shared_sum_piece`): the units go from where they are right behind the sum,
   or with a short first operand into the new string. `tests/smoke/growing_texts.js` and pattern 166 of `jitfuzz` have both, with others that hold on to what was there before.
 - **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
@@ -200,7 +206,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
   `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
-- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`FnState.mark`, `Compiler.at_mark`):
+- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`Compiler.mark`, `Compiler.at_mark`):
   `x = [1, nope()]` at the statement, `f(1).x(nope())` at `x`. Behind a call, a property is reported at its dot. `tests/smoke/error_positions.js` has 420 of them.
 - **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
   of it. The others stay in place, so jump targets and positions keep their meaning.
@@ -384,6 +390,8 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `array_species_create`, `to_*` conversions.
 
 **Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
+`new Map(list)` and `new Set(list)` of an array are filled in machine code (`jit_new_filled`), but only in memory that is there already: what the interpreter fills gives memory to the next 16 as well
+(`warm_maps`), and a place without any is not taken, or half of them would stay without for ever. What goes wrong in the middle, as a pair that is none, begins anew in the interpreter: nobody has seen the first map.
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
 
@@ -478,7 +486,7 @@ system (`release_pages`; never those of the library's image, which other threads
 With a million living objects marking takes 15 ms or more, and a request that comes then must not wait for that. So all of it goes in steps of about a third of a millisecond, between which `Vm.asked`
 looks whether one of the things that the program sleeps for has come. If so while objects are marked, that is given up: the marks of the last collection come back (`Vm.give_up`), nothing was freed, and the next
 long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the next sleep (`Heap.unfreed`). What comes between marking and freeing (weak references, the tables of names) is one step.
-`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came; `tools/bench/pauses.mjs` measures how long requests wait.
+`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came, whereupon the loop turns once and the next rest goes to its end; `tools/bench/pauses.mjs` measures how long requests wait.
 
 ### Large pages
 
@@ -570,7 +578,7 @@ nothing else could run in between, nobody can tell whether that happened, so the
   each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
-- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. The record of what is still to come has its memory from the free blocks: it lives for a moment, and to give it back cost a fifth of a `Promise.all`. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
 - The state of a DisposableStack is held by classes that all realms share (`I_STACK_HOLDERS`, made in the first), so that the methods of one context work with the stacks of another, as with all
   other objects that have an inner state.
@@ -610,6 +618,8 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - What a class extends is looked at before the keys of its members are evaluated, not after.
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
 - `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
+- Texts for Temporal: V8 takes `6M76M` in a duration and an annotation such as `[u-]ca=x]` or one whose value ends with a hyphen, and refuses a key of one letter (`[u=gregory]`), all against the grammar of the
+  standard. `tools/damagefuzz.mjs` shows these as differences.
 - `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
 - `var arguments` or `function arguments() {}` in a sloppy `eval` among the parameters of a function: a SyntaxError, as `arguments` is there already (test262 has tests of it). V8 declares it once more.
 - `var a = delete a` in a sloppy `eval`: the value goes where `a` was found before the right side ran, and makes the variable anew there. V8 looks for the name again and assigns to one outside.
@@ -879,6 +889,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
     Texts and messages go further (`can_spare`): they ask from 64 KB on and leave 16 MB for all that does not ask. What goes on taking memory in pieces, as when texts are put
     together for a message or for JSON, counts them and asks once for 8 MB (`take_spare`), since asking takes 4 µs. `postMessage`, `structuredClone`, `v8.serialize`,
     `v8.deserialize`, `JSON.stringify` and `buffer.toString()` (from 1 MB on) then throw, where Node ends. Objects, arrays, and texts joined elsewhere still end the process.
+    A collection may be what comes next then, so the addresses that its lists need are taken beforehand and given back while it runs (`Vm.spare_take`); nobody writes there, so they take no memory.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
   - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
@@ -1049,7 +1060,9 @@ Node's tests find out whether there is cryptography.
     authenticated mode.
 - **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
   KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
-  overwritten; `--secure-heap` does nothing.
+  overwritten. With `--secure-heap` the private keys of Diffie-Hellman and ECDH are elsewhere (`node_secure.blood`): in locked memory between two
+  pages that nobody can touch, left out of core dumps and zeroed when the collector frees a key. What does not fit is refused. Arithmetic still works on copies, and
+  keys of other kinds stay where they were.
 - **Curves with a cofactor**: a point is read when it is on the curve, as in Node, but nothing is computed with it
   before the order of the base point has taken it to infinity. The addition formula for prime fields needs that,
   and a private key must not meet a point of small order.
@@ -1147,6 +1160,8 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
   operation, input and room for output, and answers with what is left of both. Asynchronous writes are
   jobs of the thread pool, one at a time for each stream.
+  - A decoder keeps a copy of its input and gives back what it has not read when the room for output is used up. So a write hands it 32 KB at a time: with all of a
+    large input, each of the many calls of `gunzipSync()` would copy what is left of it (npm unpacks packages that way).
   - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
     dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
     of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
@@ -1171,7 +1186,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
-    `lib/internal/vfs/providers/zip.js` mounts an archive.
+    `lib/internal/vfs/providers/zip.js` mounts an archive. An archive may come from a stranger: whether a folder
+    is there is looked up among sorted names (`Members`), not by going through all members, and the sum of a name is made once, however many
+    extra fields want it.
 - **dgram**. `lib/internal/udp_handle.js` does everything through `sys.sock()`: options are
   `setsockopt` calls with bytes laid out in JS. Datagrams that do not fit into the socket's buffer
   wait in `queue` until poll reports room.
@@ -1329,6 +1346,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
   A commit first waits until nobody reads any of the files. If that takes too long nothing has happened yet, and `COMMIT` can be tried again;
   if a write fails later, what was written goes back into each file, from its journal or from memory. So several attached files change together or not at all, except with a log, as in SQLite.
+- **Files beside a database** (log, its index, journal) hold what is in it, so they get its permissions and, made by root, its owner (`os_open_beside`). A log that belongs to somebody else can be
+  read without writing anything: through the index of a program that is at work with it (`Wal.shm_ro`), else through one of our own in memory, made anew when the log has grown (`Wal.aside`).
 - **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
   (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). A `Vdbe` lies in a list of one, so that only a handle moves. One call of a native binds, runs and gives the result.
 - **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
@@ -1492,8 +1511,14 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   which is put over an instruction of `vm.code`: at a breakpoint, or, for a step, where the frames on the stack go on.
   The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes beside the code of
   programs, as packed bytes (`Notes`), since hardly anybody ever asks; it adds no instructions.
-- **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
-  `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
+- **Stops are where V8 has them**: statements, calls and returns. V8 gives the place of a statement to its first instruction that does something, and to read a
+  variable in a register is nothing yet: `return a.x` stops at `x`, and `return b` behind `const b = f()` nowhere, as the value is there already. `src/debug_places.blood` works
+  that out from the finished code (`Vm.exact_stops`) once a debugger asks for a function, and leaves out what cannot be reached; compiling knows nothing of it. An
+  instruction that V8 does not have, or has in another order, needs a look there. `resolve` in `debugger.js` says to which place a breakpoint goes: V8 goes by the order of
+  the code, not of the source. `tests/smoke/debug_places.js` compares both, and steps. What differs still: constructors that a class gets without having written one, and
+  fields with constant values, have a stop in V8; one behind `try { return … } finally { … }` that is never reached has none; nor have several `X.prototype.y = …` in a row, which
+  V8 makes one of; and a variable that a class within its function reads in its head counts as shared. A step into loses its way in V8 behind a return that `finally` holds
+  up and behind `yield*`, so that it skips what follows; here it goes on. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
   into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
 - **Exceptions**: whether one is caught is read off the handlers on the stack. Functions of the library that catch only to
   report what a program did not are listed as `reporters` by their modules, and do not count.
@@ -1511,13 +1536,22 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   channel. Workers of workers make themselves known to the main thread.
 - **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
+  They come due at fixed times, one interval apart, and none is lost: what ran until somebody looked gets all that came due meanwhile, and so does what ran until the
+  thread waits or collects. A thread has as many samples as it was busy for intervals, also if it waits thousands of times a second; a long wait has two.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
+  The engine names functions and scripts there (`profile_label`, `profile_file`), as V8 does in profiles and nowhere else: scripts as they were loaded, whatever a comment says.
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
 - **`node inspect`** is `lib/internal/debugger/`, a client like any other.
 - **Previews in the REPL** (`lib/internal/repl/preview.js`) use the same evaluation without side effects.
 
 To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
+- **Names declared again**: `Runtime.evaluate` with `replMode` lets `let`, `const` and `class` replace what an earlier such evaluation declared (`Vm.redeclares`,
+  `compile_eval.blood`). Functions ask for these names each time then, and machine code takes none of them for a constant.
+- **What heap snapshots show of things outside of the heap** (`lib/internal/natives.js`): modules register a prototype and a function that describes an object of it, with
+  the names that Node gives such nodes, the sizes and the edges: streams of zlib, threads, ports, scripts, realms. A snapshot asks only for objects that are alive. Objects that are
+  C++ in Node but JavaScript here have no such node: they are shown as what they are.
+
 Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
 `Runtime.getHeapUsage` are its own as well; code cannot be changed while it runs (`Debugger.setScriptSource`) and frames
 cannot be restarted. With `replMode`, `let`, `const` and `class` cannot be declared again. `/json/protocol` names commands,
@@ -1609,7 +1643,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
 
 `tools/addontest.mjs` runs our own addons in `tests/addons` and compares with Node: one of them counts what it makes and frees in many workers that end in all possible ways.
-`tools/threadstress.mjs` uses it, too.
+`tools/threadstress.mjs` uses it, too. `leaks` makes and drops one thing after the other, of nearly 70 kinds, and looks whether the process grows; with names of kinds, as
+`./bode tests/addons/leaks/test.js napi.wrap`, it says by how much. What is new in Node-API or V8's API gets a kind there.
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
@@ -1664,6 +1699,11 @@ Rules:
 - **Samples come with a signal.** While an addon takes a profile, the engine sends SIGPROF to its own thread for each sample, as V8's sampler does: such addons put a handler of
   theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample. The event loop sends one when it has slept.
   pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
+- **Samples of allocations live as long as what was allocated**, as in V8, whoever asked for them. One object or string stands for each sample (`Allocated` in `profile.blood`), and a
+  collection that finds it dead drops the sample. Otherwise the samples of a program that is watched all day would never end, and tell nothing about what fills its memory. While
+  the profile itself is made nothing is sampled. There may be a sample for each object of the program, so the engine makes the profile for an addon itself, as one block in
+  the layout of `v8::AllocationProfile` (`v8_allocations`): only the names are values of the heap. A profile of time is made by JavaScript, and what that leaves behind is
+  collected at once if it is much (`v8_profile_made`).
 - A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
   (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
@@ -1705,7 +1745,7 @@ until it is unregistered; `unrefCallback` lets go of the JavaScript function onl
 by a FinalizationRegistry.
 
 Different from Node: `getFunction()` never throws ERR_RX_MEMORY_NOT_SUPPORTED, as it needs no executable memory. The hints
-for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`) are
+for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`; `%CollectGarbage`, `%HaveSameMap` and `%DebugPrint` do what they say) are
 accepted and do nothing.
 
 ## Single executable applications
@@ -1793,6 +1833,23 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **It is a block** with the tables of an engine, at an address that is the same in every process (`IMAGE_BASE`), since its
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
   only when it is written to. What each engine needs for itself is packed behind the block. All functions of the modules in it are compiled.
+- **What is in it** is two lists in `image.js`. `modules` has what every program needs, and small modules that tools ask for (`os`, `assert`), so that these do not wake the others. `asleep` has what nearly every server or tool loads at once (`net`, `http`, `https`, `tls`,
+  `crypto`, `zlib`, `child_process`, `vm`, `fetch` and others), whose loading was more than a third of the time to the first answer of a small server. Not in it: `http2`, `dgram`, `v8` and what few
+  programs load. A new module there has to be looked through for what it asks for while it loads (below).
+- **What sleeps** (`src/asleep.blood`) costs a program that does not use it next to nothing: nothing that the program can reach refers to it, so nobody writes to it, no engine copies its lists, and a
+  collection takes all of it for marked without looking. Only the door knows it, an object that `sys.wakeImage` hands out when the first of these modules is asked for (`wake` in
+  `lib/internal/bootstrap/realm.js`). From then on its objects are like all others. Which objects these are is found when the image is made, by marking without the door; what they refer to outside is a list of roots.
+  Two rules follow. Nothing in Blood may know such an object by its number, except from a list that `collect_roots` marks: then it is awake, and so is what it knows. And a module of `modules` must not keep something of
+  one in `asleep`: what it knows is awake in every program, and no image is written if that is the door itself.
+- **What is told of**: a program is not to notice that a module is in the image. While one is made, the library's `require` notes in the order asked for what each module needs as it loads. In a process with the
+  image the first `require` of a module tells of it and of these, in the order in which they would have been loaded: only then are they in `loaded` and in `process.moduleLoadList`, which is so the same as with
+  `BODE_IMAGE=off` (`tests/smoke/image_modules.js`). All later calls find the module at once, as ever. What a module takes out of another while it loads, and a program may have
+  changed by then (`buffer.kMaxLength`), it looks at again in `module.refresh`, which runs at that moment.
+- **What is shut**: the places of the table of objects that have no object in the image get none later. A new object there would take a page of the file for itself, as the free places are spread among
+  the library's objects; behind the table new ones lie close together.
+- **What of it is never freed**: its strings, symbols, BigInts, programs of regular expressions and scripts, since that would give no memory back. So a thorough collection does not read the names in the code of the library.
+- **Scripts of the runtime in it** keep their text there (`internal/stand_in`, by which modules of packages are made), and `vm.fused_first` says how many of the fused instructions are the image's: these stay a constant,
+  and each engine has a list of its own for those that come after.
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
@@ -1825,6 +1882,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   property of a server. So a path is taken from its argument once (`getValidatedPath`, `guardedCall`), bytes are read with the helpers of `lib/internal/fs_utils.js` and not with Buffer's methods, and
   `resolve` of `internal/process/permission` asks the system for the folder. What the library does later with a file, such as removing that of a local socket, it keeps in a WeakMap or a private field, never in a
   property. `tests/smoke/permission_ways.js` tries the ways around.
+- **The search for a `package.json`** (`packageScope` in `lib/internal/resolve.js`) ends at the first folder that may not be read, and a package that is named and may not be read is an error, both as in Node:
+  else its `type` would decide how a program runs, and errors would tell what is in it. `tests/smoke/permission_packages.js`.
+- **A thread without `execArgv` and `env` of its own** gets the options that this process was started with (`forThreads`, put together in `lib/internal/startup.js` before the program runs), not what
+  `process.execArgv`, `NODE_OPTIONS` or the configuration file say by then.
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
@@ -1995,6 +2056,10 @@ would throw each other out again and again. Strings, numbers and boolean values 
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
 
+**Whole texts as keys** (`found[text]`). To find the atom of a text all of it is hashed, which for one that is long costs more than everything else. `Vm.long_names` has the last eight strings of 48 units
+or more that were keys, with their atoms, until the next collection, as numbers of strings then come back; the length is kept beside them, since what machine code still writes on has another one each time. An equal text in another string is
+hashed once more.
+
 **Getters of the library that are answered without a call** are `buffer`, `byteLength`, `byteOffset` and `length` of typed arrays, those of DataViews, `byteLength` of an ArrayBuffer and `size` of a Map or Set; each such way
 compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
 the length of a typed array, is left to its getter (`not_typed_length`).
@@ -2034,6 +2099,9 @@ Assignments to global variables, those that scripts share and those that are pro
 shape again. Without that each `delete` would make a dictionary. The same goes, in objects of up to
 `PROPS_FEW` properties, for one in the middle (`shape_without`): the object then takes the shape of what is left, in its order. Both only for names that were
 deleted just before (`goes_often`).
+Hot code does the first of these itself, for objects of any shape (`jit_delete`, shared code from `jit_shared_take`): the last property of an ordinary object that nobody
+watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to the interpreter, with nothing done, and the first `delete` of a name is always such a case, since
+only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -2133,7 +2201,9 @@ those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact p
 which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
 
 **Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
-`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Where the object has no such name, undefined stays a constant on the stack, so the
+`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Before that, where one shape of object came by, code looks only whether it is that shape (`jit_dyn_probe`),
+which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. That has a price: where six shapes take turns, or a
+dictionary comes after objects of other shapes, a loop takes a third to a half longer than with the table alone (about as long as in Node), since the code for the first shapes is still asked first. Where the object has no such name, undefined stays a constant on the stack, so the
 instructions for the other ways to the variable are no more than these ways. Proxies, getters, objects that hide names and the variables of `eval` are for the interpreter, and so is an assignment to a
 name that the object has. Such templates begin their sums with an empty text and put empty ones in between: `'' + x` and `x + ''` of a text are that text (`jit_known_join`), which counts as one that
 others have, so nothing is appended to it in place. The lower or upper case of up to 32 units is remembered like joins until the next collection (`jit_shared_case`): names of headers are written with
@@ -2152,6 +2222,12 @@ loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has 
 what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
+
+`replace` and `replaceAll` of a string with a function go the same way. A native function finds all matches before the first call and says where they are (`parts_to_put`; up to 127
+places machine code finds itself, `jit_shared_parts`), or that something is not as it was made, in which case the native `replace` does it all. The rest is a loop that joins the pieces, of which the callback becomes a part, for patterns with up to three groups and no names.
+
+**Names in `with`** (`jit_dyn.blood`), which templates are made of. `DynProbe` asks one object whether it has the name. That is told by its shape, as long as `vm.epoch` stays, and so is where the value lies;
+where it has not, nothing is left of the question but the look at the shape. Objects that are something special, those with `Symbol.unscopables` and dictionaries are for the interpreter (scope_dynamic.blood).
 
 **Proxies** (`jit_proxy.blood`). An access to a proxy with a trap `get`, `has` or `set` becomes a call of a small stand-in (`trapGet` and others), which calls the trap and then runs the instruction
 `Trapped`. That looks whether the target contradicts what the trap said; it cannot if no property of it has to stay, which `ShapeInfo.fixed` tells. Both are calls like any other and mostly become a
@@ -2439,6 +2515,7 @@ A native whose argument was a parameter with a default (`decode(input = undefine
 The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`),
 and so is `list[Symbol.iterator].call(list)`, which TypeScript makes of `for (… of list)`.
 An `instanceof` that has met several classes asks the table for `Symbol.hasInstance`, which must be that of Function.prototype, and for `prototype` (`jit_instance_any`).
+So does one that has met values of too many types, or a variable that callbacks share, of whose type nothing is known; `typeof` of such a variable compares the tags (`type_of_any`).
 What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
 `isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
@@ -2493,20 +2570,25 @@ the same for patterns that look around and can match nothing (`RxProg.halves`). 
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
+A pattern in there only counts if its programs show a fault that is there: try a new one with a binary that has the fault. Patterns that cost much ask `TURN`, which gives each place ten turns of its own, `log` prints
+all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
+`BODE_JIT` is how many may be made. `map` prints address, length and function of each piece, for a profiler, and `ops` also where each
+instruction begins: `tools/bench/apps.mjs --layers` reads both.
 
 ## The event loop
 
 What waits is in chains of entries (`internal/queue`), not in lists: `push` on an empty list meets a setter or a read-only value that a program has put on an
 index of `Array.prototype`. The same holds for all that runs without being asked for: ticks, immediates, rejections, arguments of events.
 
-`lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for up to `POLL_MOST` descriptors, and with more it lets the
-kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. `watchFd` and `unwatchFd` note what
-has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
-A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. The order within a turn is the same either
-way: first streams and sockets, then messages of other processes (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
+`lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for a single descriptor, and with more it lets the
+kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. It tells in the order in which they became
+ready, and programs depend on that: whether a socket has ended or a file was read first decides whether a stream writes into a closed connection.
+So what is watched again and again, as the event of the thread pool, stays in the list (`restFd`), as one that is added anew comes last, and so does a stream that is not read from for now, until the kernel tells of it. `watchFd` and
+`unwatchFd` note what has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
+A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched; they are then told in the order in which they
+came. Messages of other processes come after streams and sockets (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
 children and threads (`last` 2).
 
 ## Programs that hang

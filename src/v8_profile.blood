@@ -1,6 +1,6 @@
 /// V8's C++ API: v8::CpuProfiler with its profiles, and the sampling of allocations.
 ///
-/// lib/internal/addons_profile.js makes a profile, one block of memory with offsets in it. A CpuProfile is the start of
+/// lib/internal/addons_profile.js makes a CPU profile, one block of memory with offsets in it. A CpuProfile is the start of
 /// such a block and a CpuProfileNode a place in it, whose first word says how far from the start it is.
 namespace bode
 
@@ -10,9 +10,9 @@ priv const CP_END: u64 = 8
 priv const CP_SAMPLES: u64 = 16
 priv const CP_NODES: u64 = 20
 priv const CP_TIMES: u64 = 24
-priv const CP_JSON: u64 = 28
 priv const CP_TITLE: u64 = 32
 priv const CP_EMPTY: u64 = 40
+priv const CP_SIZE: u64 = 48
 priv const CP_ROOT: u64 = 64
 
 // v8::CpuProfileNode
@@ -121,7 +121,7 @@ pub fn Vm.sample_with_signal(mut vm: Vm, node: u32, place: u32) needs { Io } {
     if vm.prof.signal == 0 { vm.prof.signal = Native.calloc(1, 192) }
     let b = vm.prof.signal
     poke64(b, 0)
-    vm.prof.last = std.perf.now_ns()
+    vm.skip_due()
     let level = vm.v8_level_open()
     // V8's blocks have room for 1022 handles, and pprof makes none where it finds more
     let iso = vm.node.v8.isolate
@@ -142,18 +142,10 @@ priv fn Vm.v8_block(mut vm: Vm, bytes: Value) -> u64 needs { Io } fails { Throw 
     to
 }
 
-/// The numbers in a Uint32Array.
-priv fn Vm.v8_places(mut vm: Vm, list: Value) -> Vec<u64> needs { Io } fails { Throw } {
-    let (at, n) = vm.v8_bytes_of(list)?
-    let out: Vec<u64> = []
-    for i in 0..n / 4 { out.push(peek32(at + i * 4).to_u64()) }
-    out
-}
-
 /// A profile is made by JavaScript, which can leave more behind than the program has: that goes at once, instead of being with the profile until the next
-/// collection. `before` is what was allocated before it.
+/// collection. `before` is what was allocated before it. (To make so much takes longer than to look through 32 times as many objects.)
 priv fn Vm.v8_profile_made(mut vm: Vm, before: u64) needs { Io } {
-    if vm.allocs > before && vm.allocs - before > std.num.max(100000, vm.objects_in_use() / 4) { vm.collect(GC_AUTOMATIC) }
+    if vm.allocs > before && vm.allocs - before > std.num.max(50000, vm.objects_in_use() / 32) { vm.collect(GC_AUTOMATIC) }
 }
 
 /// Ends a profile, by its number or title: its block, or 0.
@@ -166,20 +158,148 @@ priv fn Vm.v8_cpu_stop(mut vm: Vm, which: Value) -> u64 needs { Io } fails { Thr
     b
 }
 
-/// v8::AllocationProfile: an object with a vtable, whose nodes and vectors have the layout of the headers.
-priv fn Vm.v8_allocations(mut vm: Vm) -> u64 needs { Io } fails { Throw } {
-    let before = vm.allocs
-    let r = vm.v8_host("heapProfile", [])?
-    let .Obj(o) = r else { return 0 }
-    vm.handles.push(r)
-    let b = vm.v8_block(vm.get_index(o, 0)?)?
-    for p in vm.v8_places(vm.get_index(o, 1)?)? { poke64(b + p, b + peek64(b + p)) }
-    let slots = vm.v8_places(vm.get_index(o, 2)?)?
-    let texts = vm.get_index(o, 3)?
-    let .Obj(t) = texts else { return 0 }
-    for i in 0..slots.len() { poke64(b + slots[i], vm.v8_local(vm.get_index(t, i)?)) }
+// v8::AllocationProfile as the headers have it, and its Node, Allocation and Sample
+priv const AP_SIZE: u64 = 40
+priv const AN_SIZE: u64 = 88
+priv const AA_SIZE: u64 = 16
+priv const AS_SIZE: u64 = 40
+/// About what an object takes (`kObjectSize` in lib/internal/profiler.js).
+priv const OBJECT_SIZE: u64 = 160
+
+/// A node of the tree that an addon gets: what it stands for in the profile, how many children it has and how many `AllocSum`.
+@derive(Copy)
+priv struct AllocPlace { node: u32, parent: u32, children: u32, sums: u32 }
+/// So many samples of a place that stand for `count` objects each.
+@derive(Copy)
+priv struct AllocSum { place: u32, count: u32, times: u32 }
+
+/// The tree while it is made. `of` and `level` are for each node of the profile: its place, or NONE, and how many callers it has.
+priv struct AllocTree {
+    of: Vec<u32>
+    level: Vec<u32>
+    places: Vec<AllocPlace>
+    below: Map<u64, u32>
+}
+
+/// The place for a stack, of which only the innermost frames count when it is deeper than the profile. Others have the place of their caller as parent, so
+/// that each function of a stack is only looked at once, however many stacks go through it.
+priv fn Vm.alloc_place(vm: Vm, mut t: AllocTree, node: u32) -> u32 {
+    if t.of[node.to_u64()] != NONE { return t.of[node.to_u64()] }
+    let whole = t.level[node.to_u64()] <= vm.prof.depth
+    let path: Vec<u32> = []
+    let n = node
+    while n != 0 && path.len() < vm.prof.depth.to_u64() && !(whole && t.of[n.to_u64()] != NONE) {
+        path.push(n)
+        n = vm.prof.nodes[n.to_u64()].parent
+    }
+    let at = if whole { t.of[n.to_u64()] } else { 0 }
+    for i in 0..path.len() {
+        let from = path[path.len() - 1 - i]
+        let key = (at.to_u64() << 32) | vm.prof.nodes[from.to_u64()].proto.to_u64()
+        let next = match t.below.lookup(key) {
+            .Some(k) => k,
+            .None => {
+                let k = t.places.len().to_u32()
+                t.places.push(AllocPlace { node: from, parent: at, children: 0, sums: 0 })
+                t.places[at.to_u64()].children += 1
+                t.below.insert(key, k)
+                k
+            },
+        }
+        if whole { t.of[from.to_u64()] = next }
+        at = next
+    }
+    t.of[node.to_u64()] = at
+    at
+}
+
+/// Writes a std::vector that is full.
+priv fn poke_vector(at: u64, from: u64, bytes: u64) needs { Io } { poke64(at, from); poke64(at + 8, from + bytes); poke64(at + 16, from + bytes) }
+
+/// What was allocated so far, as one block of memory: the profile, its nodes, their children, their sums, and the samples. There may be a sample for each object, so
+/// nothing but the names is made in the heap that the profile is about.
+priv fn Vm.v8_allocations(mut vm: Vm) -> u64 needs { Io, Units } {
+    if !vm.prof.heap { return 0 }
+    let _ = vm.node_at_root()
+    let count = vm.prof.allocated.len()
+    let t = AllocTree { of: Vec.filled(vm.prof.nodes.len(), NONE), level: Vec.filled(vm.prof.nodes.len(), 0), places: [], below: Map.new() }
+    // (callers come before what they call)
+    for i in 1..vm.prof.nodes.len() { t.level[i] = t.level[vm.prof.nodes[i].parent.to_u64()] + 1 }
+    t.of[0] = 0
+    t.places.push(AllocPlace { node: 0, parent: NONE, children: 0, sums: 0 })
+    let sums: Vec<AllocSum> = []
+    let sum_of: Map<u64, u32> = Map.new()
+    for i in 0..count {
+        let s = vm.prof.allocated[i]
+        let place = vm.alloc_place(mut t, s.node)
+        let key = (place.to_u64() << 32) | s.count.to_u64()
+        if sum_of.lookup(key) is .Some(k) { sums[k.to_u64()].times += 1; continue }
+        sum_of.insert(key, sums.len().to_u32())
+        sums.push(AllocSum { place, count: s.count, times: 1 })
+        t.places[place.to_u64()].sums += 1
+    }
+
+    let n = t.places.len()
+    let below_at = AP_SIZE + n * AN_SIZE
+    let sums_at = below_at + (n - 1) * 8
+    let samples_at = sums_at + sums.len() * AA_SIZE
+    let b = Native.calloc(1, samples_at + count * AS_SIZE)
     poke64(b, peek64(vm.node.napi.process + NP_PROFILE))
-    vm.v8_profile_made(before)
+    poke64(b + 8, b + AP_SIZE)
+    poke_vector(b + 16, b + samples_at, count * AS_SIZE)
+    // where the next child and the next sum of each node go
+    let next_child: Vec<u64> = Vec.with_capacity(n)
+    let next_sum: Vec<u64> = Vec.with_capacity(n)
+    let (child, sum) = (b + below_at, b + sums_at)
+    // the names of scripts, which many nodes share
+    let files: Map<u32, u64> = Map.new()
+    for i in 0..n {
+        let p = t.places[i]
+        let o = b + AP_SIZE + i * AN_SIZE
+        let proto = vm.prof.nodes[p.node.to_u64()].proto
+        next_child.push(child)
+        next_sum.push(sum)
+        poke_vector(o + 40, child, p.children.to_u64() * 8)
+        poke_vector(o + 64, sum, p.sums.to_u64() * AA_SIZE)
+        child += p.children.to_u64() * 8
+        sum += p.sums.to_u64() * AA_SIZE
+        if p.parent != NONE { poke64(next_child[p.parent.to_u64()], o); next_child[p.parent.to_u64()] += 8 }
+        poke32(o + 32, i.to_u32() + 1)
+        if proto >= PN_PROGRAM {
+            poke64(o, vm.v8_str_local(if proto == PN_ROOT { "(root)" } else if proto == PN_IDLE { "(idle)" } else if proto == PN_GC { "(garbage collector)" } else { "(program)" }))
+            poke64(o + 8, vm.v8_str_local(""))
+            continue
+        }
+        let script = vm.protos[proto.to_u64()].script
+        let (line, column) = vm.source_position(script, vm.params_start(proto.to_u64()))
+        poke64(o, vm.v8_local(.Str(vm.profile_label(proto))))
+        if files.lookup(script) is .Some(file) { poke64(o + 8, file) } else {
+            let file = vm.v8_str_local(vm.profile_file(script, false))
+            files.insert(script, file)
+            poke64(o + 8, file)
+        }
+        poke32(o + 16, script)
+        poke32(o + 24, line.to_u32())
+        poke32(o + 28, column.to_u32())
+    }
+    for s in sums {
+        let at = next_sum[s.place.to_u64()]
+        poke64(at, s.count.to_u64() * OBJECT_SIZE)
+        poke32(at + 8, s.times)
+        next_sum[s.place.to_u64()] = at + AA_SIZE
+    }
+    // node, size, 1, number and 1 of each, at multiples of 8
+    for i in 0..count {
+        let s = vm.prof.allocated[i]
+        let at = b + samples_at + i * AS_SIZE
+        poke32(at, t.of[s.node.to_u64()] + 1)
+        poke64(at + 8, s.count.to_u64() * OBJECT_SIZE)
+        poke32(at + 16, 1)
+        poke64(at + 24, i + 1)
+        poke32(at + 32, 1)
+    }
+    // the names are none of what the program allocated
+    vm.sample_from_here()
     b
 }
 
@@ -229,8 +349,11 @@ pub fn Vm.v8_profile(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_CPU_PROFILE_GET_SAMPLE_STATE => 0,
         V_CPU_PROFILE_GET_SAMPLE_EMBEDDER_STATE => 0,
         V_CPU_PROFILE_SERIALIZE => {
-            let at = a.at(0) + peek32(a.at(0) + CP_JSON).to_u64()
-            vm.v8_write_stream(at, Native.strlen(at), a.at(1))?
+            let block = vm.buffer_from(bytes_at(a.at(0), peek32(a.at(0) + CP_SIZE).to_u64()))
+            let text = vm.v8_host("profileText", [block])?
+            vm.handles.push(text)
+            let (at, n) = vm.v8_bytes_of(text)?
+            vm.v8_write_stream(at, n, a.at(1))?
             0
         },
 
@@ -268,11 +391,11 @@ pub fn Vm.v8_profile(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
 
         // (this, bytes between samples, depth of the stacks, flags)
         V_HEAP_PROFILER_START_SAMPLING_HEAP_PROFILER => {
-            let r = vm.v8_host("heapStart", [.Num(std.num.max(a.at(1), 1).to_f64()), .Num(a.uint32(2).to_f64())])?
+            let r = vm.v8_host("heapStart", [.Num(std.num.max(a.at(1), 1).to_f64()), .Num(a.uint32(2).to_f64()), .Bool(a.at(3) & 6 != 0)])?
             if vm.to_boolean(r) { 1 } else { 0 }
         },
         V_HEAP_PROFILER_STOP_SAMPLING_HEAP_PROFILER => { vm.v8_host("heapStop", [])?; 0 },
-        V_HEAP_PROFILER_GET_ALLOCATION_PROFILE => vm.v8_allocations()?,
+        V_HEAP_PROFILER_GET_ALLOCATION_PROFILE => vm.v8_allocations(),
         _ => 0,
     }
 }

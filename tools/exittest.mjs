@@ -136,6 +136,13 @@ const OTHERS = {
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
   'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
   'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
+  'instanceof of BigInts and symbols': 'let s = 0; class A {} const V = [5n, Symbol(), new A(), 1]; function a(i) { const v = V[i & 3]; if (v instanceof Map || v instanceof A) s++; }',
+  'field of a class derived from Map': 'let s = 0; class Q extends Map { x = 1; y = 2; #z = 3; z() { return this.#z; } } function a(i) { const q = new Q(); s += q.x + q.y + q.z(); }',
+  // (places that never had memory are for the interpreter: some in each hundred, and twice as many where empty ones take turns with these)
+  'new Map of pairs': 'let s = 0; function a(i) { s += new Map([[i, 1], ["a", 2]]).size; }',
+  'new Map of nothing': 'let s = 0; function a(i) { s += new Map(undefined).size + new Set(null).size; }',
+  'new Set of a list': 'let s = 0; function a(i) { s += new Set([i, 1, "a", 1]).size; }',
+  'typeof of what a callback shares': 'const V = [[1, "x", [2, null]], ["a", [3]], [undefined, 5]], K = [Date, RegExp]; let s = 0; function a(i) { const stack = [V[i % 3]]; while (stack.length > 0) { const v = stack.pop(); if (v === null || typeof v !== "object") continue; if (K.some((t) => v instanceof t)) continue; for (let k = 0; k < v.length; k++) stack.push(v[k]); s++; } }',
   'instanceof of many classes': 'let s = 0; class A {} class B extends A {} class C {} function F() {} const V = [A, B, C, F, Map, Array, Object], O = new B(); function is(v, c) { return v instanceof c; } function a(i) { if (is(O, V[i % 7])) s++; }',
   'for…of over a derived map': 'let s = 0; class Q extends Map {} const M = new Q([["a", 1], ["b", 2]]); function a(i) { for (const [k, v] of M) s += v; }',
   'for…of over a derived set': 'let s = 0; class Q extends Set {} const M = new Q([1, 2]); function a(i) { for (const v of M) s += v; }',
@@ -147,6 +154,11 @@ const OTHERS = {
   // small callbacks
   ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
     reduce: '(r, p) => r + p.id, 0', reduceRight: '(r, p) => r + p.id, 0' }).map(([m, f]) => [`small ${m}`, `const L = Array.from({ length: 20 }, (_, i) => ({ id: i, a: { id: i % 9 } })); let s = 0; function a(i) { L.${m}(${f}); }`])),
+  // (compiled before there is anything that stands in for these)
+  ...Object.fromEntries(['forEach', 'map', 'some'].map((m) => [`${m} with a function from outside`, `const L = [1, 2, 3]; let s = 0; const g = (x) => { s += x; }; function a(i) { L.${m}(g); }`])),
+  'replace with a function': `const T = 'a<b>&c', M = { '<': '&lt;', '>': '&gt;' }, g = (c) => M[c] || c; let s = 0; function a(i) { s += T.replace(/[&<>]/g, g).length; }`,
+  'replace of a text with a function': `const g = (c) => c + '!'; let s = 0; function a(i) { s += 'some-long-name'.replace('long', g).length; }`,
+  'replaceAll with groups': `const g = (m, c) => c.toUpperCase(); let s = 0; function a(i) { s += 'some-long-name'.replaceAll(/-([a-z])/g, g).length; }`,
   // templates
   'names in with': `const o = { q: 1, f() { return 2; }, L: [1, 2] }, f = new Function('o', 'g', 'i', 'let x = 0; with (o) { x = q; x += f() + L.length; x += g(i); } return x;'), g = (x) => x & 1; let s = 0; function a(i) { s += f(o, g, i); }`,
   'names in with, seldom there': `const o = [{ q: 1 }, { r: 2 }, { q: 3, r: 1 }, {}], f = new Function('o', 'q', 'r', 'with (o) { return q + r; }'); let s = 0; function a(i) { s += f(o[i & 3], 5, 6); }`,

@@ -277,7 +277,7 @@ pub fn Vm.jit_known(mut vm: Vm, mut c: Jc, i: u64) -> u32 {
     while k > 0 { k -= 1; if c.known[k].shape == shape { return k.to_u32() } }
     if shape != real || !vm.is_shared(shape) { return NONE }
     let oi = o.to_u64()
-    if vm.prop_count(oi) > KNOWN_PROPS || !(vm.objs[oi].kind is .Ordinary | .Closure { .. }) { return NONE }
+    if vm.prop_count(oi) > KNOWN_PROPS || !(vm.objs[oi].kind is .Ordinary | .Closure { .. } | .MapData { .. }) { return NONE }
     let proto = vm.proto_at(oi).obj_id()
     let s = vm.root_shape(vm.proto_at(oi), 0)
     let before = c.known.len().to_u32()
@@ -485,8 +485,15 @@ pub fn Vm.jit_define_field(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Unit
     let k = vm.jit_known(mut c, i)
     if k == NONE || c.find_known(k, name) != NONE || !c.need(i, TY_OBJ) { return c.step() }
     let o = c.object(i)
-    if o != NONE && !(vm.objs[o.to_u64()].kind is .Ordinary) { return c.step() }
-    c.need_ordinary(i)
+    // (a map or a set keeps its properties as an ordinary object does)
+    let coll = o != NONE && vm.objs[o.to_u64()].kind is .MapData { .. }
+    if o != NONE && !coll && !(vm.objs[o.to_u64()].kind is .Ordinary) { return c.step() }
+    if coll {
+        let d = c.object_at(i)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_map.to_u8())
+        c.a.jcc(CC_NE, out)
+    } else { c.need_ordinary(i) }
     let private = name & SYM_NAME != 0 && vm.is_private_key(name_key(name))
     if !vm.jit_add_prop(mut c, i, k, name, true, if private { F_WRITABLE } else { F_DEFAULT }) { return c.step() }
     c.pop()
@@ -1896,6 +1903,7 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
             if id == N_ARRAY && held <= 1 { return vm.jit_construct_array(mut c, base, held, f) }
             if id == N_PROXY && held == 2 && c.extra == 0 { let to = vm.jit_new_proxy(mut c, base, f); if to != NONE { return to } }
             if (id == N_MAP || id == N_MAP + 20) && held == 0 { return vm.jit_new_coll(mut c, base, f, id == N_MAP + 20, false) }
+            if (id == N_MAP || id == N_MAP + 20) && held == 1 { let to = vm.jit_new_filled(mut c, base, f, id == N_MAP + 20); if to != NONE || c.failed { return to } }
             if id == N_DATAVIEW && vm.builtin_id(.Obj(f)) == id && vm.jit_new_view(mut c, base, held, f, VIEW_DATA) is .Some(to) { return to }
             if id >= N_TYPED && id < N_TYPED + TA_KINDS.to_u32() { return vm.jit_new_typed(mut c, base, held, f, (id - N_TYPED).to_u8()) }
         }
@@ -2175,19 +2183,82 @@ priv fn Vm.jit_new_proxy(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> u32 {
 
 /// `new Map()` and `new Set()`, or `super()` in a class `derived` from them, with one of the empty collections that `Vm.new_map_store` keeps ready.
 priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool, derived: bool) -> u32 {
-    let l = c.l
-    let p = vm.intr[if is_set { I_SET_PROTO } else { I_MAP_PROTO }]
-    if c.alloc == 0 || l.packed == 0 || p == NONE || c.extra > 0 || c.noted(JR_SHAPE) >= 3 || !c.need(base, TY_OBJ) { return c.step() }
-    // that of another realm has another prototype; it cannot be changed
-    let q = vm.find_prop(f, .Atom(A_PROTOTYPE))
-    if q == NONE || vm.prop_value(f.to_u64(), q.to_u64()).obj_id() != p { return c.step() }
+    let p = vm.jit_coll_proto(c, f, is_set)
+    if p == NONE || !c.need(base, TY_OBJ) { return c.step() }
     if derived { p = vm.jit_derived_proto(mut c, base + 1); if p == NONE { return c.step() } }
     let shape = vm.root_shape(.Obj(p), 0)
     if shape <= DICT_SHAPE { return c.step() }
     vm.jit_need_same(mut c, base, f)
+    c.make_coll(p, shape, is_set, NO_REG)
+    c.pops(2)
+    c.push_new_coll()
+    c.pc + 1
+}
+
+/// The prototype of what `f`, the constructor of maps or sets, makes, if machine code can do that here, or NONE. That of another realm has another one; it cannot be changed.
+priv fn Vm.jit_coll_proto(vm: Vm, c: Jc, f: u32, is_set: bool) -> u32 {
+    let p = vm.intr[if is_set { I_SET_PROTO } else { I_MAP_PROTO }]
+    if c.alloc == 0 || c.l.packed == 0 || p == NONE || c.extra > 0 || c.noted(JR_SHAPE) >= 3 { return NONE }
+    let q = vm.find_prop(f, .Atom(A_PROTOTYPE))
+    if q == NONE || vm.prop_value(f.to_u64(), q.to_u64()).obj_id() != p { return NONE }
+    p
+}
+
+/// `new Map(list)` and `new Set(list)` of an array, or of nothing. NONE, with nothing done but checks, if the constructor is to be called.
+priv fn Vm.jit_new_filled(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool) -> u32 needs { Units } {
+    let i = base + 2
+    let t = c.guess(i)
+    let nothing = t == TY_UNDEF || t == TY_NULL
+    let p = vm.jit_coll_proto(c, f, is_set)
+    if p == NONE || !(nothing || t == TY_OBJ) || c.noted(JR_TYPE) >= 3 { return NONE }
+    let o = c.object(i)
+    if !nothing {
+        let all = RAW_ARRAY | RAW_ADDERS
+        if vm.raw_kinds().kinds & all != all || (o != NONE && vm.raw_kind(.Obj(o)) != RAW_ARRAY) { return NONE }
+    }
+    let shape = vm.root_shape(.Obj(p), 0)
+    if shape <= DICT_SHAPE || !c.need(base, TY_OBJ) || !c.need(i, t) { return NONE }
+    vm.jit_need_same(mut c, base, f)
+    let list = if nothing { NO_REG } else { c.object_at(i) }
+    if !nothing { vm.jit_need_plain(mut c, i, list) }
+    c.make_coll(p, shape, is_set, list)
+    if !nothing {
+        let d = c.object_at(i)
+        // (what is half full then is garbage, which nobody has seen)
+        let slow = c.other_way()
+        c.a.mov(RDX, d)
+        c.a.mov32(RAX, RSI)
+        c.a.call_to(c.fills_coll[if is_set { 1 } else { 0 }])
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_E, slow)
+    }
+    c.pops(3)
+    c.push_new_coll()
+    c.pc + 1
+}
+
+/// Makes an empty map or set as `allocate` does; if it is for the elements of the array at address `list`, only where the next free place has memory for all of them. (To take
+/// one without would leave it unused for the next time, when the interpreter fills another: half of them would never get memory.)
+priv fn Jc.make_coll(mut c: Jc, p: u32, shape: u32, is_set: bool, list: u8) {
+    let l = c.l
     let slow = c.other_way()
     c.a.cmp64_mi(mem(R15, l.v_free_maps + 8), 0)
     c.a.jcc(CC_E, slow)
+    if list != NO_REG {
+        c.a.load64(RAX, mem(R15, l.v_free_maps + 8))
+        c.a.load64(RCX, mem(R15, l.v_free_maps))
+        c.a.load32(RAX, mem_x(RCX, RAX, 2, -4))
+        c.a.imul_i(RAX, RAX, l.store_size.to_i32())
+        c.a.add_m(RAX, mem(R15, l.v_maps))
+        c.a.load64(RCX, mem(list, l.o_elems.to_i32() + 8))
+        for at in [l.m_keys, l.m_vals] {
+            c.a.cmp_m(RCX, mem(RAX, at.to_i32() + 16))
+            c.a.jcc(CC_A, slow)
+        }
+        c.a.add(RCX, RCX)
+        c.a.cmp_m(RCX, mem(RAX, l.m_table.to_i32() + 8))
+        c.a.jcc(CC_A, slow)
+    }
     c.allocate(0)
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_map.to_i32())
     c.a.store8_i(mem(RBX, l.map_is_set.to_i32()), if is_set { 1 } else { 0 })
@@ -2200,11 +2271,12 @@ priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool, 
     c.a.store32(mem(RBX, l.map_slot.to_i32()), RAX)
     c.set_proto(p, 0)
     c.stamp(shape, CLASS_OBJECT)
-    c.pops(2)
+}
+
+priv fn Jc.push_new_coll(mut c: Jc) {
     c.push_reg(TY_OBJ, RSI)
     let id = c.name_made_here(c.top())
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
-    c.pc + 1
 }
 
 /// Pushes the array just made; its name in the facts.

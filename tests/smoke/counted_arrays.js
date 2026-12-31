@@ -22,6 +22,13 @@ a.push('d'); assert.deepStrictEqual([...it], []);
 const later = a.keys(); a.length = 2; assert.deepStrictEqual([...later], [0, 1]);
 const behind = a.keys(); behind.next(); behind.next(); a.length = 1; assert.deepStrictEqual([...behind], []);
 assert.deepStrictEqual([...a.entries()], [[0, 'a']]); assert.deepStrictEqual([...new Uint8Array(3).keys()], [0, 1, 2]);
+// a length that is calculated: how many arguments there are, and what else a sum gives
+const given = function () { const n = arguments.length, a = Array(n); for (let i = 0; i < n; i++) a[i] = arguments[i]; return a; }, less = (x, y) => Array(x - y), sum = (l) => { let n = 0; for (const x of l) n += x; return Array(n); };
+for (let i = 0; i < 3000; i++) {
+  const l = [1, 'b', null].slice(0, i & 3); assert.deepStrictEqual(given(...l), l); assert.strictEqual(given(...l).length, i % 4);
+  const e = less(i % 300, 0); assert.strictEqual(e.length, i % 300); assert.strictEqual(0 in e, false); assert.strictEqual(sum([1, i % 5]).length, 1 + i % 5);
+}
+for (let i = 0; i < 50; i++) { assert.throws(() => less(1, 2), RangeError); assert.throws(() => less(1.5, 1), RangeError); assert.throws(() => less(2 ** 32, 0), RangeError); assert.strictEqual(less(2 ** 32, 1).length, 2 ** 32 - 1); assert.deepStrictEqual(sum(['5']), ['05']); }
 assert.deepStrictEqual([...new Set(Array(3).keys())], [0, 1, 2]);
 // the hooks
 const steps = Object.getPrototypeOf([].keys()), root = Object.getPrototypeOf(steps), seen = [];
