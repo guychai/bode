@@ -1184,7 +1184,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 
 | File in `src/sql` | Contents |
 |---|---|
-| `os`, `pager`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, the write-ahead log, trees |
+| `os`, `pager`, `side`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, pages that do not fit into memory, the write-ahead log, trees |
 | `lex`, `parse`, `ast` | Text to a tree of numbered nodes |
 | `schema`, `conn`, `attach`, `ddl`, `alter`, `maint`, `check`, `pragma` | The schema, connections, everything that changes or examines it |
 | `resolve`, `gen`, `expr`, `select`, `flatten`, `where`, `whereloop`, `aggregate`, `window`, `dml`, `trigger` | The compiler: names, the planner, code |
@@ -1206,6 +1206,9 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
 - **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+- **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
+  a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
+  database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
 - **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
   Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
@@ -1215,7 +1218,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
-  files that either program made, changed or was killed over, read and checked by the other.
+  files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
+  binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
 
 ## WebAssembly
 

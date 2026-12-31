@@ -1,8 +1,8 @@
 /// Pages of a database file: reading and keeping them, transactions, savepoints, and the rollback journal.
 /// The write-ahead log is in wal.blood, what the pages contain in btree.blood.
 ///
-/// A transaction keeps the pages it changes in memory until it commits. In the modes with a rollback
-/// journal the commit then writes the journal (whose pages are read from the file, which is still the old
+/// A transaction keeps the pages it changes in memory, and in a temporary file if they are many (side.blood),
+/// until it commits. In the modes with a rollback journal the commit then writes the journal (whose pages are read from the file, which is still the old
 /// one), syncs it, writes the database, syncs that, and removes the journal: SQLite's order and format, so
 /// that either program can recover what the other left behind.
 namespace bode.sql
@@ -24,8 +24,13 @@ pub struct Page {
     cells: u64 = 0
 }
 
-/// The content of a page before it changed, for ROLLBACK TO. Without data: as in the file.
-pub struct Undo { no: u32, data: Vec<u8> }
+/// The content of a page before it changed, for ROLLBACK TO. Without data and place: as in the database.
+pub struct Undo {
+    no: u32
+    data: Vec<u8>
+    /// Where it is in the temporary file, instead of in `data`.
+    at: u32 = 0
+}
 @derive(Copy)
 pub struct Mark { undo: u64, n_pages: u32, serial: u32 }
 
@@ -49,10 +54,14 @@ pub struct Bt {
     fd: i32 = -1
     /// No file: a database in memory, or a temporary one.
     memory: bool = true
-    /// A database without a name that would be in a file if it grew; ours stays in memory.
+    /// A database without a name, which goes to a file if it grows.
     temp_file: bool = false
     /// Nobody can change the file: it is neither locked nor watched.
     immutable: bool = false
+    /// Changed pages that left memory.
+    side: Side = Side {}
+    /// What PRAGMA cache_spill says.
+    spill: i64 = 1
     /// Set while the log is given up: the header still names it.
     no_wal: bool = false
     /// What PRAGMA page_size and auto_vacuum asked for; VACUUM carries it out. 0 and 255: nothing.
@@ -92,6 +101,8 @@ pub struct Bt {
     has_wal: bool = false
     wal: Wal = Wal {}
     wal_auto: i32 = 1000
+    /// A commit has made the log longer since a statement ended last (`Conn.settle`).
+    grown: bool = false
     busy_ms: i64 = 0
     /// 1: free pages are given back at each commit; 2: when asked.
     auto_vacuum: u8 = 0
@@ -168,8 +179,15 @@ pub fn Bt.page(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
 fn Bt.load(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
     if no == 0 || no > b.n_pages { fail plain_err(CORRUPT) }
     let i = b.place(no)
-    if b.memory { b.pages[i].data = Vec.zeroed_u8(b.page_size); return i }
     if b.pages[i].data.len() != b.page_size { b.pages[i].data = Vec.zeroed_u8(b.page_size) }
+    let at = b.side.at(no)
+    if at != 0 {
+        if b.side.read(at, mut b.pages[i].data) { b.pages[i].saved = b.side.kept[no.to_u64()].saved; return i }
+        b.slot_of[no.to_u64()] = 0
+        b.pages[i].no = 0
+        fail plain_err(IOERR | (1 << 8))
+    }
+    if b.memory { b.pages[i].data = Vec.zeroed_u8(b.page_size); return i }
     let ok = true
     let frame = if b.has_wal { b.wal.find(no) } else { 0u32 }
     if frame != 0 { ok = os_read(b.wal.fd, mut b.pages[i].data, wal_offset(frame, b.page_size) + 24) >= 0 }
@@ -186,7 +204,8 @@ fn Bt.load(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
 fn Bt.place(mut b: Bt, no: u32) -> u64 {
     while b.slot_of.len() <= no.to_u64() { let n = std.num.max(b.slot_of.len() * 2, no.to_u64() + 64); b.slot_of.append_move(Vec.filled(n - b.slot_of.len(), 0u32)) }
     let n = b.pages.len()
-    if !b.memory && n >= b.limit() {
+    // where most are changed there is nothing to look for
+    if n >= b.limit() && b.dirty.len() * 4 < n * 3 && (!b.memory || b.side.fd >= 0) {
         // pages that were not used since the hand last passed go first; changed ones have to stay
         for _ in 0..n * 2 {
             if b.hand >= n { b.hand = 0 }
@@ -194,7 +213,8 @@ fn Bt.place(mut b: Bt, no: u32) -> u64 {
             b.hand += 1
             if b.pages[i].dirty { continue }
             if b.pages[i].used { b.pages[i].used = false; continue }
-            if b.pages[i].no != 0 { b.slot_of[b.pages[i].no.to_u64()] = 0 }
+            let old = b.pages[i].no
+            if old != 0 { b.slot_of[old.to_u64()] = 0; if b.side.at(old) != 0 { b.side.kept[old.to_u64()].saved = b.pages[i].saved } }
             b.pages[i].no = no
             b.pages[i].used = true
             b.pages[i].saved = 0
@@ -219,7 +239,13 @@ pub fn Bt.touch(mut b: Bt, i: u64) {
     if b.marks.len() > 0 {
         let m = b.marks[b.marks.len() - 1]
         if b.pages[i].saved < m.serial {
-            if b.pages[i].no <= m.n_pages { let data = b.pages[i].data.clone(); b.undo.push(Undo { no: b.pages[i].no, data }) }
+            let no = b.pages[i].no
+            if no <= m.n_pages {
+                // what is in the file is the content before this change
+                let at = if b.side.count > 0 && !b.pages[i].dirty { b.side.take(no) } else { 0u32 }
+                if at != 0 { b.undo.push(Undo { no, data: [], at }); b.side.older += 1 }
+                else { let data = b.pages[i].data.clone(); b.undo.push(Undo { no, data }) }
+            }
             b.pages[i].saved = m.serial
         }
     }
@@ -397,8 +423,8 @@ pub fn Bt.begin_write(mut b: Bt, exclusive: bool) needs { Sys } fails { SqlErr }
     b.n_before = b.n_pages
     b.undo = []
     b.marks = []
-    b.dirty = []
-    if b.memory { let _ = b.mark() }
+    b.set_room()
+    if b.memory { let _ = b.mark() } else { b.dirty = [] }
 }
 
 /// Opens a savepoint; returns its depth.
@@ -414,13 +440,23 @@ pub fn Bt.back_to(mut b: Bt, depth: u64) {
     let i = b.undo.len()
     while i > m.undo {
         i -= 1
-        let no = b.undo[i].no.to_u64()
-        if b.undo[i].data.len() == 0 {
-            if no < b.slot_of.len() && b.slot_of[no] != 0 { b.drop_page(no) }
+        let no = b.undo[i].no
+        let at = b.undo[i].at
+        let there = if no.to_u64() < b.slot_of.len() { b.slot_of[no.to_u64()].to_u64() } else { 0 }
+        if at != 0 {
+            b.undo[i].at = 0
+            b.side.older -= 1
+            b.side.put(no, at, 0)
+            if there != 0 { b.drop_page(no.to_u64()) }
             continue
         }
-        // (a page that the database was made shorter by is not there any more)
-        let s = if no < b.slot_of.len() && b.slot_of[no] != 0 { b.slot_of[no].to_u64() - 1 } else { b.place(no.to_u32()) }
+        if b.undo[i].data.len() == 0 {
+            b.side.older -= 1
+            b.side.drop_page(no)
+            if there != 0 { b.drop_page(no.to_u64()) }
+            continue
+        }
+        let s = if there != 0 { there - 1 } else { b.place(no) }
         b.pages[s].data = std.mem.replace(mut b.undo[i].data, [])
         b.pages[s].init = false
         b.pages[s].saved = 0
@@ -434,25 +470,16 @@ pub fn Bt.back_to(mut b: Bt, depth: u64) {
 /// Closes the savepoint at this depth and those inside of it.
 pub fn Bt.release(mut b: Bt, depth: u64) {
     if depth < b.marks.len() { b.marks.truncate(depth) }
-    if b.marks.len() == 0 { b.undo = [] }
+    if b.marks.len() == 0 { b.drop_undo(0) }
 }
 /// Makes the database end after `n` pages.
 pub fn Bt.cut(mut b: Bt, n: u32) {
-    // what a savepoint may go back to, as the database may grow again before that and use the pages for something else
-    let m = if b.marks.len() > 0 { b.marks[b.marks.len() - 1] } else { Mark { undo: 0, n_pages: 0, serial: 0 } }
     if n < b.n_pages {
         for no in n + 1..b.n_pages + 1 {
-            let s = if no.to_u64() < b.slot_of.len() { b.slot_of[no.to_u64()] } else { 0 }
-            if s == 0 {
-                if no <= m.n_pages { b.undo.push(Undo { no, data: [] }) }
-                continue
-            }
-            let i = s.to_u64() - 1
-            if no <= m.n_pages && b.pages[i].saved < m.serial {
-                let data = if b.memory || b.pages[i].dirty { std.mem.replace(mut b.pages[i].data, []) } else { [] }
-                b.undo.push(Undo { no, data })
-            }
-            b.drop_page(no.to_u64())
+            // what a savepoint may go back to, as the database may grow again before that and use the page for something else
+            b.keep(no)
+            b.side.drop_page(no)
+            if no.to_u64() < b.slot_of.len() && b.slot_of[no.to_u64()] != 0 { b.drop_page(no.to_u64()) }
         }
     }
     b.n_pages = n
@@ -467,11 +494,12 @@ fn Bt.drop_page(mut b: Bt, no: u64) {
 
 pub fn Bt.rollback(mut b: Bt) needs { Sys } {
     if !b.writing { return }
-    if b.memory { b.back_to(0); b.settle(); b.writing = false; b.marks = []; b.undo = []; return }
+    if b.memory { b.back_to(0); b.writing = false; b.marks = []; b.drop_undo(0); return }
     b.writing = false
     b.marks = []
-    b.undo = []
-    if b.dirty.len() > 0 {
+    b.drop_undo(0)
+    if b.side.fd >= 0 { b.side.end(); b.forget() }
+    else if b.dirty.len() > 0 {
         // what was changed is read again when it is needed
         for k in 0..b.dirty.len() {
             let i = b.dirty[k].to_u64()
@@ -489,16 +517,25 @@ pub fn Bt.rollback(mut b: Bt) needs { Sys } {
     if b.has_wal { b.wal.end_write() } else { b.lock_down(if b.exclusive { LK_EXCLUSIVE } else { LK_SHARED }) }
 }
 
-/// Forgets which pages were changed.
-fn Bt.settle(mut b: Bt) {
+/// The database file has now what was changed. Many pages more than a cache should have go.
+fn Bt.settle(mut b: Bt) needs { Sys } {
+    b.side.end()
     for k in 0..b.dirty.len() { let i = b.dirty[k].to_u64(); b.pages[i].dirty = false; b.pages[i].saved = 0 }
     b.dirty = []
+    let most = b.limit()
+    if b.pages.len() <= most * 2 { return }
+    for i in most..b.pages.len() { let no = b.pages[i].no; if no != 0 { b.slot_of[no.to_u64()] = 0 } }
+    b.pages.truncate(most)
+    b.hand = 0
 }
 
 /// Whether the transaction changes something that has to reach the file.
-pub fn Bt.changed(b: Bt) -> bool { b.writing && (b.dirty.len() > 0 || b.n_pages != b.n_before) }
+pub fn Bt.changed(b: Bt) -> bool { b.writing && (b.n_pages != b.n_before || (if b.memory { b.undo.len() > 0 } else { b.dirty.len() > 0 || b.side.count > 0 })) }
 /// Whether a commit over several files needs a super-journal for this one.
 pub fn Bt.journaled(b: Bt) -> bool { !b.memory && !b.has_wal && b.changed() && b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY && b.sync > 0 }
+
+/// Instead of the place of a page in memory: it is in the temporary file.
+pub const ELSEWHERE: u32 = 0xFFFFFFFF
 
 /// The first half of a commit: afterwards the new content is in the file, and the journal can still
 /// undo it. With a log this is all of it.
@@ -506,7 +543,7 @@ pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr 
     if !b.writing || b.memory || !b.changed() { return }
     // the change counter, and which version wrote last. With a log that is only done if the page changes anyway
     let first: u32 = if 1 < b.slot_of.len() { b.slot_of[1] } else { 0 }
-    let touched = !b.has_wal || b.dirty.len() == 0 || b.n_pages != b.n_before || (first != 0 && b.pages[first.to_u64() - 1].dirty)
+    let touched = !b.has_wal || b.dirty.len() + b.side.count == 0 || b.n_pages != b.n_before || (first != 0 && b.pages[first.to_u64() - 1].dirty) || b.side.at(1) != 0
     if touched {
     let i = b.write(1)?
     let count = be32(b.pages[i].data, 24).wrapping_add(1)
@@ -520,11 +557,17 @@ pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr 
     b.pages[i].data.put_u32_be(96, SQLITE_VERSION_NUMBER)
     b.pages[i].data.put_u32_be(28, b.n_pages)
     }
-    let slots: Vec<u32> = []
-    for s in b.dirty { let no = b.pages[s.to_u64()].no; if no != 0 && no <= b.n_pages { slots.push(s) } }
-    let nos: Vec<(u32, u32)> = [(b.pages[s.to_u64()].no, s) for s in slots]
+    let nos: Vec<(u32, u32)> = []
+    for s in b.dirty { let no = b.pages[s.to_u64()].no; if no != 0 && no <= b.n_pages { nos.push((no, s)) } }
+    if b.side.count > 0 {
+        for no in 1..std.num.min(b.n_pages + 1, b.side.kept.len().to_u32()) {
+            if b.side.kept[no.to_u64()].at == 0 { continue }
+            let s = b.slot_of[no.to_u64()]
+            if s == 0 { nos.push((no, ELSEWHERE)) } else if !b.pages[s.to_u64() - 1].dirty { nos.push((no, s - 1)) }
+        }
+    }
     nos.sort_by { x, y => x.0.cmp(y.0) }
-    if b.has_wal { b.wal.append(mut b.pages, nos, b.n_pages, b.page_size, b.sync >= 2, b.fullfsync)?; return }
+    if b.has_wal { b.wal.append(mut b.pages, b.side, nos, b.n_pages, b.page_size, b.sync >= 2, b.fullfsync)?; b.grown = true; return }
     let tries: u64 = 0
     while !b.lock_exclusive() {
         if !b.wait(tries) { if b.lock != LK_EXCLUSIVE { let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1) }; fail plain_err(BUSY) }
@@ -537,9 +580,11 @@ pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr 
         for (no, _) in nos { if no <= b.n_before { let old: Vec<u8> = Vec.zeroed_u8(b.page_size); let _ = os_read(b.fd, mut old, (no.to_u64() - 1) * b.page_size); mem.push(Undo { no, data: move old }) } }
     }
     let ok = true
+    let buf: Vec<u8> = Vec.zeroed_u8(b.page_size)
     for (no, s) in nos {
         if no == b.lock_page() { continue }
-        if !os_write(b.fd, b.pages[s.to_u64()].data.view_of(), (no.to_u64() - 1) * b.page_size) { ok = false; break }
+        if s == ELSEWHERE && !b.side.read(b.side.at(no), mut buf) { ok = false; break }
+        if !os_write(b.fd, if s == ELSEWHERE { buf.view_of() } else { b.pages[s.to_u64()].data.view_of() }, (no.to_u64() - 1) * b.page_size) { ok = false; break }
     }
     if ok && b.n_pages < b.n_before { ok = os_truncate(b.fd, b.n_pages.to_u64() * b.page_size) }
     if ok && b.sync > 0 { ok = os_sync(b.fd, b.fullfsync || b.n_pages != b.n_before) }
@@ -572,10 +617,10 @@ pub fn Bt.commit_finish(mut b: Bt) needs { Sys } fails { SqlErr } {
             b.lock_down(if b.exclusive { LK_EXCLUSIVE } else { LK_SHARED })
         }
     }
-    b.settle()
     b.writing = false
     b.marks = []
-    b.undo = []
+    b.drop_undo(0)
+    if !b.memory { b.settle() }
     b.n_before = b.n_pages
 }
 
@@ -585,7 +630,7 @@ pub fn Bt.auto_checkpoint(mut b: Bt) needs { Sys } {
 }
 
 pub fn Bt.close(mut b: Bt) needs { Sys } {
-    if b.fd < 0 { return }
+    if b.fd < 0 { b.side.end(); return }
     b.rollback()
     b.reading = false
     if b.has_wal {
@@ -870,6 +915,7 @@ pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
     if b.has_wal {
         for no in 1..n.n_pages + 1 {
             if no == b.lock_page() { continue }
+            b.relieve()
             let j = n.page(no)?
             let i = b.fresh(no)?
             b.pages[i].data = n.pages[j].data.clone()
@@ -882,15 +928,16 @@ pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
         return
     }
     if b.memory {
-        b.settle()
+        b.drop_undo(0)
+        n.drop_undo(0)
+        b.side.end()
         b.pages = std.mem.replace(mut n.pages, [])
         b.slot_of = std.mem.replace(mut n.slot_of, [])
+        b.dirty = std.mem.replace(mut n.dirty, [])
+        b.side = std.mem.replace(mut n.side, Side {})
         b.n_pages = n.n_pages
-        for i in 0..b.pages.len() { b.pages[i].dirty = false; b.pages[i].saved = 0 }
         b.page_size = n.page_size
         b.usable = n.usable
-        b.dirty = []
-        b.undo = []
         b.marks = []
         b.writing = false
         b.n_before = b.n_pages
@@ -929,8 +976,8 @@ pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
     b.journal_mode = was
     b.writing = false
     b.marks = []
-    b.undo = []
-    b.dirty = []
+    b.drop_undo(0)
+    b.side.end()
     b.reading = false
     b.forget()
     b.known = false
