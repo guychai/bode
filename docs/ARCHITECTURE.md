@@ -148,6 +148,12 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   string is known only while machine code runs: `WORDS_SUMS` names the strings that such an addition made. Every other read of the variable (`JitFun.shares`) forgets them, unless it only looks at the
   length or compares, and so do the way into machine code, `Vm.concat` and collections; then the next addition makes a new string. So **whatever new way reads a local without `Op.GetLocal` has to call
   `Jc.shares_text`**. The interpreter never writes behind a text and needs to know nothing. Where the variable is not read again (`return r + x`, `SUM_LEAVES`), the last piece goes in there as well.
+- **And the text in a variable that functions share**, as in `const push = (s) => { out += s; }`: `SUM_SHARED`, only where what is added is a constant, another variable or a sum of these, so that nothing runs between the
+  read and the addition, and not in modules or where `eval` may read it. One such string at a time is known (`WORDS_SHARED_SUM`). As any function may read the variable, each read of any variable of a scope in
+  machine code forgets it (`Vm.jit_shares_out`), but for the reads of the addition itself (`JitFun.outs`), and so does the interpreter when it begins or goes on after machine code
+  (`Vm.forget_shared_sum`). **Whatever new way reads a variable of a scope has to do that too.** `tests/smoke/shared_texts.js`, pattern 167.
+- **A sum with an empty text is the other text itself**, no copy. With `a` empty, `a += b` gives `a` the string that `b` has, and the read of `b` forgot nothing, as it was for the addition. So a sum that gives its right
+  operand forgets what was known (`jit_shared_concat`, `add_texts`), or the next `b += x` writes into `a` too. `tests/smoke/sums_alias.js`, pattern 169.
 - **Pieces without a string.** `slice`, `substring` and `substr` whose result is the second operand of a sum are done together with it (`jit_shared_sum_piece`): the units go from where they are right behind the sum,
   or with a short first operand into the new string. `tests/smoke/growing_texts.js` and pattern 166 of `jitfuzz` have both, with others that hold on to what was there before.
 - **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
@@ -385,6 +391,8 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `array_species_create`, `to_*` conversions.
 
 **Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
+`new Map(list)` and `new Set(list)` of an array are filled in machine code (`jit_new_filled`), but only in memory that is there already: what the interpreter fills gives memory to the next 16 as well
+(`warm_maps`), and a place without any is not taken, or half of them would stay without for ever. What goes wrong in the middle, as a pair that is none, begins anew in the interpreter: nobody has seen the first map.
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
 
@@ -576,7 +584,7 @@ nothing else could run in between, nobody can tell whether that happened, so the
   each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
-- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. The record of what is still to come has its memory from the free blocks: it lives for a moment, and to give it back cost a fifth of a `Promise.all`. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
 - The state of a DisposableStack is held by classes that all realms share (`I_STACK_HOLDERS`, made in the first), so that the methods of one context work with the stacks of another, as with all
   other objects that have an inner state.
@@ -1534,6 +1542,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   channel. Workers of workers make themselves known to the main thread.
 - **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
+  They come due at fixed times, one interval apart, and none is lost: what ran until somebody looked gets all that came due meanwhile, and so does what ran until the
+  thread waits or collects. A thread has as many samples as it was busy for intervals, also if it waits thousands of times a second; a long wait has two.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
@@ -2185,7 +2195,9 @@ those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact p
 which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
 
 **Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
-`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Where the object has no such name, undefined stays a constant on the stack, so the
+`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Before that, where one shape of object came by, code looks only whether it is that shape (`jit_dyn_probe`),
+which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. That has a price: where six shapes take turns, or a
+dictionary comes after objects of other shapes, a loop takes a third to a half longer than with the table alone (about as long as in Node), since the code for the first shapes is still asked first. Where the object has no such name, undefined stays a constant on the stack, so the
 instructions for the other ways to the variable are no more than these ways. Proxies, getters, objects that hide names and the variables of `eval` are for the interpreter, and so is an assignment to a
 name that the object has. Such templates begin their sums with an empty text and put empty ones in between: `'' + x` and `x + ''` of a text are that text (`jit_known_join`), which counts as one that
 others have, so nothing is appended to it in place. The lower or upper case of up to 32 units is remembered like joins until the next collection (`jit_shared_case`): names of headers are written with
@@ -2491,6 +2503,7 @@ A native whose argument was a parameter with a default (`decode(input = undefine
 The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`),
 and so is `list[Symbol.iterator].call(list)`, which TypeScript makes of `for (… of list)`.
 An `instanceof` that has met several classes asks the table for `Symbol.hasInstance`, which must be that of Function.prototype, and for `prototype` (`jit_instance_any`).
+So does one that has met values of too many types, or a variable that callbacks share, of whose type nothing is known; `typeof` of such a variable compares the tags (`type_of_any`).
 What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
 `isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
@@ -2545,6 +2558,8 @@ the same for patterns that look around and can match nothing (`RxProg.halves`). 
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
+A pattern in there only counts if its programs show a fault that is there: try a new one with a binary that has the fault. Patterns that cost much ask `TURN`, which gives each place ten turns of its own, `log` prints
+all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.

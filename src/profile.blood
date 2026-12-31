@@ -4,6 +4,10 @@
 /// anyway. While a CPU profile is taken, a thread sets it to 0 whenever a sample is due (`profile_clock`), and nothing else is slower for it. Without
 /// machine code nobody knows the address of the threshold: then it is 0 all the time, and each of these places looks at the clock. For
 /// allocations it is lowered to where the next sample is. What a native function takes is counted for the function that called it.
+///
+/// Samples come due at fixed times, one interval apart (`prof.last`), and none is lost if nobody looks for a while: what ran meanwhile gets all of them (`sample_due`).
+/// Where the thread begins or ends to wait, or to collect, those due so far are given out first. So a thread has as many samples as it was busy for intervals, also if it
+/// waits many thousand times a second.
 namespace bode
 
 /// A function in the tree of calls. `proto` is NONE for the root, or one of the PN_*.
@@ -19,7 +23,7 @@ pub struct Profiler {
     /// The block of memory shared with the thread that says when a sample is due, 0 if there is none.
     clock: u64 = 0
     cpu: bool = false
-    /// Nanoseconds between samples; when the last one was due; safepoints since the clock was read.
+    /// Nanoseconds between samples; when the last one that was given out was due; safepoints since the clock was read.
     interval: u64 = 1000000
     last: u64 = 0
     ticks: u32 = 0
@@ -68,11 +72,10 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
         vm.sample_allocations()
     }
     if vm.allocs >= vm.pages.next && !vm.stop_only() {
+        // (an addon gets a sample only with the signal, which it may refuse, and that cannot be sent here: it has the one that is due at the next safepoint)
+        if vm.prof.cpu && vm.prof.addons == 0 { vm.sample_due() }
         vm.collect(GC_AUTOMATIC)
-        if vm.prof.cpu && std.perf.now_ns() - vm.prof.last >= vm.prof.interval {
-            // (an addon gets a sample only with the signal, which it may refuse, and that cannot be sent here)
-            if vm.prof.addons > 0 { vm.sample_or_wait() } else { vm.add_sample(vm.child_node(vm.node_at_root(), PN_GC), NONE) }
-        }
+        if vm.prof.cpu { if vm.prof.addons > 0 { vm.sample_soon() } else { let n = vm.come_due(); if n > 0 { let node = vm.child_node(vm.node_at_root(), PN_GC); vm.give_samples(node, NONE, n) } } }
     }
     vm.lower_threshold()
 }
@@ -153,39 +156,58 @@ priv fn Vm.profile_node(mut vm: Vm) -> u32 {
     at
 }
 
-priv fn Vm.add_sample(mut vm: Vm, node: u32, place: u32) { vm.add_sample_of(node, place, std.perf.now_ns()) }
-
 pub fn Vm.add_sample_of(mut vm: Vm, node: u32, place: u32, now: u64) {
     vm.prof.samples.push(node)
     vm.prof.times.push(now.to_f64())
     vm.prof.places.push(place)
-    vm.prof.last = now
+}
+
+/// A single stretch of time gets no more samples than this. They lie further apart then.
+priv const STRETCH_MOST: u64 = 100000
+
+/// How many samples have come due since the last one.
+priv fn Vm.come_due(vm: Vm) -> u64 { let now = std.perf.now_ns(); if now > vm.prof.last { (now - vm.prof.last) / vm.prof.interval } else { 0 } }
+
+/// An addon gets a single one for all that have come due, or none.
+pub fn Vm.skip_due(mut vm: Vm) { vm.prof.last += vm.come_due() * vm.prof.interval }
+
+/// The next `n` samples, which have come due, are all of this node.
+priv fn Vm.give_samples(mut vm: Vm, node: u32, place: u32, n: u64) {
+    let (from, all) = (vm.prof.last, n * vm.prof.interval)
+    let given = std.num.min(n, STRETCH_MOST)
+    for i in 1..given + 1 { vm.add_sample_of(node, place, from + all / given * i) }
+    vm.prof.last = from + all
+}
+
+/// What runs now gets the samples that have come due.
+priv fn Vm.sample_due(mut vm: Vm) {
+    let n = vm.come_due()
+    if n == 0 { return }
+    let (node, place) = vm.sample_place()
+    vm.give_samples(node, place, n)
 }
 
 pub fn Vm.sample_cpu(mut vm: Vm) {
-    let least = vm.prof.interval
     if vm.prof.clock != 0 {
         if vm.gc_threshold != 0 { return }
         vm.lower_threshold()
-        // (unless there was one just now)
-        least = least / 2
     } else {
         vm.prof.ticks += 1
         if vm.prof.ticks & 15 != 0 { return }
     }
-    if std.perf.now_ns() - vm.prof.last < least { return }
-    vm.sample_or_wait()
+    vm.sample_soon()
 }
 
-/// Native code can not be called everywhere.
-priv fn Vm.sample_or_wait(mut vm: Vm) { if vm.prof.addons > 0 { vm.prof.due = true; vm.ticks = 512 } else { vm.sample_now() } }
+/// The same where that is seldom asked for. (Code of an addon can not be called everywhere: it gets its sample at the next place that looks for interrupts.)
+pub fn Vm.sample_soon(mut vm: Vm) {
+    if vm.prof.addons == 0 { vm.sample_due() } else if vm.come_due() > 0 { vm.prof.due = true; vm.ticks = 512 }
+}
 
-/// The same where that is seldom asked for.
-pub fn Vm.sample_soon(mut vm: Vm) { if std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.sample_or_wait() } }
-
+/// A sample at this moment, beside those that come due: a profile begins or ends with one.
 pub fn Vm.sample_now(mut vm: Vm) {
+    if vm.prof.addons == 0 { vm.sample_due() }
     let (node, place) = vm.sample_place()
-    vm.add_sample(node, place)
+    vm.add_sample_of(node, place, std.perf.now_ns())
 }
 
 /// What runs now: the node, and the position in the source or NONE.
@@ -200,11 +222,22 @@ pub fn Vm.sample_place(mut vm: Vm) -> (u32, u32) {
     (node, place)
 }
 
-/// The event loop is about to wait, or has waited. Addons get no more of these samples than of others.
-pub fn Vm.sample_idle(mut vm: Vm) needs { Io } {
-    let root = vm.node_at_root()
-    let node = vm.child_node(root, PN_IDLE)
-    if vm.prof.addons == 0 { vm.add_sample(node, NONE) } else if std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.sample_with_signal(node, NONE) }
+/// The event loop is about to wait (`begins`), or has waited. A long wait has two samples, at its begin and its end: a server may wait all day. Addons get one, like all of theirs with
+/// a signal.
+pub fn Vm.sample_idle(mut vm: Vm, begins: bool) needs { Io } {
+    if vm.prof.clock != 0 && vm.gc_threshold == 0 { vm.lower_threshold() }
+    let n = vm.come_due()
+    if n == 0 { return }
+    if begins {
+        if vm.prof.addons > 0 { vm.sample_signalled() } else { vm.sample_due() }
+        return
+    }
+    let node = vm.child_node(vm.node_at_root(), PN_IDLE)
+    if vm.prof.addons > 0 { vm.sample_with_signal(node, NONE); return }
+    let (first, last) = (vm.prof.last + vm.prof.interval, vm.prof.last + n * vm.prof.interval)
+    vm.add_sample_of(node, NONE, first)
+    if n > 1 { vm.add_sample_of(node, NONE, last) }
+    vm.prof.last = last
 }
 
 // The block, in words: whether the thread is to go on, to end, or has ended; the address of `vm.gc_threshold`; ns between samples.
@@ -253,11 +286,15 @@ pub fn Vm.end_clock(mut vm: Vm) needs { Io } {
 
 pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) needs { Io } {
     if cpu {
-        vm.prof.interval = std.f64.max(every, 1000.0).to_u64()
+        let interval = std.f64.max(every, 1000.0).to_u64()
+        // (what came due before is that of the profiles that go on already)
+        if vm.prof.cpu && vm.prof.addons == 0 { vm.sample_due() }
+        vm.prof.interval = interval
         if vm.prof.clock != 0 { poke64(vm.prof.clock + PC_EVERY, vm.prof.interval) }
         if vm.prof.cpu { return }
         vm.prof.cpu = true
         vm.jit_profile(true)
+        vm.prof.last = std.perf.now_ns()
         vm.sample_now()
     } else if !vm.prof.heap {
         vm.prof.heap = true
