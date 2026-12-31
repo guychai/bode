@@ -14,7 +14,7 @@ function setup(seed) {
   const note = (what, r) => { r = JSON.stringify(r).replaceAll(dir, ''); lines.push(`${what.replaceAll(dir, '').slice(0, 170)} -> ${r.length > 160 ? `${sha(r)} ${r.slice(0, 150)}` : r}`); };
   const go = (db, sql) => { let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; } note(sql, r); };
   const say = (db, sql, of = (rows) => rows) => { let r; try { r = of(db.prepare(sql).all().map((o) => Object.values(o).map(val))); } catch (e) { r = e.message; } note(sql, r); };
-  const whole = (db) => { const w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
+  const whole = (db) => { let w; try { w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); } catch (e) { w = e.message; } if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
   clean();
   return { rnd, file, other, clean, note, go, say, whole };
 }
@@ -32,6 +32,7 @@ const kinds = {
   pages(seed) {
     const { rnd, file, clean, go, say, whole } = setup(seed), db = new DatabaseSync([file, '', ':memory:'][Math.max(0, rnd(5) - 2)]), run = (sql) => go(db, sql);
     run(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${['WAL', 'WAL', 'WAL', 'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY'][rnd(7)]}; PRAGMA synchronous=0; PRAGMA cache_size=${rnd(4) ? 10 : -2000}; PRAGMA cache_spill=${rnd(8) ? 10 : 0}`);
+    if (process.env.ROOMY) db.exec('PRAGMA cache_size=-200000; PRAGMA temp.cache_size=-200000'); // (says the same, or little memory makes a difference)
     const temp = rnd(3) === 0; run(`CREATE ${temp ? 'TEMP ' : ''}TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID`); if (rnd(2)) run('CREATE INDEX i ON t(b, c)');
     let open = 0, tx = false;
     for (let i = 15 + rnd(40); i > 0; i--) {
@@ -208,11 +209,25 @@ const kinds = {
         case 4: case 5: run(`CREATE VIRTUAL TABLE ${d}.${name} USING fts5(a, b${of(['', ", prefix='2'", ", content=''", ', tokenize=porter', ", detail=none", ', columnsize=0'])})`); break;
         case 6: run(`CREATE VIRTUAL TABLE ${d}.${name} USING fts${of([3, 4])}(a, b)`); break;
         case 7: run(`CREATE VIRTUAL TABLE ${d}.${name} USING rtree(id, x0, x1${of(['', ', y0, y1', ', +more'])})`); break;
-        case 8: run(`CREATE VIEW ${d}.v${rnd(5)} AS SELECT * FROM ${rnd(2) ? q(t) : id(t)}`); return;
+        case 8: run(`CREATE VIEW ${d}.v${rnd(5)} AS SELECT * FROM ${rnd(2) || d === 'temp' ? q(t) : id(t)}`); return;
         case 9: { const u = any(tables()), c = cols(u); run(`CREATE TRIGGER ${t.d}.r${rnd(6)} AFTER ${of(['INSERT', 'DELETE', 'UPDATE'])} ON ${id(t)} BEGIN ${t.d === 'temp' ? 'SELECT 1' : `INSERT INTO ${id(u)}(${c[c.length - 1]}) VALUES ('w3')`}; END`); return; }
         default: { const c = cols(t); if (c.length) run(`CREATE ${of(['', '', 'UNIQUE '])}INDEX ${t.d}.i${rnd(9)} ON ${id(t)}(${of([c[c.length - 1], c.join(), `${c[0]} DESC`, `length(${c[c.length - 1]})`])})${rnd(4) ? '' : ` WHERE ${c[0]} > 5`}`); return; }
       }
       fill({ name, d, sql: names('table').find((x) => x.name === name && x.d === d)?.sql ?? '' }, 1 + rnd(60));
+    };
+    // (has a table with an index the name of one in temp? SQLite 3.54 then takes that one for the index: VACUUM fails or leaves the table without. Whatever renames or drops something reads the whole schema again, and takes it for what triggers name, too)
+    const hidden = (d) => { const all = tables(); return names('index').some((x) => x.sql && x.d === d && all.some((t) => t.d === 'temp' && new RegExp(`\\bON "?${t.name}\\b`, 'i').test(x.sql))); };
+    const mixed = (to) => { const temp = tables().filter((t) => t.d === 'temp').map((t) => t.name); return temp.includes(to) || [...names('index'), ...names('trigger')].some((x) => x.sql && x.d !== 'temp' && temp.some((t) => new RegExp(`\\b${t}\\b`, 'i').test(x.sql))); };
+    // VACUUM in that case: what it gives and whether the database is as before, in a line that sqlitefuzz.mjs knows. The program ends with it, as the two go on with other files; Node looks at the one that is left
+    const vacuum = (sql, d) => {
+      const rows = (ask) => { try { return db.prepare(ask).all().map((o) => JSON.stringify(Object.values(o).map(val))).sort(); } catch (e) { return [e.message]; } };
+      const schema = () => rows(`SELECT type, tbl_name, name, sql FROM ${d}.sqlite_schema`), contents = () => JSON.stringify(tables().filter((t) => t.d === d).map((t) => [t.name, rows(`SELECT * FROM ${q(t)}`)]));
+      const was = schema(), had = contents(), temp = tables().filter((t) => t.d === 'temp').map((t) => t.name); let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; }
+      const is = schema(), lost = was.filter((l) => !is.includes(l)).map((l) => JSON.parse(l));
+      const how = contents() !== had || is.some((l) => !was.includes(l)) ? 'changed' : !lost.length ? 'as before' : lost.every(([type, of]) => type === 'index' && temp.includes(of)) ? 'without the indexes' : 'changed';
+      lines.push(`HIDDEN ${sql} -> ${r}, ${how}`); s.whole(db); db.close();
+      const from = d === 'o' ? other : at; if (from !== ':memory:') { fs.mkdirSync(`${dir}/files`, { recursive: true }); fs.copyFileSync(from, `${dir}/files/${seed}.db`); }
+      s.clean();
     };
     for (let i = 4 + rnd(6); i > 0; i--) make();
     look();
@@ -221,11 +236,11 @@ const kinds = {
       switch (rnd(18)) {
         case 0: case 1: case 2: run(`DROP TABLE ${q(t)}`); break;
         case 3: { const type = of(['view', 'index', 'trigger', 'index']), x = any(names(type).filter((x) => x.sql)); run(`DROP ${type} ${q(x)}`); break; }
-        case 4: case 5: run(`ALTER TABLE ${q(t)} RENAME TO ${rnd(3) ? `t${n++ % 12}` : `"n ${n++}"`}`); break;
-        case 6: if (c.length) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
-        case 7: if (c.length) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
+        case 4: case 5: { const to = rnd(3) ? `t${n++ % 12}` : `n ${n++}`; if (!mixed(to)) run(`ALTER TABLE ${q(t)} RENAME TO ${to.includes(' ') ? `"${to}"` : to}`); break; }
+        case 6: if (c.length && !mixed()) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
+        case 7: if (c.length && !mixed()) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
         case 8: run(`ALTER TABLE ${q(t)} ADD COLUMN c${n++} DEFAULT ${of(['5', "'w3'", 'NULL'])}`); break;
-        case 9: case 10: run(`${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`); break;
+        case 9: case 10: { const pragma = rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `, d = rnd(4) ? 'main' : 'o', sql = `${pragma}VACUUM${d === 'o' ? ' o' : ''}`; if (!db.isTransaction && hidden(d)) { vacuum(sql, d); return; } run(sql); break; }
         case 11: if (!tx) { run('BEGIN'); tx = true; } else { run(of(['COMMIT', 'ROLLBACK'])); tx = false; } break;
         case 12: run(`SAVEPOINT x; DROP TABLE ${q(t)}; ${rnd(2) ? 'CREATE TABLE sx(a UNIQUE); ' : ''}ROLLBACK TO x; RELEASE x`); break;
         case 13: run(of(['REINDEX', 'ANALYZE', 'PRAGMA incremental_vacuum', 'PRAGMA o.incremental_vacuum'])); break;
@@ -266,8 +281,7 @@ const kinds = {
         case 17: run(`DELETE FROM u; INSERT INTO u SELECT ${any}, ${of(c)} FROM t; ${of(['REINDEX', 'ANALYZE', 'SELECT 1'])}`); break;
         case 18: run('VACUUM'); break;
         case 19: run(rnd(2) ? `DROP TRIGGER IF EXISTS r; CREATE TRIGGER r AFTER ${of(['UPDATE', 'DELETE'])} ON t BEGIN INSERT INTO log VALUES (old.${any}, old.${of(c)}); END` : 'DROP TRIGGER IF EXISTS r'); break;
-        // (without rowids SQLite can change the rows in the order of an index, and the changes are in another order then: there only the bytes are compared, not where they are)
-        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { const b = Buffer.from(g.changeset()); r = (flat ? b.sort() : b).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
+        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { r = Buffer.from(g.changeset()).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
         default: run(`CREATE TABLE copy AS SELECT * FROM t; ${of(['DROP TABLE copy', `DROP TABLE t; ALTER TABLE copy RENAME TO t`])}`);
       }
       for (const name of ['t', 'log', 'u']) s.say(db, `SELECT * FROM ${name}`); s.whole(db);
@@ -276,7 +290,7 @@ const kinds = {
     db.close(); s.clean();
   },
 };
-/** What is in the copies that `alters` left in the folder of a program: said by Node of both. */
+/** What is in the copies that `alters` and `schemas` left in the folder of a program: said by Node. */
 function files() {
   for (const f of fs.readdirSync(dir).sort()) {
     const db = new DatabaseSync(`${dir}/${f}`, { readOnly: true }), ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };

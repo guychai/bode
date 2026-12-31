@@ -120,6 +120,16 @@ const OTHERS = {
   'text.concat': 'let s; function a(i) { s = "a".concat(i, "b", true); }',
   'Array.from(arguments)': 'let s = 0; function g() { return Array.from(arguments); } function a(i) { s = g(i, 1, 2).length; }',
   'optional call': 'let s = 0; const O = { f() { return 1; } }; function a(i) { s += O.f?.() + (O.g?.() ?? 1); }',
+  // names that are inherited, and getters by key
+  'inherited in': `class A { get p() { return 1; } m() {} } class B extends A {} const L = [new A(), new B(), new A(), new B()]; let s = 0; function a(i) { if ('p' in L[i & 3]) s++; }`,
+  'inherited method in': `class A { m() {} } class B extends A {} const L = [new A(), new B(), {}, []]; let s = 0; function a(i) { if ('m' in L[i & 3]) s++; }`,
+  'symbol in': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } } class B extends A {} const L = [new A(), new B(), {}, []]; let s = 0; function a(i) { if (T in L[i & 3]) s++; }`,
+  'getter of the prototype': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } get p() { return 1; } } class B extends A { get [T]() { return 'B'; } } let s; function a(i) { const o = (i & 1 ? A : B).prototype; s = o[T]; s = o.p; }`,
+  'getter by key': `const T = Symbol('t'), K = ['p', 'q', T, 'p']; class A { get p() { return 1; } get q() { return 2; } get [T]() { return 3; } } const o = new A(); let s = 0; function a(i) { s += o[K[i & 3]]; }`,
+  // small callbacks
+  ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
+    reduce: '(r, p) => r + p.id, 0', reduceRight: '(r, p) => r + p.id, 0' }).map(([m, f]) => [`small ${m}`, `const L = Array.from({ length: 20 }, (_, i) => ({ id: i, a: { id: i % 9 } })); let s = 0; function a(i) { L.${m}(${f}); }`])),
+  'reduce without a start': `const L = [1, 2, 3, 4, 5, 6, 7, 8]; let s = 0; function a(i) { s = L.reduce((x, y) => x + y) + L.reduceRight((x, y) => x + y); }`,
 };
 for (const [name, code] of Object.entries(OTHERS)) programs.set(name, code);
 
