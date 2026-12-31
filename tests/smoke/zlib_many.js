@@ -1,4 +1,4 @@
-// Many compression streams at a time, as a server with thousands of WebSockets has them: each keeps what is its own, places are taken again, and one more does not cost more for all the others.
+// Many compression streams at a time, as a server with thousands of WebSockets has them: each keeps what is its own, and places are taken again. (What they cost is in memory_zlib_streams.js.)
 const assert = require('assert'), zlib = require('zlib');
 const text = (i) => `message ${i} `.repeat(3 + (i % 5));
 const step = (s, data) => new Promise((resolve, reject) => {
@@ -21,21 +21,5 @@ const step = (s, data) => new Promise((resolve, reject) => {
     }
   }
   for (const [d, i] of pairs) { d.close(); i.close(); }
-
-  const open = [], cost = (n) => {
-    let least = Infinity;
-    for (let k = 0; k < 7; k++) {
-      const from = process.cpuUsage().user;
-      for (let j = 0; j < n; j++) new zlib.InflateRaw({ chunkSize: 64 }).close();
-      least = Math.min(least, process.cpuUsage().user - from);
-    }
-    return least / n;
-  };
-  const few = cost(300);
-  while (open.length < 40000) open.push(new zlib.InflateRaw({ chunkSize: 64 }));
-  const many = cost(300);
-  assert(many < few * 6 + 20, `one more stream takes ${few} us, and ${many} with ${open.length} open`);
-  assert.strictEqual(String(await step(open[39999], zlib.deflateRawSync('the last'))), 'the last');
-  for (const s of open) s.close();
   console.log('ok');
 })();
