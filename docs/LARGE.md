@@ -344,7 +344,25 @@ in `wip/shares`, run 52889374479, two machines). What Node does on other threads
   of these could cost no more than 0.12 µs, leaving machine code and coming back included; with a limit of 5 or 100 runs it is less still. The rest of a function takes longer than that in the
   interpreter (an estimate, it was not measured here). Of large babel, eslint, prettier and serve 26 to 33 % of the ways run at most 10 times, so they are no better.
 
-So there is no single change above 3 % in this program: what is left are many small ones, or another thread for the whole of it, which the section above counts.
+That left no single change above 3 % in how a piece is made. There was one in which pieces are made; it is the next section.
+
+## Which code is made, and how often
+
+Counted in `wip/shares` (`tools/count/pieces.mjs`, `sweep.mjs`; run 52894284303). Large tsc translates 572,000 instructions of byte code, of 117,000 places: each 4.9 times. In babel it is 4.2, in eslint 4.4 and in
+webpack 3.3 times. More than half are in functions that are a part of others, as each copy is translated for itself; within one copy an instruction is translated 1.4 times. Of what the ways translate
+63 % ever run, 88 % of their first eight instructions and 30 % of those after 64.
+
+- **Functions grew for the calls of others.** 64 counts were shared by all functions, and whoever came when one was at its end was compiled anew, with up to 12,000 instructions of what it calls. In a program that
+  calls thousands of functions the counts run out all the time. Each function counts for itself now, and to 300,000 instead of 100,000: in large tsc 40 functions grew before and 18 did with counts of their own and the old limit, and each cost 7 ms.
+  Large tsc takes 5.4 % less time, small tsc 4.5, webpack 3.4, prettier 1.8, eslint 0.8, babel, serve and all that is smaller the same (run 52904231281, 11 to 13 rounds in turns, both with the profile); tsc and webpack need 3 to 5 % less memory. With 1,000,000 calls streams and events stay slow for the first
+  tenths of a second and longer, and no large program gains more.
+- **Pieces after exits taken several times** are 30 % of the time. By reason: something the interpreter has to do in a function without a frame 43 to 52 % (`JR_SLOW`), another shape 22 to 43 %, another type 11 to 14 %, not enough known 3 to 11 %;
+  ranges and holes next to nothing. In tsc a third of the time goes to the second and later pieces for a place in the same function. That is 2 % of the program, so not all of them together are worth 3 %. A read of a
+  property makes two pieces before it asks the table that all share; asking after the first saves tsc 1.6 % and costs babel 1.2 %: left as it is.
+- **Why a way of tsc takes 16 µs and one of 20,000 small functions 2.3**: the latter translates nothing, it finds the code it leads to. The former translates 16 instructions and prepares 7 exits. Fitted over 44,000 pieces: 8 µs for a piece,
+  0.4 for each instruction, 0.6 for each exit, 0.5 for 100 bytes. A page fault takes 1.8 µs, and all of them 17 ms of 836, 2 %.
+- **Other limits** make no difference beyond chance in five large programs, with eleven rounds in turns: fewer versions where paths meet (2 or 1 for 3), none beyond that in loops, 4,000 instructions of other functions instead of 12,000,
+  exits that get a piece after 4 or 12 times instead of 6.
 
 ## What is left
 
