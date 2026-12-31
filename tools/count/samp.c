@@ -32,15 +32,15 @@ static void start(void) {
 }
 __attribute__((constructor)) static void init(void) {
   if (!getenv("SAMP_OUT")) return; start();
-  struct sigaction a = {0}; a.sa_sigaction = h; a.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK; sigaction(SIGPROF, &a, 0);
+  struct sigaction a = {0}; a.sa_sigaction = h; a.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK; sigaction((SIGRTMIN + 3), &a, 0);
   struct sigaction b = {0}; b.sa_handler = toggle; b.sa_flags = SA_RESTART; sigaction(SIGUSR2, &b, 0);
   on = !getenv("SAMP_WAIT");
-  struct sigevent e = {0}; e.sigev_notify = SIGEV_THREAD_ID; e.sigev_signo = SIGPROF; e._sigev_un._tid = syscall(SYS_gettid);
+  struct sigevent e = {0}; e.sigev_notify = SIGEV_THREAD_ID; e.sigev_signo = (SIGRTMIN + 3); e._sigev_un._tid = syscall(SYS_gettid);
   timer_create(CLOCK_MONOTONIC, &e, &t); int us = getenv("SAMP_US") ? atoi(getenv("SAMP_US")) : 200;
   struct itimerspec it = { { 0, us * 1000 }, { 0, us * 1000 } }; timer_settime(t, 0, &it, 0);
 }
 __attribute__((destructor)) static void fini(void) {
-  if (!S) return; on = 0; signal(SIGPROF, SIG_IGN); struct itimerspec z = {0}; timer_settime(t, 0, &z, 0);
+  if (!S) return; on = 0; signal((SIGRTMIN + 3), SIG_IGN); struct itimerspec z = {0}; timer_settime(t, 0, &z, 0);
   char p[512]; snprintf(p, 512, "%s.%d", getenv("SAMP_OUT"), getpid()); FILE *o = fopen(p, "w");
   FILE *f = fopen("/proc/self/maps", "r"); char l[512]; while (fgets(l, 512, f)) fprintf(o, "M %s", l); fclose(f);
   for (long i = 0; i < n; i++) { fprintf(o, "S"); for (int k = 0; k < D && S[i][k]; k++) fprintf(o, " %lx", S[i][k]); if (getenv("SAMP_STACK")) { fprintf(o, " |"); for (int k = 0; k < W; k++) fprintf(o, " %lx", X[i][k]); } fprintf(o, "\n"); }

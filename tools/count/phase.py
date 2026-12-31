@@ -14,7 +14,7 @@ for l in open(raw):
     else:
         q=l.split('|'); S.append([int(x,16) for x in q[0].split()[1:]])
         if len(q)>1: XS.append([int(x,16) for x in q[1].split()])
-base=min(a for a,b,p,o,f in maps if os.path.basename(f)==os.path.basename(os.path.realpath(binp)) or f==os.path.realpath(binp))
+base=min(a for a,b,p,o,f in maps if o==0 and os.path.basename(f)==os.path.basename(os.path.realpath(binp)))
 def syms(path,dyn=False):
     r=[]
     for l in subprocess.run(['nm','-n','-S']+(['-D'] if dyn else [])+[path],capture_output=True,text=True).stdout.splitlines():
@@ -46,7 +46,7 @@ def name(pc):
         if a<=pc<b:
             if f==os.path.realpath(binp) or os.path.basename(f)==os.path.basename(os.path.realpath(binp)):
                 q=pc-base if pie else pc; i=bisect.bisect_right(B[1],q)-1; r=B[0][i][2] if i>=0 else 'bin'
-            elif f.startswith('/'):
+            elif f.startswith('/') and 'memfd' not in f:
                 if f not in libs: libs[f]=syms(f,True)
                 lb=min(x[0] for x in maps if x[4]==f); i=bisect.bisect_right(libs[f][1],pc-lb)-1
                 o=pc-lb
@@ -76,7 +76,7 @@ lo=min(a for a,b,p,o,f in maps if 'x' in p and os.path.basename(f)==os.path.base
 for s,x in zip(S,XS):
     n0=name(s[0])
     if n0.startswith('JIT'):
-        g='collector' if re.search('mark|sweep',n0) else ('shared machine code' if 'shared' in n0 else 'machine code of functions')
+        g=('mark' if 'mark' in n0 else 'free') if re.search('mark|sweep',n0) else ('shared machine code' if 'shared' in n0 else 'machine code of functions')
         cat[g]+=1; det[g][n0]+=1; continue
     ns=[n0]+[name(w) for w in x if lo<=w<hi]
     g=None
@@ -98,5 +98,6 @@ for s,x in zip(S,XS):
         else: g='other'
     cat[g]+=1; det[g][n0]+=1
 import json
+libc=collections.Counter(n for n in (name(x[0]) for x in S) if not n.startswith(('bode','JIT','std','__blood')))
 top={g:dict(det[g].most_common(12)) for g in det}
-print(json.dumps({'n':len(S),'cat':dict(cat),'top':top}))
+print(json.dumps({'n':len(S),'cat':dict(cat),'top':top,'libc':dict(libc.most_common(14))}))
