@@ -32,3 +32,5 @@ for (const zone of ['Europe/Berlin', 'America/New_York', 'Australia/Sydney', 'Eu
 }
 // the first letters decide, although the marks behind them make them the same: Swedish has ę beside ä
 console.log(new Intl.Collator('sv').compare('\u0118\u0328\u030c', '\u011a\u0328\u0328'), new Intl.Collator('sv').compare('Ę', 'Z'));
+// Serbian in Latin letters has letters of two characters, in Cyrillic ones it has none
+for (const locale of ['sr', 'sr-Latn', 'sr-Latn-ME', 'hr']) console.log(locale, ['lz', 'lj', 'll', 'nz', 'Nj', 'nn', 'ma', 'oa'].sort(new Intl.Collator(locale).compare).join(' '), 'lj'.localeCompare('ll', locale));
