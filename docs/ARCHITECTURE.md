@@ -2237,6 +2237,10 @@ native, if it only makes a value of what it is given (`map(Number)`, `filter(Boo
 `[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
 `list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
 
+**Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
+then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
+empty for `join`; `WORDS_JOINING` says whether there is any, as the `toString` of an element may ask for it.
+
 **Searches in lists** (`jit_search`). `indexOf`, `lastIndexOf` and `includes` share two pieces of code (`jit_shared_search_list`), one for each direction, for all kinds of values:
 objects, symbols and numbers are the same if their bits are, 0 is also found as -0, and texts are compared where neither is one of a kind. Holes and NaN are for the natives. An index to begin at may be given if it is not negative.
 
