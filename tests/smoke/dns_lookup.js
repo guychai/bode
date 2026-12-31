@@ -29,9 +29,19 @@ function answer(q, cut) {
   head.writeUInt16BE(short ? 0 : found.length, 6);
   return [name, type, Buffer.concat([head, ...(short ? [] : found).map((ip) => Buffer.from([0xc0, 12, 0, type, 0, 1, 0, 0, 0, 9, 0, ip.length, ...ip]))])];
 }
-const server = dgram.createSocket('udp4', (q, from) => { const [name, type, reply] = answer(q, true); asked.push([name, type, from.port]); server.send(reply, from.port, from.address); });
-const overTcp = net.createServer((c) => { c.on('data', (d) => { const [name, type, reply] = answer(d.subarray(2)); asked.push([name, type, 'tcp']); c.end(Buffer.concat([Buffer.from([reply.length >> 8, reply.length & 255]), reply])); }); });
-server.bind(0, '127.0.0.1', () => overTcp.listen(server.address().port, '127.0.0.1', async () => {
+let server, overTcp;
+const udp = () => dgram.createSocket('udp4', (q, from) => { const [name, type, reply] = answer(q, true); asked.push([name, type, from.port]); server.send(reply, from.port, from.address); });
+const tcp = () => net.createServer((c) => { c.on('data', (d) => { const [name, type, reply] = answer(d.subarray(2)); asked.push([name, type, 'tcp']); c.end(Buffer.concat([Buffer.from([reply.length >> 8, reply.length & 255]), reply])); }); });
+/** Both at one port: which is free for datagrams need not be so for connections. */
+async function listen() {
+  for (;;) {
+    server = udp(); overTcp = tcp();
+    await new Promise((done) => server.bind(0, '127.0.0.1', done));
+    if (await new Promise((done) => overTcp.on('error', () => done(false)).listen(server.address().port, '127.0.0.1', () => done(true)))) return;
+    server.close();
+  }
+}
+listen().then(async () => {
   const closed = dgram.createSocket('udp4');
   await new Promise((done) => closed.bind(0, '127.0.0.1', done));
   const dead = closed.address().port;
@@ -55,4 +65,4 @@ server.bind(0, '127.0.0.1', () => overTcp.listen(server.address().port, '127.0.0
   await show('missing.');
   for (const r of await Promise.all(['here', 'both.test'].map(async (name) => `${name} ${(await dns.lookup(name, 4)).address}`))) console.log(r);
   server.close(); overTcp.close();
-}));
+});

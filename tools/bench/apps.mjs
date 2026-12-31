@@ -22,6 +22,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client, get, post } from './client.mjs';
+import { copies } from './copies.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..'), FROM = path.join(ROOT, 'tools/bench/apps'), DIR = path.join(ROOT, 'third_party/apps');
 const names = [], bins = [], o = { seconds: 2, rounds: 4, starts: 5, idle: 10, share: 0.5, profile: 0 };
@@ -39,6 +40,7 @@ if (!fs.existsSync(stamp) || fs.readFileSync(stamp, 'utf8') !== wanted) {
   if (spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: DIR, stdio: ['ignore', 2, 2] }).status !== 0) process.exit(1);
   fs.writeFileSync(stamp, wanted);
 }
+const files = new Map(copies(bins, DIR).map((file, i) => [bins[i], file]));
 
 /** One of 16 to 64 users, with a connection of its own. */
 class User extends Client {
@@ -79,9 +81,9 @@ const own = (pid) => ['Pss_Anon', 'Pss_Shmem'].reduce((sum, k) => sum + Number(n
 
 let quiet = false;
 async function start(bin, name, options = []) {
-  const [exe, ...vars] = bin.split(','), env = { ...process.env, NODE_ENV: 'production' };
+  const [exe, ...vars] = files.get(bin).split(','), env = { ...process.env, NODE_ENV: 'production' };
   for (const v of vars) { const at = v.indexOf('='); env[v.slice(0, at)] = v.slice(at + 1); }
-  const from = now(), child = spawn(exe.includes('/') ? path.resolve(exe) : exe, [...options, '--require', path.join(DIR, 'keep.js'), path.join(DIR, `${name}.js`), String(behind).trim()], { env, stdio: ['ignore', 'pipe', quiet ? 'ignore' : 'inherit'] });
+  const from = now(), child = spawn(exe, [...options, '--require', path.join(DIR, 'keep.js'), path.join(DIR, `${name}.js`), String(behind).trim()], { env, stdio: ['ignore', 'pipe', quiet ? 'ignore' : 'inherit'] });
   quiet = true; // what it warns of, it does each time
   const [port] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw new Error(`${bin} ${name}: it ended`); })]);
   return { bin, name, child, port: Number(port), from, users: [] };
