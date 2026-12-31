@@ -84,5 +84,10 @@ Joining a copy with the operation behind it (`arm_from`), done in the back end a
 
 - constants of doubles, which take up to five instructions each time, from beside the code or kept in a register over a loop;
 - `x | 0` of a double with `fjcvtzs`, where the processor has it (from ARMv8.3 on; the system says so);
-- places in `vm` beyond 32 KB, which take an instruction more, moved nearer;
+- places in `vm` beyond 32 KB, which take an instruction more, moved nearer (they have 1 to 3 % of the time in machine code);
 - machine code for WebAssembly, AES and SHA, which arm64 has instructions for.
+
+**Tried, and taken out again: tags in registers.** A fifth of all instructions in the machine code of tsc and webpack only make constants, and 2 to 3 % make the tags that cells are compared with
+(`0xFFF90006` takes two). With three of these tags in x25 to x27, which nothing else uses, each such comparison was one instruction instead of three. tsc, webpack, eslint, prettier and babel took as
+long as before (+0.1 and +0.7 %, where the same binary twice differed by 0.2 %): the processor makes constants beside other work, and what looks like their time is that of the load before them. So fewer
+instructions alone are no reason for a change here; what waits for memory or has no machine code at all is.
