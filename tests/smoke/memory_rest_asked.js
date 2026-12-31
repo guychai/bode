@@ -24,8 +24,8 @@ if (process.argv[2] === 'server') {
     const works = async (ms) => { await sleep(50); const had = ran(), end = performance.now() + ms; while (performance.now() < end) { if (ran() - had > 1) return true; await sleep(1); } return false; };
     await ask('w');
     const before = ran();
-    let whole = 0;
-    if (await works(5000)) { await sleep(1500); whole = ran() - before; }
+    await sleep(4000);
+    const whole = ran() - before;
     const waits = [];
     for (let i = 0; i < 5 && whole > 0; i++) {
       await ask('w');
