@@ -8,7 +8,9 @@ const programs = {
   zlib: "require('zlib')",
   tls: "require('tls')",
   fetch: "fetch; new Headers(); new Request('http://a/')",
+  forms: "new FormData(); new Response('a'); WebSocket; MessageChannel; TextDecoder; performance.now()",
   crypto: "require('crypto')",
+  subtle: "crypto.subtle.digest('SHA-256', new Uint8Array(1)); crypto.randomUUID(); CryptoKey",
   random: "crypto.getRandomValues(new Uint8Array(4)); require('crypto').randomBytes(4)",
   small: "require('os'); require('assert'); require('string_decoder'); require('fs/promises')",
   one_after_the_other: "require('vm'); require('https'); require('child_process'); require('dns').promises; require('readline')",
@@ -29,6 +31,8 @@ for (const [name, text] of Object.entries(programs)) {
   }
 }
 const early = (text) => { const r = run(['-e', text], ''); console.log(r.stdout.trim() + r.stderr); };
+// (a name alone asks for nothing)
+early(`const before = ${has('zlib')}, zlib = 1; console.log(before)`);
 early(`const before = ${has('zlib')}; require('zlib'); console.log(before, ${has('zlib')})`);
 early(`const before = ${has('zlib')}; require('_http_common'); require('net'); console.log(before, ${has('zlib')}, ${has('net')})`);
 early(`const buffer = require('buffer'), was = buffer.kMaxLength; buffer.kMaxLength = 64;
