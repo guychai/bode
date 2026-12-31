@@ -1056,7 +1056,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
     dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
     of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
-    `node_inflate.blood` is the way back. `node_brotli.blood` has a resumable
+    What happens for each byte is in free functions over slices and locals, not in methods over the fields of the stream, which are
+    read and stored each time.
+    `node_inflate.blood` is the way back: an entry of its tables has all that a code stands for (a literal, or a length or distance with its
+    extra bits), and codes come from a word of 64 bits that is filled up. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
