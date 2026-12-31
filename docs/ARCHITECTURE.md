@@ -21,6 +21,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `compile_eval.blood` | Direct/indirect eval, global declaration instantiation, tagged templates |
 | `scope_dynamic.blood` | `with` and sloppy-eval scopes, name references, completion values, Annex B functions, mapped arguments |
 | `parse_early.blood` | Early errors about redeclared names |
+| `parse_order.blood` | Which error is the first in a text that is refused |
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
@@ -217,7 +218,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   wait, `never` none; the suites have to pass with both.
   The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
   parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
-  still finds its tree. What the
+  still finds its tree. The compiler of a script in which nothing was parsed since the last collection also gives up what finds names in it (`Compiler.rest`), and makes it anew when it is needed
+  (`StrPool.find_again`). What the
   body needs from around it has to be in `FuncNode` (`note_body`). A function whose parameters hold functions or classes does not wait, and neither
   does one that takes names for traces from around it. Programs in TypeScript, whose text changes after parsing, keep their trees; `BODE_DEFER=keep` does it for all.
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
@@ -413,11 +415,15 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 ### The limit of the heap
 
 `--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
-group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
+group allows counts, `lib/internal/memory_limits.js`, and there it is three quarters, since objects are larger than in V8) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
 `ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
+If a container (a control group) limits it, the system ends a program that is over that without a word. So after each collection bode asks how much the process has (`Vm.own_bytes`), and makes the next one
+due earlier if need be (`Vm.pace_to_group`): new objects may take the places of all that is dead, and garbage beyond that half of what is left up to 15/16 of the limit. Large TypeScript takes 480 MB
+without a limit and runs in a container of 370. It did so before, too, when the limit of the heap was half of the container and nobody looked at the process, but with 11 % more CPU time (5 % with 400 MB, none from
+450 on); and a program with 60 MB of living objects gave up in one of 130 MB, where Node runs in 115 (`tests/root/limited.js`).
 
 - **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of 20 elements
   and more (`BIG_LIST`), tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
@@ -425,6 +431,14 @@ If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may 
 - There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
 - `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
   notes into performance entries, `v8.GCProfiler` and trace events.
+
+### At rest
+
+A server that has done its work, or a program that waits for a second, holds the garbage since the last collection, and the places of all the garbage before: nothing asks for a collection when nothing is
+allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took: a request that comes meanwhile waits), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
+the last rest. It frees all that is dead at once instead of when its place is taken, drops the lists of blocks that machine code keeps, gives pages of the object table on which nothing lives back to the
+system (`release_pages`; never those of the library's image, which other threads share), and then what `malloc` has free. A small server that had 35 MB of its own has 14 after that, for 9 ms once; those of
+`tools/bench/memory.mjs` have a fifth to a third less.
 
 ### Large pages
 
@@ -540,6 +554,23 @@ An error of syntax is the one that V8 finds first, which is not always the first
 ends, so the error of a name that nobody declares is weighed against the one that ended the class: the earlier place wins. Texts of a program that are only a part of
 what is parsed, as for `Function(...)`, `vm.compileFunction()` and CommonJS files, come with a `Wrap`, which says where the program's own part is: nothing in
 there can end the parameters or the body early, and errors name no place outside of it. `tools/syntaxfuzz.mjs` and `tools/semfuzz.mjs` compare with Node.
+
+**The first error.** A text with several errors is refused for the one that stands first in it, as in V8. The parser finds most of them in order, but names that are declared twice only at the end of
+a block or function, where it is cheap. So `Parser.first_error` reads a refused text once more and notes each declaration as it comes (`parse_order.blood`): that finds `let a; let a` before what is
+wrong behind it, and after an error it still looks at the blocks and functions that are open. A sound text costs nothing of this.
+
+**Mistakes of V8 that bode does not make.** `tools/semfuzz.mjs` leaves them out (`STAYS`), each with its test of test262 or its place in the standard:
+
+- `yield*` and `for await` in async functions over an iterator that is not async, and `Iterator.concat`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
+- `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
+- An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
+- What a class extends is looked at before the keys of its members are evaluated, not after.
+- A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
+- `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
+- `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
+
+**Strict parts of sloppy functions.** All of a class is strict, also what it extends and the computed keys of its members, which belong to the code of the function around it. There the compiler (`FnState.head`)
+puts `Op.Strictly` before each instruction that asks whether its function is strict; the interpreter does both as one. Ordinary code has none of that.
 
 **Lengths** that a program can choose are checked before memory is taken: `Vm.fits` refuses a text that is too long before its pieces are put together, and not at the
 end, when all memory may be gone.
@@ -822,6 +853,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 
 - **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
   that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
+  time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
+  such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.
 - **Descriptors.** An engine closes those it opened and no others, as a number that is closed twice may be a file of another engine by then. Every descriptor
   that a native opens for JavaScript goes through `Vm.fd_num` or `fd_opened`, and every one that it closes through `fd_close` or `fd_closing`; a worker's are closed
   with its engine. Closing one of another thread gives `EBADF`, and `BODE_THREADS=log` prints a line for it: such a line without
@@ -1223,6 +1257,11 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
 - **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+- **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
+  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). One call of a native binds, runs and gives the result.
+- **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
+  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it.
+- **Registers are written in place.** A `Val` that a function gives back goes through the memory in parts and is read in one piece, which the processor waits for; so `Conn.column` gets the register and writes there.
 - **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
   a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
   database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
@@ -1234,6 +1273,12 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   RBU, although `PRAGMA compile_options` lists it as Node's does.
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
+- **Damaged files** are input like any other. A record is only read through what checks its header against the size of its cell
+  (`VCur.whole()` in `src/sql/vm.blood`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
+  "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
+  repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
+  Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses.
+- **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
   files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
   binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
@@ -1351,8 +1396,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 - **Without a client nothing is slower.** The interpreter's loop has no check for the debugger. `exec_debug` in
   `src/debug.blood` is a second loop that looks at each instruction before it runs. What leads there is `Op.Trap`,
   which is put over an instruction of `vm.code`: at a breakpoint, or, for a step, where the frames on the stack go on.
-  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes in tables beside the code of
-  programs; it adds no instructions.
+  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes beside the code of
+  programs, as packed bytes (`Notes`), since hardly anybody ever asks; it adds no instructions.
 - **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
   `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
   into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
@@ -1885,8 +1930,9 @@ What would be in the frame has another place until then. A scope that such a fun
 frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
 How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
-compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
+compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
@@ -1904,7 +1950,7 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A budget for the whole function* too (`GROWN_WHOLE`, `JitFun.spent`): what goes on after an exit is a piece of its own, with room of its own. A large `switch` that is left in dozens of ways
   would have dozens of large pieces; when the budget is spent each gets the usual room only.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
-  run eight times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
+  run three times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
 
 Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
@@ -2298,7 +2344,9 @@ children and threads (`last` 2).
   `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
 - **`BODE_HEAP=census`** (`heap_census.blood`) tells what lives at the end, before and after a full collection: objects by kind, their values, texts and code.
 - **`BODE_HEAP=parts`** (`heap_report.blood`) says at the end what the memory of the process went to: objects, properties, texts, tables of keys, syntax trees, records of
-  machine code. *Room* is what the tables have beyond that, most of which was never touched.
+  machine code. *Room* is what the tables have beyond that, most of which was never touched. It begins with what the system says: *own* is what counts for the limit of a container (no files, and machine code once, though it is mapped twice).
+  **`BODE_HEAP=peak`** says the same after each collection that finds 5 % more than ever before, where *dead* is what that collection is about to free.
+- **`tools/bench/memory.mjs`** measures programs and servers from outside: the most memory and that at the end, or ten seconds after a burst.
 - **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
 
 ## Testing
