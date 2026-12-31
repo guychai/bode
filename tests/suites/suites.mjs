@@ -74,7 +74,7 @@ export const SUITES = {
   cheerio: { version: '1.2.0', repo: 'cheeriojs/cheerio', commit: 'e3c7aaf9ed64fe3cb9a181e58a41c0fdd6dbfbfc', run: [['vitest']] },
   qs: { version: '6.17.2', repo: 'ljharb/qs', commit: '4250edaae73315825c221b700f372ec7f086855e', run: [['tape', 'test/**/*.js']] },
   'iconv-lite': { version: '1.1.0', repo: 'pillarjs/iconv-lite', commit: '13f4eec7abbabe0a8112e1fd2aac276729636fb4', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'node']] },
-  execa: { off: true, version: '10.2.1', repo: 'sindresorhus/execa', commit: '247faa0ff0641020e8790475989cee72df85d62b', run: [['test', '--test-concurrency=2', '--test-timeout=60000', 'test/!(fixtures|helpers)/*.js']], limit: 1200 },
+  execa: { version: '10.2.1', repo: 'sindresorhus/execa', commit: '247faa0ff0641020e8790475989cee72df85d62b', run: [['test', '--test-concurrency=2', '--test-timeout=60000', 'test/!(fixtures|helpers)/*.js']], limit: 1200 },
   'cross-spawn': { version: '8.0.0', repo: 'moxystudio/node-cross-spawn', commit: '58a1219a934a2089545a5be7d900d1a3260377b5', run: [['test', 'test/*.test.js', 'src/**/*.test.js']] },
   'path-to-regexp': { version: '9.0.1', repo: 'pillarjs/path-to-regexp', commit: 'fa86f5718a587553ac87bf293ef553fc41b8c7c5', install: VITE, run: [['vitest']] },
   sinon: { version: '22.1.0', repo: 'sinonjs/sinon', commit: 'ab289e92cdd76caf8cec2b0a8c9a391283e6c9df', prepare: [['npm', 'run', 'build-artifacts']], run: [['mocha', '--recursive', 'test/{src,issues,scripts}/**/*-test.js']] },
@@ -168,21 +168,20 @@ export const SUITES = {
   morgan: { version: '1.12.1', repo: 'expressjs/morgan', commit: 'b1272e70812dbc504321eeb5a43d14b0822c150d', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/morgan.js'], ['mocha', '--check-leaks', 'test/noColor.js']] },
   router: { version: '2.3.0', repo: 'pillarjs/router', commit: 'd4f4d863778a4db895b71c55aa8c26d45f61cf03', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
   supertest: { version: '7.3.2', repo: 'forwardemail/supertest', commit: 'aff97e7c8eed2ff88d650f6b451f04a321790f88', install: MOCHA_11, run: [['mocha', '--exit', '--require', 'should', '--check-leaks']] },
-  // (two and a half minutes with Node: it waits for name servers that are not there)
-  nodemailer: { off: true, version: '11.4.1', repo: 'nodemailer/nodemailer', commit: '64c22c11db250cd3ccbe07c9c1b97cb7e2baacb4', prepare: [['npm', 'run', 'build']], run: [['test', '--import=tsx', '--test-concurrency=1', '--test-force-exit', 'test/**/*{-test,.test}.ts']] },
+  nodemailer: { version: '11.4.1', repo: 'nodemailer/nodemailer', commit: '64c22c11db250cd3ccbe07c9c1b97cb7e2baacb4', prepare: [['npm', 'run', 'build']], run: [['test', '--import=tsx', '--test-concurrency=1', '--test-force-exit', 'test/**/*{-test,.test}.ts']] },
   mqtt: { version: '5.18.1', repo: 'mqttjs/MQTT.js', commit: 'd1c8c78b307ad0f389ab7fff03f624e45252bd17', prepare: [['npm', 'run', 'build:ts']], run: [['test', '-r', 'esbuild-register', '--test-concurrency=4', 'test/node/*.ts']], limit: 600 },
   aedes: { version: '2.2.1', repo: 'moscajs/aedes', commit: '70f005ca4bc6cb258050486ca91e0e39044a39f0', run: [['test', '--test-timeout=180000', 'test/*.js', 'test/*.cjs']] },
   ssh2: { version: '2.0.0', repo: 'mscdex/ssh2', commit: '5b50c54565fd3363d7f62a00a94107b0fd234dea', run: EACH('test/test-*.js'), marks: EACH_MARKS },
   dotenv: { version: '18.0.10', repo: 'motdotla/dotenv', commit: '7ed8f363671d3d2027b52cdce4b72b0004d0411a', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage', 'tests/**/*.js']] },
   which: { version: '7.0.0', repo: 'npm/node-which', commit: '297db11d58eebe01551ae0875a127a89ee63d2cb', run: [['tap', '--reporter=tap', '--no-coverage']] },
   'write-file-atomic': { version: '8.0.0', repo: 'npm/write-file-atomic', commit: 'b5546a225c9065b4418ad806f48d6a564efd9035', run: [['tap', '--reporter=tap', '--no-coverage']] },
-  'proper-lockfile': { off: true, version: '4.1.2', repo: 'moxystudio/node-proper-lockfile', commit: '9f8c303c91998e8404a911dc11c54029812bca69', run: [['jest', '--env', 'node', '--runInBand']] },
+  'proper-lockfile': { version: '4.1.2', repo: 'moxystudio/node-proper-lockfile', commit: '9f8c303c91998e8404a911dc11c54029812bca69', run: [['jest', '--env', 'node', '--runInBand']] },
   'signal-exit': { version: '4.1.0', repo: 'tapjs/signal-exit', commit: '458776d9cf8be89712aa1f7b45bb2163ce15ef4a', prepare: [['sh', '-c', 'npx tsc -p tsconfig.json; npx tsc -p tsconfig-esm.json; bash scripts/fixup.sh']], run: [['tap', '--reporter=tap', '--no-coverage']] },
   'node-pty': { version: '1.1.0', repo: 'microsoft/node-pty', commit: '1def5774632305246fe21f0f69e23a664d6c5910', prepare: [['npm', 'run', 'build'], ['gyp', 'rebuild']], run: [['mocha', '--exit', 'lib/*.test.js']], env: { NODE_ENV: 'test' } },
   tinypool: { version: '2.2.0', repo: 'tinylibs/tinypool', commit: '2ed306417986823e7a7989fd392e9cbfeee1b0c1', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   // (with Node a few tests about ends of workers fail now and then)
   workerpool: { version: '10.0.3', repo: 'josdejong/workerpool', commit: '601124cf86602c1ac88c273a8f99e9c40bea0f16', install: MOCHA_11, prepare: [['npx', 'rollup', '-c', 'rollup.config.mjs']], run: [['mocha', '--retries', '4', 'test']] },
-  'source-map-support': { off: true, version: '0.5.21', repo: 'evanw/node-source-map-support', commit: '888339343236f0912ddc2f635e356e4ed9c0ddf3', install: MOCHA_11, run: [['mocha']] },
+  'source-map-support': { version: '0.5.21', repo: 'evanw/node-source-map-support', commit: '888339343236f0912ddc2f635e356e4ed9c0ddf3', install: MOCHA_11, run: [['mocha']] },
   pirates: { version: '4.0.7', repo: 'danez/pirates', commit: 'ecd5f6cd8491c4f0e496f98ed18fb073257a0444', run: [['plain', 'node', 'node_modules/ava/cli.js']] },
   // ends before the last file is done, in Node too, and each time with another one left
   concurrently: { off: true, version: '10.1.0', repo: 'open-cli-tools/concurrently', commit: '9ff595070014927c2e7f30e97f740ee96b85430f', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'unit', 'lib/']] },
@@ -196,6 +195,7 @@ export const SUITES = {
   reusify: { version: '1.1.0', repo: 'mcollina/reusify', commit: 'b2b16eef390ac330068c1ccea4fdec233f4d0f6a', run: [['tape', 'test.js']] },
   'secure-json-parse': { version: '4.1.1', repo: 'fastify/secure-json-parse', commit: 'b5fc694ae2f1407667da651ec8765335994dbd2a', run: [['tape', 'test/*.test.js']] },
   tinyglobby: { version: '0.2.17', repo: 'SuperchupuDev/tinyglobby', commit: 'f80cb8448dc5058f38bc25642375c1934112c7ba', prepare: [['npm', 'run', 'build']], run: [['test', 'test/**/*.ts']] },
+  // (its version of mock-fs does not start with Node 26)
   fdir: { off: true, version: '6.5.0', repo: 'thecodrr/fdir', commit: '14c678e70e714f32e511cdf24c8d2392ac25ba0f', install: [['npm', 'install'], ['npm', 'install', '--no-save', 'vite@5']], prepare: [['npm', 'run', 'build']], run: [['vitest', '__tests__/']] },
   'fast-glob': { version: '3.3.3', repo: 'mrmlnc/fast-glob', commit: '48687898dd26d4e935a0e5ecf6720e7c5aeac15d', install: MOCHA_11, prepare: [['sh', '-c', 'npx tsc; true']], run: [['mocha', 'out/**/*.spec.js', '-s', '0'], ['mocha', 'out/**/*.e2e.js', '-s', '0']] },
   picomatch: { version: '4.0.7', repo: 'micromatch/picomatch', commit: '6bb40679c218cefba5d4e9662408c5fdf699a8bb', install: MOCHA_11, run: [['mocha']] },
@@ -207,7 +207,7 @@ export const SUITES = {
   'node-gyp': { version: '13.2.0', repo: 'nodejs/node-gyp', commit: '6eb30adbf676daa2d862a5bd85242c0234e85604', install: MOCHA_11, run: [['mocha', '--timeout', '30000', 'test/test-!(download|install)*']], env: { NODE_GYP_NULL_LOGGER: 'true' } },
   'cls-hooked': { version: '4.2.2', repo: 'jeff-lewis/cls-hooked', commit: 'd2b89a1a77260ff5ede511d883d0088aa4511fb5', install: MOCHA_11, run: [['mocha', '--exit', 'test/*.js'], ['tap', '-R', 'tap', '--no-coverage', 'test/tap/*.tap.js']] },
   opossum: { version: '10.0.0', repo: 'nodeshift/opossum', commit: '6c00a87a021daae4639408e1645abb69a530a841', run: [['tape', 'test/*.js']] },
-  c8: { off: true, version: '12.0.0', repo: 'bcoe/c8', commit: 'ae5a0cf4349b92cac910cf7275e724ab7a725b9d', install: MOCHA_11, run: [['mocha', '--timeout=10000', './test/*.js']], env: { TS_NODE_SKIP_PROJECT: 'true' } },
+  c8: { version: '12.0.0', repo: 'bcoe/c8', commit: 'ae5a0cf4349b92cac910cf7275e724ab7a725b9d', install: MOCHA_11, run: [['mocha', '--timeout=10000', './test/*.js']], env: { TS_NODE_SKIP_PROJECT: 'true' } },
   minipass: { version: '7.1.3', repo: 'isaacs/minipass', commit: 'ab4b3b05d0d557ac6bb178f38501b11d0c96454e', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@typescript/native-preview@7.0.0-dev.20251213.1']], prepare: [['npx', 'tshy']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'fs-minipass': { version: '3.0.3', repo: 'npm/fs-minipass', commit: '8348d32797eadf1bad05fae1d8ba2af3da53cd44', run: [['tap', '--reporter=tap', '--no-coverage']] },
   cacache: { version: '21.0.2', repo: 'npm/cacache', commit: '12f2d6e48e9e344ca90fbcd2d3ce8c4b8b1b40eb', run: [['tap', '--reporter=tap', '--no-coverage']] },
@@ -222,7 +222,7 @@ export const SUITES = {
   'import-in-the-middle': { version: '3.7.2', repo: 'nodejs/import-in-the-middle', commit: 'cb45ef5a1f0c0ec1e4c71be4e5242b6b7e5070c4', run: [['marks', 'sh', '-c', 'npx imhotap --files test/{hook,low-level,other,get-esm-exports,register,wrapper}/*']], marks: /^(?<mark>not ok|(?<pass>ok)) (?<id>.*)$/gm },
   'require-in-the-middle': { version: '8.0.1', repo: 'nodejs/require-in-the-middle', commit: '2d6cbd8f213cd51727ed6b7cee342b10b7e1456f', run: [['tape', 'test/*.js'], ['plain', 'node', 'test/babel/babel-register.js']] },
   'tar-fs': { version: '3.1.5', repo: 'mafintosh/tar-fs', commit: '50e6f7dba9c1aa3e1db0b674547c4c07958cf268', run: [['printed', 'node', 'node_modules/brittle/cmd.js', 'test/index.js']] },
-  'node-cron': { off: true, version: '4.7.0', repo: 'node-cron/node-cron', commit: '198b6aa0bb54ebfae692708a1baf714cbae3be98', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
+  'node-cron': { version: '4.7.0', repo: 'node-cron/node-cron', commit: '198b6aa0bb54ebfae692708a1baf714cbae3be98', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   jsonfile: { version: '6.2.1', repo: 'jprichardson/node-jsonfile', commit: '97478af83f115359c331119330b418dfb7c5a6e7', install: MOCHA_11, run: [['mocha']] },
   ioredis: { version: '6.2.0', repo: 'redis/ioredis', commit: 'e41374b52a2c86973ec4ce1c2e81672392eb815e', env: { TS_NODE_TRANSPILE_ONLY: 'true', NODE_ENV: 'test' }, run: [['mocha', '--no-experimental-strip-types', 'test/unit/**/*.ts']] },
   'on-finished': { version: '2.4.2', repo: 'jshttp/on-finished', commit: '9a73f9c1c0b7a17c84b7d68ac5212b11a272cd6a', run: [['mocha', '--check-leaks', 'test/']] },
@@ -251,7 +251,7 @@ export const SUITES = {
   merge2: { version: '1.4.1', repo: 'teambition/merge2', commit: 'a7300d42983d668f61d751ad2bfc42c880a29a36', run: [['marks', 'npx', 'tman']], marks: SPEC_MARKS },
   pg: { version: '8.23.1', repo: 'brianc/node-postgres', commit: '0980cefebe0ae461da8883703be049fe13ca96cf', prepare: [['sh', '-c', 'npx tsc --build; true']], run: EACH('packages/pg/test/unit/*/*-tests.js'), marks: EACH_MARKS },
   'csv-parse': { version: '7.0.3', repo: 'adaltas/node-csv', commit: '594c6469c4a7376c1048d13c47859c2f91674206', run: [['marks', 'sh', '-c', 'cd packages/csv-parse && npx mocha --reporter spec "test/**/*.{js,ts}"']], marks: SPEC_MARKS },
-  'engine.io': { off: true, version: '6.6.13', repo: 'socketio/socket.io', commit: '563ba94b2a215fdee71e47e80be1290342dba0e3', prepare: [['sh', '-c', 'for p in engine.io-parser engine.io-client engine.io; do npm run compile --workspace=$p; done']], run: [['marks', 'sh', '-c', 'cd packages/engine.io && npx mocha --reporter spec']], marks: SPEC_MARKS },
+  'engine.io': { version: '6.6.13', repo: 'socketio/socket.io', commit: '563ba94b2a215fdee71e47e80be1290342dba0e3', prepare: [['sh', '-c', 'for p in engine.io-parser engine.io-client engine.io; do npm run compile --workspace=$p; done']], run: [['marks', 'sh', '-c', 'cd packages/engine.io && npx mocha --reporter spec']], marks: SPEC_MARKS },
   'socket.io': { version: '4.8.4', repo: 'socketio/socket.io', commit: 'c239eb5d8945cee40a696a26e4aca00016f9565f', prepare: [['sh', '-c', 'for p in socket.io-component-emitter engine.io-parser engine.io-client engine.io socket.io-adapter socket.io-parser socket.io-client socket.io; do npm run compile --workspace=$p; done']], run: [['marks', 'bash', '-O', 'extglob', '-c', 'cd packages/socket.io && npx mocha --exit --reporter spec --import=tsx test/!(index|uws|socket.io.test-d).ts']], marks: SPEC_MARKS },
   // (the repository has some of its files for protocols in submodules of a gigabyte, the package has them as well)
   'grpc-js': { version: '1.14.7', repo: 'grpc/grpc-node', commit: '5e0c170d4c3ccb7c027344663c009fde8db8bee9',
@@ -285,7 +285,7 @@ export const SUITES = {
   nopt: { version: '10.0.1', repo: 'npm/nopt', commit: '307cf92cf2a94c849a4eed7fb61586cb476ebaf4', run: [['test', 'test/**/*.js']] },
   'source-map-js': { version: '1.3.0', repo: '7rulnik/source-map-js', commit: '5fef0c21dba03277e97d5bf22fc9e18d77342c5b', run: [['test', 'test/test-*.js']] },
   // (its tests of the time that hostile patterns take end late: short texts added in turns to the same one, and `indexOf` of one character, take several times what V8 needs)
-  'brace-expansion': { off: true, version: '5.1.6', repo: 'juliangruber/brace-expansion', commit: '40cafd25f50fadaeaa32350692b69fc2bebb521b', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  'brace-expansion': { off: true, random: /\d+(?:\.\d+)?(?:e-\d+)?(?=ms\))/g, version: '5.1.6', repo: 'juliangruber/brace-expansion', commit: '40cafd25f50fadaeaa32350692b69fc2bebb521b', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'balanced-match': { version: '5.0.2', repo: 'juliangruber/balanced-match', commit: 'b3ca96de4ab538c94a086c37daa1bfeab3d5d450', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   yallist: { version: '5.0.0', repo: 'isaacs/yallist', commit: 'a082c2dd872bb3cd8fb92359ed66605064957cd4', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   isexe: { version: '4.0.0', repo: 'isaacs/isexe', commit: '2e7df7dabc4f68e88cf6b32b9029225ba52c6b0c', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
@@ -387,7 +387,7 @@ export const SUITES = {
   nest: { version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   // (its part in Rust is the one that npm has)
   // (two minutes with each)
-  rollup: { off: true, version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
+  rollup: { version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
     prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']], random: /(?<=> generates )\w+(?= from the cache)/ },
   // (the program in Go is the one that npm has)
   esbuild: { version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
