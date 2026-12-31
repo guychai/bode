@@ -45,7 +45,7 @@ Pre-alpha: do not run anything important on it.
 
 ## Build
 
-On Linux (x86-64, or arm64 without machine code, see below) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
+On Linux (x86-64, or arm64, see below) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
 older ones cannot read the profile that bode is built by, and `tools/build.sh` does without it then and says so. [mise](https://mise.jdx.dev) installs the versions of Blood and
 Node that `mise.toml` names; without it, any Blood of that version will do.
 
@@ -57,7 +57,7 @@ tools/build.sh       # produces ./bode
 
 The binary runs on Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on, and on x86-64 processors from about 2009 on (x86-64-v2: SSE4.2 and POPCNT). WebAssembly is interpreted, and much slower, on those without BMI2 and LZCNT, that is, before about 2013.
 
-On Linux with arm64, `tools/build.sh` makes a bode that does all the same, native addons included, but has no JIT yet: JavaScript is interpreted there, which makes programs that compute much slower.
+On Linux with arm64, `tools/build.sh` makes a bode that does all the same, native addons and the JIT included. Only WebAssembly and cryptography have no machine code there yet, and are slower for it.
 It is tried on GitHub's machines with Ubuntu 24.04, on AlmaLinux 8 there, and with pages of 64 KB in an emulator.
 
 ## test262

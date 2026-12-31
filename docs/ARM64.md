@@ -45,7 +45,7 @@ Only `src/jit_asm_arm64.blood` knows arm64. `Asm`'s methods go there where `ARM6
 | **Pages** | 4 KB | by the kernel, `page_size()` |
 | **Order of memory** | all writes in order | machine code belongs to one engine and reads nothing of others but flags that need no order; `Atomics` are functions in Blood |
 
-WebAssembly's machine code and that of cryptography write opcodes of x86-64 themselves (`Asm.rr`, `rm`, `vex`). They stay off (`HAS_X64`).
+WebAssembly's machine code and that of cryptography write opcodes of x86-64 themselves (`Asm.rr`, `rm`, `vex`). They stay off there.
 
 ## How it is tested
 
