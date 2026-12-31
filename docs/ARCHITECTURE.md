@@ -138,6 +138,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   string is known only while machine code runs: `WORDS_SUMS` names the strings that such an addition made. Every other read of the variable (`JitFun.shares`) forgets them, unless it only looks at the
   length or compares, and so do the way into machine code, `Vm.concat` and collections; then the next addition makes a new string. So **whatever new way reads a local without `Op.GetLocal` has to call
   `Jc.shares_text`**. The interpreter never writes behind a text and needs to know nothing. Where the variable is not read again (`return r + x`, `SUM_LEAVES`), the last piece goes in there as well.
+- **And the text in a variable that functions share**, as in `const push = (s) => { out += s; }`: `SUM_SHARED`, only where what is added is a constant, another variable or a sum of these, so that nothing runs between the
+  read and the addition, and not in modules or where `eval` may read it. One such string at a time is known (`WORDS_SHARED_SUM`). As any function may read the variable, each read of any variable of a scope in
+  machine code forgets it (`Vm.jit_shares_out`), but for the reads of the addition itself (`JitFun.outs`), and so does the interpreter when it begins or goes on after machine code
+  (`Vm.forget_shared_sum`). **Whatever new way reads a variable of a scope has to do that too.** `tests/smoke/shared_texts.js`, pattern 167.
 - **Pieces without a string.** `slice`, `substring` and `substr` whose result is the second operand of a sum are done together with it (`jit_shared_piece`): the units go from where they are right behind the sum,
   or with a short first operand into the new string. `tests/smoke/growing_texts.js` and pattern 166 of `jitfuzz` have both, with others that hold on to what was there before.
 - **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
