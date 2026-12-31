@@ -32,10 +32,10 @@ out('only strings', /[\q{abcd|bcd|cd}]/v, words);
 out('both cases', /[\q{ABCD|abc|aB|kELVIN|ke|\u017Ftrass|zZ}k]/giv, words);
 out('backwards', /(?<=^[\q{ABCD|abc|bc|ab|d}]+)(.?)/giv, words);
 out('captured', /([\q{abcd|abc|ab}])(\1)?/v, words);
-const many = Array.from({ length: 500 }, (_, i) => i.toString(26).replace(/\d/g, (d) => 'qrstuvwxyz'[d]) + (i % 3 ? '-' : ''));
+const many = Array.from({ length: 500 }, (_, i) => i.toString(26).replace(/\d/g, (d) => 'qrstuvwxyz'[d]) + (i % 3 ? '_' : ''));
 const re = new RegExp(`^[\\q{${many.join('|')}}]`, 'v');
 let sum = 0;
-for (let i = 0; i < 700; i++) { const m = re.exec(i.toString(26).replace(/\d/g, (d) => 'qrstuvwxyz'[d]) + (i % 2 ? '-' : 'k')); sum = sum * 31 + (m ? m[0].length : 9) | 0; }
+for (let i = 0; i < 700; i++) { const m = re.exec(i.toString(26).replace(/\d/g, (d) => 'qrstuvwxyz'[d]) + (i % 2 ? '_' : 'k')); sum = sum * 31 + (m ? m[0].length : 9) | 0; }
 console.log('many', sum);
 console.log('long', new RegExp(`^[\\q{${'ab'.repeat(3000)}|${'ab'.repeat(2999)}ac}]$`, 'v').test('ab'.repeat(2999) + 'ac'));
 console.log('prefixes', new RegExp(`^[\\q{${Array.from({ length: 200 }, (_, i) => 'a'.repeat(i + 1)).join('|')}}]b`, 'v').exec('a'.repeat(150) + 'b')[0].length);
