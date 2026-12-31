@@ -49,8 +49,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
-| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in a `std.bigint.BigInt`: `vm.small_value`, `vm.big`) and BigInt abstract ops |
-| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `std.bigint`; `tools/bigintfuzz.mjs` compares them with Node |
+| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in memory for words that is used again: `vm.small_value`, `vm.big`) and BigInt abstract ops |
+| `limbs.blood` | Numbers without a sign as words of 64 bits: sums, products (Karatsuba from 32 words), squares, division by an inverse that is calculated once |
+| `big.blood` | `Big`, a number of any size with its sign, for the engine and the library; the operators with a place for the result (`words_op`); texts |
+| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `limbs.blood`; `tools/bigintfuzz.mjs` compares them with Node |
 | `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
 | `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
@@ -1758,7 +1760,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
-| `jit_big` | BigInts of less than 64 bits: operators, comparisons, `asIntN`, `asUintN`, literals |
+| `jit_big` | BigInts: operators, comparisons, `asIntN`, `asUintN`, literals; those of less than 64 bits in place, others by a call of `words_op` |
 | `jit_unmade` | Objects that are taken apart where they are made, and so never are |
 | `jit_dataview` | The methods of DataView that read and write a number, and its length, offset and buffer |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
@@ -2220,9 +2222,14 @@ translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
-reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. A BigInt that is not `small`, a result
-of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. Where one is not `small` or the
+result has more than 64 bits, the code takes a free cell that has memory for as many words and calls `bode_big_op`, which writes the result there and asks for no memory of its own: numbers of up to 192 words (12,288 bits).
+Comparisons go over the words in machine code. What is larger, `**`, a division by zero, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
 `vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
+
+Cells with memory for words are of seven sizes (`WIDE_ROOM`), and those that a collection frees keep it, in a list for each size whose heads stand in `vm.jit.words`, so that a sum of 256 bits takes neither `malloc` nor
+a list of words made for the moment. What lies there unused beyond `WIDE_KEEP` goes back at a collection. A divisor keeps its inverse in its cell (`n`): `x % p` with the same `p` over and over calculates it once.
+None of this takes the same time for all numbers. `node:crypto` has its own (`crypto_bn.blood`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. Without a layout, or in a

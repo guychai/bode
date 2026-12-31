@@ -59,6 +59,43 @@ function* results() {
       'truth': !a, 'key': new Map([[a, 1]]).get(BigInt(a.toString())), 'asIntN': BigInt.asIntN(n, a), 'asUintN': BigInt.asUintN(n, a), 'cells': `${cells} ${unsigned}`, 'text': a.toString(16) };
     for (const [name, x] of Object.entries(got)) yield `edge ${i} ${name} of ${a} and ${b}, ${n} bits, ${by}: ${short(x)}`;
   }
+  // the sizes that cryptography calculates with, in small functions that are machine code soon: the same variable on both sides too, results that take the place of
+  // an operand, and numbers whose words are all ones or zeros
+  const ops = {
+    '+': (a, b) => a + b, '-': (a, b) => a - b, '*': (a, b) => a * b, '/': (a, b) => a / b, '%': (a, b) => a % b, '&': (a, b) => a & b, '|': (a, b) => a | b, '^': (a, b) => a ^ b,
+    'square': (a) => a * a, 'a - a': (a) => a - a, 'a % a': (a) => a % a, 'a / a': (a) => a / a, 'a ^ a': (a) => a ^ a, '-a': (a) => -a, '~a': (a) => ~a, '++': (a) => ++a, '--': (a) => --a,
+    'mulmod': (a, b, c) => (a * b) % c, 'reduced': (a, b, c) => { const r = (a * b - b) % c; return r >= 0n ? r : c + r; }, 'mask': (a, b, c, n) => a & ((1n << n) - 1n),
+    '<<': (a, b, c, n) => a << n, '>>': (a, b, c, n) => a >> n, '<< -n': (a, b, c, n) => a << -n, 'asUintN': (a, b, c, n) => BigInt.asUintN(Number(n), a), 'asIntN': (a, b, c, n) => BigInt.asIntN(Number(n), a),
+    'order': (a, b) => `${a < b}${a <= b}${a > b}${a >= b}${a === b}${a !== b}${a === a}${a < a}`, 'double': (a) => Number(a), 'order with doubles': (a, b) => `${a < Number(b)}${a == Number(b)}`,
+    'hex': (a) => `${a.toString(16)} ${BigInt(`0x${(a < 0n ? -a : a).toString(16)}`)}`, 'decimal': (a) => a.toString() === `${BigInt(a.toString())}`,
+    'power': (a, b, c) => { let r = 1n, x = a % c, e = b & 0xFFFFFn; while (e > 0n) { if (e & 1n) r = (r * x) % c; x = (x * x) % c; e >>= 1n; } return r; },
+    'sum': (a, b) => { let s = a; for (let i = 0; i < 5; i++) { s += b; s = s * 3n; s -= a; } return s; },
+  };
+  const words = () => {
+    const n = 1 + (below(3) ? below(9) : below(66)), cut = below(3) ? 0n : BigInt(below(64));
+    let x = 0n;
+    const kind = below(4);
+    for (let i = 0; i < n; i++) x = (x << 64n) | (kind || below(3) === 0 ? (BigInt(bits()) << 32n) | BigInt(bits()) : below(2) ? 0xFFFFFFFFFFFFFFFFn : 0n);
+    x >>= cut;
+    return below(4) ? x : -x;
+  };
+  const names = Object.keys(ops);
+  for (let i = 0; i < count / 50; i++) {
+    const list = [];
+    for (let k = 0; k < 24; k++) list.push(k % 4 === 3 ? list[k - 1] * list[k - 2] + BigInt(below(3) - 1) : words() || 1n);
+    for (const name of names) {
+      const f = ops[name], h = createHash('sha1');
+      for (let round = 0; round < 8; round++) {
+        for (let k = 0; k < 24; k++) {
+          const a = list[k], b = list[(k + round) % 24], c = list[(k + 7) % 24], n = BigInt((k * 37 + round * 64 + i) % 700);
+          let r;
+          try { r = f(a, b, c, n); } catch (e) { r = `${e.name}: ${e.message}`; }
+          h.update(`${typeof r === 'bigint' ? r.toString(32) : r},`);
+        }
+      }
+      yield `sizes ${i} ${name}: ${h.digest('hex')}`;
+    }
+  }
 }
 
 if (args.includes('--results')) {
