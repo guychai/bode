@@ -123,12 +123,16 @@ pub struct FnState {
     outer_pc: u32 = 0
     /// See `is_once`.
     once: bool = false
+    /// How many `try` statements are around the present place.
+    tries: u32 = 0
 }
 
 pub struct Compiler {
     ast: Ast
     /// Nobody wants the value of the expression that comes next.
     drops: bool = false
+    /// The value `x` in `r += x`, or `r + x` in `r = r + x`, that `sums_up` said yes to.
+    onto: u32 = 4294967295
     /// Pool id -> VM atom.
     atoms: Vec<u32>
     protos: Vec<FuncProto>
@@ -1735,6 +1739,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
     let fi = c.f()
     let rec: u32 = NONE
     let jtry_fin: u32 = NONE
+    c.fns[fi].tries += 1
     if finalizer != NONE {
         rec = c.fns[fi].finallies.len().to_u32()
         c.fns[fi].finallies.push(FinallyRec { entries: [], exits: [] })
@@ -1773,6 +1778,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
     } else {
         c.compile_stmt(block)?
     }
+    c.fns[fi].tries -= 1
     if finalizer != NONE {
         if handler != NONE { c.count_after(handler) }
         c.enter_finalizer(rec, jtry_fin)
@@ -2102,6 +2108,8 @@ priv fn Compiler.is_short(c: Compiler, e: u32) -> bool {
 priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fails { SyntaxError } {
     let around: Vec<u32> = []
     let first = e
+    let stays = c.onto == e
+    c.onto = NONE
     loop {
         match c.node(first) {
             .Binary { op, l, .. } if op != OP_PRIVATE_IN => { if c.number_of(first, 6) is .Some(_) { break }; around.push(first); first = l },
@@ -2127,6 +2135,7 @@ priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fail
                 if op == P_PLUS {
                     if c.is_sum(l) { part = SUM_OURS }
                     if around.len() > 0 && c.is_sum(around[around.len() - 1]) { part = part | SUM_GOES_ON }
+                    if stays { part = SUM_STAYS }
                 }
                 let _ = c.emit(if part == 0 { binary_op(op) } else { Op.AddPart(part) })
             },
@@ -2137,6 +2146,45 @@ priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fail
 
 /// Whether this is `x + y`, which gives what it makes to nobody but who asks for it. (One of numbers alone is never made.)
 priv fn Compiler.is_sum(c: Compiler, e: u32) -> bool { c.node(c.unparen(e)) is .Binary { op, .. } && op == P_PLUS }
+
+/// `r += x` or `r = r + x + y`, whose value nobody wants, where `r` is a variable that no other function sees and that nothing in `x` and `y` reads: gives that `x` or
+/// `r + x + y`. Then the text in `r` may grow where it is, if machine code made it and nobody else has it (SUM_STAYS). NONE for anything else.
+priv fn Compiler.sums_up(c: Compiler, e: u32) -> u32 {
+    let .Assign { op, target, value } = c.node(c.unparen(e)) else { return NONE }
+    if op != P_PLUS_ASSIGN && op != P_ASSIGN || c.any_dyn { return NONE }
+    let .Ident(id) = c.node(c.unparen(target)) else { return NONE }
+    let name = c.atom(id)
+    if op == P_PLUS_ASSIGN { return if c.is_own(name) && !c.has_name(value, name) { value } else { NONE } }
+    let at = value
+    let n: u32 = 0
+    loop {
+        let .Binary { op: P_PLUS, l, r } = c.node(at) else { break }
+        if c.has_name(r, name) { return NONE }
+        n += 1
+        at = l
+    }
+    // (with more than one, a part is there already when the next one throws: that must be the end of `r`)
+    if n == 0 || (n > 1 && c.fns[c.fns.len() - 1].tries > 0) { return NONE }
+    let .Ident(first) = c.node(at) else { return NONE }
+    if c.atom(first) == name && c.is_own(name) { value } else { NONE }
+}
+
+/// Whether `name` is a variable here that can be assigned to, and that no other function sees.
+priv fn Compiler.is_own(c: Compiler, name: u32) -> bool {
+    c.resolve(name) is .Local { kind, .. } && kind != BK_CONST && kind != BK_CLASS_INNER && kind != BK_CALLEE
+}
+
+/// Whether `name` is somewhere in this expression, functions in it aside.
+priv fn Compiler.has_name(c: Compiler, e: u32, name: u32) -> bool {
+    let work: Vec<u32> = [e]
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        if c.node(n) is .Ident(id) { if c.atom(id) == name { return true } }
+        c.children(n, mut work)
+    }
+    false
+}
 
 pub fn binary_op(op: u8) -> Op {
     match op {
@@ -2248,6 +2296,7 @@ priv fn Compiler.compile_unused(mut c: Compiler, e: u32) needs { Stack } fails {
         if c.compile_taken_apart(target, value, false)? { return }
     }
     c.drops = c.node(c.unparen(e)) is .Update { .. }
+    c.onto = c.sums_up(e)
     c.compile_expr(e)?
     let _ = c.emit(Op.Pop)
 }
