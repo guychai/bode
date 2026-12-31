@@ -1,0 +1,66 @@
+'use strict';
+// Details of several modules that no test of Node looks at. lib_details.txt is what Node prints.
+const assert = require('assert'), dns = require('dns'), http = require('http'), net = require('net'), util = require('util');
+const { Console } = require('console'), { getDiffieHellman } = require('crypto'), { postMessageToThread } = require('worker_threads'), { Readable, Writable } = require('stream');
+const lines = [], waiting = [];
+const show = (v) => (v instanceof Error ? `${v.name} [${v.code}] ${v.message}` : util.inspect(v, { breakLength: Infinity }));
+const now = (name, f) => { let r; try { r = show(f()); } catch (e) { r = `throws ${show(e)}`; } lines.push(`${name}: ${r}`); };
+const later = (name, f) => { const i = lines.push('') - 1; waiting.push((async () => { try { lines[i] = `${name}: ${show(await f())}`; } catch (e) { lines[i] = `${name}: rejects ${show(e)} ${show(e?.cause)}`; } })()); };
+
+// EventTarget: arguments that are none
+const target = new EventTarget(), nothing = () => {};
+for (const v of [1, 'x', true, null, undefined]) {
+  now(`add, options ${v}`, () => target.addEventListener('a', nothing, v));
+  now(`remove, options ${v}`, () => target.removeEventListener('a', nothing, v));
+  now(`remove, listener ${v}`, () => target.removeEventListener('a', v));
+}
+now('add, no listener and an aborted signal', () => target.addEventListener('a', 1, { signal: AbortSignal.abort() }));
+{ let calls = 0; const f = () => { calls++; }; target.addEventListener('b', f, true); target.removeEventListener('b', f, { capture: 1 }); target.dispatchEvent(new Event('b')); now('capture has to be true', () => calls); }
+
+// what is printed
+const mix = (Base) => class extends Base {};
+class Plain extends Map {}
+class Mixed extends mix(Map) {}
+class Commented /* ( */ extends Map {}
+now('classes', () => [Plain, Mixed, Commented]);
+now('iterators of URLSearchParams', () => [new URLSearchParams('a=1&b=2').entries(), new URLSearchParams(`${'a'.repeat(50)}=${'b'.repeat(50)}&c=d`).entries()].map((i) => util.inspect(i)));
+now('parseArgs(null)', () => util.parseArgs(null));
+now('parseArgs(1)', () => Object.keys(util.parseArgs(1)));
+now('parseArgs, a number', () => util.parseArgs({ args: [1] }));
+
+// styleText asks the stream how many colours it has
+delete process.env.FORCE_COLOR; delete process.env.NO_COLOR; delete process.env.NODE_DISABLE_COLORS;
+const terminal = (depth) => Object.assign(new Writable(), { isTTY: true, getColorDepth: () => depth });
+for (const depth of [1, 4]) now(`styleText, depth ${depth}`, () => util.styleText('red', 'x', { stream: terminal(depth) }));
+now('styleText, no stream', () => util.styleText('red', 'x', { stream: { isTTY: true, write() {} } }));
+now('styleText, null', () => util.styleText('red', 'x', { validateStream: null, stream: null }).includes('x'));
+
+// assert
+const failure = (f) => { try { f(); } catch (e) { return e; } return undefined; };
+{ const e = new Error('a'), f = failure(() => assert.equal(e, new Error('b'))); now('assert.equal of errors keeps copies', () => [f.actual === e, f.actual.message, f.actual.stack]); }
+for (const v of [undefined, null, 0, 'x']) now(`assert.fail(${v})`, () => failure(() => assert.fail(v)).generatedMessage);
+
+// console
+let out = '';
+const console2 = new Console({ stdout: new Writable({ write(c, e, done) { out += c; done(); } }) });
+now('table, properties are looked at first', () => console2.table('a', 'x'));
+process.removeAllListeners('warning').on('warning', (w) => { if (w.message.startsWith('Count')) lines.push(w.message); });
+console2.count(null); console2.countReset(null); console2.count('q'); console2.countReset('q');
+
+// Buffer, crypto, http, net
+now('write, offset', () => Buffer.alloc(2).write(1, -1));
+now('write, encoding', () => Buffer.alloc(2).write(1, 'x'));
+now('write, text', () => Buffer.alloc(2).write(1, 0));
+now('getDiffieHellman(1)', () => getDiffieHellman(1));
+now('options of an agent', () => new http.Agent({ timeout: 5 }).options);
+later('address of a server that could not listen', () => new Promise((resolve) => { const s = net.createServer(); s.on('error', () => resolve(s.address())); s.listen('./no/such/folder'); }));
+
+// streams, dns, threads, locks
+for (const f of ['take', 'drop']) later(`${f}, aborted`, () => Readable.from([1])[f](1, { signal: AbortSignal.abort('why') }).toArray());
+later('toArray, aborted', () => Readable.from([1]).toArray({ signal: AbortSignal.abort('why') }));
+later('reverse, whatever the server says', () => { const r = new dns.promises.Resolver({ timeout: 100, tries: 1 }); r.setServers(['127.0.0.1:1']); return r.reverse('192.0.2.1'); });
+for (const v of ['x', undefined]) later(`postMessageToThread(${v})`, () => postMessageToThread(v, 1));
+for (const o of [1, null, { mode: 'x' }, { signal: 1 }, { signal: {} }]) later(`locks.request, ${show(o)}`, () => navigator.locks.request('a', o, () => 'got it'));
+later('locks.request, a symbol', () => navigator.locks.request(Symbol('a'), () => 1));
+
+setImmediate(async () => { await Promise.all(waiting); console.log(lines.join('\n')); console.log(JSON.stringify(out)); });
