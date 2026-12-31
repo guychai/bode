@@ -1203,6 +1203,65 @@ pub fn Jc.append(mut c: Jc, d: u8, n: u8, v: u64, slow: u32) {
     c.drop_lengths()
 }
 
+/// The registers for `append_counted`: the address of the array, where its elements are and how many, and the same two for afterwards.
+@derive(Copy)
+pub struct Counted { d: u8, p: u8, n: u8, to: u8, own: u8 }
+
+/// Takes them, for the array in slot `i`. This comes before the way out is made (`other_way`): that one still has the slots where they are now, and a register that is taken
+/// after it can be one of theirs.
+pub fn Jc.count(mut c: Jc, i: u64) -> Counted {
+    let d = c.object_at(i)
+    let (p, n) = c.elements(i)
+    let to = if c.rc[p.to_u64()] > 1 { c.take() } else { p }
+    let own = if c.rc[n.to_u64()] > 1 { c.take() } else { n }
+    Counted { d, p, n, to, own }
+}
+
+/// The same for the array in slot `i`, with the registers of `count`: where its elements are and how many stays known, so that in a loop no round waits for what the last
+/// one wrote. `own` has the number afterwards.
+pub fn Jc.append_counted(mut c: Jc, i: u64, at: Counted, v: u64, slow: u32) {
+    let l = c.l
+    let elems = l.o_elems.to_i32()
+    let Counted { d, p, n, to, own } = at
+    let id = c.known_as(i)
+    let room = c.a.label()
+    c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    if to != p { c.a.mov(to, p) }
+    c.a.cmp_m(n, mem(d, elems + 16))
+    c.a.jcc(CC_B, room)
+    // or they are in the object itself, and there is room
+    let full = c.a.label()
+    c.a.cmp_i(n, NEAR.to_i32())
+    c.a.jcc(CC_AE, full)
+    c.a.lea(RCX, mem(d, l.o_vals.to_i32()))
+    c.a.cmp(RCX, p)
+    c.a.jcc(CC_E, room)
+    c.a.bind(full)
+    c.a.mov(RAX, d)
+    c.a.call_to(c.grow)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.load64(to, mem(d, elems))
+    c.a.bind(room)
+    if own != n { c.a.mov(own, n) }
+    c.store_beside(mem_x(to, own, 3, 0), v)
+    c.a.add_i(own, 1)
+    c.a.store64(mem(d, elems + 8), own)
+    c.a.store32(mem(d, l.array_len.to_i32()), own)
+    // others may be the same array
+    let j: u64 = 0
+    while j < c.facts.len() {
+        let f = c.facts[j]
+        if f.kind == CA_LIST || ((f.kind == CA_ELEMS || f.kind == CA_WHOLE) && f.slot != id) { c.drop_fact(j); continue }
+        if f.kind == CA_ELEMS {
+            if f.r1 != to { c.hold(to); c.let_go(f.r1); c.facts[j].r1 = to }
+            if f.r2 != own { c.hold(own); c.let_go(f.r2); c.facts[j].r2 = own }
+        }
+        j += 1
+    }
+}
+
 /// The next element of an array literal.
 pub fn Jc.array_push(mut c: Jc) -> u32 {
     let v = c.top()
@@ -1231,10 +1290,9 @@ pub fn Jc.array_push(mut c: Jc) -> u32 {
         }
     }
     c.settle()
-    let d = c.object_at(i)
-    let n = c.take()
+    let at = c.count(i)
     let slow = c.other_way()
-    c.append(d, n, v, slow)
+    c.append_counted(i, at, v, slow)
     c.pop()
     c.pc + 1
 }
@@ -1273,7 +1331,12 @@ pub fn Vm.jit_need_growing(vm: Vm, mut c: Jc, d: u8, p: u32, slow: u32) {
     c.a.jcc(CC_NE, slow)
     c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
     c.a.jcc(CC_NE, slow)
-    if vm.objs[p.to_u64()].kind is .Array { .. } { c.need_none(p, slow) }
+    // (elements that come to an ordinary object there, or anything but elements to an array, outdate the code)
+    let next = Value.Obj(p)
+    while next is .Obj(q) {
+        if vm.objs[q.to_u64()].kind is .Array { .. } { c.need_none(q, slow) }
+        next = vm.proto_at(q.to_u64())
+    }
 }
 
 /// Array.prototype.push with one argument. NONE, with nothing done but checks, if it is to be called.
@@ -1283,16 +1346,30 @@ pub fn Vm.jit_push(mut vm: Vm, mut c: Jc, base: u64, id: u32, argc: u64) -> u32 
     let made = o == NONE && c.fact(CA_ARRAY, c.identity(base + 1)) is .Some(_)
     if c.guess(base + 1) != TY_OBJ || !(made || (o != NONE && vm.is_simple_array(o))) { return NONE }
     let p = if made { vm.intr[I_ARRAY_PROTO] } else { vm.proto_at(o.to_u64()).obj_id() }
-    if p == NONE || !vm.chain_index_free(.Obj(p)) { return NONE }
+    // (`Array.prototype.push(x)` gives elements to the prototype of others)
+    if p == NONE || p == vm.intr[I_OBJECT_PROTO] || !vm.chain_index_free(.Obj(p)) { return NONE }
     c.settle()
     if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) { return NONE }
     let l = c.l
     c.need_epoch()
     let d = c.object_at(base + 1)
     c.need_kind(base + 1, d, l.k_array, CA_ARRAY)
+    let v = base + 2
+    if argc == 1 {
+        let id = c.known_as(base + 1)
+        let at = c.count(base + 1)
+        let slow = c.other_way()
+        if c.fact(CA_GROWS, id) is .None {
+            vm.jit_need_growing(mut c, at.d, p, slow)
+            c.add_fact(Fact { kind: CA_GROWS, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+        }
+        c.append_counted(base + 1, at, v, slow)
+        c.pops(3)
+        c.push_int(at.own, 32)
+        return c.pc + 1
+    }
     let n = c.take()
     let slow = c.other_way()
-    let v = base + 2
     vm.jit_need_growing(mut c, d, p, slow)
     if argc > 1 {
         // all or none
@@ -1331,6 +1408,8 @@ pub fn Vm.jit_push_all(mut vm: Vm, mut c: Jc, base: u64, i: u64, fresh: bool, la
     c.need_kind(base + 1, to, l.k_array, CA_ARRAY)
     c.need_kind(i, from, l.k_array, CA_ARRAY)
     let n = c.take()
+    // (it may have grown already when the interpreter goes on, at a hole)
+    c.drop_lengths()
     let slow = c.other_way()
     vm.jit_need_growing(mut c, to, p, slow)
     if !fresh {
@@ -1347,7 +1426,6 @@ pub fn Vm.jit_push_all(mut vm: Vm, mut c: Jc, base: u64, i: u64, fresh: bool, la
     c.a.test(RAX, RAX)
     c.a.jcc(CC_E, slow)
     c.a.load32(n, mem(to, l.array_len.to_i32()))
-    c.drop_lengths()
     c.extra = 0
     c.pops(c.slots.len() - base)
     c.push_int(n, 32)
