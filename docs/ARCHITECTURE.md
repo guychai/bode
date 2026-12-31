@@ -1197,8 +1197,8 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
 - **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
 - **Usual numbers** go a short way: `usual` in `number.js` writes numbers below 10^15 as texts, without parts, if a program asks for no other rounding or signs than the usual: plain ones, money, percentages,
-  units and compact ones. What stands around the digits is taken from the long way. Whole numbers below 1,000 find their plural form in a list that each language fills when it is first asked
-  (`selectWhole`). `toLocaleString` keeps the settings of each locale if it gets no options. `numbers_of_languages` and `short_ways_of_intl` hold both ways against each other, and against Node.
+  units and compact ones. What stands around the digits is taken from the long way. Whole numbers find their plural form in a list that each language fills when it is first asked
+  (`selectWhole`), and those from 2,000 on share it with smaller ones where only their last three digits count. `toLocaleString` keeps the settings of each locale if it gets no options. `numbers_of_languages` and `short_ways_of_intl` hold both ways against each other, and against Node.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
   dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.

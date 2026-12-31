@@ -82,12 +82,13 @@ function lists(L) {
   }
   return all;
 }
+const RELATIVE = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
 function relative(L, found) {
   const all = {};
   for (const style of ["long", "short", "narrow"]) {
     all[style] = {};
     const always = new Intl.RelativeTimeFormat(L, { style, numberingSystem: "latn" }), auto = new Intl.RelativeTimeFormat(L, { style, numeric: "auto", numberingSystem: "latn" });
-    for (const unit of ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]) {
+    for (const unit of RELATIVE) {
       const words = {};
       for (const n of [-2, -1, 0, 1, 2]) { const p = auto.formatToParts(n, unit); if (p.length === 1 && p[0].type === "literal") words[n] = p[0].value; }
       all[style][unit] = [perCategory(found, (n) => around(always.formatToParts(-n, unit))), perCategory(found, (n) => around(always.formatToParts(n, unit))), words];
@@ -130,7 +131,7 @@ const print = (L) => {
   const names = (type) => new Intl.DisplayNames(L, { type }), regions = names("region"), currencies = names("currency"), languages = names("language");
   const units = (unitDisplay) => [...UNITS, ...COMPOUND, "acre-per-byte"].map((unit) => { const f = new Intl.NumberFormat(L, { style: "unit", unit, unitDisplay, numberingSystem: "latn" }); return [f.format(1), f.format(5)]; });
   return JSON.stringify([REGIONS.map((r) => regions.of(r)), ALL_CURRENCIES.map((c) => currencies.of(c)), LANGUAGES.map((l) => languages.of(l)), units("long"), units("short"), units("narrow"),
-    new Intl.NumberFormat(L).resolvedOptions().numberingSystem, new Intl.RelativeTimeFormat(L, { style: "short" }).format(-3, "month"), zones(L)]);
+    new Intl.NumberFormat(L).resolvedOptions().numberingSystem, ["long", "short", "narrow"].map((style) => { const f = new Intl.RelativeTimeFormat(L, { style, numeric: "auto", numberingSystem: "latn" }); return RELATIVE.map((unit) => [-3, -2, -1, 0, 1, 2, 3].map((n) => f.format(n, unit))); }), zones(L)]);
 };
 
 /** The locales there is data for, by language. */
