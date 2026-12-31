@@ -61,3 +61,20 @@ for (const module of ['fts5 (a)', 'fts4 (a)', 'rtree (a, x, y)']) {
   console.log('  ', module, run(db, 'ALTER TABLE v RENAME TO "new name"'), run(db, 'INSERT INTO t VALUES (5)'), run(db, 'SELECT * FROM w'), run(db, "SELECT name, sql FROM sqlite_schema WHERE type IN ('view', 'trigger')"));
   db.close();
 }
+
+console.log('files of old formats keep DESC indexes in ascending order');
+{
+  const db = new DatabaseSync(':memory:', { defensive: false });
+  db.exec(`CREATE TABLE t (a, b); CREATE INDEX i ON t (a); CREATE TABLE w (k PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z'), (2, 'y2'); INSERT INTO w SELECT a * 10 + rowid, b FROM t;
+    PRAGMA writable_schema = 1; UPDATE sqlite_schema SET sql = 'CREATE INDEX i ON t (a DESC)' WHERE name = 'i'; UPDATE sqlite_schema SET sql = 'CREATE TABLE w (k, v, PRIMARY KEY (k DESC)) WITHOUT ROWID' WHERE name = 'w'`);
+  const image = Buffer.from(db.serialize());
+  db.close();
+  for (const format of [1, 2, 3]) {
+    image.writeUInt32BE(format, 44);
+    const old = new DatabaseSync(':memory:');
+    old.deserialize(image);
+    for (const sql of ['PRAGMA integrity_check', 'SELECT b FROM t WHERE a = 2', 'SELECT a FROM t WHERE a > 1', 'SELECT a FROM t ORDER BY a DESC', 'SELECT k FROM w', 'SELECT v FROM w WHERE k = 11', 'PRAGMA index_xinfo(i)', 'CREATE INDEX j ON t (b DESC)', "SELECT b FROM t INDEXED BY j WHERE b > 'x'",
+      "INSERT INTO t VALUES (0, 'n')", 'PRAGMA integrity_check', 'VACUUM', 'PRAGMA integrity_check', 'SELECT b FROM t WHERE a = 2']) console.log('  ', format, sql, '=>', run(old, sql));
+    old.close();
+  }
+}

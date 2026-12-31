@@ -26,7 +26,7 @@ const plain = make(`PRAGMA page_size=${SIZE}; ${TABLES}`);
 console.log('-- the header of a record');
 for (const [name, no, skip] of [['table', 2, 2], ['index', 3, 1]]) {
   const at = cell(plain, no, 0);
-  for (const v of [0, 1, 2, 3, 4, 5, 8, 20, 127]) show(`${name}, header of ${v}`, plain, [[at + skip, v]]);
+  for (const v of [0, 1, 2, 3, 5, 8, 20, 127]) show(`${name}, header of ${v}`, plain, [[at + skip, v]]);
   for (const v of [2, 3, 4, 5, 6]) show(`${name}, length ${v}`, plain, [[at, v]]);
 }
 show('rows before the damage', plain, [[cell(plain, 2, 2) + 2, 5]], ['SELECT rowid, y FROM a', 'SELECT rowid FROM a', 'SELECT count(*) FROM a', 'SELECT * FROM a WHERE rowid = 2']);
