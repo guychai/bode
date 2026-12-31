@@ -185,15 +185,36 @@ class Maker {
     const fill = r.of([`l.push(${what})`, `l.push(${what})`, `l[k] = ${what}`, `l[k * 2] = ${what}`, `l.push(k, ${what})`, `{ const w = ${what}; l.push(w) }`, `l = [${what}, ...l]`, `l.unshift(${what})`]), find = () => `l.${r.of(['indexOf', 'indexOf', 'includes', 'includes', 'lastIndexOf'])}(${r.chance(0.3) ? `l[${r.int(3)}]` : none().replaceAll('k', 'j')}${r.of(['', '', '', ', 1', ', -2'])})`;
     return `${pad}{ const fill = function (n) { let l = []; for (let k = 0; k < n; k++) { ${fill}; } return l; }; let h = 0; for (let j = 0; j < ${r.of([12, 40, 200])}; j++) { const l = fill(j % ${r.of([4, 6])} + 1); h = (h * 7 + Number(${find()})) | 0; h = (h * 7 + Number(${find()})) | 0; if (j < 6) log(${find()}); } log(h); }\n`;
   }
+  /** Arrays that a loop fills by index, from all sides, and what may come in between. */
+  filled(d, pad) {
+    const r = this.r, v = () => r.of(['i', 'i * 2', 'i / 2', '{ i }', '"s" + i', 'x', 'undefined', 'n', 'l.length', 'l[i - 1]']), at = () => r.of(['i', 'i', 'i', 'i', 'l.length', 'n - 1 - i', 'i + 1', 'i * 2', 'i - 1', 'i >> 1', '(j & 7) === 3 ? l.length : i', 'String(i)']);
+    const made = r.of(['[]', '[]', '[]', '[0]', 'new Array(n)', 'new Array(n)', 'new Array(n).fill(0)', 'Array.from({ length: n })', '[, 1]', 'new Rows()', 'new Rows()', 'WORDS[0]', '{ length: 0 }', '[1.5, 2.5]', 'Object.preventExtensions([1, 2])', 'Object.defineProperty([], "length", { writable: false })']);
+    const between = () => r.of(['', '', '', '', 'l.push(i);', 'if (i === 5) l.pop();', `if (i === ${r.int(9)}) l.length = ${r.int(12)};`, `if (i === 6 && j % 5 === 4) Object.${r.of(['freeze', 'seal', 'preventExtensions'])}(l);`, 'if (i === 3 && j % 7 === 6) Object.defineProperty(l, i + 2, { get() { return 9; }, set(v) { x = 1; }, configurable: true });', 'if (i === 4 && j % 11 === 10) Object.setPrototypeOf(l, { __proto__: Array.prototype, 6: "up" });', 'if (i === 2 && j === 25) { Array.prototype[7] = "far"; }', 'if (i === 8) { delete Array.prototype[7]; }', 'k = pass(l);', 'if (l[i] !== undefined) k++;', 'k += l.length;', '{ const m = l; l = other; other = m; }', 'other[i] = l[i];']);
+    const step = () => r.of([`l[${at()}] = ${v()};`, `l[${at()}] = ${v()};`, `l[i] = other[${at()}] = ${v()};`, `if (i % 3) l[${at()}] = ${v()};`, `l[l.length] = ${v()};`]);
+    return `${pad}{ class Rows extends Array {} const pass = (l) => l.length; const fill = function (n, j) { ${r.of(['', '"use strict"; '])}let l = ${made}, other = [], k = 0; try { for (let i = 0; i < n; i++) { ${Array.from({ length: 2 + r.int(3) }, () => r.chance(0.6) ? step() : between()).join(' ')} } } catch (e) { k = e.name; } return [l, other, k]; }; let h = 0; for (let j = 0; j < ${r.of([20, 60, 200])}; j++) { const [l, other, k] = fill(j % ${r.of([6, 14, 40])}, j); h = (h * 7 + l.length + other.length) | 0; if (j % 9 === 0) log(k, l.length, Object.keys(l).length, String(Object.values(l).slice(0, 12).map((v) => typeof v === "object" ? "o" : v)), String(other.slice(-4).map((v) => typeof v === "object" ? "o" : v))); } delete Array.prototype[7]; log(h); }\n`;
+  }
+  /** Typed arrays, one kind or many at the same place, read and written before their begin and past their end. */
+  beyond(d, pad) {
+    const r = this.r, kinds = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'Uint8Array', 'Float16Array'];
+    const at = () => r.of(['i', 'i', 'i', 'i - 1', 'i + 1', 'v.length', 'v.length - 1', '-1', 'i / 2', 'i * 2', '-i', '~i', 'i & 7', '"" + i', 'i + 0.5', 'NaN']), num = () => r.of(['i', 'i * 77', '-i', 'i / 3', 'x', '2 ** 31 + i', 't', 'v[i]', 'NaN']);
+    const use = () => r.of([() => `t = (t * 3 + (v[${at()}] | 0)) | 0;`, () => `if (v[${at()}] === undefined) gone++;`, () => `u = v[${at()}]; if (u !== undefined) t = (t + u) | 0;`, () => `v[${at()}] = ${num()};`, () => `gone += +(${at()} in v);`, () => `t ^= (v[${at()}] ?? ${r.int(9)}) + (v[${at()}] ?? 1);`, () => `v[${at()}] = v[${at()}];`, () => `sum += v[${at()}];`, () => `if (v[${at()}] > v[${at()}]) gone--;`,
+      () => `if (i === ${r.int(12)} && j % 13 === 12) { room.resize(${r.of([0, 9, 24, 40])}); }`, () => `if (i === 3 && j % 17 === 16) room.resize(24);`])();
+    const views = r.chance(0.4) ? [r.of(kinds)] : Array.from({ length: 2 + r.int(4) }, () => r.of(kinds));
+    return `${pad}{ const room = new ArrayBuffer(24, { maxByteLength: 40 }), views = [${views.map((k) => r.of([`new ${k}(${r.of([0, 5, 8, 16])}).fill(${r.int(300) - 90})`, `new ${k}(room, 8, 1)`, `new ${k}(room)`, `${k}.from([1.5, -2, 300, 7e9])`])).join(', ')}${r.of(['', '', ', [1, , 3]', ', "text"', ', { 1: 5, "-1": 6 }'])}];\n`
+      + `${pad}  const go = (v, j) => { let t = 0, u, gone = 0, sum = 0; try { for (let i = ${r.of(['0', '0', '-2'])}; i < ${r.of(['v.length + 2', 'v.length + 1', '12', 'v.length'])}; i++) { ${Array.from({ length: 1 + r.int(4) }, use).join(' ')} } } catch (e) { gone = e.name; } return [t, String(u), gone, sum]; };\n`
+      + `${pad}  for (let j = 0; j < ${r.of([40, 120, 400])}; j++) { const v = views[j % views.length], a = go(v, j); if (j % 19 < 2) log(a.join(), typeof v === "object" ? Object.values(v).join() : v); } }\n`;
+  }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
     if (!KINDS && r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.25 : 0.01)) return this.madeViews(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
     if (!KINDS && r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
+    if (!KINDS && r.chance(LISTS && d < 2 ? 0.35 : 0.02)) return this.filled(d, pad);
     if (!KINDS && r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
     if (!KINDS && r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
     if (!KINDS && r.chance(SPREADS && d < 2 ? 0.6 : 0.02)) return this.spreads(d, pad);
+    if (!KINDS && r.chance(HASHES && d < 2 ? 0.3 : 0.02)) return this.beyond(d, pad);
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
     if (!KINDS && r.chance(PAIRS && d < 2 ? 0.6 : 0.02)) return this.pairs(d, pad);
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
