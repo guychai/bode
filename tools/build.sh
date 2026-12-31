@@ -13,7 +13,7 @@ case " $* " in
   *)
     # (the profile has the format of LLVM 19, which older ones cannot read)
     major=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
-    if [ "${major:-0}" -ge 19 ]; then set -- --pgo "use=$PWD/tools/bode.profdata" "$@"
+    if [ "${major:-0}" -ge 19 ]; then set -- --pgo "use=$PWD/tools/bode.profdata" --symbols "$@"
     else slow="tools/build.sh: bode is built without its profile and slower for it: Clang ${major:-of an unknown version} cannot read tools/bode.profdata, Clang 19 or newer can"; echo "$slow" >&2; fi ;;
 esac
 # with the oldest names of the C library that will do, so that bode starts on old systems too (tools/glibc.sh)
