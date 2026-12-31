@@ -30,7 +30,11 @@ async function main() {
   tell('to a thread', () => worker.postMessage(big));
   tell('in an object', () => worker.postMessage({ a: [1, big.buffer] }));
   tell('with a port', () => worker.postMessage({ big, port: other.port2 }, [other.port2]));
-  tell('text', () => worker.postMessage(Array(150).fill('x'.repeat(MB)).map((s, i) => s + i)));
+  const text = () => worker.postMessage(Array(150).fill('x'.repeat(MB)).map((s, i) => s + i));
+  tell('text', text);
+  // wherever it ends: at the message, or at one of the texts, which are only put together for it
+  for (let more = 90; more < 200; more += 15) { limit(more * MB); tell('text', text); }
+  limit(150 * MB);
   tell('new', () => new ArrayBuffer(SIZE));
   // the port is still here, and what is small still goes
   other.port1.postMessage('still'); tell('the port', () => receiveMessageOnPort(other.port2));
