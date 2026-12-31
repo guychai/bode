@@ -184,6 +184,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
   `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
+- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`FnState.mark`, `Compiler.at_mark`):
+  `x = [1, nope()]` at the statement, `f(1).x(nope())` at `x`. Behind a call, a property is reported at its dot. `tests/smoke/error_positions.js` has 420 of them.
 - **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
   of it. The others stay in place, so jump targets and positions keep their meaning.
 - **Inline caches** (`shape.blood`): a property instruction that runs a second time turns into one with a cache
@@ -432,7 +434,7 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 `--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
 group allows counts, `lib/internal/memory_limits.js`, and there it is three quarters, since objects are larger than in V8) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
-`ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+`ERR_WORKER_OUT_OF_MEMORY`. A worker without limits of its own gets the same share as the main thread (`heapShare` in `options.js`): with more, a container would end the whole process. `--heapsnapshot-near-heap-limit` hooks in there.
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
 If a container (a control group) limits it, the system ends a program that is over that without a word. So after each collection bode asks how much the process has (`Vm.own_bytes`), and makes the next one
@@ -2472,6 +2474,8 @@ children and threads (`last` 2).
   databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
   without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
 - What is `off` in `suites.mjs` runs only by its name: it takes too long for each push, or ends differently from one run to the next in Node too.
+- `node tools/doctest.mjs [PAGE | PAGE#N]` runs the 2,764 examples in Node's documentation (`doc/api`, fetched with its tests; none of it is in this repository) with Node and with bode, in bubblewrap
+  and without the network: names like example.org lead to a server in there. Output, exit code, files and what a server that listens answers are compared. `tests/docs/stays.txt` has what differs and stays, with the reason.
 - `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
