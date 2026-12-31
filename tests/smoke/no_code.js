@@ -47,7 +47,8 @@ if (process.argv[2] === 'once') {
   const told = spawnSync(process.execPath, [__filename, 'once'], { env: { ...process.env, BODE_JIT }, encoding: 'utf8' }).stderr;
   // (one piece in each thread, the loop itself. With BODE_JIT=always the function has code from its beginning on, and more for its ways)
   const pieces = told.split('\nworker\n').map((part) => part.match(/^jit: loopsOnce#\d+ at/mg)?.length ?? 0);
-  assert(pieces.length === 2 && pieces.every((n) => /\balways\b/.test(BODE_JIT) ? n >= 1 : n === 1), `${pieces}\n${told.slice(0, 2000)}`);
+  // (with BODE_JIT=off there is no machine code to look for)
+  if (!/\boff\b/.test(BODE_JIT)) assert(pieces.length === 2 && pieces.every((n) => /\balways\b/.test(BODE_JIT) ? n >= 1 : n === 1), `${pieces}\n${told.slice(0, 2000)}`);
   for (const [args, options] of [[[], ''], [['--jitless'], ''], [[], '--jitless']]) {
     const r = spawnSync(process.execPath, [...args, __filename, 'child'], { env: { ...process.env, NODE_OPTIONS: options }, encoding: 'utf8' });
     assert.deepStrictEqual([r.stderr, r.stdout, r.status], ['', 'done\n', 0], `${args} ${options}`);
