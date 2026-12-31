@@ -58,6 +58,8 @@ function steps({ below, pick }, name, packed, dictionary) {
   if (name === 'gzip' && below(4) === 0) packed = Buffer.concat([packed, zlib.gzipSync(packed.subarray(0, below(30)))]);
   if (below(4) === 0) packed = Buffer.concat([packed, Buffer.from('and more')]);
   if (below(6) === 0) packed[below(packed.length)] ^= 1 << below(8);
+  // (a header that tells of a smaller window than there was)
+  if (name === 'deflate' && below(6) === 0) { packed[0] = below(7) << 4 | 8; packed[1] &= 32; packed[1] |= (31 - (packed[0] * 256 + packed[1]) % 31) % 31; }
   const kind = { deflate: 'Inflate', deflateRaw: 'InflateRaw', gzip: 'Gunzip' }[name], z = new zlib[name !== 'deflateRaw' && below(3) === 0 ? 'Unzip' : kind]({ dictionary });
   const told = [], state = z._writeState, most = pick([4, 80, 9000]), all = below(2) === 0;
   let at = 0, error;
