@@ -54,7 +54,7 @@ tools/build.sh       # produces ./bode
 ./bode file.js
 ```
 
-The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
+The binary runs on Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on, and on x86-64 processors from about 2009 on (x86-64-v2: SSE4.2 and POPCNT). WebAssembly is interpreted, and much slower, on those without BMI2 and LZCNT, that is, before about 2013.
 
 ## test262
 

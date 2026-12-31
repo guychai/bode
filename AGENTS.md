@@ -72,6 +72,7 @@ node tools/smoketest.mjs                                  # tests/smoke, also wi
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
+tools/cputest.sh                                          # no instruction newer than x86-64-v2 in the binary, and does it work on an emulated processor of 2009? In a container; after changes of the build, of vectors, or of what asks the processor; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
