@@ -181,6 +181,64 @@ const kinds = {
     for (const [sql, it] of its) { try { let k = 0; for (const r of it) k++; s.note('rest ' + sql, k); } catch (e) { s.note('rest', e.message); } }
     s.whole(db); for (const t of 'tuw') ask(`SELECT * FROM ${t} ORDER BY a, b`); db.close(); s.clean();
   },
+
+  // changes of the schema: tables of modules with their own tables beside them, roots that auto_vacuum moves, renames. The whole schema and all contents are compared after each
+  schemas(seed) {
+    const s = setup(seed), { rnd, file, other } = s, at = rnd(3) ? file : ':memory:', of = (l) => l[rnd(l.length)]; let db, tx = false, n = 0;
+    const way = () => of(['', ' ON CONFLICT REPLACE', ' ON CONFLICT REPLACE', ' ON CONFLICT IGNORE', ' ON CONFLICT FAIL']);
+    const run = (sql) => s.go(db, sql), start = () => { db = new DatabaseSync(at); run(`PRAGMA synchronous=0; ATTACH '${other}' AS o; PRAGMA o.synchronous=0; PRAGMA foreign_keys=${rnd(2)}; PRAGMA cache_size=${of([10, -2000])}`); };
+    db = new DatabaseSync(at); run(`PRAGMA page_size=${512 << rnd(3)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${of(['WAL', 'DELETE', 'MEMORY'])}`); db.close(); start();
+    const names = (type) => { try { return db.prepare(`SELECT name, 'main' d, sql FROM main.sqlite_schema WHERE type = ? UNION ALL SELECT name, 'temp', sql FROM temp.sqlite_schema WHERE type = ? UNION ALL SELECT name, 'o', sql FROM o.sqlite_schema WHERE type = ? ORDER BY 2, 1`).all(type, type, type); } catch { return []; } };
+    const shadow = /_(data|idx|content|docsize|config|segments|segdir|stat|node|rowid|parent)$/, tables = () => names('table').filter((t) => !shadow.test(t.name) && !t.name.startsWith('sqlite_')), virtual = (t) => /^CREATE VIRTUAL/.test(t.sql);
+    const id = (t) => `"${t.name}"`, q = (t) => `${t.d}.${id(t)}`, any = (l) => (l.length ? of(l) : { name: 'none', d: 'main', sql: '' }), cols = (t) => { try { return db.prepare(`PRAGMA ${t.d}.table_info(${id(t)})`).all().map((c) => c.name); } catch { return []; } };
+    const look = () => {
+      for (const d of ['main', 'temp', 'o']) s.say(db, `SELECT type, name, tbl_name, sql FROM ${d}.sqlite_schema ORDER BY type, name`);
+      for (const t of [...tables(), ...names('view')]) { let r; try { r = db.prepare(`SELECT * FROM ${q(t)}`).all().map((o) => JSON.stringify(Object.values(o).map(val))).sort(); } catch (e) { r = e.message; } s.note(q(t), r); if (/fts/.test(t.sql)) s.say(db, `SELECT rowid FROM ${q(t)} WHERE ${t.name} MATCH 'w3'`); }
+      s.whole(db);
+    };
+    const fill = (t, m) => { const c = cols(t).length || 1; run(`${numbers(rnd(50), m)} INSERT ${of(['', '', '', 'OR IGNORE', 'OR REPLACE', 'OR FAIL'])} INTO ${q(t)} SELECT ${/rtree/.test(t.sql) ? ['i', ...Array.from({ length: c - 1 }, (_, k) => `i + ${k}`)].join() : Array.from({ length: c }, (_, k) => of(['i', `'w' || (i % ${3 + k})`, `'w3 v' || i`, "hex(zeroblob(i * 5))"])).join()} FROM n`); };
+    // (a trigger in temp names no table: a rename in another database changes such a name in SQLite, whichever table it means)
+    const make = () => {
+      const d = of(['main', 'main', 'main', 'o', 'temp']), name = `t${n++ % 12}`, t = any(tables());
+      switch (rnd(12)) {
+        case 0: run(`CREATE TABLE ${d}.${name}(a INTEGER PRIMARY KEY${way()} AUTOINCREMENT, b UNIQUE${way()}, c${rnd(3) ? ` UNIQUE${way()}` : ''})`); break;
+        case 1: run(`CREATE TABLE ${d}.${name}(a, b, c, PRIMARY KEY(b, a)${way()}, UNIQUE(c, a)${way()}) WITHOUT ROWID`); break;
+        case 2: run(`CREATE TABLE ${d}.${name} AS SELECT * FROM ${q(t)}`); break;
+        case 3: run(`CREATE TABLE ${d}.${name}(a INTEGER PRIMARY KEY, b REFERENCES ${id(t)}, c DEFAULT 'w3', g AS (a * 2))`); break;
+        case 4: case 5: run(`CREATE VIRTUAL TABLE ${d}.${name} USING fts5(a, b${of(['', ", prefix='2'", ", content=''", ', tokenize=porter', ", detail=none", ', columnsize=0'])})`); break;
+        case 6: run(`CREATE VIRTUAL TABLE ${d}.${name} USING fts${of([3, 4])}(a, b)`); break;
+        case 7: run(`CREATE VIRTUAL TABLE ${d}.${name} USING rtree(id, x0, x1${of(['', ', y0, y1', ', +more'])})`); break;
+        case 8: run(`CREATE VIEW ${d}.v${rnd(5)} AS SELECT * FROM ${rnd(2) ? q(t) : id(t)}`); return;
+        case 9: { const u = any(tables()), c = cols(u); run(`CREATE TRIGGER ${t.d}.r${rnd(6)} AFTER ${of(['INSERT', 'DELETE', 'UPDATE'])} ON ${id(t)} BEGIN ${t.d === 'temp' ? 'SELECT 1' : `INSERT INTO ${id(u)}(${c[c.length - 1]}) VALUES ('w3')`}; END`); return; }
+        default: { const c = cols(t); if (c.length) run(`CREATE ${of(['', '', 'UNIQUE '])}INDEX ${t.d}.i${rnd(9)} ON ${id(t)}(${of([c[c.length - 1], c.join(), `${c[0]} DESC`, `length(${c[c.length - 1]})`])})${rnd(4) ? '' : ` WHERE ${c[0]} > 5`}`); return; }
+      }
+      fill({ name, d, sql: names('table').find((x) => x.name === name && x.d === d)?.sql ?? '' }, 1 + rnd(60));
+    };
+    for (let i = 4 + rnd(6); i > 0; i--) make();
+    look();
+    for (let i = 14 + rnd(16); i > 0; i--) {
+      const t = rnd(3) ? any(tables()) : any(tables().filter(virtual)), c = cols(t);
+      switch (rnd(18)) {
+        case 0: case 1: case 2: run(`DROP TABLE ${q(t)}`); break;
+        case 3: { const type = of(['view', 'index', 'trigger', 'index']), x = any(names(type).filter((x) => x.sql)); run(`DROP ${type} ${q(x)}`); break; }
+        case 4: case 5: run(`ALTER TABLE ${q(t)} RENAME TO ${rnd(3) ? `t${n++ % 12}` : `"n ${n++}"`}`); break;
+        case 6: if (c.length) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
+        case 7: if (c.length) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
+        case 8: run(`ALTER TABLE ${q(t)} ADD COLUMN c${n++} DEFAULT ${of(['5', "'w3'", 'NULL'])}`); break;
+        case 9: case 10: run(`${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`); break;
+        case 11: if (!tx) { run('BEGIN'); tx = true; } else { run(of(['COMMIT', 'ROLLBACK'])); tx = false; } break;
+        case 12: run(`SAVEPOINT x; DROP TABLE ${q(t)}; ${rnd(2) ? 'CREATE TABLE sx(a UNIQUE); ' : ''}ROLLBACK TO x; RELEASE x`); break;
+        case 13: run(of(['REINDEX', 'ANALYZE', 'PRAGMA incremental_vacuum', 'PRAGMA o.incremental_vacuum'])); break;
+        case 14: run(`DELETE FROM ${q(t)}${rnd(2) ? ' WHERE rowid % 2 = 0' : ''}`); break;
+        case 15: if (!tx && at !== ':memory:') { db.close(); start(); } break;
+        case 16: fill(t, 1 + rnd(80)); break;
+        default: make();
+      }
+      if (!db.isTransaction) tx = false;
+      look();
+    }
+    db.close(); s.clean();
+  },
 };
 
 for (const seed of seeds) { lines.length = 0; kinds[kind](+seed); console.log(`== ${seed}\n${lines.join('\n')}`); }

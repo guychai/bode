@@ -262,7 +262,7 @@ fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>
         let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
         let r: Result<(), SqlErr> = if kind is .Fts5(f) { try c.f5_check(f, false) } else { .Ok(()) }
         c.vtabs[k].kind = move kind
-        if move r is .Err(e) { msg = if (e.code & 0xFF) == CORRUPT { "malformed inverted index for FTS5 table $db.$name" } else { "unable to validate the inverted index for FTS5 table $db.$name: ${e.msg}" } }
+        if move r is .Err(e) { msg = if e.msg.starts_with("fts5: ") { e.msg } else if (e.code & 0xFF) == CORRUPT { "malformed inverted index for FTS5 table $db.$name" } else { "unable to validate the inverted index for FTS5 table $db.$name: ${e.msg}" } }
     }
     if c.vtabs[k].kind is .Fts3(f) {
         let four = if f.four { "4" } else { "3" }
@@ -276,16 +276,24 @@ fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>
     }
     if msg != "" && max > 0 { max -= 1; out.push([text_val(msg)]) }
 }
+fn Conn.rename_parts(mut c: Conn, k: u64, d: u64, db: str, old: str, to: str) needs { Sys } fails { SqlErr } {
+    for (_, part) in c.shadow_parts(k) {
+        let had = "${old}_$part"
+        if c.dbs[d].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
+    }
+}
 fn Conn.vt_rename(mut c: Conn, t: TabRef, to: str) needs { Sys } fails { SqlErr } {
     c.connect(t)?
     let k = c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].vtab.to_u64() - 1
     c.flush_fts()?
     let old = std.mem.replace(mut c.vtabs[k].name, to.clone())
     let db = c.dbs[t.db.to_u64()].name.clone()
-    for (_, part) in c.shadow_parts(k) {
-        let had = "${old}_$part"
-        if c.dbs[t.db.to_u64()].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
-    }
+    // views and triggers that name the table are looked at when all is done, not after each of its parts
+    let legacy = c.flag(CF_LEGACY_ALTER)
+    c.set_flag(CF_LEGACY_ALTER, true)
+    let done = try c.rename_parts(k, t.db.to_u64(), db, old, to)
+    c.set_flag(CF_LEGACY_ALTER, legacy)
+    done?
     let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
     let next: Vk = match move kind { .Rtree(r) => { r.rename(db, to); .Rtree(r) }, .Fts3(f) => { let g = move f; g.rename(db, to); .Fts3(g) }, x => x }
     c.vtabs[k].kind = move next
@@ -547,7 +555,7 @@ fn best_dbstat(mut q: VPick) {
 // ---------------------------------------------------------------- instructions
 
 fn Conn.vt_close(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
-    if v.cur[i].vt.host != 0 { c.vt_closed.push(v.cur[i].vt.host); v.cur[i].vt.host = 0 }
+    if v.cur[i].vt.len() > 0 && v.cur[i].vt[0].host != 0 { c.vt_closed.push(v.cur[i].vt[0].host); v.cur[i].vt[0].host = 0 }
 }
 /// False if the host has to answer first.
 fn Conn.vt_op(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) -> bool needs { Sys } fails { SqlErr } {
@@ -555,7 +563,7 @@ fn Conn.vt_op(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) -> bool needs { Sys } f
     match o.op {
         .VOpen => {
             c.close_cursor(mut v, i)
-            v.cur[i] = VCur { kind: CK_VTAB, vt: VtCur { id: o.p4.cast_unsigned() } }
+            v.cur[i] = VCur { kind: CK_VTAB, vt: [VtCur { id: o.p4.cast_unsigned() }] }
         },
         .VFilter => {
             let r = v.base + o.p3.to_u64()
@@ -564,18 +572,18 @@ fn Conn.vt_op(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) -> bool needs { Sys } f
             let args: Vec<Val> = []
             for k in 0..n { args.push(v.r[r + 2 + k].clone()) }
             v.cur[i].null_row = false
-            let vt = std.mem.replace(mut v.cur[i].vt, VtCur {})
-            let done = try c.vt_filter(mut v, mut vt, num, v.prog.strs[o.p4.to_u64()].clone(), args)
-            let eof = vt.eof
+            let vt = std.mem.replace(mut v.cur[i].vt, [])
+            let done = try c.vt_filter(mut v, mut vt[0], num, v.prog.strs[o.p4.to_u64()].clone(), args)
+            let eof = vt[0].eof
             v.cur[i].vt = move vt
             if !done? { return false }
             if eof { v.pc = o.p2.to_u64() }
         },
         .VNext => {
             if v.cur[i].null_row { return true }
-            let vt = std.mem.replace(mut v.cur[i].vt, VtCur {})
-            let done = try c.vt_next(mut v, mut vt)
-            let eof = vt.eof
+            let vt = std.mem.replace(mut v.cur[i].vt, [])
+            let done = try c.vt_next(mut v, mut vt[0])
+            let eof = vt[0].eof
             v.cur[i].vt = move vt
             if !done? { return false }
             if !eof { v.pc = o.p2.to_u64() }
@@ -641,7 +649,7 @@ fn Conn.vt_filter(mut c: Conn, mut v: Vdbe, mut t: VtCur, num: i32, text: str, a
             let d: i64 = -1
             let ok = true
             if z[1] is .Some(s) { d = c.db(s).to_i64(); if d < 0 { r = .Err(logic_err("unknown database ${quote_text(s)}")); ok = false } }
-            if ok { match try c.pragma_run(name, d, z[0].clone(), false) { .Ok(l) => t.rows = move l, .Err(e) => r = .Err(e) } }
+            if ok { match try c.pragma_run(name, d, z[0].clone(), false) { .Ok(l) => t.rows = move l, .Err(e) => r = .Err(e) }; if std.mem.replace(mut c.late, .None) is .Some(e) { r = .Err(e) } }
             t.eof = t.rows.len() == 0
             t.rowid = 1
         },
@@ -681,50 +689,51 @@ fn Conn.vt_next(mut c: Conn, mut v: Vdbe, mut t: VtCur) -> bool needs { Sys } fa
     }
     true
 }
-fn Conn.vt_rowid(mut c: Conn, mut v: Vdbe, i: u64, mut x: Val) -> bool needs { Sys } fails { SqlErr } { x = .Int(v.cur[i].vt.rowid); true }
+fn Conn.vt_rowid(mut c: Conn, mut v: Vdbe, i: u64, mut x: Val) -> bool needs { Sys } fails { SqlErr } { if v.cur[i].vt.len() > 0 { x = .Int(v.cur[i].vt[0].rowid) }; true }
 fn Conn.vt_column(mut c: Conn, mut v: Vdbe, i: u64, col: i32, mut x: Val) -> bool needs { Sys } fails { SqlErr } {
-    let k = v.cur[i].vt.id.to_u64()
+    if v.cur[i].vt.len() == 0 { return true }
+    let k = v.cur[i].vt[0].id.to_u64()
     match c.vtabs[k].kind {
         .Host => {
             let m = c.vtabs[k].host.to_u64()
             let place = col.to_i64()
             for j in 0..c.modules[m].hidden.len() {
-                if c.modules[m].hidden[j] == col { x = v.cur[i].vt.args[j].clone(); return true }
+                if c.modules[m].hidden[j] == col { x = v.cur[i].vt[0].args[j].clone(); return true }
                 if c.modules[m].hidden[j] < col { place -= 1 }
             }
             let a = std.mem.replace(mut v.answer, .None)
             if move a is .Some(z) { x = z; return true }
-            v.ask = HostCall { kind: 'k', id: c.modules[m].id, handle: v.cur[i].vt.host, args: [.Int(place)] }
+            v.ask = HostCall { kind: 'k', id: c.modules[m].id, handle: v.cur[i].vt[0].host, args: [.Int(place)] }
             return false
         },
         .Pragma { name, hidden, arg } => {
-            let at = v.cur[i].vt.at
-            let n = v.cur[i].vt.rows[at].len()
+            let at = v.cur[i].vt[0].at
+            let n = v.cur[i].vt[0].rows[at].len()
             let q = pragma_cols(name)
-            if col < q { if col.to_u64() < n { x = v.cur[i].vt.rows[at][col.to_u64()].clone() } }
-            else { x = v.cur[i].vt.args[(col - q).to_u64() + (if arg { 0 } else { 1u64 })].clone() }
+            if col < q { if col.to_u64() < n { x = v.cur[i].vt[0].rows[at][col.to_u64()].clone() } }
+            else { x = v.cur[i].vt[0].args[(col - q).to_u64() + (if arg { 0 } else { 1u64 })].clone() }
         },
         .Rtree(_) | .Fts5(_) | .Fts3(_) => {
             let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
-            let y: Result<Val, SqlErr> = match kind { .Rtree(r) => try c.rt_column(r, mut v.cur[i].vt, col), .Fts5(f) => try c.f5_column(f, mut v.cur[i].vt, col), .Fts3(f) => try c.f3_column(f, mut v.cur[i].vt, col), _ => .Ok(.Null) }
+            let y: Result<Val, SqlErr> = match kind { .Rtree(r) => try c.rt_column(r, mut v.cur[i].vt[0], col), .Fts5(f) => try c.f5_column(f, mut v.cur[i].vt[0], col), .Fts3(f) => try c.f3_column(f, mut v.cur[i].vt[0], col), _ => .Ok(.Null) }
             c.vtabs[k].kind = move kind
             x = y?
         },
-        .Json { tree, blob } => x = v.cur[i].vt.json.column(col, v.cur[i].vt.rowid)?,
-        _ => { let at = v.cur[i].vt.at; x = v.cur[i].vt.rows[at][col.to_u64()].clone() },
+        .Json { tree, blob } => x = v.cur[i].vt[0].json.column(col, v.cur[i].vt[0].rowid)?,
+        _ => { let at = v.cur[i].vt[0].at; x = v.cur[i].vt[0].rows[at][col.to_u64()].clone() },
     }
     true
 }
 fn Conn.vt_function(mut c: Conn, mut v: Vdbe, k: u64, col: i32, cur: u64, at: u64, n: u64) -> Val needs { Sys } fails { SqlErr } {
     let f = v.prog.calls[k].f
-    let id = v.cur[cur].vt.id.to_u64()
-    if v.cur[cur].kind == CK_VTAB && id < c.vtabs.len() {
+    let id = if v.cur[cur].vt.len() > 0 { v.cur[cur].vt[0].id.to_u64() } else { 0 }
+    if v.cur[cur].kind == CK_VTAB && v.cur[cur].vt.len() > 0 && id < c.vtabs.len() {
         if c.vtabs[id].kind is .Fts3(_) {
             if f == .Snippet || f == .Offsets || f == .Matchinfo || f == .Optimize {
                 let args = v.r[at + 1..at + n].to_vec()
                 let kind = std.mem.replace(mut c.vtabs[id].kind, .None)
                 let y: Result<Val, SqlErr> = .Ok(.Null)
-                let next: Vk = match move kind { .Fts3(t) => { let g = move t; y = try c.f3_aux(mut g, mut v.cur[cur].vt, col, f, v.prog.calls[k].name.clone(), args); .Fts3(g) }, x => x }
+                let next: Vk = match move kind { .Fts3(t) => { let g = move t; y = try c.f3_aux(mut g, mut v.cur[cur].vt[0], col, f, v.prog.calls[k].name.clone(), args); .Fts3(g) }, x => x }
                 c.vtabs[id].kind = move next
                 return y?
             }
@@ -733,11 +742,11 @@ fn Conn.vt_function(mut c: Conn, mut v: Vdbe, k: u64, col: i32, cur: u64, at: u6
             if f == .Bm25 || f == .Highlight || f == .Snippet || f == .Fts5GetLocale {
                 let x: Val = .Null
                 let _ = c.vt_column(mut v, cur, col, mut x)?
-                let plan = v.cur[cur].vt.ft.plan
-                if plan == 0 || plan == P_SPECIAL || x.to_int() != v.cur[cur].vt.ft.id { fail logic_err("no such cursor: ${x.to_int()}") }
+                let plan = v.cur[cur].vt[0].ft.plan
+                if plan == 0 || plan == P_SPECIAL || x.to_int() != v.cur[cur].vt[0].ft.id { fail logic_err("no such cursor: ${x.to_int()}") }
                 let args = v.r[at + 1..at + n].to_vec()
                 let kind = std.mem.replace(mut c.vtabs[id].kind, .None)
-                let y: Result<Val, SqlErr> = if kind is .Fts5(t) { try c.f5_aux(t, mut v.cur[cur].vt, v.prog.calls[k].name.clone(), args) } else { .Ok(.Null) }
+                let y: Result<Val, SqlErr> = if kind is .Fts5(t) { try c.f5_aux(t, mut v.cur[cur].vt[0], v.prog.calls[k].name.clone(), args) } else { .Ok(.Null) }
                 c.vtabs[id].kind = move kind
                 return y?
             }
@@ -898,7 +907,7 @@ fn Conn.dbstat(mut c: Conn, own: Vec<str>, num: i32, args: Vec<Val>) -> Vec<Vec<
     let k = d.to_u64()
     c.load(k)?
     let trees: Vec<(str, u32)> = [("sqlite_schema", 1)]
-    for (id, row) in c.schema_rows(k)? { let r = row[3].to_int(); if r != 0 { trees.push((row[1].to_text(), r.to_u32())) } }
+    for (id, row) in c.schema_rows(k)? { if row[3].to_int() != 0 { trees.push((row[1].to_text(), row[3].to_page())) } }
     if (num & 8) != 0 { trees.sort_by { a, b => a.0.cmp(b.0) } }
     let out: Vec<Vec<Val>> = []
     let bt = c.dbs[k].bt
@@ -925,6 +934,8 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
     let at = c.bts[bt].page(no)?
     let p = c.bts[bt].pages[at].data.clone()
     let size = c.bts[bt].page_size
+    // a cell of a damaged page may begin at the last bytes
+    for _ in 0..256 { p.push(0) }
     let usable = c.bts[bt].usable
     let h: u64 = if no == 1 { 100 } else { 0 }
     let flags = p[h]
@@ -937,7 +948,7 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
     let f = be16(p, h + 1).to_u64()
     let bad = false
     while f != 0 && !bad {
-        if f + 4 > size { bad = true; break }
+        if f >= size { bad = true; break }
         unused += be16(p, f + 2).to_i64()
         let next = be16(p, f).to_u64()
         if next > 0 && next < f + 4 { bad = true }
@@ -959,6 +970,7 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
             if len > max { max = len }
             payload += q.local.to_i64()
             if q.len > q.local {
+                if q.size + o > usable || q.len > 2147483647 { bad = true; break }
                 let each = usable.to_i64() - 4
                 let m = (len - q.local.to_i64() + each - 1) / each
                 last = len - q.local.to_i64() - (m - 1) * each
@@ -982,3 +994,59 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
     if !leaf { c.stat_page(mut s, be32(p, h + 8), "$path${hex_pad(n, 3)}/", deep + 1)? }
 }
 fn quote_text(s: str) -> str { let o: Vec<u8> = []; push_quoted(mut o, text_val(s)); lossy(o.view_of()) }
+
+/// Where reading a table some rows at a time has got to.
+struct Pieces {
+    desc: bool = false
+    lo: i64 = std.i64.MIN
+    hi: i64 = std.i64.MAX
+    last: Option<i64> = .None
+    given: i64 = 0
+    /// Nobody changes the rows meanwhile.
+    fixed: bool = false
+    /// `Conn.stamp()` after the last piece.
+    stamp: i64 = 0
+    /// The rowids of the table are not in order: it is damaged.
+    astray: bool = false
+    /// All rows have been read.
+    end: bool = false
+}
+/// A number that grows with each change.
+pub fn Conn.stamp(c: Conn) -> i64 {
+    let n = c.total_changes
+    for b in c.bts { n += b.version.to_i64() + b.data_version.to_i64() }
+    n
+}
+/// The next `n` rows of `query`, whose first column is the rowid `id`. They are looked for by the last row given, which has to be there still.
+/// If it is not though nothing has changed, or if rowids go back, a search may skip rows or go round in circles: from there on they are counted.
+fn Conn.piece(mut c: Conn, mut p: Pieces, query: str, id: str, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    while !p.end {
+        let (lo, hi, most, past, at) = (p.lo, p.hi, n, 0i64, p.last)
+        if p.astray { most = std.num.max(n, p.given); past = p.given; at = .None }
+        if at is .Some(x) { most += 1; if p.desc { hi = x } else { lo = x } }
+        let r = c.sql("$query WHERE $id>=?1 AND $id<=?2 ORDER BY $id ${if p.desc { "DESC" } else { "ASC" }} LIMIT ?3 OFFSET ?4", [.Int(lo), .Int(hi), .Int(most), .Int(past)])?
+        if at is .Some(x) {
+            if r.len() > 0 && r[0][0].to_int() == x { let _ = r.remove(0) ?? [] }
+            else if p.fixed || c.stamp() == p.stamp { p.astray = true; continue }
+        }
+        for row in r {
+            let x = row[0].to_int()
+            if p.last is .Some(y) && (if p.desc { x >= y } else { x <= y }) { p.astray = true }
+            p.last = .Some(x)
+        }
+        p.given += r.len().to_i64()
+        p.stamp = c.stamp()
+        p.end = r.len() == 0
+        return r
+    }
+    []
+}
+/// Is `id` something else than the number of the rows of this table, so that they cannot be read by it?
+fn Conn.no_row_numbers(c: Conn, db: str, name: str, id: str) -> bool {
+    let d = c.db(db).to_u64()
+    let k = c.dbs[d].table(name)
+    if k < 0 || c.dbs[d].tabs[k.to_u64()].kind != 't' || c.dbs[d].tabs[k.to_u64()].without_rowid { return true }
+    let cols = c.dbs[d].tabs[k.to_u64()].cols
+    for i in 0..cols.len() { if eq_name(cols[i].name, id) { return c.dbs[d].tabs[k.to_u64()].ipk != i.to_i32() } }
+    !is_rowid_name(id)
+}

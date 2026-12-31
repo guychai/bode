@@ -1,0 +1,178 @@
+/// Which error of a program is the first in its text. The parser stops at the first that it finds, but it finds names declared twice only where a block or
+/// a function ends. V8 looks at each declaration as it comes, looks after an error at all that it has read by then, and names the error that stands first.
+/// So a text that is refused is read once more, now with each declaration noted (`Order.on`); a sound one costs nothing.
+namespace bode
+
+/// How a name is declared: DECL_*, or
+pub const ORDER_NONE: u8 = 255
+/// a function that is no generator and not async,
+pub const ORDER_FUNCTION: u8 = 254
+/// or a parameter in a list of nothing but names.
+priv const ORDER_PARAM: u8 = 253
+/// A generator or async function.
+priv const ORDER_OTHER_FUNCTION: u8 = 252
+
+pub struct Order {
+    on: bool = false
+    /// The scope that is open here, or NONE.
+    now: u32 = NONE
+    scopes: Vec<OrderScope> = []
+    /// What is declared, by scope << 32 | name.
+    names: Map<u64, Declared> = Map.new()
+    /// Each `var` in a block of a function that is open.
+    vars: Vec<OrderVar> = []
+    /// What a pattern that is being read declares.
+    kind: u8 = 255
+    /// The first name declared twice, where that was seen after another error.
+    late: Option<SyntaxError> = .None
+}
+
+priv struct OrderScope {
+    around: u32
+    /// The function (0 for the program), or NONE for a block.
+    func: u32
+    /// How many of `Order.vars` belong to what is around it.
+    vars: u64
+    /// The names in parameters that are more than names.
+    params: Vec<u32> = []
+}
+
+priv struct Declared { kind: u8, pos: u32 }
+priv struct OrderVar { scope: u32, id: u32, pos: u32 }
+
+/// Whether declarations of this kind may not be repeated.
+priv fn order_once(kind: u8) -> bool { kind != DECL_VAR && kind != ORDER_PARAM }
+
+/// Opens a scope, that of function `func` or of a block (NONE), and gives the one around it, for `order_close`.
+pub fn Parser.order_open(mut p: Parser, func: u32) -> u32 {
+    if !p.order.on { return NONE }
+    let around = p.order.now
+    p.order.now = p.order.scopes.len().to_u32()
+    p.order.scopes.push(OrderScope { around, func, vars: p.order.vars.len() })
+    around
+}
+
+pub fn Parser.order_close(mut p: Parser, around: u32) fails { SyntaxError } {
+    if !p.order.on { return }
+    let now = p.order.now
+    if p.order.scopes[now.to_u64()].func != NONE {
+        if p.order_clash(now) is .Some(e) { fail e }
+        p.order.vars.truncate(p.order.scopes[now.to_u64()].vars)
+    }
+    p.order.now = around
+}
+
+/// The first `var` of the function whose scope is `scope` that clashes with a block around it, or the parameter that its body declares again.
+priv fn Parser.order_clash(p: Parser, scope: u32) -> Option<SyntaxError> {
+    let first: Option<SyntaxError> = .None
+    for i in p.order.scopes[scope.to_u64()].vars..p.order.vars.len() {
+        let v = p.order.vars[i]
+        let at = v.scope
+        while at != scope && at != NONE {
+            if p.declared(at, v.id) is .Some(d) {
+                if order_once(d.kind) { first = earlier(first, p.redeclared(v.id, v.pos)); break }
+            }
+            at = p.order.scopes[at.to_u64()].around
+        }
+    }
+    for id in p.order.scopes[scope.to_u64()].params {
+        if p.declared(scope, id) is .Some(d) {
+            if d.kind != DECL_VAR { first = earlier(first, p.redeclared(id, d.pos)) }
+        }
+    }
+    first
+}
+
+priv fn Parser.declared(p: Parser, scope: u32, id: u32) -> Option<Declared> {
+    let r = try p.order.names.get(scope.to_u64() << 32 | id.to_u64())
+    match r { .Ok(d) => .Some(d), .Err(_) => .None }
+}
+
+priv fn earlier(move a: Option<SyntaxError>, move b: SyntaxError) -> Option<SyntaxError> {
+    if a is .Some(e) { if e.pos <= b.pos { return a } }
+    .Some(b)
+}
+
+/// The parameters of function `fi`, whose scope is open and whose body comes next.
+pub fn Parser.order_params(mut p: Parser, fi: u32) {
+    if !p.order.on { return }
+    let f = p.funcs[fi.to_u64()]
+    let names: Vec<u32> = []
+    for i in 0..f.params.len { p.collect_bound_names(p.list_item(f.params, i), mut names) }
+    let now = p.order.now
+    if f.simple_params { for id in names { p.order.names.insert(now.to_u64() << 32 | id.to_u64(), Declared { kind: ORDER_PARAM, pos: 0 }) } }
+    else { p.order.scopes[now.to_u64()].params = names }
+}
+
+/// The name `id` in a pattern at `pos`, or alone.
+@inline
+pub fn Parser.order_leaf(mut p: Parser, id: u32, pos: u32) fails { SyntaxError } {
+    if !p.order.on || p.order.kind == ORDER_NONE { return }
+    if p.order_declare(id, p.order.kind, pos, pos + 1) is .Some(e) { fail e }
+}
+
+/// `let` as the name of a `let` is refused, but V8 has declared it all the same, and speaks of that if it had been declared before.
+pub fn Parser.err_let(mut p: Parser, pos: u32) -> SyntaxError {
+    if p.order.kind != ORDER_NONE { if p.order_declare(KW_LET, p.order.kind, pos, pos + 1) is .Some(e) { return e } }
+    SyntaxError { pos, msg: "let is disallowed as a lexically bound name" }
+}
+
+/// Declares `id` in the scope that is open. The error, if it may not be.
+pub fn Parser.order_declare(mut p: Parser, id: u32, kind: u8, pos: u32, end: u32) -> Option<SyntaxError> {
+    if !p.order.on || p.order.now == NONE || id == KW_DEFAULT || id == NONE { return .None }
+    p.order_in(p.order.now, id, kind, pos, end)
+}
+
+/// A function or class that is declared after `r`, which read it. V8 also declares a function in which there is an error.
+pub fn Parser.order_function(mut p: Parser, scope: u32, r: Result<u32, SyntaxError>, id: u32, plain: bool, strict: bool, pos: u32) fails { SyntaxError } {
+    if !p.order.on || scope == NONE || id == KW_DEFAULT { return }
+    let inner = p.strict
+    p.strict = strict
+    let e = p.order_in(scope, id, if plain { ORDER_FUNCTION } else { ORDER_OTHER_FUNCTION }, pos, pos + 1)
+    p.strict = inner
+    if e is .Some(x) {
+        if r is .Ok(_) { fail x }
+        p.order.late = earlier(std.mem.replace(mut p.order.late, .None), x.clone())
+    }
+}
+
+pub fn Parser.order_in(mut p: Parser, scope: u32, id: u32, declared: u8, pos: u32, end: u32) -> Option<SyntaxError> {
+    let kind = declared
+    let home = scope
+    if kind == DECL_VAR { while p.order.scopes[home.to_u64()].func == NONE { home = p.order.scopes[home.to_u64()].around } }
+    let block = p.order.scopes[home.to_u64()].func == NONE
+    // functions are like `var` where a function has them itself, and like `let` at the top of a module
+    if !block && !(p.is_module && p.order.scopes[home.to_u64()].func == 0) && (kind == ORDER_FUNCTION || kind == ORDER_OTHER_FUNCTION) { kind = DECL_VAR }
+    if p.declared(home, id) is .Some(d) {
+        let twice = if order_once(kind) { !(kind == ORDER_FUNCTION && d.kind == ORDER_FUNCTION && !p.strict) } else { order_once(d.kind) }
+        if twice { return .Some(SyntaxError { end, ..p.redeclared(id, pos) }) }
+    }
+    // (a parameter stays one: neither `var` nor a function makes more of it)
+    let param = match p.declared(home, id) { .Some(d) => d.kind == ORDER_PARAM, .None => false }
+    if !param { p.order.names.insert(home.to_u64() << 32 | id.to_u64(), Declared { kind, pos }) }
+    if kind == DECL_VAR && home != scope { p.order.vars.push(OrderVar { scope, id, pos }) }
+    .None
+}
+
+/// The error that stands first among `e`, which ended the parsing, and what is wrong with the declarations read so far.
+pub fn Parser.order_first(mut p: Parser, move e: SyntaxError) -> SyntaxError {
+    let best = std.mem.replace(mut p.order.late, .None)
+    let at = p.order.now
+    p.strict = false
+    while at != NONE {
+        let s = p.order.scopes[at.to_u64()].clone()
+        if s.func != NONE {
+            if p.order_clash(at) is .Some(x) { best = earlier(best, x.clone()) }
+            p.order.vars.truncate(s.vars)
+            if s.func != 0 {
+                let r = try p.validate_params(s.func)
+                if r is .Err(x) { best = earlier(best, x.clone()) }
+                let named = try p.check_function_name(s.func)
+                if named is .Err(x) { best = earlier(best, x.clone()) }
+            }
+        }
+        at = s.around
+    }
+    if best is .Some(x) { if x.pos < e.pos { return x } }
+    e
+}
