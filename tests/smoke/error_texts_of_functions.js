@@ -9,3 +9,11 @@ const fns = ["function () { 1; 2 }", "function () { let a; 1 }", "function () { 
 for (const x of fns) srcs.push(`(${x}).x()`);
 srcs.push("[...(function () { 1; 2 })]", "[...(function () { 1; 2 }).x]", "[...(async () => { 1; 2 }).x]");
 for (const s of srcs) { try { new Function('f', 'u', 'o', s)(f, u, o); console.log('fine', s) } catch (e) { console.log(s.padEnd(60), e.message.replaceAll('(intermediate value)', 'P')); } }
+// what a step of an iterator gives instead of an object is named, at the first step and later
+const seq = (...r) => ({ [Symbol.iterator]() { let i = 0; return { next() { return r[i++]; } }; } }), aseq = (...r) => ({ [Symbol.asyncIterator]() { let i = 0; return { next() { return r[i++]; } }; } });
+(async () => {
+  const one = { done: false, value: 1 };
+  for (const g of [async () => { for await (const x of seq(5)); }, async () => { for await (const x of seq(one, 5)); }, async () => { for await (const x of seq(one, one, 'abc')); }, async () => { for await (const x of aseq(one, null)); }]) {
+    try { await g(); console.log('fine'); } catch (e) { console.log(String(g), e.message); }
+  }
+})();

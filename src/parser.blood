@@ -161,8 +161,8 @@ pub struct Parser {
     prev_start: u32 = 0
     /// See `Wrap`.
     wrap: Wrap = Wrap {}
-    /// The `{a = 1}` that are wrong unless they become part of a pattern, from the name to the end of the value.
-    covers: Vec<(u32, u32)> = []
+    /// The `{a = 1}` that are wrong unless they become part of a pattern, from the name to the end of the value, and (`true`) the second `__proto__: x` of an object, its name.
+    covers: Vec<(u32, u32, bool)> = []
     /// How many classes are open.
     classes_open: u32 = 0
     /// What is around the text is not known here, as for `eval`: `super` and private names may belong to that.
@@ -346,9 +346,9 @@ priv fn Parser.parse_all(mut p: Parser) -> List needs { Stack } fails { SyntaxEr
     if r is .Err(e) { r = .Err(p.first_error(e.clone(), strict, in_async, no_arguments, size)) }
     // `{a = 1}` that became no pattern is the first error, whatever comes behind it
     if p.covers.len() > 0 {
-        let (pos, end) = p.covers[0]
+        let (pos, end, proto) = p.covers[0]
         let first = match r { .Ok(_) => true, .Err(e) => end < e.pos && e.msg != TOO_DEEP }
-        if first { fail SyntaxError { pos, end, msg: "Invalid shorthand property initializer" } }
+        if first { fail SyntaxError { pos, end, msg: if proto { "Duplicate __proto__ fields are not allowed in object literals" } else { "Invalid shorthand property initializer" } } }
     }
     r?
 }
@@ -357,7 +357,8 @@ priv fn Parser.parse_all(mut p: Parser) -> List needs { Stack } fails { SyntaxEr
 priv fn Parser.first_error(mut p: Parser, move e: SyntaxError, strict: bool, in_async: bool, no_arguments: bool, size: u64) -> SyntaxError needs { Stack } {
     if p.ts || e.msg == TOO_DEEP || p.later.len() > 0 { return e }
     // (a module that is tried as a script first is refused for that in most cases, and there is nothing before it)
-    if (e.msg == "Unexpected token 'export'" || e.msg == "Cannot use import statement outside a module") && !p.may_be_twice() { return e }
+    let before = if p.prev_end == 0 { 59 } else { p.l.src[p.prev_end.to_u64() - 1] }
+    if (before == ';' || before == '}') && (e.msg == "Unexpected token 'export'" || e.msg == "Cannot use import statement outside a module") && !p.may_be_twice() { return e }
     let src = std.mem.take(mut p.l.src)
     src.truncate(size)
     let l = Lexer.new(move src)
@@ -1180,7 +1181,7 @@ pub fn Parser.parse_binding_target(mut p: Parser, lexical: bool) -> u32 needs { 
     if p.is_punct(P_LBRACE) { return p.parse_object_binding(lexical)? }
     let id = p.parse_ident_name_checked()?
     p.check_binding_name(id, start)?
-    if lexical && id == KW_LET { fail SyntaxError { pos: start, msg: "let is disallowed as a lexically bound name" } }
+    if lexical && id == KW_LET { fail p.err_let(start) }
     p.order_leaf(id, start)?
     p.note_variable(id)
     p.add(N.Ident(id), start)
@@ -1253,7 +1254,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             if p.is_punct(P_LBRACK) || p.is_punct(P_LBRACE) { let _ = p.parse_binding_target(lexical)?; fail p.err_since(named, "`...` must be followed by an identifier in declaration contexts") }
             let id = p.parse_ident_name_checked()?
             p.check_binding_name(id, named)?
-            if lexical && id == KW_LET { fail SyntaxError { pos: named, msg: "let is disallowed as a lexically bound name" } }
+            if lexical && id == KW_LET { fail p.err_let(named) }
             p.order_leaf(id, named)?
             p.note_variable(id)
             let t = p.add(N.Ident(id), ps)
@@ -1279,7 +1280,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             // shorthand: {a} / {a = 1}
             if !p.ident_ok(name_id) { fail SyntaxError { pos: ps, msg: p.unexpected(name_tok) } }
             p.check_binding_name(name_id, ps)?
-            if lexical && name_id == KW_LET { fail SyntaxError { pos: ps, msg: "let is disallowed as a lexically bound name" } }
+            if lexical && name_id == KW_LET { fail p.err_let(ps) }
             p.order_leaf(name_id, ps)?
             p.note_variable(name_id)
             let target = p.add(N.Ident(name_id), ps)
@@ -2446,9 +2447,9 @@ pub fn Parser.to_assign_target(mut p: Parser, n: u32, allow_member: bool) needs 
                         // `{a = 1}` is a pattern after all
                         let k = p.risks.len()
                         while k > 0 && p.risks[k - 1].0 >= at { k -= 1; if p.risks[k].0 == at { let _ = try p.risks.remove(k) } }
-                        let c = p.covers.len()
-                        while c > 0 && p.covers[c - 1].0 >= at { c -= 1; if p.covers[c].0 == at { let _ = try p.covers.remove(c) } }
                     }
+                    let c = p.covers.len()
+                    while c > 0 && p.covers[c - 1].0 >= at { c -= 1; if p.covers[c].0 == at { let _ = try p.covers.remove(c) } }
                     // (as `{eval}` it is told apart, and is the wrong name; elsewhere in a pattern it is no target)
                     let named = if kind == PROP_INIT { NONE } else if p.node(value) is .Assign { target, .. } { target } else { value }
                     if named != NONE && p.strict && allow_member && p.node(named) is .Ident(id) && (id == KW_EVAL || id == KW_ARGUMENTS) {
@@ -3152,7 +3153,7 @@ priv fn Parser.parse_object_literal(mut p: Parser) -> u32 needs { Stack } fails 
                     p.set_anon_name(dv, t.sval)
                     value = p.add(N.Assign { op: P_ASSIGN, target: value, value: dv }, ps)
                     // Only valid if this object literal later becomes a pattern.
-                    p.covers.push((ps, p.prev_end))
+                    p.covers.push((ps, p.prev_end, false))
                 }
                 let pr = p.add(N.Prop { kind: PROP_SHORTHAND, key, computed: false, value, is_static: false }, ps)
                 p.scratch.push(pr)
@@ -3164,8 +3165,8 @@ priv fn Parser.parse_object_literal(mut p: Parser) -> u32 needs { Stack } fails 
                 let value = p.parse_assign(false)?
                 let is_proto_key = (t.kind == TK_NAME || t.kind == TK_STR) && p.is_proto_name(t.sval)
                 if is_proto_key {
-                    if has_proto { p.risk(ps) }
-                    // duplicate __proto__ is only an error when not a pattern; the compiler checks it
+                    // (in a pattern it may be there twice; the compiler looks too, as a library module is not parsed at once)
+                    if has_proto { p.risk(ps); p.covers.push((ps, t.end, true)) }
                     has_proto = true
                 } else {
                     p.set_anon_name(value, p.key_name_id(key))

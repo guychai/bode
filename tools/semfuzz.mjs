@@ -355,12 +355,13 @@ const STAYS = [
   // wrong with a value that came closes it (test262: Iterator/concat/underlying-iterator-not-closed-when-step-throws.js, and `? IteratorStepValue`, AsyncFromSyncIteratorContinuation in the text)
   (a, b, text) => {
     if (!/yield\*|for await|Iterator\.concat/.test(text)) return false;
-    const x = entries(a), y = entries(b);
+    const x = entries(a.replaceAll('get return=', 'return=got:')), y = entries(b.replaceAll('get return=', 'return=got:'));
     let k = 0, last = '';
     for (const e of x) {
       if (e === y[k]) k++;
       else if (!/^return=/.test(e) || !/^(next|throw)=/.test(last)) return false;
-      last = e;
+      // (of iterators in one another each is closed)
+      if (!/^return=/.test(e)) last = e;
     }
     return k === y.length;
   },
