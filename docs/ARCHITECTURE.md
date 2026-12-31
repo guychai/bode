@@ -1469,7 +1469,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
 Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
 `Runtime.getHeapUsage` are its own as well; code cannot be changed while it runs (`Debugger.setScriptSource`) and frames
-cannot be restarted.
+cannot be restarted. With `replMode`, `let`, `const` and `class` cannot be declared again. `/json/protocol` names commands,
+their parameters and events, but describes no types.
 
 ## Native addons
 
