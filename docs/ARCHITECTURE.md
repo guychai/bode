@@ -2325,7 +2325,12 @@ Structs that the C library fills are read at the same places otherwise: `stat` i
 result by hidden reference comes in x8 and not as the first argument, for which `v8_hidden` has a list and the frame puts it in front; and `Maybe<double>` comes back in two registers for whole numbers. `node tools/check_arm64.mjs`
 assembles the comments in `napi_arm64.blood` and compares.
 
-**To test there:** `node tools/remote.mjs --needs arm64 'COMMAND'` builds and runs on GitHub's machines with arm64.
+**Different from Node on arm64:** the last digit of `Math.sin`, `tan`, `sinh`, `tanh`, `log1p`, `atan2` and others, and of numbers as texts in other bases. Node's own binaries do not agree with each other
+there: the one for arm64 gives other digits than that for x86-64. bode gives those of x86-64 on both. (Probably the compiler of Node's binary joins a multiplication and an addition into one
+instruction, which rounds once.) So `tools/mathfuzz.mjs` finds differences on arm64.
+
+**To test there:** `node tools/remote.mjs --needs arm64 'COMMAND'` builds and runs on GitHub's machines with arm64. `tools/pagetest.sh` boots a
+kernel with pages of 64 KB and an old processor in an emulator there.
 
 ## The event loop
 
