@@ -23,7 +23,7 @@ const built = run('blood', ['build', '-o', 'asm'], work);
 if (built.status !== 0) { console.error(built.stdout + built.stderr); process.exit(1); }
 
 const names = args.filter((a) => !a.startsWith('--')), known = path.join(ROOT, 'tests/asm/x86-64.txt');
-if (names.length > 0) { for (const name of names) console.log(run(path.join(work, 'asm'), [name], work).stdout); process.exit(0); }
+if (names.length > 0) { for (const name of names) { const r = run(path.join(work, 'asm'), [name], work); fs.writeSync(1, r.stdout + r.stderr); if (r.status !== 0) process.exitCode = 1; } process.exit(); }
 const ran = run(path.join(work, 'asm'), [], work), lines = ran.stdout.trim().split('\n');
 if (ran.status !== 0) { console.log(`ended with ${ran.signal ?? ran.status} after "${lines.at(-1)}"`); process.exit(1); }
 if (args.includes('--save')) {
