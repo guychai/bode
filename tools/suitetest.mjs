@@ -2,6 +2,7 @@
 // Runs the test suites of npm packages with Node and with bode, and names the tests that end differently.
 //
 //   node tools/suitetest.mjs [NAME...] [--bin PATH] [--jobs N] [--shard I/N] [--reuse] [--prepare] [--again] [--show] [--printed] [--dir PATH]
+//   node tools/suitetest.mjs --turns N [NAME...]     how much processor time the suites take: N times in alternation, medians
 //   node tools/suitetest.mjs --in NAME [--bin PATH] COMMAND...      a command in the sandbox of a suite, with Node and then with bode as `node`
 //
 // The packages, with their versions and commits, are in tests/suites/suites.mjs, and what differs and stays in tests/suites/stays.txt.
@@ -28,6 +29,7 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (['--reuse', '--prepare', '--again', '--show', '--printed'].includes(a[i])) o[a[i].slice(2)] = true;
   else if (a[i] === '--bin' || a[i] === '--dir') o[a[i].slice(2)] = path.resolve(a[++i]);
   else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
+  else if (a[i] === '--turns') o.turns = Number(a[++i]);
   else if (a[i] === '--shard') o.shard = a[++i].split('/').map(Number);
   else if (a[i].startsWith('--')) { console.error(`unknown option ${a[i]}`); process.exit(2); }
   else names.push(a[i]);
@@ -225,7 +227,10 @@ async function results(name, exe, who, { tree, at }) {
     const ended = fs.existsSync(exit) ? Number(fs.readFileSync(exit, 'utf8')) : code === 'timeout' ? 'timeout' : `not ended (${code})`;
     add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${offline && ended === 1 ? 0 : ended}`, error: text.slice(-3000) });
   }
-  const all = { seconds: (Date.now() - start) / 1000, tests: [...found].map(([id, r]) => [id, r.state, r.error]) };
+  const seconds = (Date.now() - start) / 1000, used = path.join(out, 'processor');
+  // (a suite that was stopped has none)
+  const [user, system] = fs.existsSync(used) ? fs.readFileSync(used, 'utf8').split(' ').map(Number) : [NaN, NaN];
+  const all = { seconds, user, system, tests: [...found].map(([id, r]) => [id, r.state, r.error]) };
   fs.writeFileSync(path.join(at, `${who}.json`), JSON.stringify(all));
   return all;
 }
@@ -253,6 +258,15 @@ function differences(name, node, bode) {
   return found;
 }
 
+/** What a suite costs with both: the processor time of all its processes, that of the system alone, and how long it takes. */
+async function times(name, place) {
+  const runs = { node: [], bode: [] };
+  for (let i = 0; i < o.turns; i++) for (const who of i % 2 ? ['bode', 'node'] : ['node', 'bode']) runs[who].push(await results(name, who === 'node' ? NODE : o.bin, who, place));
+  const median = (l) => l.toSorted((a, b) => a - b)[l.length >> 1], of = (who, f) => median(runs[who].map(f)), all = (r) => r.user + r.system;
+  const say = (who) => `${of(who, all).toFixed(1)} s (${runs[who].map((r) => all(r).toFixed(1)).join(' ')}; system ${of(who, (r) => r.system).toFixed(1)}; takes ${of(who, (r) => r.seconds).toFixed(1)}; ${runs[who].map((r) => r.tests.filter((t) => t[1] !== 'fail').length).join(' ')} tests)`;
+  console.log(`processor ${name}: ${(of('bode', all) / of('node', all)).toFixed(2)} times Node's: Node ${say('node')}, bode ${say('bode')}`);
+}
+
 if (o.in) {
   if (!OVERLAYS) { console.error('--in needs a bubblewrap with overlays, 0.11 or later'); process.exit(2); }
   const { tree } = await prepare(o.in);
@@ -276,6 +290,7 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
       for (const [kind, ...args] of SUITES[name].run) commandOf(kind, args, place.tree);
     } catch (e) { console.log(`NOT PREPARED ${name}: ${e.message}`); process.exitCode = 1; continue; }
     if (o.prepare) { console.log(`prepared ${name}`); continue; }
+    if (o.turns) { await times(name, place); continue; }
     const before = path.join(place.at, 'node.json');
     let node = o.reuse && fs.existsSync(before) ? JSON.parse(fs.readFileSync(before, 'utf8')) : await results(name, NODE, 'node', place);
     let bode = await results(name, o.bin, 'bode', place), found = differences(name, node, bode);
@@ -308,4 +323,4 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
     if (found.length > 40 && !o.show) console.log(`  and ${found.length - 40} more`);
   }
 }));
-if (!o.prepare) console.log(`${same} of ${list.length} the same`);
+if (!o.prepare && !o.turns) console.log(`${same} of ${list.length} the same`);
