@@ -1117,10 +1117,8 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
 - **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
   rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
-- **Usual texts and numbers** go a short way. `sys.compareTexts` compares texts of the first 256 characters by a table of letter, accent and form for each: that of ASCII in the root order is
-  in the binary, others are made by the long way (`tableOf`) when a language or option first needs one. It gives nothing where a character stands for several, is ignored, or may be changed by the
-  one after it, and then the long way goes over both texts. `formatSimple` in `number.js` writes numbers without an exponent for the kinds where only digits, groups and what stands around them count;
-  what stands around is taken from the long way. `localeCompare(b, 'en')` and `toLocaleString('en')` keep the settings of the last language. `compared_texts` and `numbers_of_languages` hold both ways against each other.
+- **Usual numbers** go a short way: `formatSimple` in `number.js` writes those without an exponent for the kinds where only digits, groups and what stands around them count; what stands around is
+  taken from the long way. `toLocaleString('en')` keeps the settings of the last language. `numbers_of_languages` holds both ways against each other, and against Node.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
   dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
