@@ -91,3 +91,12 @@ for (const Kind of [Uint8Array, Int8Array, Uint8ClampedArray, Uint16Array, Int32
   for (let i = 0; i < 2000; i++) for (const t of ['äöü', 'ein', 'öü', '\ud800', 'ein äöü und']) found.push(text.indexOf(t), text.lastIndexOf(t), text.includes(t, i % 30), text.indexOf(t, -i % 30));
   say('texts', found);
 }
+// numbers of 64 bits
+{
+  const out = [], b = Buffer.from('00000000000000000102030405060708ffffffffffffffff7fffffffffffffff8000000000000000', 'hex');
+  const f = (x, i) => [tried(() => x.readBigInt64LE(i)), tried(() => x.readBigInt64BE(i)), tried(() => x.readBigUInt64LE(i)), tried(() => x.readBigUInt64BE(i))].join();
+  for (let i = 0; i < 3000; i++) out.push(f(b, i % 33));
+  for (const i of [33, 40, -1, 1.5, '2', undefined, NaN]) out.push(f(b, i));
+  out.push(f(b.subarray(3), 5), f(Buffer.alloc(3), 0));
+  say('numbers of 64 bits', out);
+}
