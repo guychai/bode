@@ -1802,10 +1802,10 @@ follow is written as bytes when it is done (`jit_end`), about 90 for a way, and 
 which stay unpacked until there is a piece for another function, `jit_turn_of`), and of a version what it expects, when a path comes to its instruction (`JitFun.open`). Code that translates only ever sees the unpacked form; `Jc.bodies` has all functions of the
 code, `Jc.opened` those that are unpacked. Do not keep places in one of the packed lists beyond a piece, except for the number of a way.
 - An exit gets a place in `ExitTable.ready` and `links` when it is taken; `ExitTable.find` goes through the few of its group. A way never does: nothing is asked of it after its code is made.
-- Up to seven ways after another are written as differences to the way before (`W_LIKE`), so reading one reads those before it. What `mark` changes about a way is therefore beside the bytes, not in them.
+- Up to seven ways after another are written as differences to the one before all of them (`W_LIKE`). (As differences to each other they are smaller, but reading one means to read all of those.) What `mark` changes about a way is therefore beside the bytes, not in them.
 - What there is by instruction of a function (`ways`, `seams`, `notes`, `live`, `reads`, `heads`: 20 bytes for each) is packed to 2 bytes once 4096 pieces of code were made without it (`jit_put_away`). **Whoever reads or
   writes one of these of a function in `vm.jit.funs` calls `jit_wake` first**; otherwise the list is empty. `BODE_JIT=idle:0` packs all but the present function each time, for tests.
-- Lists that hold megabytes grow by an eighth (`more_for`). `BODE_HEAP=parts` tells what each table takes, and how much of it was used again (`jit_census.blood`).
+- `BODE_HEAP=parts` tells what each table takes, and how much of it was used again (`jit_census.blood`).
 
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
 it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
