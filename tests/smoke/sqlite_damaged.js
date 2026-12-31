@@ -96,6 +96,48 @@ console.log('-- VACUUM leaves a database with a log as one');
   console.log(rows(again, 'PRAGMA journal_mode'), fs.readFileSync(file).subarray(18, 20).toString('hex'), rows(again, 'PRAGMA integrity_check'));
   again.close();
 }
+console.log('-- a page without cells, whose rows are lost');
+{
+  const image = make("PRAGMA page_size = 512; CREATE TABLE t(a, b); CREATE INDEX i ON t(b); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 90) INSERT INTO t SELECT i, printf('%.40c', 'x') || i FROM n");
+  for (const name of ['t', 'i']) {
+    const db = open(image);
+    const leaf = db.prepare("SELECT pageno FROM dbstat WHERE name = ? AND pagetype = 'leaf' ORDER BY path LIMIT 1 OFFSET 2").get(name).pageno;
+    db.close();
+    show(`${name} without a page`, image, [[page(leaf) + 3, 0, 0]], ['SELECT count(*) FROM t', 'SELECT count(a) FROM t', 'SELECT max(b), count(b) FROM t WHERE b > \'x\'', 'REINDEX', 'ANALYZE']);
+  }
+}
+
+console.log('-- an index whose root is a table, a list of free pages without its first');
+{
+  const image = make("PRAGMA page_size = 512; CREATE TABLE t(a, b); CREATE INDEX i ON t(a); CREATE TABLE u(c); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 60) INSERT INTO t SELECT i, printf('%.40c', 'x') FROM n; INSERT INTO u SELECT b FROM t; DROP TABLE u");
+  show('kind of the root of i', image, [[page(3), image[page(3)] === 10 ? 13 : 5]], ['SELECT count(*) FROM t', 'SELECT count(a) FROM t', 'PRAGMA integrity_check(3)']);
+  for (const first of [0, 1, 200]) show(`first free page ${first}`, image, [[32, 0, 0, 0, first]], ['DELETE FROM t', 'CREATE TABLE x(y)', 'PRAGMA integrity_check(3)']);
+}
+
+console.log('-- the check gives a damaged head as a row, and throws where nothing can be read');
+{
+  const image = make("PRAGMA page_size = 512; CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+  const at = cell(image, 2, 0);
+  for (const bytes of [[0x20], [0x7f], [0x81, 0x7f], [0x83, 0x7f], [6, 1, 0x7f], [6, 1, 9], [6, 1, 0], [0], [6, 1, 3, 0x20]]) show(bytes.join(' '), image, [[at, ...bytes]], ['PRAGMA integrity_check', 'PRAGMA integrity_check(1)', 'SELECT * FROM t', 'SELECT a FROM t']);
+}
+
+console.log('-- schemas that name something twice, or what is not there');
+{
+  const again = (name) => `INSERT INTO sqlite_schema SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema WHERE name = '${name}'`;
+  for (const change of [again('i'), again('t'), again('v'), again('g'), again('f'), again('sqlite_autoindex_t_1'),
+    "INSERT INTO sqlite_schema VALUES ('table', 't', 't', 5, 'CREATE TABLE \"t\"(z)')", "INSERT INTO sqlite_schema VALUES ('table', 'i', 'i', 5, 'CREATE TABLE i(z)')",
+    "INSERT INTO sqlite_schema VALUES ('trigger', 'h', 'nn', 0, 'CREATE TRIGGER h AFTER INSERT ON nn BEGIN SELECT 1; END')", "INSERT INTO sqlite_schema VALUES ('index', 'j', 'nn', 5, 'CREATE INDEX j ON nn(a)')",
+    "UPDATE sqlite_schema SET name = 'x' WHERE name = 'i'", "UPDATE sqlite_schema SET tbl_name = 'x' WHERE name = 'i'", "UPDATE sqlite_schema SET type = 'zzz' WHERE name = 'i'",
+    "UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'i') WHERE name = 'sqlite_autoindex_t_1'", "UPDATE sqlite_schema SET name = 'I', tbl_name = 'T' WHERE name = 'i'"]) {
+    const db = new DatabaseSync(':memory:', { defensive: false });
+    db.exec('CREATE TABLE t(a UNIQUE, b); CREATE INDEX i ON t(b); CREATE VIEW v AS SELECT 1; CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; CREATE VIRTUAL TABLE f USING fts5(x); INSERT INTO t VALUES (1, 2); PRAGMA writable_schema = 1');
+    db.exec(change);
+    const image = Buffer.from(db.serialize());
+    db.close();
+    show(change.slice(0, 70), image, [], ['SELECT count(*) FROM t', 'INSERT INTO t VALUES (3, 4) RETURNING a', 'PRAGMA integrity_check']);
+  }
+}
+
 // a copy of what cannot be read any more is a copy all the same
 (async () => {
   const file = path.join(dir, 'lost'), copy = path.join(dir, 'saved');
