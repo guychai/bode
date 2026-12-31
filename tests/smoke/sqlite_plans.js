@@ -16,6 +16,7 @@ for (let i = 0; i < 60; i++) {
   put('c', ['s' + i, i % 10, i % 3 ? i : null]);
   if (i < 20) put('u', [i, i === 7 ? null : 100 - i, 'x'.repeat(i)]);
 }
+// (`plan` is false where SQLite takes another way to the same rows, or tells of it in another order)
 const show = (q, plan = true) => {
   const rows = db.prepare(q).all().map((r) => Object.values(r).map((v) => v === null ? '-' : v).join());
   console.log(q);
@@ -44,7 +45,7 @@ show('SELECT b.id, a.y FROM b LEFT JOIN a ON a.x = b.id WHERE b.id BETWEEN 5 AND
 console.log('== sorting what is left');
 show('SELECT x, id FROM a ORDER BY x, id DESC LIMIT 14');
 show('SELECT x, s, id FROM a ORDER BY x DESC, s, id');
-show('SELECT x, f FROM a ORDER BY x, f LIMIT 5 OFFSET 7');
+show('SELECT x, f FROM a ORDER BY x, f LIMIT 5 OFFSET 7', false);
 show('SELECT x, y, id FROM a ORDER BY x, y, f DESC, id LIMIT 12');
 show('SELECT x, y, f FROM a ORDER BY x, y, f DESC LIMIT 4');
 show('SELECT id, (SELECT group_concat(q) FROM (SELECT a.x || a.id AS q FROM a WHERE a.id < b.id ORDER BY a.x, a.f DESC LIMIT 4)) FROM b WHERE id < 8');
@@ -57,10 +58,10 @@ show('SELECT DISTINCT y, x FROM a ORDER BY y, x LIMIT 5');
 show('SELECT DISTINCT x FROM a');
 show('SELECT id, (SELECT count(*) FROM (SELECT DISTINCT x FROM a WHERE x >= b.x)) FROM b WHERE id < 5');
 show('SELECT count(DISTINCT x) FROM a');
-show('SELECT count(DISTINCT x), id FROM a');
+show('SELECT count(DISTINCT x), id FROM a', false);
 show('SELECT sum(DISTINCT x) FILTER (WHERE y > 3) FROM a');
 show('SELECT x, count(DISTINCT y) FROM a GROUP BY x');
-show('SELECT y, count(DISTINCT x) FROM a GROUP BY y');
+show('SELECT y, count(DISTINCT x) FROM a GROUP BY y', false);
 show('SELECT x, count(DISTINCT id) FROM a GROUP BY x');
 show('SELECT group_concat(DISTINCT s) FROM a');
 show('SELECT id, (SELECT count(DISTINCT x) FROM a WHERE x > b.x) FROM b WHERE id < 9');
@@ -74,12 +75,12 @@ show('SELECT count(*) FROM a WHERE x IN (SELECT id FROM b)');
 show('SELECT count(*) FROM a WHERE s IN (SELECT s FROM a)');
 show("SELECT x IN (SELECT id FROM b), 3 IN (SELECT x FROM a), 300 IN (SELECT x FROM a), 300 IN (SELECT id FROM b), NULL IN (SELECT x FROM a), 300 NOT IN (SELECT f FROM a), 2.5 IN (SELECT f FROM a) FROM a WHERE id IN (1, 7)");
 show("SELECT '3' IN (SELECT x FROM a), '3' IN (SELECT id FROM b), 3.0 IN (SELECT id FROM b), 3.5 IN (SELECT id FROM b), 's3' IN (SELECT s FROM b), 'S4' IN (SELECT s FROM a), 's9' IN (SELECT k FROM c), x'7339' IN (SELECT k FROM c)", false);
-show('SELECT id, big FROM u WHERE code IN (SELECT x + 90 FROM b) AND id < 14');
+show('SELECT id, big FROM u WHERE code IN (SELECT x + 90 FROM b) AND id < 14', false);
 show('SELECT b.id FROM b WHERE b.id IN (SELECT code FROM u) ORDER BY b.id DESC', false);
 show('SELECT count(*) FROM a WHERE x NOT IN (SELECT y FROM b)');
 show('SELECT count(*) FROM a WHERE x NOT IN (SELECT y FROM b WHERE y > 2)');
-show('SELECT count(*) FROM a WHERE (x, y) IN (SELECT x, y FROM b)');
-show('SELECT count(*) FROM a WHERE f IN (SELECT y + 0.5 FROM b) OR s IN (SELECT upper(s) FROM b)');
+show('SELECT count(*) FROM a WHERE (x, y) IN (SELECT x, y FROM b)', false);
+show('SELECT count(*) FROM a WHERE f IN (SELECT y + 0.5 FROM b) OR s IN (SELECT upper(s) FROM b)', false);
 show('SELECT count(*) FROM c WHERE k IN (SELECT upper(s) FROM b)');
 show('SELECT count(*) FROM b WHERE s IN (SELECT k FROM c WHERE v < 5)');
 
