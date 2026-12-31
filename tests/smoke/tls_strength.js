@@ -79,14 +79,18 @@ async function messages() {
   // what cannot be right is refused at once, not when all of it is there
   assert.strictEqual(await refusal(record(head(1, 140000))), 'ERR_SSL_EXCESSIVE_MESSAGE_SIZE');
   assert.strictEqual(await refusal(record(head(16, 1000))), 'ERR_SSL_UNEXPECTED_MESSAGE');
-  // a hello of 128 KB, each byte in a record of its own
-  const hello = Buffer.concat([head(1, 131000), Buffer.alloc(131000)]), pieces = Buffer.alloc(6 * hello.length);
-  for (let i = 0; i < hello.length; i++) pieces.set([22, 3, 1, 0, 1, hello[i]], 6 * i);
-  const before = process.cpuUsage();
-  assert.strictEqual(await refusal(pieces), 'ERR_SSL_LENGTH_MISMATCH');
-  const { user, system } = process.cpuUsage(before);
-  // it took 1.4 seconds once, and takes a twentieth of that now
-  if (!process.env.BODE_GC) assert.ok(user + system < 700e3, `${user + system} µs`);
+  // a hello with each byte in a record of its own: four times as long, it costs three to four times as much. (Once all that had come was copied for each piece: 7 to 11 times.)
+  const cost = async (n) => {
+    const hello = Buffer.concat([head(1, n), Buffer.alloc(n)]), pieces = Buffer.alloc(6 * hello.length);
+    for (let i = 0; i < hello.length; i++) pieces.set([22, 3, 1, 0, 1, hello[i]], 6 * i);
+    const before = process.cpuUsage();
+    assert.strictEqual(await refusal(pieces), 'ERR_SSL_LENGTH_MISMATCH');
+    const { user, system } = process.cpuUsage(before);
+    return (user + system) / 1000;
+  };
+  const least = async (n) => Math.min(await cost(n), await cost(n), await cost(n));
+  const quarter = await least(32750), whole = await least(131000);
+  if (!process.env.BODE_GC) assert.ok(whole < 6 * quarter + 20, `${whole} ms, and ${quarter} ms for a quarter of it`);
 }
 /** Keys both sides had before: names that are asked for, and tickets, which must not be taken for names. */
 async function keysFromElsewhere() {
