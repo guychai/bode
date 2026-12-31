@@ -359,3 +359,7 @@ And all together, µs of processor time, the least of 14 rounds, three passes (r
 
 An http2 answer of 100 KB costs the server 176 µs, Node 128; the client 172 and 212. Of the 176 the kernel has 66, machine code 53, and all of libc, copying included, 18: a copy less would save some 4 %. Flow control makes 2.5 rounds
 of the event loop of each such answer, in Node too, and each round is what costs more here.
+
+A server of WebSockets with compression has two streams of zlib for each. Making one more looked through all others for a free number: 5 µs with few, 250 µs with 40,000 open; now it takes the last number that was given back. A pair took 254 KB
+after one short message, as the window and the chains were made at full length; they grow with what comes, and it takes 126 KB (Node 57 to 86, without garbage). The tables of the fixed codes, which short messages have, were built for
+each block, and are constants now: a block of one letter is read in 1.3 µs, which were 4.3.
