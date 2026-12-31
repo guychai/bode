@@ -15,7 +15,9 @@ for (const mode of ['', '"use strict";']) for (const [name, make] of Object.entr
   const short = cost(text), long = cost(text + tail);
   if (long > 4 * (short + empty) + 60) { bad++; console.log(`${mode} ${name}: ${long.toFixed()} ms with a comment behind it, ${short.toFixed()} without, ${empty.toFixed()} for the comment`); }
 }
-// a file of some MB with all of that takes about twice the time of its half to load and to run
+// a file of some MB with all of that takes about twice the time of its half to load and to run. (Not where a collection is forced every so many allocations: each costs what the heap has,
+// so that twice the program takes four times as long, whatever the parser does.)
+const forced = /^(always|dead|\d)/.test(process.env.BODE_GC ?? '');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'parse-cost-'));
 const load = (n) => {
   let least = Infinity;
@@ -26,6 +28,6 @@ const load = (n) => {
   }
   return least;
 };
-try { const half = load(12000), whole = load(24000); if (whole > 3 * half + 20) { bad++; console.log(`a file takes ${whole.toFixed()} ms, its half ${half.toFixed()}`); } } finally { fs.rmSync(dir, { recursive: true }); }
+try { const half = forced ? 0 : load(12000), whole = forced ? 0 : load(24000); if (whole > 3 * half + 20) { bad++; console.log(`a file takes ${whole.toFixed()} ms, its half ${half.toFixed()}`); } } finally { fs.rmSync(dir, { recursive: true }); }
 if (bad === 0) console.log('ok');
 process.exitCode = bad > 0 ? 1 : 0;
