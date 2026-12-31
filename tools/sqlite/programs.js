@@ -225,7 +225,8 @@ const kinds = {
         case 6: if (c.length) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
         case 7: if (c.length) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
         case 8: run(`ALTER TABLE ${q(t)} ADD COLUMN c${n++} DEFAULT ${of(['5', "'w3'", 'NULL'])}`); break;
-        case 9: case 10: run(`${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`); break;
+        // (SQLite 3.54 makes the index of a table anew on the one in temp that has the same name, if there is one, and the table is left without)
+        case 9: case 10: { const sql = `${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`, all = tables(); if (!names('index').some((x) => x.sql && x.d !== 'temp' && all.some((t) => t.d === 'temp' && new RegExp(`\\bON "?${t.name}\\b`, 'i').test(x.sql)))) run(sql); break; }
         case 11: if (!tx) { run('BEGIN'); tx = true; } else { run(of(['COMMIT', 'ROLLBACK'])); tx = false; } break;
         case 12: run(`SAVEPOINT x; DROP TABLE ${q(t)}; ${rnd(2) ? 'CREATE TABLE sx(a UNIQUE); ' : ''}ROLLBACK TO x; RELEASE x`); break;
         case 13: run(of(['REINDEX', 'ANALYZE', 'PRAGMA incremental_vacuum', 'PRAGMA o.incremental_vacuum'])); break;
