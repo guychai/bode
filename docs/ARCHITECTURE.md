@@ -1201,7 +1201,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
-  files that either program made, changed or was killed over, read and checked by the other.
+  files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
+  binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
 
 ## WebAssembly
 

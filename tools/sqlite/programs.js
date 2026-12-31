@@ -1,0 +1,178 @@
+// Random programs for node:sqlite: the same in both programs, which say what each statement gives. See tools/sqlitefuzz.mjs.
+//   programs.js KIND DIRECTORY SEED...
+'use strict';
+const { DatabaseSync } = require('node:sqlite'), fs = require('node:fs'), crypto = require('node:crypto');
+const [, , kind, dir, ...seeds] = process.argv, sha = (text) => crypto.createHash('sha1').update(text).digest('hex').slice(0, 8);
+const val = (v) => (v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v), lines = [];
+
+/** What a program needs: random numbers, a file that is not there yet, and functions that note what a statement gives. */
+function setup(seed) {
+  let x = seed * 2654435761 >>> 0 || 1;
+  const rnd = (n) => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n; };
+  const file = `${dir}/${kind}${process.pid}.db`, other = `${dir}/${kind}o${process.pid}.db`;
+  const clean = () => { for (const f of [file, other]) for (const e of ['', '-journal', '-wal', '-shm']) fs.rmSync(f + e, { force: true }); };
+  const note = (what, r) => { r = JSON.stringify(r).replaceAll(dir, '').replaceAll(String(process.pid), ''); lines.push(`${what.replaceAll(dir, '').replaceAll(String(process.pid), '').slice(0, 170)} -> ${r.length > 160 ? `${sha(r)} ${r.slice(0, 150)}` : r}`); };
+  const go = (db, sql) => { let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; } note(sql, r); };
+  const say = (db, sql, of = (rows) => rows) => { let r; try { r = of(db.prepare(sql).all().map((o) => Object.values(o).map(val))); } catch (e) { r = e.message; } note(sql, r); };
+  const whole = (db) => { const w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
+  clean();
+  return { rnd, file, other, clean, note, go, say, whole };
+}
+/** Goes on with one of several open iterators. */
+function advance(its, k, m, note) {
+  const [what, it] = its[k], got = []; let done = false;
+  try { for (let j = 0; j < m && !done; j++) { const r = it.next(); if (r.done) done = true; else got.push(Object.values(r.value)); } note(`next ${what}`, [done, got.length, got.slice(-2), sha(JSON.stringify(got))]); }
+  catch (e) { done = true; note(`next ${what}`, e.message); }
+  if (done) its.splice(k, 1);
+}
+const numbers = (from, n) => `WITH RECURSIVE n(i) AS (SELECT ${from} UNION ALL SELECT i + 1 FROM n LIMIT ${n})`;
+
+const kinds = {
+  // transactions and savepoints with next to no memory, in files that get shorter and longer
+  pages(seed) {
+    const { rnd, file, clean, go, say, whole } = setup(seed), db = new DatabaseSync([file, '', ':memory:'][Math.max(0, rnd(5) - 2)]), run = (sql) => go(db, sql);
+    run(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${['WAL', 'WAL', 'WAL', 'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY'][rnd(7)]}; PRAGMA synchronous=0; PRAGMA cache_size=${rnd(4) ? 10 : -2000}; PRAGMA cache_spill=${rnd(8) ? 10 : 0}`);
+    run(`CREATE ${rnd(3) ? '' : 'TEMP '}TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID`); if (rnd(2)) run('CREATE INDEX i ON t(b, c)');
+    let open = 0, tx = false;
+    for (let i = 15 + rnd(40); i > 0; i--) {
+      const m = 1 + rnd(400), len = rnd(6) ? rnd(300) : rnd(9000), o = rnd(3000);
+      switch (rnd(17)) {
+        case 0: if (!tx) { run('BEGIN'); tx = true; } break;
+        case 1: if (tx) { run(rnd(3) ? 'COMMIT' : 'ROLLBACK'); tx = false; open = 0; } break;
+        case 2: case 3: run(`SAVEPOINT s${open++}`); tx = true; break;
+        case 4: if (open) { const q = rnd(open); run(`ROLLBACK TO s${q}`); open = q + 1; } break;
+        case 5: if (open) { const q = rnd(open); run(`RELEASE s${q}`); open = q; if (!db.isTransaction) tx = false; } break;
+        case 6: run(`DELETE FROM t WHERE a % ${2 + rnd(5)} = 0 AND a > ${o}`); break;
+        case 7: run(`UPDATE t SET b = b || '${'u'.repeat(rnd(40))}', c = zeroblob(${len}) WHERE a % ${1 + rnd(4)} = 0`); break;
+        case 8: run(`PRAGMA incremental_vacuum${rnd(2) ? `(${1 + rnd(20)})` : ''}`); break;
+        case 9: run(`DELETE FROM u WHERE k > 'k${rnd(9)}'`); break;
+        case 10: run(`INSERT INTO t(b, c) SELECT b, c || 'z' FROM t ORDER BY a LIMIT ${m}`); break;
+        case 11: say(db, 'SELECT count(*), sum(a), sum(length(b)), sum(length(c)) FROM t'); break;
+        case 12: run(`CREATE TABLE IF NOT EXISTS w${rnd(4)}(x, y UNIQUE)`); run(`DROP TABLE IF EXISTS w${rnd(4)}`); break;
+        case 13: run(`INSERT OR FAIL INTO t(a, b) ${numbers(o, m)} SELECT i, 'f' || i FROM n`); break;
+        default: run(`INSERT OR REPLACE INTO ${rnd(2) ? 't(a, b)' : 'u(k, v)'} ${numbers(1, m)} SELECT (i * 7919 + ${o}) % 3000, 'k' || i || replace(hex(zeroblob(${len >> 1})), '0', 'q') FROM n`);
+      }
+      whole(db);
+    }
+    if (tx) run(rnd(4) ? 'COMMIT' : 'ROLLBACK');
+    const all = () => { say(db, 'SELECT a, b, length(c) FROM t ORDER BY b, a'); say(db, 'SELECT * FROM u ORDER BY k'); };
+    all(); if (!rnd(3)) { run('VACUUM'); whole(db); all(); }
+    db.close(); clean();
+  },
+
+  // triggers, foreign keys, conflicts, indexes on expressions, a second database
+  statements(seed) {
+    const s = setup(seed), { rnd, file, other } = s, at = rnd(4) ? file : ':memory:', run = (sql) => s.go(db, sql), ask = (sql) => s.say(db, sql);
+    let db = new DatabaseSync(at);
+    const ps = 512 << rnd(4), wal = rnd(2);
+    const ready = () => { run('PRAGMA synchronous=0'); run(`PRAGMA cache_size=${10}`); run(`ATTACH '${other}' AS o`); run('PRAGMA o.synchronous=0'); run(`PRAGMA o.cache_size=${10}`); run(`PRAGMA foreign_keys=${rnd(2)}`); run(`PRAGMA recursive_triggers=${rnd(2)}`); run(`PRAGMA secure_delete=${rnd(2)}`); run('CREATE TEMP TABLE IF NOT EXISTS e(p, q)'); };
+    run(`PRAGMA page_size=${ps}`); run(`PRAGMA auto_vacuum=${rnd(3)}`); if (wal) run('PRAGMA journal_mode=WAL');
+    ready();
+    run('CREATE TABLE p(id INTEGER PRIMARY KEY, n UNIQUE, d)'); run('CREATE TABLE q(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE ' + ['CASCADE', 'SET NULL', 'NO ACTION'][rnd(3)] + ', e)'); run('CREATE INDEX qp ON q(pid)');
+    run('CREATE TABLE o.p(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID'); run('CREATE TABLE o.big(x)');
+    if (rnd(2)) run(`CREATE INDEX p1 ON p(length(d)) WHERE id % 2`); if (rnd(2)) run('CREATE INDEX p2 ON p(d DESC, n)');
+    if (rnd(2)) run(`CREATE TRIGGER t1 AFTER INSERT ON p BEGIN INSERT INTO q(pid, e) VALUES (new.id, substr(new.d, 1, 40)); END`);
+    if (rnd(2)) run(`CREATE TRIGGER t2 AFTER DELETE ON q BEGIN UPDATE p SET d = d || 'x' WHERE id = old.pid; END`);
+    if (rnd(3) === 0) run(`CREATE TRIGGER t3 BEFORE UPDATE ON p WHEN new.id % 50 = 7 BEGIN SELECT RAISE(${['IGNORE', "ABORT, 'no'", "FAIL, 'no'"][rnd(3)]}); END`);
+    let open = 0, tx = false;
+    const many = (m) => numbers(1, m);
+    for (let i = 0, n = 12 + rnd(25); i < n; i++) {
+      const m = 1 + rnd(200), len = rnd(5) ? rnd(200) : rnd(5000), o = rnd(900), or = ['', 'OR REPLACE ', 'OR IGNORE ', 'OR FAIL ', 'OR ABORT ', 'OR ROLLBACK '][rnd(6)];
+      switch (rnd(20)) {
+        case 0: if (!tx) { run('BEGIN'); tx = true; } break;
+        case 1: if (tx) { run(rnd(3) ? 'COMMIT' : 'ROLLBACK'); tx = false; open = 0; } break;
+        case 2: run(`SAVEPOINT s${open++}`); tx = true; break;
+        case 3: if (open) { const q = rnd(open); run(`ROLLBACK TO s${q}`); open = q + 1; } break;
+        case 4: if (open) { const q = rnd(open); run(`RELEASE s${q}`); open = q; } break;
+        case 5: run(`DELETE FROM p WHERE id % ${2 + rnd(4)} = 0 AND id > ${o}`); break;
+        case 6: run(`UPDATE ${or}p SET id = id + ${1 + rnd(60)}, d = d || '${'w'.repeat(rnd(30))}' WHERE id > ${o}`); break;
+        case 7: run(`UPDATE ${or}p SET n = n || 'n', d = hex(zeroblob(${len >> 1})) WHERE id % ${1 + rnd(5)} = 0`); break;
+        case 8: run('PRAGMA incremental_vacuum'); break;
+        case 9: run(`DELETE FROM q WHERE id IN (SELECT id FROM q ORDER BY e, id LIMIT ${m})`); break;
+        case 10: run(`${many(m)} INSERT INTO p SELECT (i * 7 + ${o}) % 900, 'n' || i, 'd' || i FROM n WHERE true ON CONFLICT(id) DO UPDATE SET d = d || excluded.d || hex(zeroblob(${len >> 2})) ON CONFLICT DO NOTHING`); break;
+        case 11: run(`${many(m)} INSERT ${or}INTO o.p SELECT (i * 13 + ${o}) % 500, 'k' || (i % 7) || hex(zeroblob(${len >> 1} * (i % 3))) FROM n`); break;
+        case 12: run(`DELETE FROM o.p WHERE a % ${2 + rnd(3)} = 1 AND a > ${o >> 1}`); break;
+        case 13: run(`INSERT INTO o.big SELECT zeroblob(${len * 20})`); run(`UPDATE o.big SET x = zeroblob(length(x) * ${1 + rnd(3)} / 2)`); if (!rnd(3)) run('DELETE FROM o.big'); break;
+        case 14: run(`CREATE INDEX IF NOT EXISTS x${rnd(3)} ON p(${['d', 'n, d', 'id, d', 'd, n'][rnd(4)]})`); run(`DROP INDEX IF EXISTS x${rnd(3)}`); break;
+        case 15: { // a cursor over a table that changes under it (what it still sees is not said, only that the table stays whole)
+          try { const it = db.prepare('SELECT id FROM q ORDER BY id').iterate(), d = db.prepare('DELETE FROM q WHERE id = ?'); let k = 0; for (const r of it) { if (++k > m) break; if (k % 3 === 0) d.run(r.id); } s.note('cursor', k); } catch (e) { s.note('cursor', e.message); } break; }
+        case 16: run(`INSERT INTO e SELECT id, d FROM p LIMIT ${m}`); run(`DELETE FROM e WHERE rowid % 3 = 0`); break;
+        case 17: if (!tx && at !== ':memory:') { db.close(); db = new DatabaseSync(at); ready(); } break;
+        case 18: run(rnd(2) ? 'REINDEX' : `ALTER TABLE p ADD COLUMN z${i} DEFAULT ${i}`); break;
+        default: run(`${many(m)} INSERT ${or}INTO p(id, n, d) SELECT (i * 131 + ${o}) % 900, 'n' || (i * 3 + ${o}), ${rnd(2) ? "'d' || i || " : ''}hex(zeroblob(${len >> 1})) FROM n`);
+      }
+      s.whole(db);
+      if (!db.isTransaction) { tx = false; open = 0; }
+      if (!rnd(5)) ask('SELECT count(*), sum(id), sum(length(d)) FROM p');
+    }
+    if (tx) run(rnd(4) ? 'COMMIT' : 'ROLLBACK'); if (db.isTransaction) run('ROLLBACK');
+    ask('PRAGMA integrity_check'); s.note('foreign_key_check', db.prepare('PRAGMA foreign_key_check').all().map((o) => o.table + o.rowid).sort()); ask('SELECT * FROM p ORDER BY id'); ask('SELECT * FROM q ORDER BY id'); ask('SELECT * FROM o.p ORDER BY a, b'); ask('SELECT length(x) FROM o.big ORDER BY rowid'); ask('SELECT count(*), sum(p) FROM e');
+    if (!rnd(3)) { run('VACUUM'); run('VACUUM o'); ask('PRAGMA integrity_check'); ask('SELECT id, d FROM p ORDER BY d, id'); }
+    db.close(); db = new DatabaseSync(at); s.whole(db); db.close(); s.clean();
+  },
+
+  // two connections to one file with a log, open iterators and checkpoints
+  connections(seed) {
+    const { rnd, file, clean, note, say } = setup(seed), dbs = [], its = [], cache = [10, 10, 50, -2000][rnd(4)], auto = [0, 5, 20, 1000][rnd(4)];
+    // (how many pages the log has is not compared: two programs may write different ones)
+    const ask = (i, sql) => say(dbs[i], sql, (r) => (/checkpoint\(/.test(sql) ? r[0][0] : /incremental/.test(sql) ? 0 : r));
+    const open = (i) => { dbs[i] = new DatabaseSync(file, { timeout: 0 }); its[i] = []; for (const q of [`cache_size=${cache}`, 'synchronous=0', 'cache_spill=0', `wal_autocheckpoint=${auto}`]) ask(i, `PRAGMA ${q}`); ask(i, 'SELECT count(*) FROM sqlite_schema'); };
+    dbs[0] = new DatabaseSync(file); dbs[0].exec(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=WAL; CREATE TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE INDEX i ON t(b)`); dbs[0].close();
+    open(0); open(1);
+    for (let n = 25 + rnd(50); n > 0; n--) {
+      const i = rnd(2), db = dbs[i], m = 1 + rnd(150), o = rnd(600), len = rnd(5) ? rnd(200) : rnd(4000);
+      switch (rnd(17)) {
+        case 0: ask(i, ['BEGIN', 'BEGIN IMMEDIATE', 'BEGIN EXCLUSIVE'][rnd(3)]); break;
+        case 1: ask(i, 'COMMIT'); break;
+        case 2: ask(i, 'ROLLBACK'); break;
+        case 3: try { its[i].push(['t', db.prepare('SELECT a, length(b) l, length(c) c FROM t ORDER BY a').iterate()]); note(`${i} iterate`, 0); } catch (e) { note(`${i} iterate`, e.message); } break;
+        case 4: case 5: case 6: if (its[i].length) advance(its[i], rnd(its[i].length), m, (what, r) => note(`${i} ${what}`, r)); break;
+        case 7: if (its[i].length) { const [[, it]] = its[i].splice(rnd(its[i].length), 1); it.return(); note(`${i} return`, 0); } break;
+        case 8: ask(i, `PRAGMA wal_checkpoint(${['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'][rnd(4)]})`); break;
+        case 9: ask(i, `UPDATE t SET b = 'u' || a || hex(zeroblob(${len >> 1})) WHERE a BETWEEN ${o} AND ${o + (m >> 2)}`); break;
+        case 10: ask(i, `DELETE FROM t WHERE a BETWEEN ${o} AND ${o + m} AND a % 3 < 2`); break;
+        case 11: ask(i, 'SELECT count(*), sum(a), sum(length(b)), sum(length(c)) FROM t'); ask(i, 'PRAGMA integrity_check'); break;
+        case 12: if (!rnd(3)) { its[i] = []; db.close(); open(i); note(`${i} reopen`, 0); } else ask(i, rnd(2) ? 'PRAGMA incremental_vacuum' : 'VACUUM'); break;
+        case 13: ask(i, `SELECT a, b, length(c) FROM t WHERE a = ${o} OR b = 'b${o}'`); break;
+        default: ask(i, `${numbers(o, m)} INSERT OR REPLACE INTO t SELECT i % 700, 'b' || i, zeroblob(${len}) FROM n`);
+      }
+    }
+    for (const i of [0, 1]) { its[i] = []; dbs[i].close(); }
+    dbs[0] = new DatabaseSync(file); ask(0, 'PRAGMA integrity_check'); ask(0, 'SELECT a, substr(b, 1, 20), length(b), length(c) FROM t ORDER BY a'); dbs[0].close(); clean();
+  },
+
+  // several open iterators on one connection, which changes everything around them
+  loops(seed) {
+    const s = setup(seed), { rnd, file } = s, db = new DatabaseSync(rnd(3) ? file : ':memory:'), its = [], run = (sql) => s.go(db, sql), ask = (sql) => s.say(db, sql);
+    run(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA synchronous=0; PRAGMA journal_mode=${rnd(2) ? 'WAL' : 'DELETE'}; PRAGMA cache_size=${[10, -2000][rnd(2)]}`);
+    const T = (n) => ({ t: '(a INTEGER PRIMARY KEY, b, c)', u: '(a INTEGER PRIMARY KEY, b UNIQUE, c)', w: '(a, b, c, PRIMARY KEY(a, b)) WITHOUT ROWID' })[n];
+    for (const n of 'tuw') { run(`CREATE TABLE ${n}${T(n)}`); run(`INSERT INTO ${n} WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT ${50 + rnd(300)}) SELECT i, 'k' || (i * 7 % 1000), hex(zeroblob(${rnd(150)})) FROM n`); }
+    run('CREATE INDEX tb ON t(b)');
+    const q = ['SELECT a, b FROM # ORDER BY a', 'SELECT a, b FROM # ORDER BY b, a', 'SELECT a, b FROM # WHERE a > 20 ORDER BY a DESC', 'SELECT x.a, y.b FROM # x JOIN # y ON y.a = x.a ORDER BY x.a', 'SELECT a, (SELECT count(*) FROM u) FROM # ORDER BY a', 'SELECT a, b FROM # WHERE a IN (SELECT a FROM t WHERE a % 2) ORDER BY a', 'SELECT a, b FROM t UNION ALL SELECT a, b FROM #', 'WITH m AS MATERIALIZED (SELECT a, b FROM #) SELECT * FROM m ORDER BY a'];
+    // (after a change of the schema was undone, or ANALYZE, open iterators end with an error when they come to another table. In SQLite a new index makes them forget that, and they may read what is no longer there)
+    let open = 0, ended = false;
+    for (let n = 30 + rnd(40); n > 0; n--) {
+      const t = 'tuw'[rnd(3)], o = rnd(300), m = 1 + rnd(90), len = rnd(5) ? rnd(100) : rnd(3000);
+      switch (rnd(18)) {
+        case 0: case 1: case 2: { const sql = q[rnd(q.length)].replaceAll('#', t); if (its.length < 5) { try { its.push([sql, db.prepare(sql).iterate()]); s.note('iterate ' + sql, 0); } catch (e) { s.note('iterate', e.message); } } break; }
+        case 3: case 4: case 5: case 6: if (its.length) advance(its, rnd(its.length), m, s.note); break;
+        case 7: run(`DELETE FROM ${t}`); break;
+        case 8: run(`DELETE FROM ${t} WHERE a BETWEEN ${o} AND ${o + m}`); break;
+        case 9: run(`UPDATE ${t} SET b = 'z' || a || b, c = hex(zeroblob(${len})) WHERE a BETWEEN ${o} AND ${o + m}`); break;
+        case 10: case 11: run(`INSERT OR REPLACE INTO ${t} WITH RECURSIVE n(i) AS (SELECT ${o} UNION ALL SELECT i + 1 FROM n LIMIT ${m}) SELECT i, 'k' || (i * 7 % 1000), hex(zeroblob(${len})) FROM n`); break;
+        case 12: { const sql = ['CREATE TABLE IF NOT EXISTS z(x)', 'CREATE INDEX IF NOT EXISTS uc ON u(c)', 'CREATE INDEX IF NOT EXISTS tc ON t(c, b)', 'DROP INDEX IF EXISTS uc', 'DROP TABLE IF EXISTS z', 'REINDEX', 'ANALYZE', 'VACUUM', 'ALTER TABLE t ADD COLUMN d' + n][rnd(9)]; if (ended && its.length && sql.startsWith('CREATE INDEX')) break; run(sql); ended = its.length > 0 && (ended || !sql.startsWith('CREATE')); break; }
+        case 13: run(`SAVEPOINT s${open++}`); break;
+        case 14: if (open) { const k = rnd(open); run(`ROLLBACK TO s${k}`); open = k + 1; ended = true; } break;
+        case 15: if (open) { const k = rnd(open); run(`RELEASE s${k}`); open = k; } break;
+        case 16: if (db.isTransaction) { ended = true; run(rnd(2) ? 'COMMIT' : 'ROLLBACK'); } break;
+        default: run('PRAGMA incremental_vacuum'); ask(`SELECT count(*), sum(a), sum(length(b)) FROM ${t}`);
+      }
+      s.whole(db);
+      if (!db.isTransaction) open = 0;
+    }
+    for (const [sql, it] of its) { try { let k = 0; for (const r of it) k++; s.note('rest ' + sql, k); } catch (e) { s.note('rest', e.message); } }
+    s.whole(db); for (const t of 'tuw') ask(`SELECT * FROM ${t} ORDER BY a, b`); db.close(); s.clean();
+  },
+};
+
+for (const seed of seeds) { lines.length = 0; kinds[kind](+seed); console.log(`== ${seed}\n${lines.join('\n')}`); }
