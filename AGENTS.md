@@ -112,6 +112,8 @@ node tools/leaktest.mjs                                   # does 150 small thing
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/exittest.mjs                                   # what leaves machine code each time and never gets better code, which only takes time and fails no other test; what stays so is in tests/exits/stays.txt with the reason; after changes of the JIT
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
+node tools/answerfuzz.mjs --count 5 --cases 100           # servers that answer fetch and http.request with damaged, doubled, early and lying messages on kept connections, likewise; "WRONG" must never be there: a request got what was not for it; after changes of lib/internal/fetch/ or lib/_http_client.js
+node tools/wsfuzz.mjs --count 5 --cases 200               # frames of WebSocket and streams of EventSource as a hostile server sends them, likewise; after changes of lib/internal/fetch/
 node tools/h2fuzz.mjs --count 20                          # frames of HTTP/2 as a hostile peer sends them, likewise; after changes of src/h2_*.blood or lib/internal/http2/
 node tools/tlsfuzz.mjs --count 5 --cases 100              # a man in the middle who damages TLS connections, likewise; "WRONG" must never be there; after changes of lib/internal/tls/ or src/tls_record.blood
 node tools/apifuzz.mjs --count 20                         # built-in functions with hostile arguments, which detach, shrink, freeze and throw while a function works, likewise

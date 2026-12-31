@@ -375,30 +375,30 @@ What was looked at and left:
 
 # Whole applications
 
-Taken on 2026-12-31 with `tools/bench/apps.mjs` on GitHub's machines (EPYC 9V74, run 52929493003): nine small applications with the packages that people use, each over 16 connections, with a mix of requests that a user makes one after
+Taken on 2026-12-31 with `tools/bench/apps.mjs` on GitHub's machines (run 52952743248; three machines took three applications each, so compare within a row): nine small applications with the packages that people use, each over 16 connections, with a mix of requests that a user makes one after
 the other. bode / Node. The percentiles are at a steady load, the same for both: half of what the slower one can do.
 
 | | CPU of a request, µs | 50th, ms | 99th, ms | first answer from a cold start, ms | memory at most, MB | after 10 s of rest, MB |
 |---|---|---|---|---|---|---|
-| `shop`: Express, EJS, sessions | 203 / 149 | 0.42 / 0.26 | 8.72 / 7.49 | 110 / 98.9 | 68.5 / 123 | 67.2 / 102 |
-| `notes`: Koa, Pug | 91.2 / 47.7 | 0.16 / 0.10 | 4.66 / 4.39 | 215 / 195 | 103 / 61.9 | 77.8 / 49.1 |
-| `nest`: NestJS, compiled | 126 / 73.8 | 0.21 / 0.13 | 6.38 / 5.93 | 384 / 351 | 115 / 89.8 | 89.5 / 54.9 |
-| `accounts`: Fastify, schemas, JWT | 67.3 / 51.3 | 0.09 / 0.08 | 3.93 / 3.66 | 186 / 175 | 82.5 / 57.9 | 68.8 / 35.2 |
-| `graph`: Apollo, GraphQL | 307 / 175 | 0.64 / 0.26 | 9.91 / 7.26 | 216 / 202 | 107 / 183 | 75.1 / 48.8 |
-| `chat`: socket.io, compression | 243 / 204 | 0.40 / 0.32 | 6.20 / 4.52 | 75.7 / 75.4 | 85.2 / 58.5 | 67.6 / 44.6 |
-| `passage`: http-proxy, 4 MB each way | 703 / 721 | 1.08 / 0.67 | 11.1 / 9.81 | 39.9 / 44.3 | 45.7 / 144 | 38.4 / 90.1 |
-| `pages`: React, as a stream | 579 / 251 | 0.60 / 0.29 | 5.68 / 5.12 | 51.8 / 56.3 | 52.1 / 100 | 35.4 / 100 |
-| `stock`: Hono, node:sqlite | 176 / 101 | 0.22 / 0.13 | 3.74 / 3.41 | 47.2 / 69.0 | 49.4 / 54.9 | 32.4 / 42.7 |
+| `shop`: Express, EJS, sessions | 272 / 220 | 1.33 / 0.87 | 13.3 / 12.8 | 133 / 123 | 74.1 / 123 | 58.2 / 97.1 |
+| `notes`: Koa, Pug | 122 / 81.8 | 0.32 / 0.14 | 7.20 / 4.95 | 268 / 242 | 101 / 59.3 | 75.7 / 44.4 |
+| `nest`: NestJS, compiled | 166 / 118 | 1.67 / 0.23 | 8.90 / 6.79 | 478 / 462 | 113 / 87.4 | 89.8 / 58.6 |
+| `accounts`: Fastify, schemas, JWT | 37.7 / 23.8 | 0.08 / 0.06 | 4.65 / 4.10 | 142 / 129 | 96.8 / 64.5 | 78.4 / 36.5 |
+| `graph`: Apollo, GraphQL | 183 / 103 | 1.21 / 0.20 | 8.35 / 7.64 | 178 / 158 | 125 / 182 | 79.1 / 52.8 |
+| `chat`: socket.io, compression | 152 / 136 | 0.62 / 0.23 | 6.74 / 5.58 | 59.9 / 61.9 | 88.9 / 58.3 | 73.5 / 44.4 |
+| `passage`: http-proxy, 4 MB each way | 606 / 674 | 1.26 / 1.15 | 11.3 / 10.4 | 39.5 / 43.7 | 51.8 / 141 | 38.1 / 96.2 |
+| `pages`: React, as a stream | 560 / 253 | 0.67 / 0.30 | 6.23 / 5.39 | 51.9 / 57.0 | 53.2 / 101 | 36.0 / 34.1 |
+| `stock`: Hono, node:sqlite | 169 / 98.4 | 0.22 / 0.14 | 3.54 / 3.28 | 48.2 / 69.7 | 53.3 / 52.5 | 36.8 / 35.1 |
 
-So single requests are at 1.1 to 1.3 times the time of Node, and whole applications at 1.0 to 2.3. The network has little part in it: the same functions of `http`, `net` and streams are at the top of both profiles, with close
+So single requests are at 1.1 to 1.3 times the time of Node, and whole applications at 0.9 to 2.2. The network has little part in it: the same functions of `http`, `net` and streams are at the top of both profiles, with close
 to the same time. What takes longer is what the applications do between the request and the answer:
 
 - **Strings made of pieces**, in templates (EJS, Pug), in React's streams and in what GraphQL prints: joined ones are made flat when the next function looks into them.
-- **`in` with names that are inherited**, getters on prototypes (Koa's `ctx`, Hono's `c.req`), and `filter` with small functions.
+- **`in` with names that are inherited**, getters on prototypes (Koa's `ctx`, Hono's `c.req`), and `filter` with small functions: repaired in the engine meanwhile, and in the figures above.
 - **Statements of `node:sqlite`**: from the call to the first row.
 - **`Reflect.apply` with a native function**: 135 ns, Node 15 to 70. And an object of a class that extends `Uint8Array`: 200 ns, Node 40.
 
-These lie in the engine. What lay in the library, and is repaired (ns, on a busy machine):
+These lie in the engine or in SQLite. What lay in the library, and is repaired (ns, on a busy machine):
 
 | | before | now | Node |
 |---|---|---|---|

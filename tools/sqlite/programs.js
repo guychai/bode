@@ -14,7 +14,7 @@ function setup(seed) {
   const note = (what, r) => { r = JSON.stringify(r).replaceAll(dir, ''); lines.push(`${what.replaceAll(dir, '').slice(0, 170)} -> ${r.length > 160 ? `${sha(r)} ${r.slice(0, 150)}` : r}`); };
   const go = (db, sql) => { let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; } note(sql, r); };
   const say = (db, sql, of = (rows) => rows) => { let r; try { r = of(db.prepare(sql).all().map((o) => Object.values(o).map(val))); } catch (e) { r = e.message; } note(sql, r); };
-  const whole = (db) => { const w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
+  const whole = (db) => { let w; try { w = db.prepare('PRAGMA integrity_check').all().map((o) => o.integrity_check).join('; '); } catch (e) { w = e.message; } if (w !== 'ok') lines.push(`DAMAGED ${w.slice(0, 300)}`); };
   clean();
   return { rnd, file, other, clean, note, go, say, whole };
 }
@@ -32,6 +32,7 @@ const kinds = {
   pages(seed) {
     const { rnd, file, clean, go, say, whole } = setup(seed), db = new DatabaseSync([file, '', ':memory:'][Math.max(0, rnd(5) - 2)]), run = (sql) => go(db, sql);
     run(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${['WAL', 'WAL', 'WAL', 'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY'][rnd(7)]}; PRAGMA synchronous=0; PRAGMA cache_size=${rnd(4) ? 10 : -2000}; PRAGMA cache_spill=${rnd(8) ? 10 : 0}`);
+    if (process.env.ROOMY) db.exec('PRAGMA cache_size=-200000; PRAGMA temp.cache_size=-200000'); // (says the same, or little memory makes a difference)
     const temp = rnd(3) === 0; run(`CREATE ${temp ? 'TEMP ' : ''}TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID`); if (rnd(2)) run('CREATE INDEX i ON t(b, c)');
     let open = 0, tx = false;
     for (let i = 15 + rnd(40); i > 0; i--) {
@@ -280,8 +281,7 @@ const kinds = {
         case 17: run(`DELETE FROM u; INSERT INTO u SELECT ${any}, ${of(c)} FROM t; ${of(['REINDEX', 'ANALYZE', 'SELECT 1'])}`); break;
         case 18: run('VACUUM'); break;
         case 19: run(rnd(2) ? `DROP TRIGGER IF EXISTS r; CREATE TRIGGER r AFTER ${of(['UPDATE', 'DELETE'])} ON t BEGIN INSERT INTO log VALUES (old.${any}, old.${of(c)}); END` : 'DROP TRIGGER IF EXISTS r'); break;
-        // (without rowids SQLite can change the rows in the order of an index, and the changes are in another order then: there only the bytes are compared, not where they are)
-        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { const b = Buffer.from(g.changeset()); r = (flat ? b.sort() : b).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
+        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { r = Buffer.from(g.changeset()).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
         default: run(`CREATE TABLE copy AS SELECT * FROM t; ${of(['DROP TABLE copy', `DROP TABLE t; ALTER TABLE copy RENAME TO t`])}`);
       }
       for (const name of ['t', 'log', 'u']) s.say(db, `SELECT * FROM ${name}`); s.whole(db);
