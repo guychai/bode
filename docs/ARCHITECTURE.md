@@ -396,6 +396,8 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 **Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
 `new Map(list)` and `new Set(list)` of an array are filled in machine code (`jit_new_filled`), but only in memory that is there already: what the interpreter fills gives memory to the next 16 as well
 (`warm_maps`), and a place without any is not taken, or half of them would stay without for ever. What goes wrong in the middle, as a pair that is none, begins anew in the interpreter: nobody has seen the first map.
+Those that are filled one by one get memory ahead as well, once three in a row were not left empty (`coll_append_by`), in the order in which they are taken. `WeakMap` and `WeakSet` without a list are made there too
+(`jit_new_coll`); as they have the kind of a map, whatever asks for a map by its kind must also ask whether it is weak (`need_coll`).
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
 
@@ -2223,6 +2225,8 @@ and hold an object are pinned as they are met (`jit_fix_global`), and are consta
 boolean value is looked for in the prototype when the code is made, as with a point (`jit_get_of_plain`). A character behind the end of a text is undefined as long as the prototypes of texts have no numbers for names
 (`jit_unit_or`), and `x == 'text'` is only true for that text or an object, if the text is no number. Modules that hand on what others export are objects with hundreds of getters, which have no shape: their getters are called
 from the entry of their own table (`jit_get_placed`).
+Where values of all kinds take turns, the code asks for the kind first and has a way for each (`jit_get_named`). `list[-1]` is a name too, not a place: the texts "-1" to "-8" are there from the start (`NEGATIVES`),
+so that machine code finds or misses them as other names, and `text[-1]` is as undefined as what lies behind the end.
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
@@ -2230,6 +2234,11 @@ In a round of such a loop as little as possible may be asked anew. That the list
 loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
 what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop. The callback may be bound, in which case its target counts, or
 native, if it only makes a value of what it is given (`map(Number)`, `filter(Boolean)`; `only_makes` has the list): `Vm.stand_callback`. Traces show such a native function, but no other that the stand-in calls.
+`[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
+`list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
+
+**Searches in lists** (`jit_search`). `indexOf`, `lastIndexOf` and `includes` share two pieces of code (`jit_shared_search_list`), one for each direction, for all kinds of values:
+objects, symbols and numbers are the same if their bits are, 0 is also found as -0, and texts are compared where neither is one of a kind. Holes and NaN are for the natives. An index to begin at may be given if it is not negative.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
