@@ -42,6 +42,8 @@ Pre-alpha: do not run anything important on it.
   private fields.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
+  Nor is `--permission` a wall against code that you do not trust: a program that may start workers can still get one without the restrictions, and errors
+  can show parts of a `package.json` that may not be read. Both are being repaired.
 
 ## Build
 
