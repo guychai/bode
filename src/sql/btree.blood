@@ -39,9 +39,16 @@ pub struct Cursor {
     key: Vec<u8> = []
     /// How the keys of an index compare.
     info: KeyInfo = KeyInfo {}
-    /// Whether the last seek of an insert went to the very end, for appending.
-    at_end: bool = false
+    /// What is known of the place, so that the next seek need not begin at the root: see Bt.still().
+    near: u8 = 0
+    mark: i64 = 0
+    side: i32 = 0
+    edits: u32 = 0
 }
+/// On the last row of the table, whose rowid is `mark`: larger ones go behind it.
+const NEAR_END: u8 = 1
+/// Where a seek for the rowid `mark` ended, with the answer `side`.
+const NEAR_ROW: u8 = 2
 
 /// A cell as it lies in a page.
 @derive(Copy)
@@ -151,6 +158,12 @@ pub fn Bt.payload(mut b: Bt, i: u64, c: Cell, from: u64, n: u64, mut out: Vec<u8
 
 // ---------------------------------------------------------------- cursors
 
+/// Whether what a cursor knows of its place is still so: nobody has changed the tree meanwhile. Trees whose roots
+/// share a counter only lose what they know.
+@inline
+fn Bt.still(b: Bt, c: Cursor) -> bool { c.near != 0 && c.state == CU_VALID && c.skip == 0 && c.version == b.version && c.edits == b.edits[(c.root & 63).to_u64()] }
+fn Bt.know(b: Bt, mut c: Cursor, near: u8, mark: i64, side: i32) { c.near = near; c.mark = mark; c.side = side; c.edits = b.edits[(c.root & 63).to_u64()] }
+
 pub fn Cursor.reset(mut c: Cursor) { if c.state == CU_LOST { return }; c.state = CU_INVALID; c.path.clear() }
 
 /// The place in `pages` of the page the cursor is on.
@@ -162,6 +175,7 @@ fn Bt.start(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } {
     c.path.clear()
     c.version = b.version
     c.skip = 0
+    c.near = 0
     if b.n_pages == 0 { c.state = CU_INVALID; return false }
     let i = b.node(c.root)?
     if b.pages[i].intkey == c.index { fail corrupt() }
@@ -205,8 +219,10 @@ pub fn Bt.first(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr }
     true
 }
 pub fn Bt.last(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } {
+    if c.near == NEAR_END && b.still(c) { return true }
     if !b.start(mut c)? { return false }
     b.to_right(mut c)?
+    if !c.index { let i = b.top(c)?; let x = b.cell(i, b.pages[i].ncell - 1)?.rowid; b.know(mut c, NEAR_END, x, -1) }
     true
 }
 /// To the next entry; false at the end.
@@ -217,6 +233,7 @@ pub fn Bt.next(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } 
         if c.skip > 0 { c.skip = 0; return true }
         c.skip = 0
     }
+    c.near = 0
     let d = c.path.len() - 1
     let i = b.top(c)?
     c.path[d].at += 1
@@ -245,6 +262,7 @@ pub fn Bt.prev(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } 
         if c.skip < 0 { c.skip = 0; return true }
         c.skip = 0
     }
+    c.near = 0
     let i = b.top(c)?
     if !b.pages[i].leaf {
         let child = b.child(i, c.path[c.path.len() - 1].at)?
@@ -271,7 +289,9 @@ pub fn Bt.prev(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } 
 /// To the entry with this rowid or one next to it: 0 if it is there, -1 if the cursor is on a smaller
 /// one, 1 on a larger one. An empty tree leaves the cursor invalid and gives -1.
 pub fn Bt.seek_row(mut b: Bt, mut c: Cursor, rowid: i64) -> i32 needs { Sys } fails { SqlErr } {
+    if b.still(c) { if c.near == NEAR_END { if rowid > c.mark { return -1 } } else if rowid == c.mark { return c.side } }
     if !b.start(mut c)? { return -1 }
+    let right = true
     while true {
         let i = b.top(c)?
         let n = b.pages[i].ncell
@@ -289,15 +309,21 @@ pub fn Bt.seek_row(mut b: Bt, mut c: Cursor, rowid: i64) -> i32 needs { Sys } fa
             let key = k.cast_signed()
             if key < rowid { lo = mid + 1 } else {
                 hi = mid
-                if key == rowid && leaf { c.path[d].at = mid; return 0 }
+                if key == rowid && leaf { c.path[d].at = mid; b.know(mut c, NEAR_ROW, rowid, 0); return 0 }
             }
         }
         if leaf {
             if n == 0 { fail corrupt() }
-            if lo == n { c.path[d].at = n - 1; return -1 }
+            if lo == n {
+                c.path[d].at = n - 1
+                if right { let x = b.cell(i, n - 1)?.rowid; b.know(mut c, NEAR_END, x, -1) } else { b.know(mut c, NEAR_ROW, rowid, -1) }
+                return -1
+            }
             c.path[d].at = lo
+            b.know(mut c, NEAR_ROW, rowid, 1)
             return 1
         }
+        if lo < n { right = false }
         c.path[d].at = lo
         let child = b.child(i, lo)?
         b.down(mut c, child)?

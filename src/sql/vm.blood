@@ -26,6 +26,8 @@ pub struct VCur {
     target: i64 = 0
     /// The record under the cursor and where its columns are, as far as they were looked for.
     row: Vec<u8> = []
+    /// It had one of more than 64 KB, whose memory is not kept.
+    big: bool = false
     fresh: bool = false
     types: Vec<u64> = []
     offs: Vec<u64> = []
@@ -39,7 +41,45 @@ pub struct VCur {
     limit: i32 = 0
     /// Register with the record of a pseudo table.
     reg: u64 = 0
-    vt: VtCur = VtCur {}
+    /// One, if it is of a virtual table.
+    vt: Vec<VtCur> = []
+}
+/// As a new one, but with the memory of the old one: a statement that runs again needs as much.
+fn VCur.clear(mut u: VCur) {
+    u.kind = CK_NONE
+    u.bt = 0
+    u.own = false
+    u.eph = false
+    u.null_row = false
+    u.deferred = false
+    u.target = 0
+    u.fresh = false
+    if u.big { u.row = []; u.big = false } else { u.row.clear() }
+    u.types.clear()
+    u.offs.clear()
+    u.at = 0
+    u.head = 0
+    u.body = 0
+    u.seq = 0
+    u.rows = []
+    u.pos = 0
+    u.limit = 0
+    u.reg = 0
+    u.vt = []
+    u.c.root = 0
+    u.c.index = false
+    u.c.write = false
+    u.c.state = CU_INVALID
+    u.c.path.clear()
+    u.c.skip = 0
+    u.c.version = 0
+    u.c.rowid = 0
+    u.c.key = []
+    u.c.near = 0
+    u.c.info.coll.clear()
+    u.c.info.order.clear()
+    u.c.info.n = 0
+    u.c.info.enc = UTF8
 }
 struct Frame { pc: u64, base: u64, cbase: u64, obase: u64, arg: i64, sub: i32, last_rowid: i64, n_change: i64, changes: i64, skip: i32 }
 
@@ -138,7 +178,7 @@ fn Conn.close_cursor(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
     if v.cur[i].kind == CK_NONE { return }
     if v.cur[i].kind == CK_TREE && v.cur[i].own { c.drop_bt(v.cur[i].bt) }
     if v.cur[i].kind == CK_VTAB { c.vt_close(mut v, i) }
-    v.cur[i] = VCur {}
+    v.cur[i].clear()
 }
 /// Goes to the row a DeferredSeek has put off.
 fn Conn.finish_seek(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr } {
@@ -172,6 +212,7 @@ fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr 
         v.cur[i].at = at
         v.cur[i].body = h
     }
+    if row.len() > 65536 { v.cur[i].big = true }
     v.cur[i].row = move row
     v.cur[i].fresh = true
 }
@@ -469,11 +510,17 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 if o.op == .ReopenIdx && v.cur[i].kind == CK_TREE && v.cur[i].c.root == root && !v.cur[i].eph { v.cur[i].stale(); continue }
                 if v.expired { fail plain_err(ABORT_ROLLBACK) }
                 c.close_cursor(mut v, i)
-                let u = VCur { kind: CK_TREE, bt: c.dbs[d].bt }
-                u.c.root = root
-                if o.p4 != 0 { u.c.index = true; u.c.info = v.prog.keys[o.p4.to_u64()].clone() }
-                u.c.info.enc = v.prog.enc
-                v.cur[i] = move u
+                v.cur[i].kind = CK_TREE
+                v.cur[i].bt = c.dbs[d].bt
+                v.cur[i].c.root = root
+                if o.p4 != 0 {
+                    let k = o.p4.to_u64()
+                    v.cur[i].c.index = true
+                    v.cur[i].c.info.coll.push_bytes(v.prog.keys[k].coll.view_of())
+                    v.cur[i].c.info.order.push_bytes(v.prog.keys[k].order.view_of())
+                    v.cur[i].c.info.n = v.prog.keys[k].n
+                }
+                v.cur[i].c.info.enc = v.prog.enc
             },
             .OpenDup => {
                 let i = v.cbase + o.p1.to_u64()
@@ -580,7 +627,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let next: i64 = 1
                 let random = false
                 if c.bts[bt].last(mut v.cur[i].c)? {
-                    let x = c.bts[bt].rowid(mut v.cur[i].c)?
+                    let x = v.cur[i].c.mark
                     if x == std.i64.MAX { random = true } else { next = x + 1 }
                 }
                 if o.p3 != 0 {
@@ -937,17 +984,24 @@ pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
     v.base = 0
     v.cbase = 0
     v.obase = 0
-    v.r = Vec.filled(v.prog.n_mem.to_u64() + 1, .Null)
-    v.once = Vec.filled(v.prog.n_once.to_u64(), false)
-    v.cur = []
-    for _ in 0..v.prog.n_cur.to_u64() { v.cur.push(VCur {}) }
-    v.frames = []
-    v.aggs = []
-    v.free_aggs = []
-    v.sets = []
+    // what it had in its last run is used again
+    let n = v.prog.n_mem.to_u64() + 1
+    v.r.truncate(n)
+    for i in 0..v.r.len() { v.r[i] = .Null }
+    while v.r.len() < n { v.r.push(.Null) }
+    v.once.clear()
+    for _ in 0..v.prog.n_once.to_u64() { v.once.push(false) }
+    let k = v.prog.n_cur.to_u64()
+    v.cur.truncate(k)
+    for i in 0..v.cur.len() { v.cur[i].clear() }
+    while v.cur.len() < k { v.cur.push(VCur {}) }
+    v.frames.clear()
+    v.aggs.clear()
+    v.free_aggs.clear()
+    v.sets.clear()
     v.n_change = 0
     v.fk = 0
-    v.marks = []
+    v.marks.clear()
     v.conf = OE_ABORT.to_i32()
     v.writes = false
     v.answer = .None
