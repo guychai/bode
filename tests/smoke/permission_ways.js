@@ -20,6 +20,7 @@ if (process.permission === undefined) {
     run('folder', `--allow-fs-write=${may}`);
     run('server');
     run('listen', '--allow-net');
+    run('report-signal'); run('report-exception'); run('report-default');
   } finally { fs.rmSync(top, { recursive: true }); }
   return;
 }
@@ -86,5 +87,13 @@ const ways = {
     server._pipeName = path.join(not, 'b');
     server.close();
   },
+  // reports that nobody asks for at the moment
+  'report-signal'() {
+    Object.assign(process.report, { directory: not, filename: 'made', reportOnSignal: true, signal: 'SIGUSR2' });
+    process.kill(process.pid, 'SIGUSR2');
+    setTimeout(() => console.log('goes on'), 1000);
+  },
+  'report-exception'() { Object.assign(process.report, { directory: not, filename: 'made', reportOnUncaughtException: true }); throw new Error('the end'); },
+  'report-default'() { process.report.reportOnUncaughtException = true; throw new Error('the end'); },
 };
 ways[process.argv[2]]();
