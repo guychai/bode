@@ -1863,7 +1863,8 @@ it smaller by a step each time: less of other functions gets into one, and it ta
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
-limit; the last one expects nothing. Paths that begin after a step of the interpreter in the middle of an instruction's fast way (`other_way`) meet at the next
+limit; the last one expects nothing. Where the instruction is a call of a native function that is known,
+machine code makes that call itself there (`jit_step_calls`). Paths that begin after a step of the interpreter in the middle of an instruction's fast way (`other_way`) meet at the next
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
