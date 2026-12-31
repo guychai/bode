@@ -59,14 +59,14 @@ for (const what of process.argv.slice(2)) {
   for (const [n, x] of names.slice(0, 22)) console.log(`    after ${n.padEnd(20)} ${String(x.dead).padStart(6)} rests of ${String(x.n).padStart(6)} never ran (${(100 * x.dead / x.n).toFixed(0)}%), ${(x.time / 1000).toFixed(1)} ms, ${(x.time / x.dead).toFixed(1)} us each; all rests there ${(x.rest / x.n).toFixed(1)} us each`);
   // stopping at each instruction of some names, when something is behind it: a rest whose first instruction ran is a piece of its own
   const forks = new Set([...by.keys()].filter((n) => /Jump|Switch|Case|If|Loop/.test(n))); console.log(`    forks: ${[...forks].join(' ')}`);
-  const at = (c, set, from, nth) => { const s = []; let k = 0; for (let i = 0; i < c.length; i++) if (set.has(c[i][7]) && i + 1 >= from && ++k >= nth) s.push(i + 1); return s; };
-  for (const from of [0, 8, 16, 24, 32, 48]) simulate(`fork from ${from} on`, (c) => at(c, forks, from, 1));
-  for (const n of [2, 3, 4, 6, 8]) simulate(`fork ${n} and later`, (c) => at(c, forks, 0, n));
+  const stopsAt = (c, set, from, nth) => { const s = []; let k = 0; for (let i = 0; i < c.length; i++) if (set.has(c[i][7]) && i + 1 >= from && ++k >= nth) s.push(i + 1); return s; };
+  for (const from of [0, 8, 16, 24, 32, 48]) simulate(`fork from ${from} on`, (c) => stopsAt(c, forks, from, 1));
+  for (const n of [2, 3, 4, 6, 8]) simulate(`fork ${n} and later`, (c) => stopsAt(c, forks, 0, n));
   // the same with at least so many instructions between two stops
-  for (const gap of [8, 16, 24, 32, 48]) simulate(`forks, ${gap} apart`, (c) => { const s = []; let last = 0; for (const i of at(c, forks, 0, 1)) if (i - last >= gap) { s.push(i); last = i; } return s; });
+  for (const gap of [8, 16, 24, 32, 48]) simulate(`forks, ${gap} apart`, (c) => { const s = []; let last = 0; for (const i of stopsAt(c, forks, 0, 1)) if (i - last >= gap) { s.push(i); last = i; } return s; });
   // names where rests are seldom needed, chosen on this very program: more than a rule could know
   const good = new Set(names.filter(([, x]) => x.time / x.n > PIECE * (1 - x.dead / x.n) + EXIT).map(([n]) => n)); console.log(`    names where a stop pays: ${[...good].join(' ')}`);
-  for (const from of [0, 16, 32]) simulate(`those from ${from} on`, (c) => at(c, good, from, 1));
+  for (const from of [0, 16, 32]) simulate(`those from ${from} on`, (c) => stopsAt(c, good, from, 1));
   // where the rest of a piece that never runs begins: is it another function, or the same?
   let holes = 0, tails = 0; for (const m of t) { let e = m.cov.length; while (e > 0 && !m.cov[e - 1][6]) e--; tails += m.cov.length - e; for (let i = 0; i < e; i++) if (!m.cov[i][6]) holes++; }
   console.log(`  never ran: ${tails} at the end of pieces, ${holes} between others that did`);
