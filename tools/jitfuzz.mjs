@@ -734,7 +734,7 @@ ${pad}  const ls = [[1, 0, 'a', 'bc', sy, e, 1, 0, 'a'], [], [1.5, 2, , 3], ['a'
 ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally { for (const p of [Array, String, Object]) delete p.prototype[-1]; } }\n`;
       }
       case 180: { // short lists joined, with elements and separators of all kinds, while lists, elements, prototypes and `join` itself change, also within the toString of an element
-        const x = () => r.of(['vs[j % vs.length]', 'vs[j % 5]', 'vs[j % 5]', 'j', 'j & 7', '-j', 'j / 4', '"k" + (j & 3)', 'long', 'rope', 's', 'undefined', 'null', '""', '"é"', 'j < 60 ? j : o', 'j * 1e20', '[j, 2]', 'l']);
+        const x = () => r.of(['vs[j % vs.length]', 'vs[j % 5]', 'vs[j % 5]', 'j', 'j & 7', '-j', 'j / 4', '"k" + (j & 3)', 'long', 'rope', 's', 'undefined', 'null', '""', '"é"', 'j < 60 ? j : o', 'j * 1e20', '[j, 2]', 'l', 'String.fromCharCode(j, 65)', 'String.fromCharCode(j + 60, j < 60 ? 66 : 66.5, j)', 'String.fromCharCode(j, j * 900, 0, j < 80 ? 67 : "70")']);
         const sep = () => r.of(['', '', '"."', '"."', '", "', '""', 's2', 'j < 50 ? "-" : 5', 'undefined', 'j % 30 ? "/" : { toString: () => (l.push(j), "+") }', 'rope', 'long']);
         const list = () => r.of([() => `[${x()}, ${x()}, ${x()}]`, () => `[${x()}, ${x()}]`, () => `[${x()}]`, () => 'l', () => 'l', () => 'ls[j % ls.length]', () => `ls[${r.int(4)}]`, () => 'l.slice(j & 1)', () => `[${x()}, , ${x()}]`, () => '[]'])();
         const amid = (e) => !e ? e : r.of([e, e, e, e, `(j === ${30 + r.int(60)} ? (${r.of(['l.length = 1', 'l[1] = o', 'l.push("p")', 'delete l[0]', 'Object.freeze(l)', 'Array.prototype[1] = "up"', 'Array.prototype.join = mine'])}, ${e}) : ${e})`]);
