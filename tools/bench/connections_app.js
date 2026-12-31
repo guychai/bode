@@ -20,8 +20,8 @@ async function serve() {
   const { key, cert } = pki.ec, https1 = https.createServer({ key, cert }, answer);
   https1.keepAliveTimeout = 0;
   await open('https', https1);
-  await open('h2', http2.createSecureServer({ key, cert }, answer));
-  await open('h2c', http2.createServer(answer));
+  await open('h2', http2.createSecureServer({ key, cert, maxSessionMemory: 1000 }, answer));
+  await open('h2c', http2.createServer({ maxSessionMemory: 1000 }, answer));
   if (ws) for (const [name, perMessageDeflate] of [['ws', false], ['wsz', { threshold: 0 }]]) {
     const s = new ws.WebSocketServer({ port: 0, host: '127.0.0.1', perMessageDeflate });
     s.on('connection', (c) => c.on('message', (d, binary) => c.send(d, { binary })));
@@ -51,7 +51,7 @@ const does = {
     }));
   },
   async h2(o) {
-    const c = await keep(`h2 ${o.port}`, () => http2.connect(`${o.secure ? 'https' : 'http'}://localhost:${o.port}`, { ca: pki.ec.ca, lookup: (h, x, cb) => (x.all ? cb(null, [{ address: '127.0.0.1', family: 4 }]) : cb(null, '127.0.0.1', 4)) }));
+    const c = await keep(`h2 ${o.port}`, () => http2.connect(`${o.secure ? 'https' : 'http'}://localhost:${o.port}`, { ca: pki.ec.ca, maxSessionMemory: 1000, lookup: (h, x, cb) => (x.all ? cb(null, [{ address: '127.0.0.1', family: 4 }]) : cb(null, '127.0.0.1', 4)) }));
     await times(o.n, o.streams, () => new Promise((done, fail) => {
       let n = 0;
       c.request({ ':path': `/${o.body}` }).on('data', (d) => { n += d.length; }).on('end', () => (n === bodies[o.body].length ? done() : fail(new Error(`${n} bytes`)))).on('error', fail);

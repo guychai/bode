@@ -74,5 +74,6 @@ for (const [kind, o] of Object.entries(KINDS)) {
   }
 }
 if (json) console.log(JSON.stringify(found));
-for (const p of pairs) { p.server.child.kill('SIGKILL'); p.client.child.kill('SIGKILL'); }
+// (they end by themselves, so that a profile of theirs is written)
+await Promise.all(pairs.flatMap((p) => [p.client.child, p.server.child]).map((child) => new Promise((done) => { child.on('exit', done).stdin.end(); setTimeout(() => child.kill('SIGKILL'), 5000).unref(); })));
 process.exit();
