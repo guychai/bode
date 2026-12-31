@@ -16,6 +16,17 @@ for (const vacuum of [0, 1, 2]) for (const sql of meanwhile) for (const query of
   db.close();
 }
 
+// a rollback that takes back a change of the schema: what was read may be gone, so the loop ends with an error; without such a change it goes on
+for (const [before, back] of [['BEGIN', 'ROLLBACK'], ['SAVEPOINT s', 'ROLLBACK TO s']]) for (const change of ['CREATE TABLE z(x)', 'INSERT INTO t SELECT a + 1000 FROM t']) {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE t(a INTEGER PRIMARY KEY); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 300) INSERT INTO t SELECT i FROM n; ${before}`);
+  let count = 0;
+  const run = () => { for (const row of db.prepare('SELECT a FROM t').iterate()) if (++count === 100) db.exec(`${change}; ${back}`); };
+  if (change.startsWith('CREATE')) assert.throws(run, { message: 'abort due to ROLLBACK', errcode: 516 }); else run();
+  assert.strictEqual(count, change.startsWith('CREATE') ? 100 : 300);
+  db.close();
+}
+
 // the log is not put back while the same connection reads from it
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-iterate-')), db = new DatabaseSync(path.join(dir, 'log.db'));
 db.exec('PRAGMA journal_mode = WAL; CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)');

@@ -119,6 +119,16 @@ fn Conn.save_others(mut c: Conn, bt: u64, root: u32) needs { Sys } fails { SqlEr
         c.stmts[s].cur = move cur
     }
 }
+/// Before a rollback: if it takes back changes of the schema, other statements cannot go on.
+fn Conn.lose_others(mut c: Conn) needs { Sys } fails { SqlErr } {
+    let schema = false
+    for d in 0..c.dbs.len() { if c.dbs[d].changed { schema = true } }
+    for d in 0..c.dbs.len() {
+        let i = c.dbs[d].bt
+        if !schema { c.save_others(i, 0)?; continue }
+        for s in 0..c.stmts.len() { if c.stmts[s].running { for u in mut c.stmts[s].cur { if u.kind == CK_TREE && u.bt == i && u.c.state != CU_INVALID { u.c.state = CU_LOST; u.fresh = false } } } }
+    }
+}
 fn Conn.close_cursor(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
     if v.cur[i].kind == CK_NONE { return }
     if v.cur[i].kind == CK_TREE && v.cur[i].own { c.drop_bt(v.cur[i].bt) }
@@ -625,7 +635,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 else if v.cur[i].kind == CK_VTAB { if !c.vt_rowid(mut v, i, mut x)? { v.pc = pc; return ST_HOST } }
                 else {
                     let bt = v.cur[i].bt
-                    if v.cur[i].c.state == CU_SAVED { c.bts[bt].restore(mut v.cur[i].c)?; if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true } }
+                    if v.cur[i].c.state >= CU_SAVED { c.bts[bt].restore(mut v.cur[i].c)?; if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true } }
                     if !v.cur[i].null_row && v.cur[i].c.state == CU_VALID { x = .Int(c.bts[bt].rowid(mut v.cur[i].c)?) }
                 }
                 v.r[b + o.p2.to_u64()] = move x
@@ -1013,7 +1023,7 @@ fn Conn.halt(mut c: Conn, mut v: Vdbe, move err: Option<SqlErr>) needs { Sys } f
         if v.marks.len() > 0 { c.schema_undone(v); if c.nested == 0 { c.forget_fts() } }
         v.n_change = 0
     } else if what == 1 { for (bt, depth) in v.marks { c.bts[bt].release(depth) } }
-    else if what == 3 { if wrote || special { for d in 0..c.dbs.len() { let _ = try c.save_others(c.dbs[d].bt, 0) }; c.rollback_all() }; v.n_change = 0 }
+    else if what == 3 { if wrote || special { let _ = try c.lose_others(); c.rollback_all() }; v.n_change = 0 }
     v.marks = []
     if v.prog.counts { c.changes = v.n_change; c.total_changes += v.n_change }
     c.active -= 1
@@ -1029,7 +1039,7 @@ fn Conn.schema_undone(mut c: Conn, v: Vdbe) { if !v.prog.ddl { return }; for d i
 fn Conn.auto_commit(mut c: Conn, mut v: Vdbe, on: bool, rollback: bool) needs { Sys } fails { SqlErr } {
     if on == c.autocommit { fail logic_err(if !on { "cannot start a transaction within a transaction" } else if rollback { "cannot rollback - no transaction is active" } else { "cannot commit - no transaction is active" }) }
     if !on { c.autocommit = false; return }
-    if rollback { for d in 0..c.dbs.len() { c.save_others(c.dbs[d].bt, 0)? }; c.rollback_all(); return }
+    if rollback { c.lose_others()?; c.rollback_all(); return }
     if c.writers > (if v.prog.readonly { 0u32 } else { 1 }) { fail SqlErr { code: BUSY, msg: "cannot commit transaction - SQL statements in progress" } }
     if c.fk_deferred + c.fk_imm > 0 { fail SqlErr { code: CONSTRAINT | (3 << 8), msg: "FOREIGN KEY constraint failed" } }
     // the end of this statement commits; if that fails the transaction stays open when it can be tried again
@@ -1066,12 +1076,12 @@ fn Conn.savepoint(mut c: Conn, mut v: Vdbe, op: i32, name: str) needs { Sys } fa
         return
     }
     let changed = false
-    if op == 2 { c.forget_fts() }
+    if op == 2 { c.forget_fts(); c.lose_others()? }
     for d in 0..c.dbs.len() {
         let i = c.dbs[d].bt
         if !c.bts[i].writing { continue }
         let depth = c.base(i) + k
-        if op == 1 { c.bts[i].release(depth) } else { c.save_others(i, 0)?; c.bts[i].back_to(depth); if c.dbs[d].changed { c.dbs[d].loaded = false; changed = true } }
+        if op == 1 { c.bts[i].release(depth) } else { c.bts[i].back_to(depth); if c.dbs[d].changed { c.dbs[d].loaded = false; changed = true } }
     }
     if changed { c.gen += 1 }
     if op == 1 { c.saves.truncate(k) } else { c.fk_deferred = c.saves[k].fk; c.fk_imm = c.saves[k].fk_imm; c.saves.truncate(k + 1) }
