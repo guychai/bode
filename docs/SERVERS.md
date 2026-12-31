@@ -313,3 +313,49 @@ http2, WebSocket and `fetch`, on a busy machine, in µs of processor time with N
 | `ws` from npm as the server: the same | 26 / 142 / 87 | 22 / 94 / 67 |
 
 They take about half of Node's memory. http2 copies the bytes of an answer twice on their way, which Node does not; `ws` takes the mask off in a loop in JavaScript.
+
+# What a request consists of
+
+Counted on 2026-12-30, before any change. System calls for each request, bode / Node, connections that stay open:
+
+| connections | `hello` | `json` | `parts` | `page` | `proxy` | `fetch` |
+|---|---|---|---|---|---|---|
+| 1 | 3.0 / 3.4 | 3.0 / 3.3 | 3.0 / 3.3 | 3.0 / 3.4 | 11.0 / 11.4 | 9.0 / 9.3 |
+| 50 | 2.0 / 2.1 | 2.0 / 2.2 | 2.0 / 2.3 | 2.0 / 2.2 | 8.1 / 8.5 | 6.1 / 6.4 |
+| 500 | 2.0 / 2.1 | 2.0 / 2.1 | 2.0 / 2.2 | 2.0 / 2.0 | 8.0 / 8.5 | 6.0 / 6.4 |
+
+One read, one write, a share of a wait; no timer and no `epoll_ctl`. A request of `hello` makes 5.2 KB of objects (Node 4.5), and the same ticks, events and listeners as in Node. So nothing can be left out: what differs is what each step costs.
+Where the time of warm servers goes, µs for each request, bode / Node (run 52855731637):
+
+| | all | kernel | machine code | natives and libc |
+|---|---|---|---|---|
+| `hello` | 15.9 / 12.8 | 7.7 / 7.6 | 5.8 / 2.2 | 2.4 / 3.0 |
+| Fastify | 25.5 / 17.7 | 9.8 / 8.5 | 10.0 / 3.8 | 5.7 / 4.5 |
+| `proxy` | 88.6 / 78.5 | 28.3 / 28.2 | 46 / 26 | 13.8 / 23.2 |
+| Express | 43.5 / 45.8 | 11.9 / 13.4 | 22.7 / 13.6 | 8.6 / 16.7 |
+
+The collector has 2 to 4 % of it, the interpreter nothing. The machine code is flat: no line has 1 %. Searches for a key that is worked out (`o[k]`) are 4 to 5 % everywhere.
+
+What was changed: heads are read eight bytes at a time; names of headers that came by are kept with what is to be done with them; an answer that is one text is not corked; `JSON.stringify` keeps the heads of objects from
+call to call; `Object.prototype.toString` answers with texts that are there; streams are destroyed by the bits of their state, as in Node. Alone (ns):
+
+| | before | now | Node |
+|---|---|---|---|
+| `JSON.stringify` of an answer of Fastify, 342 letters | 1,950 | 1,490 | 950 |
+| the same of `{ a: 1, b: 'x' }` | 290 | 150 | 80 |
+| `Object.prototype.toString.call` | 250 to 1,000 | 25 to 270 | 26 to 190 |
+
+And all together, µs of processor time, the least of 14 rounds, three passes (run 52872367605; Express and Fastify: the least of 8, two passes of run 52870121048 on a slower machine):
+
+| | before | now | Node | before / Node | now / Node |
+|---|---|---|---|---|---|
+| `hello` | 11.9 | 11.0 | 9.5 | 1.25 | 1.16 |
+| `json` | 18.2 | 17.2 | 14.9 | 1.22 | 1.15 |
+| `parts` | 13.9 | 13.4 | 11.7 | 1.19 | 1.15 |
+| `proxy` | 57.2 | 49.8 | 42.0 | 1.36 | 1.19 |
+| `fetch` | 67.7 | 63.7 | 90.2 | 0.75 | 0.71 |
+| Express | 57.3 | 49.3 | 42.4 | 1.35 | 1.16 |
+| Fastify | 29.0 | 24.6 | 15.6 | 1.86 | 1.58 |
+
+An http2 answer of 100 KB costs the server 176 µs, Node 128; the client 172 and 212. Of the 176 the kernel has 66, machine code 53, and all of libc, copying included, 18: a copy less would save some 4 %. Flow control makes 2.5 rounds
+of the event loop of each such answer, in Node too, and each round is what costs more here.
