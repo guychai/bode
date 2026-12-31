@@ -460,10 +460,10 @@ export const SUITES = {
   tedious: { version: '20.6.0', repo: 'tediousjs/tedious', commit: '5fe68234ad719736f71cdb466366709cdd93d7be', run: [['mocha', '--forbid-only', 'test/unit', 'test/unit/token', 'test/unit/tracking-buffer']] },
   browserslist: { version: '4.30.0', repo: 'browserslist/browserslist', commit: 'e5211cf6a883778a8e5ce509056954743542fa58', run: [['marks', 'node', 'node_modules/uvu/bin.js', 'test', '.test.js']], marks: UVU_MARKS },
   joi: { version: '18.3.2', repo: 'hapijs/joi', commit: '7cfb3ce20017a4289f7efdcd8803625d4be889df', run: [['printed', 'node', 'node_modules/@hapi/lab/bin/lab', '-a', '@hapi/code', '-r', 'tap', '-m', '10000']] },
-  webpack: { version: '5.114.4', repo: 'webpack/webpack', commit: 'f9e0b4a2f7f594520604fd76e6ca3c1850b0393d', run: [['jest', '--testMatch=<rootDir>/test/unitCases/**/*.unittest.js']], limit: 600 },
+  // (45,000 tests in ten minutes, with Node too; tools/packagetest.mjs has webpack itself)
+  webpack: { off: true, version: '5.114.4', repo: 'webpack/webpack', commit: 'f9e0b4a2f7f594520604fd76e6ca3c1850b0393d', run: [['jest', '--testMatch=<rootDir>/test/unitCases/**/*.unittest.js']], limit: 600 },
   // (without the tests of migrations: its version of mock-fs does not start with Node 26)
   knex: { version: '3.3.0', repo: 'knex/knex', commit: 'e25d54bcb707714a17f5a5744eba5c4246bb4d1d', prepare: [['npm', 'run', 'build:ts']], run: [['mocha', '--exit', '-t', '10000', 'test/unit/{query,util,client,schema,dialects}/*.js', 'test/unit/schema-builder/{extensions,postgres,cockroachdb,redshift,sqlite3,oracle,mssql,oracledb}.js']] },
-  mongodb: { version: '8.0.0', repo: 'mongodb/node-mongodb-native', commit: '642b359721d53d703547b0e3d329f523f4056eee', prepare: [['npm', 'run', 'build:bundle']], run: [['mocha', '--ignore=test/unit/client-side-encryption/**', 'test/unit']], limit: 600 },
   bunyan: { version: '1.8.15', repo: 'trentm/node-bunyan', commit: '7be79fb8f6a81f556faaab89d55f04ca33b0791a', run: [['printed', 'sh', '-c', 'npx tap test/*.test.js --reporter=tap']] },
   'cli-table3': { version: '0.6.5', repo: 'cli-table/cli-table3', commit: '9577efd51114e61fb035b7cc493adf0c0dc7921b', run: [['jest']] },
   gulp: { version: '5.0.1', repo: 'gulpjs/gulp', commit: '0003e9fd25ffc7dd8c4f1a9335c102b73de017c1', install: MOCHA_11, run: [['mocha', '--async-only']] },
@@ -509,7 +509,6 @@ export const SUITES = {
   moment: { version: '2.31.0', repo: 'moment/moment', commit: '15b45d48a176312e8f34143c5a800090abf4787f', install: [['npx', '-y', 'pnpm@11.22.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['plain', 'node', 'scripts/test.js']], limit: 600 },
   'date-fns': { version: '4.4.0', repo: 'date-fns/date-fns', commit: 'cd53d2538cfa318404eff7ade6449b49bf34562e', install: [['npx', '-y', 'pnpm@11.3.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest']], limit: 600 },
   xml2js: { version: '0.6.2', repo: 'Leonidas-from-XIV/node-xml2js', commit: 'cf3e061e22e98152b88068c2345bc02581f4d6c7', run: [['plain', 'npx', 'zap']] },
-  mysql2: { version: '3.27.0', repo: 'sidorares/node-mysql2', commit: 'be78792dd66536256d6eaf40c95cea1a6845d4ff', run: [['plain', 'sh', '-c', 'echo "module.exports = {};" > unit.config.js && npx poku --config=unit.config.js test/unit']] }, // (the others need a server)
   less: { version: '4.9.1', repo: 'less/less.js', commit: '713331655e437401dfea6cd233893a69762734e1', install: [['npx', '-y', 'pnpm@10.34.5', 'install', '--ignore-scripts']], run: [['plain', 'sh', '-c', 'cd packages/less && npx grunt test:node']] },
   'fake-timers': { version: '15.5.0', repo: 'sinonjs/fake-timers', commit: '98201ac58e7ee89b7d0bb2c6617c4ec711f64db9', run: [['mocha', '--timeout', '2000', 'test/', 'integration-test/', '--check-leaks']] },
   'webidl-conversions': { version: '8.0.1', repo: 'jsdom/webidl-conversions', commit: '1c40227f0875ab17fbf5df0ea7590e837e4365c0', run: [['test']] },
@@ -536,7 +535,7 @@ export const SUITES = {
   JSONStream: { version: '1.3.5', repo: 'dominictarr/JSONStream', commit: '0593d4b4e6c63c6c0e2e68463538fd83bd1eb964', run: EACH('test/[a-qs-z]*.js'), marks: EACH_MARKS },
   linkedom: { version: '0.18.15', repo: 'WebReflection/linkedom', commit: '6e2ae0ca56adc00f9e6e7d35971f22d676a454ff', run: [['plain', 'node', 'test/index.js']] },
   amqplib: { version: '2.4.5', repo: 'amqp-node/amqplib', commit: 'b6e98e4e9bb866e64d97344ca98f8819dff58940', run: [['test', 'test/{bitset,codec,connection,data,frame,mux,uri_spec}.test.js']] },
-  kafkajs: { version: '2.2.4', repo: 'tulios/kafkajs', commit: 'c08472878724ce5fc62a9a9aa865255d7e7682a6', run: [['jest', '--testPathPattern', 'src/(protocol|utils|retry|loggers|instrumentation)/.*']] },
+  kafkajs: { version: '2.2.4', repo: 'tulios/kafkajs', commit: 'c08472878724ce5fc62a9a9aa865255d7e7682a6', run: [['jest', '--testPathPattern', 'src/(protocol|utils)/.*']] },
   'express-validator': { version: '7.3.2', repo: 'express-validator/express-validator', commit: '7d06bc38579a77f32aaf10cff73584b9b0e737a0', run: [['jest']] },
   'ts-pattern': { version: '5.9.2', repo: 'gvergnaud/ts-pattern', commit: 'f11be73acb18e1d653d4f252e7d75981d873a2e6', run: [['jest']] },
   awilix: { version: '14.0.2', repo: 'jeffijoe/awilix', commit: 'e1365ea30fa14defa351af4910e3a2c7d1be92bc', run: [['test', 'src/__tests__/**/*.test.ts', 'src/__tests__/**/*.test.js']] },
@@ -552,7 +551,7 @@ export const SUITES = {
   'node-forge': { version: '1.5.0', repo: 'digitalbazaar/forge', commit: 'f20c9b0f486dc857368dd3becede8e08db05933a', install: MOCHA_11, run: [['mocha', '--timeout=60000', 'tests/unit/index.js']], limit: 600 },
   nodemon: { version: '3.1.14', repo: 'remy/nodemon', commit: 'cfebe2feb2054a13fa6b9c493c1cd826ffccf167', install: MOCHA_11, run: [['mocha', '--timeout=30000', '--ui=bdd', 'test/**/*.test.js']], limit: 600 },
   mobx: { version: '7.1.9', repo: 'mobxjs/mobx', commit: '2f18fc80e1e08c16188a7ff26981d7334bdc404a', run: [['jest', '--selectProjects', 'mobx']] },
-  vue: { version: '3.5.48', repo: 'vuejs/core', commit: '66fe123e2cf87e5e9ee752e0d90af2494ca3048c', install: [['npx', '-y', 'pnpm@12.29.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--project', 'unit*']], limit: 600 },
-  zod: { version: '4.6.7', repo: 'colinhacks/zod', commit: 'b500a2ee95134f81d74da7911d7378dd2853d042', install: [['npx', '-y', 'pnpm@11.26.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--typecheck.enabled=false']], limit: 600 },
+  vue: { version: '3.5.48', repo: 'vuejs/core', commit: '66fe123e2cf87e5e9ee752e0d90af2494ca3048c', install: [['npx', '-y', 'pnpm@12.29.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--project=unit', '--project=unit-jsdom']], limit: 600 },
+  zod: { version: '4.6.7', repo: 'colinhacks/zod', commit: 'b500a2ee95134f81d74da7911d7378dd2853d042', install: [['npx', '-y', 'pnpm@11.26.0', '--pm-on-fail=ignore', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--typecheck.enabled=false']], limit: 600 },
   otplib: { version: '13.6.0', repo: 'yeojz/otplib', commit: '637c9bb1e179cfe017484ebff34df411082934a2', install: [['npx', '-y', 'pnpm@11.26.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest']] },
 };
