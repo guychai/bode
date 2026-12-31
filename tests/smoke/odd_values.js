@@ -25,3 +25,11 @@ for (const at of [-0.5, 0.5, 2 ** 53, 1e300, NaN]) { now(`copy to ${at}`, () => 
 now('stringLength', () => Buffer.stringLength(5));
 now('toJSON, a length that is not so', () => { const b = Buffer.from('ab'); Object.defineProperty(b, 'length', { value: 5 }); return b.toJSON(); });
 now('toString of something else', () => Buffer.prototype.toString.call(5));
+
+// how a value is written without running its code: in errors about cloning and about rejected promises
+const kinds = { inherited: Object.create(new Error('i')), named: Object.assign(Object.create(Error.prototype), { name: 5 }), getter: Object.defineProperty(new Error('q'), 'message', { get() { console.log('ran'); } }), text: { toString() { return 'T'; } }, list: [1], date: new Date(0), args: (function() { return arguments; })() };
+for (const [k, v] of Object.entries(kinds)) { v.f = () => {}; now(`a function in: ${k}`, () => v8.serialize(v)); }
+console.log([new TextDecoder('latin1'), new (class Own extends TextDecoder {})()]);
+const child = (args, code) => require('child_process').spawnSync(process.execPath, [...args, '-e', `Error.stackTraceLimit = 0; ${code}`], { encoding: 'utf8' }).stderr;
+for (const r of ['Object.create(new Error("i"))', '({ toString() { return 1; } })', 'new Date(0)', '(() => { const e = new Error("n"); delete e.stack; return e; })()']) console.log(r, /the reason (.*)\]/.exec(child([], `Promise.reject(${r})`))?.[1]);
+console.log(child(['--unhandled-rejections=warn'], 'Promise.reject({ get stack() { throw 1; } })').replace(/\(node:\d+\)/g, '(PID)').split('\n')[0]);
