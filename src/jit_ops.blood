@@ -100,7 +100,14 @@ pub fn Jc.prefers_int(c: Jc, i: u64) -> bool {
 priv fn Jc.prefer_ints(c: Jc, a: u64, b: u64) -> bool {
     let (x, y) = (c.prefers_int(a), c.prefers_int(b))
     if x && y { return true }
-    if x { c.slots[a].ty == TY_INT && c.in_general(a) && c.has_small(b) } else if y { c.slots[b].ty == TY_INT && c.in_general(b) && c.has_small(a) } else { false }
+    if x { c.slots[a].ty == TY_INT && c.in_general(a) && (c.has_small(b) || c.loaded_small(b)) } else if y { c.slots[b].ty == TY_INT && c.in_general(b) && (c.has_small(a) || c.loaded_small(a)) } else { false }
+}
+
+/// Whether slot `i` was just read from a list, always as a double, and was an integer when this was compiled. To look whether it is one now costs no more than to turn the integer
+/// that it meets into a double, and in `sum = sum + list[i] | 0` no round has to wait for the one before to be turned there and back.
+priv fn Jc.loaded_small(c: Jc, i: u64) -> bool {
+    let s = c.slots[i]
+    s.at == AT_XMM && s.ty == TY_NUM && c.noted(JR_RANGE) == 0 && s.hint is .Num(x) && small_int(x)
 }
 
 /// Whether slot `i` is in a general register, whole or not.
@@ -2626,7 +2633,7 @@ pub fn Jc.elements(mut c: Jc, i: u64) -> (u8, u8) {
 /// Whether machine code can work on the elements of typed array `o`.
 pub fn Vm.jit_can_view(vm: Vm, o: u32) -> bool {
     let t = vm.ta_view(o)
-    !t.oob && !t.tracks && !t.immutable && holds_numbers(t.kind)
+    !t.oob && !t.immutable && holds_numbers(t.kind)
 }
 
 /// Whether the elements of typed arrays of this kind are numbers in a form that machine code reads and writes.
@@ -2646,8 +2653,9 @@ pub fn Vm.jit_bytes(mut vm: Vm, mut c: Jc, i: u64, o: u32) -> (u8, u8) {
     c.a.jcc(CC_NE, out)
     c.a.cmp8_mi(mem(d, l.typed_kind.to_i32()), kind)
     c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
-    c.a.jcc(CC_NE, out)
+    // one that is as long as its buffer, which can get another length: only a call can give it that, and after a call nothing of this is known any more
+    let either = vm.ta_view(o).tracks || c.noted(JR_SHAPE) > 0
+    if !either { c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0); c.a.jcc(CC_NE, out) }
     c.a.load32(p, mem(d, l.typed_buffer.to_i32()))
     c.a.times(p, p, l.obj_size.to_i32())
     c.a.add(p, R13)
@@ -2658,12 +2666,24 @@ pub fn Vm.jit_bytes(mut vm: Vm, mut c: Jc, i: u64, o: u32) -> (u8, u8) {
     c.a.load32(p, mem(p, l.buffer_slot.to_i32()))
     c.a.imul_i(p, p, std.mem.size_of<Vec<u8>>().to_i32())
     c.a.add_m(p, mem(R15, l.v_bufs))
+    let (fixed, sure) = (c.a.label(), c.a.label())
+    c.a.load64(RAX, mem(d, l.typed_offset.to_i32()))
+    if either {
+        c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
+        c.a.jcc(CC_E, fixed)
+        c.a.load64(n, mem(p, 8))
+        c.a.sub(n, RAX)
+        c.a.jcc(CC_B, out)
+        if shift_of(kind) > 0 { c.a.shr_i(n, shift_of(kind)) }
+        c.a.jmp(sure)
+    }
+    c.a.bind(fixed)
     // it lies within the bytes as long as these are not made fewer
     c.a.load64(n, mem(d, l.typed_len.to_i32()))
-    c.a.load64(RAX, mem(d, l.typed_offset.to_i32()))
     c.a.lea(RCX, mem_x(RAX, n, match ta_elem_size(kind) { 1 => 0, 2 => 1, 4 => 2, _ => 3 }, 0))
     c.a.cmp_m(RCX, mem(p, 8))
     c.a.jcc(CC_A, out)
+    c.a.bind(sure)
     c.a.load64(p, mem(p, 0))
     c.a.add(p, RAX)
     c.note_bytes(id, kind.to_u32(), p, n)
@@ -2918,15 +2938,12 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
             if c.at.base == 0 { c.way_does(WAY_APPEND) }
             c.a.cmp(r, n)
             c.a.jcc(CC_AE, slow)
-            let d = c.take()
-            c.a.mov(d, r)
-            c.a.shl_i(d, 3)
-            c.a.add(d, p)
+            let at = mem_x(p, r, 3, 0)
             slow = c.other_way()
             if c.at.base == 0 { c.way_does(WAY_APPEND) }
-            c.cell_is(mem(d, 0), TY_EMPTY)
+            c.cell_is(at, TY_EMPTY)
             c.a.jcc(CC_E, slow)
-            c.store_beside(mem(d, 0), v)
+            c.store_beside(at, v)
             c.assigned(2, dropped)
         },
         .TypedArray { .. } => {

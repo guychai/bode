@@ -25,6 +25,8 @@ pub const RO_REP_END: u8 = 14
 pub const RO_STAR: u8 = 15
 pub const RO_MATCH: u8 = 16
 pub const RO_BUF: u8 = 17
+/// Goes on if the next character is in set `a`, and else at `b`, for good. Takes nothing.
+pub const RO_FORK: u8 = 18
 
 // Instruction flag bits.
 pub const RIF_ICASE: u8 = 1
@@ -193,6 +195,7 @@ pub fn takes_nothing(p: RxProg, from: u64, end: u64) -> bool {
             RO_STAR => if ins.min == 0 { work.push(w + 1) },
             RO_JMP | RO_LOOK => work.push(ins.a.to_u64()),
             RO_SPLIT => { work.push(ins.a.to_u64()); work.push(ins.b.to_u64()) },
+            RO_FORK => { work.push(w + 1); work.push(ins.b.to_u64()) },
             RO_REP_LOOP => { work.push(ins.b.to_u64()); if ins.min == 0 { work.push(ins.c.to_u64()) } },
             _ => work.push(w + 1),
         }
@@ -320,35 +323,24 @@ priv fn RxComp.emit(mut c: RxComp, p: RxParser, t: RxTables, n: u32, back: bool)
     }
     if k == RK_CLASS_STR {
         // longest strings first, then the single characters
-        let strs = p.strsets[p.nodes[ni].b.to_u64()].clone()
-        let order: Vec<u64> = []
-        for i in 0..strs.len() { order.push(i) }
-        // insertion sort by length descending (stable)
-        let m = order.len()
-        for i in 1..m {
-            let j = i
-            while j > 0 && strs[order[j - 1]].len() < strs[order[j]].len() {
-                order.swap(j - 1, j)
-                j -= 1
-            }
-        }
-        let jumps: Vec<u32> = []
+        let strs: Vec<Vec<u32>> = []
         let empty = false
-        for oi in order {
-            let s = strs[oi].view_of()
+        for s in p.strsets[p.nodes[ni].b.to_u64()] {
             // tried after the single characters
             if s.len() == 0 { empty = true; continue }
+            let one: Vec<u32> = []
+            for q in 0..s.len() { let ch = if back { s[s.len() - 1 - q] } else { s[q] }; one.push(if icase { t.canon(ch, c.unicode) } else { ch }) }
+            strs.push(one)
+        }
+        let jumps: Vec<u32> = []
+        if strs.len() > 0 {
+            strs.sort_by { a, b => a.cmp(b) }
+            let some = c.fork_on(strs, 0, strs.len(), 0, bflag | iflag)
             let sp = c.push(RxIns { op: RO_SPLIT })
             c.prog.code[sp.to_u64()].a = sp + 1
-            let sl = s.len()
-            for q in 0..sl {
-                let ch0 = if back { s[sl - 1 - q] } else { s[q] }
-                let ch = if icase { t.canon(ch0, c.unicode) } else { ch0 }
-                let _ = c.push(RxIns { op: RO_CHAR, a: ch, flag: bflag | iflag })
-            }
-            let j = c.push(RxIns { op: RO_JMP })
-            jumps.push(j)
+            c.emit_strings(strs, bflag | iflag, mut jumps)
             c.prog.code[sp.to_u64()].b = c.here()
+            c.prog.code[some.to_u64()].b = c.here()
         }
         let s = p.sets[p.nodes[ni].a.to_u64()].view_of()
         let cs = if icase { t.canon_set(s, c.unicode) } else { s.to_vec() }
@@ -397,6 +389,56 @@ priv fn RxComp.emit(mut c: RxComp, p: RxParser, t: RxTables, n: u32, back: bool)
         c.prog.code[lp.to_u64()].b = enter
         c.prog.code[lp.to_u64()].c = exit
         return
+    }
+}
+
+/// A fork that goes on for what the sorted strings from `lo` to `hi` have at place `deep`.
+priv fn RxComp.fork_on(mut c: RxComp, strs: [Vec<u32>], lo: u64, hi: u64, deep: u64, flag: u8) -> u32 {
+    let set: Vec<u32> = []
+    for i in lo..hi {
+        let ch = strs[i][deep]
+        let m = set.len()
+        if m > 0 && ch <= set[m - 1] + 1 { set[m - 1] = ch } else { set.push(ch); set.push(ch) }
+    }
+    let si = c.add_set(move set)
+    c.push(RxIns { op: RO_FORK, a: si, flag })
+}
+
+/// The longest of the sorted strings that is there, then the next one. Strings that begin alike share that beginning, and forks find the next character among many:
+/// `\p{RGI_Emoji}` has 2,600 of them. `jumps` gets the jumps to the end.
+priv fn RxComp.emit_strings(mut c: RxComp, strs: [Vec<u32>], flag: u8, mut jumps: Vec<u32>) {
+    // strings from .0 to .1, which have .2 characters in common; or after them the instruction .1 whose other way begins here, where a string has ended if .2 is 1
+    let work: Vec<(u64, u64, u64)> = [(0, strs.len(), 0)]
+    while work.try_pop() is .Some(w) {
+        let (lo, hi, deep) = w
+        if lo == NONE.to_u64() {
+            c.prog.code[hi].b = c.here()
+            if deep == 1 { jumps.push(c.push(RxIns { op: RO_JMP })) }
+            continue
+        }
+        if strs[lo].len() == deep {
+            let from = lo
+            while from < hi && strs[from].len() == deep { from += 1 }
+            if from == hi { jumps.push(c.push(RxIns { op: RO_JMP })); continue }
+            let sp = c.push(RxIns { op: RO_SPLIT })
+            c.prog.code[sp.to_u64()].a = sp + 1
+            work.push((NONE.to_u64(), sp.to_u64(), 1))
+            work.push((from, hi, deep))
+            continue
+        }
+        if strs[lo][deep] == strs[hi - 1][deep] {
+            let _ = c.push(RxIns { op: RO_CHAR, a: strs[lo][deep], flag })
+            work.push((lo, hi, deep + 1))
+            continue
+        }
+        // where each other character begins; half of them on each side
+        let begins: Vec<u64> = []
+        for i in lo + 1..hi { if strs[i][deep] != strs[i - 1][deep] { begins.push(i) } }
+        let mid = begins[begins.len() / 2]
+        let fork = c.fork_on(strs, lo, mid, deep, flag)
+        work.push((mid, hi, deep))
+        work.push((NONE.to_u64(), fork.to_u64(), 0))
+        work.push((lo, mid, deep))
     }
 }
 
@@ -459,6 +501,7 @@ priv fn RxComp.compute_starts(mut c: RxComp, t: RxTables) {
             },
             RO_JMP => work.push(ins.a),
             RO_SPLIT => { work.push(ins.a); work.push(ins.b) },
+            RO_FORK => { work.push(next); work.push(ins.b) },
             // what a lookaround wants does not count, it only makes fewer places possible
             RO_LOOK => work.push(ins.a),
             RO_REP_LOOP => { work.push(ins.b); if ins.min == 0 { work.push(ins.c) } },
@@ -635,6 +678,8 @@ priv fn rx_run(prog: RxProg, t: RxTables, input: [u16], start: u64, from: u64, h
             pc = ins.a.to_u64()
         } else if op == RO_JMP {
             pc = ins.a.to_u64()
+        } else if op == RO_FORK {
+            pc = if rx_step(prog, t, input, ins, pos, false) < 0 { ins.b.to_u64() } else { pc + 1 }
         } else if op == RO_SAVE {
             m.set_cap(ins.a.to_u64(), pos.to_i64())
             pc += 1
