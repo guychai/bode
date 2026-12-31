@@ -37,12 +37,22 @@ pub struct Profiler {
     due: bool = false
     /// What the handler of the signal gets, see `profile_raise`.
     signal: u64 = 0
-    /// Objects between samples of allocations; the count at the last one; samples: node, objects.
+    /// Objects between samples of allocations; the count at the last one; samples. Those of dead objects go with the next collection, unless `all` is set.
     heap: bool = false
     step: u64 = 0
     seen: u64 = 0
-    allocated: Vec<(u32, u64)> = []
+    allocated: Vec<Allocated> = []
+    all: bool = false
+    met: Met = Met {}
 }
+
+/// What the last sample saw: the object made last, the place of the next string, and whether that is one of the free ones, of which there were so many.
+@derive(Copy)
+pub struct Met { object: u32 = NONE, text: u32 = NONE, free: bool = false, left: u64 = 0 }
+
+/// So many allocations by the functions of a node. One of them stands for all: object or string `one`, or NONE. The sample is there for as long as that is.
+@derive(Copy)
+pub struct Allocated { node: u32, count: u32, one: u32, text: bool }
 
 pub fn Vm.profiling(vm: Vm) -> bool { vm.prof.cpu || vm.prof.heap }
 
@@ -55,13 +65,10 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
         vm.sample_cpu()
     }
     if vm.prof.heap && vm.allocs >= vm.prof.seen + vm.prof.step {
-        let node = vm.profile_node()
-        vm.prof.allocated.push((node, vm.allocs - vm.prof.seen))
-        vm.prof.seen = vm.allocs
+        vm.sample_allocations()
     }
     if vm.allocs >= vm.pages.next && !vm.stop_only() {
         vm.collect(GC_AUTOMATIC)
-        vm.prof.seen = 0
         if vm.prof.cpu && std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.add_sample(vm.child_node(vm.node_at_root(), PN_GC), NONE) }
     }
     vm.lower_threshold()
@@ -70,6 +77,52 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
 priv fn Vm.lower_threshold(mut vm: Vm) {
     let next = vm.pages.next
     vm.gc_threshold = if vm.prof.cpu && vm.prof.clock == 0 { 0 } else if vm.prof.heap { std.num.min(next, vm.prof.seen + vm.prof.step) } else { next }
+}
+
+/// A sample of the allocations since the last one. The object made last stands for them, or the string made first, in turn if there is both.
+priv fn Vm.sample_allocations(mut vm: Vm) {
+    let met = vm.prof.met
+    let made = vm.last_object()
+    let text = if met.free { vm.free_strs.len() < met.left } else { met.text != NONE && vm.strs.len() > met.text.to_u64() }
+    let one = if made != met.object { made } else { NONE }
+    if text && (one == NONE || vm.prof.allocated.len() & 1 == 1) { one = met.text } else { text = false }
+    let node = vm.profile_node()
+    vm.prof.allocated.push(Allocated { node, count: std.num.min(vm.allocs - vm.prof.seen, 0xFFFFFFFF).to_u32(), one, text })
+    vm.prof.seen = vm.allocs
+    vm.meet(made)
+}
+
+/// The next sample is for what is made from here on.
+priv fn Vm.meet(mut vm: Vm, made: u32) {
+    let n = vm.free_strs.len()
+    vm.prof.met = if n > 0 { Met { object: made, text: vm.free_strs[n - 1], free: true, left: n } } else { Met { object: made, text: vm.strs.len().to_u32() } }
+}
+
+/// A collection has marked what lives. (A program that is watched all day would have more and more samples otherwise, and none would tell what fills its memory.)
+pub fn Vm.forget_dead_samples(mut vm: Vm) {
+    if vm.prof.all { return }
+    let kept: u64 = 0
+    for i in 0..vm.prof.allocated.len() {
+        let s = vm.prof.allocated[i]
+        if s.one == NONE || !(if s.text { vm.text_marked(s.one) } else { vm.is_marked(s.one.to_u64()) }) { continue }
+        vm.prof.allocated[kept] = s
+        kept += 1
+    }
+    vm.prof.allocated.truncate(kept)
+}
+
+/// While the profile itself is made, nothing is sampled.
+pub fn Vm.pause_allocations(mut vm: Vm, pause: bool) {
+    vm.prof.heap = !pause
+    vm.sample_from_here()
+}
+
+/// What was allocated so far has its samples, or nobody wants to know.
+pub fn Vm.sample_from_here(mut vm: Vm) {
+    vm.prof.seen = vm.allocs
+    let made = vm.last_object()
+    vm.meet(made)
+    vm.lower_threshold()
 }
 
 priv fn Vm.node_at_root(mut vm: Vm) -> u32 {
@@ -206,8 +259,8 @@ pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) needs { Io } {
     } else if !vm.prof.heap {
         vm.prof.heap = true
         vm.prof.step = std.f64.max(every, 1.0).to_u64()
-        vm.prof.seen = vm.allocs
         vm.prof.allocated = []
+        vm.sample_from_here()
     }
     vm.lower_threshold()
 }
@@ -242,7 +295,8 @@ pub fn Vm.profile_take(mut vm: Vm, from: u64, keep: bool) -> Value needs { Units
 }
 
 /// What was recorded: [nodes, samples, times, places] with five values for each node: its parent, kind or name, script, and
-/// the line and column where the function starts. For allocations [nodes, node and number of objects ...].
+/// the line and column where the function starts. For allocations [nodes, samples] with the node and the number of objects of each. All but the nodes are bytes, of 32
+/// bits for each value, or 64 for times: there may be millions.
 pub fn Vm.profile_data(mut vm: Vm, cpu: bool) -> Value needs { Units } { vm.profile_since(cpu, 0, 0) }
 
 priv fn Vm.profile_since(mut vm: Vm, cpu: bool, from: u64, first: u64) -> Value needs { Units } {
@@ -266,27 +320,30 @@ priv fn Vm.profile_since(mut vm: Vm, cpu: bool, from: u64, first: u64) -> Value 
     }
     let out: Vec<Value> = [.Obj(vm.new_array(nodes))]
     if !cpu {
-        let list: Vec<Value> = []
-        for (node, count) in vm.prof.allocated { list.push(.Num(node.to_f64())); list.push(.Num(count.to_f64())) }
-        out.push(.Obj(vm.new_array(list)))
+        let list: Vec<u8> = Vec.with_capacity(vm.prof.allocated.len() * 8)
+        for s in vm.prof.allocated { push_bits(mut list, s.node.to_u64(), 4); push_bits(mut list, s.count.to_u64(), 4) }
+        out.push(vm.buffer_from(move list))
         return .Obj(vm.new_array(out))
     }
-    let samples: Vec<Value> = []
-    let times: Vec<Value> = []
-    let places: Vec<Value> = []
+    let samples: Vec<u8> = []
+    let times: Vec<u8> = []
+    let places: Vec<u8> = []
     for i in first..vm.prof.samples.len() {
-        samples.push(.Num(vm.prof.samples[i].to_f64()))
-        times.push(.Num(vm.prof.times[i]))
+        push_bits(mut samples, vm.prof.samples[i].to_u64(), 4)
+        push_bits(mut times, vm.prof.times[i].to_bits(), 8)
         let proto = vm.prof.nodes[vm.prof.samples[i].to_u64()].proto
         let line: i64 = 0
         if vm.prof.places[i] != NONE && proto < PN_PROGRAM { let (l, _) = vm.source_position(vm.protos[proto.to_u64()].script, vm.prof.places[i]); line = l }
-        places.push(.Num(line.to_f64()))
+        push_bits(mut places, line.cast_unsigned(), 4)
     }
-    out.push(.Obj(vm.new_array(samples)))
-    out.push(.Obj(vm.new_array(times)))
-    out.push(.Obj(vm.new_array(places)))
+    out.push(vm.buffer_from(move samples))
+    out.push(vm.buffer_from(move times))
+    out.push(vm.buffer_from(move places))
     .Obj(vm.new_array(out))
 }
+
+/// The lowest `n` bytes of a number, the lowest first.
+priv fn push_bits(mut to: Vec<u8>, bits: u64, n: u32) { for i in 0..n { to.push((bits >> (i * 8) & 255).to_u8()) } }
 
 // ---------------------------------------------------------------- heap snapshots
 

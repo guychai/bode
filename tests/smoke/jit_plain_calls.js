@@ -1,0 +1,123 @@
+'use strict';
+// Object.create, Array.prototype.reverse, properties of numbers and boolean values, loops over classes derived from Map and Set, and the makers of iterators with `.call`:
+// what machine code does itself, and what must send it back to the interpreter.
+const say = (...x) => console.log(...x), ROUNDS = 3000, attempt = (f) => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };
+const hot = (f, ...args) => { let r; for (let i = 0; i < ROUNDS; i++) r = f(...args); return r; };
+
+// ---- Object.create
+{
+  const bare = () => Object.create(null), fill = (names) => { const o = Object.create(null); for (const n of names) o[n] = n.length; return o; };
+  const o = hot(bare);
+  say(Object.getPrototypeOf(o), Object.keys(o), 'toString' in o, Object.isExtensible(o), o.toString);
+  say(hot(fill, ['a', 'bb', 'ccc', 'dddd', 'eeeee', 'ffffff', 'ggggggg', '3', '1']), hot(fill, []));
+  const over = (p) => Object.create(p), P = { x: 1, get y() { return this.z; } };
+  const q = hot(over, P); q.z = 5;
+  say(q.x, q.y, Object.getPrototypeOf(q) === P, P.isPrototypeOf(q));
+  P.x = 2; say(q.x, over(P).x);
+  // other prototypes than the usual one, and what is none
+  for (const p of [null, [], () => 1, new Proxy({ x: 9 }, {}), Object.freeze({ x: 3 }), new Map()]) { const r = over(p); say(typeof r, Object.getPrototypeOf(r) === p, attempt(() => r.x)); }
+  for (const p of [undefined, 1, 'a', true, Symbol.iterator]) say(attempt(() => over(p)));
+  say(attempt(() => Object.create()));
+  const more = (p, d) => Object.create(p, d);
+  say(hot(more, null, { a: { value: 1, enumerable: true } }), hot(more, P, undefined).x);
+  const spread = () => ({ ...Object.assign(Object.create(null), { a: 1 }), b: 2 }); say(hot(spread));
+  // a prototype that changes while the loop is at work
+  const seen = []; const base = { v: 0 };
+  for (let i = 0; i < ROUNDS; i++) { const r = Object.create(base); if (i % 1000 === 999) base['n' + i] = i; seen[i % 5] = Object.keys(Object.getPrototypeOf(r)).length; }
+  say(seen);
+}
+
+// ---- reverse
+{
+  const turn = (a) => a.reverse(), twice = (a) => a.reverse().reverse().length;
+  for (const make of [() => [], () => [1], () => [1, 2], () => [1, 'b', { c: 3 }], () => [1.5, null, undefined, -0], () => [1, , 3], () => [, 2], () => [1, 2, 3, , ,]]) {
+    let r; for (let i = 0; i < ROUNDS; i++) r = turn(make());
+    say(r, r.length, 0 in r); say(twice(make()));
+  }
+  const list = [1, 2, 3]; say(turn(list) === list);
+  const long = Array.from({ length: 1001 }, (_, i) => i); turn(long); say(long[0], long[500], long[1000]);
+  say(attempt(() => turn(Object.freeze([1, 2]))), attempt(() => turn(Object.freeze([1]))), attempt(() => turn(Object.seal([1, 2]))), attempt(() => turn(Object.preventExtensions([1, , 3]))));
+  const named = [1, 2, 3]; named.x = 1; say(turn(named));
+  const sized = [1, 2, 3]; Object.defineProperty(sized, 'length', { writable: false }); say(turn(sized));
+  say(Array.prototype.reverse.call({ length: 3, 0: 'a', 2: 'c' }), new Uint8Array([1, 2, 3]).reverse());
+  class L extends Array {} say(turn(L.from([1, 2, 3])));
+  const seen = []; say(turn(new Proxy([1, 2, 3], { get(t, k, r) { if (typeof k === 'string') seen.push(k); return Reflect.get(t, k, r); } })), seen);
+  // a hole shows what the prototype has, from then on
+  Array.prototype[1] = 'p'; const h = turn([1, , 3, 4]); delete Array.prototype[1]; say(h, 1 in h, 2 in h);
+  const getter = [1, 2, 3]; Object.defineProperty(getter, 0, { get() { return 'g'; }, set(v) { say('set', v); }, configurable: true, enumerable: true }); say(turn(getter)[2]);
+}
+
+// ---- properties of numbers and boolean values
+{
+  const isLike = (v) => typeof v?.then === 'function', get = (v) => v.x, fixed = (v) => v.toFixed, V = [1, 'a', { a: 1 }, [1], null, 1.5, true, { b: 1 }, 10n, Symbol.iterator, () => 1, undefined, NaN];
+  const count = (f) => { let n = 0; for (let i = 0; i < ROUNDS * 4; i++) if (f(V[i % V.length])) n++; return n; };
+  say(count(isLike));
+  Number.prototype.then = function() {}; say(count(isLike)); delete Number.prototype.then;
+  Boolean.prototype.then = () => 1; say(count(isLike)); delete Boolean.prototype.then;
+  Object.prototype.then = () => 1; say(count(isLike)); delete Object.prototype.then;
+  say(count(isLike));
+  const W = [1, 'a', {}, true, [2], -0], all = (f) => { let r; for (let i = 0; i < ROUNDS * 4; i++) r = f(W[i % 6]); return W.map(f); };
+  say(all(fixed).map((f) => typeof f), all(get));
+  Object.defineProperty(Number.prototype, 'x', { get() { 'use strict'; return typeof this + String(this); }, configurable: true }); say(all(get));
+  Object.defineProperty(Number.prototype, 'x', { get: Function('return typeof this'), configurable: true }); say(all(get)); delete Number.prototype.x;
+  Object.defineProperty(Boolean.prototype, 'x', { get() { return !this; }, configurable: true }); say(all(get)); delete Boolean.prototype.x;
+  const set = (v) => { v.x = 1; }; for (const v of W) say(attempt(() => { for (let i = 0; i < 50; i++) set(v); }));
+}
+
+// ---- loops over classes derived from Map and Set
+{
+  class M extends Map { get size2() { return this.size * 2; } } class N extends M {} class S extends Set {}
+  const sum = (m) => { let s = ''; for (const [k, v] of m) s += k + v; return s; }, each = (m) => { let s = ''; for (const x of m) { s += x; if (s.length > 5) break; } return s; };
+  const m = new M([['a', 1], ['b', 2]]), n = new N([['c', 3]]), s = new S([1, 2, 3]);
+  say(hot(sum, m), hot(sum, n), hot(each, s), hot(sum, new Map([['z', 0]])), hot((x) => [...x], m), hot((x) => new Map(x).size, n), hot((x) => Array.from(x), s), hot((x) => new Set(x), s));
+  // what is added and taken away on the way
+  const grow = (m) => { let c = 0; for (const [k] of m) { if (c++ < 5) m.set(k + c, 0); m.delete(k); } return c; }; say(grow(new M([['q', 1]])), hot(() => grow(new M([['q', 1]]))));
+  M.prototype[Symbol.iterator] = function* () { yield ['own', 9]; }; say(sum(m), sum(n), [...m], new Map(n)); delete M.prototype[Symbol.iterator]; say(sum(m), sum(n));
+  n[Symbol.iterator] = () => [['mine', 8]][Symbol.iterator](); say(sum(n)); delete n[Symbol.iterator]; say(sum(n));
+  Object.setPrototypeOf(M.prototype, { [Symbol.iterator]: function* () { yield ['other', 7]; } }); say(sum(m), sum(n)); Object.setPrototypeOf(M.prototype, Map.prototype); say(sum(m));
+  Object.setPrototypeOf(m, null); say(attempt(() => sum(m)));
+  S.prototype[Symbol.iterator] = Set.prototype.entries; say(hot(each, s)); delete S.prototype[Symbol.iterator]; say(each(s));
+  class F extends Map { constructor(x) { super(x); this.name = 'f'; } } say(hot(sum, new F([['k', 4]])));
+  class D1 extends Map {} class D2 extends D1 {} class D3 extends D2 {} class D4 extends D3 {} class D5 extends D4 {} say(hot(sum, new D3([['d', 3]])), hot(sum, new D5([['d', 5]])));
+  const old = Map.prototype[Symbol.iterator]; Map.prototype[Symbol.iterator] = function() { return [['changed', 1]].values(); }; say(sum(new N([['c', 3]]))); Map.prototype[Symbol.iterator] = old; say(sum(new N([['c', 3]])));
+}
+
+// ---- the makers of iterators with `.call`, as TypeScript writes it
+{
+  const values = (o) => { const s = typeof Symbol === 'function' && Symbol.iterator, m = s && o[s]; if (m) return m.call(o); throw new TypeError('no'); };
+  const loop = (l) => { let s = ''; for (let f = values(l), g = f.next(); !g.done; g = f.next()) s += g.value; return s; };
+  say(hot(loop, [1, 2, 3]), hot(loop, []), hot(loop, new Set(['a', 'b'])), hot(loop, new Map([['a', 1]])), hot(loop, 'xyz'), hot(loop, new Uint8Array([7, 8])), hot(loop, [1, , 3]));
+  const mixed = [[1, 2], new Set([3]), new Map([[4, 5]]), 'ab', new Uint8Array([6])]; let t = ''; for (let i = 0; i < ROUNDS; i++) t = loop(mixed[i % 5]) + t.slice(0, 20); say(t);
+  const by = (f, l) => { let s = ''; for (const x of f.call(l)) s += x + ';'; return s; };
+  say(hot(by, Array.prototype.keys, ['a', 'b']), hot(by, Array.prototype.entries, ['a', 'b']), hot(by, Map.prototype.keys, new Map([[1, 2]])), hot(by, Map.prototype.values, new Map([[1, 2]])), hot(by, Set.prototype.entries, new Set([1])));
+  say(by(Array.prototype.keys, { length: 2 }), attempt(() => by(Map.prototype.keys, new Set([1]))), attempt(() => by(Map.prototype.keys, [1])), attempt(() => by(Array.prototype.values, null)));
+  const it = hot((l) => l[Symbol.iterator].call(l), [1]); say(Object.prototype.toString.call(it), it.next(), it.next(), Object.getPrototypeOf(it) === Object.getPrototypeOf([].values()));
+}
+
+// ---- typeof of values that are known by then
+{
+  const kind = (v) => (v === null ? 'null' : typeof v !== 'object' ? typeof v : typeof v === 'object' && Array.isArray(v) ? 'array' : 'object'), V = [1, 'a', null, {}, [], undefined, true, 5n, () => 1, 2.5, Symbol('s'), new Proxy({}, {}), new Proxy(() => 1, {})];
+  let r; for (let i = 0; i < ROUNDS; i++) r = V.map(kind).join(); say(r);
+}
+
+// ---- instanceof with another class each time
+{
+  class A { } class B extends A { } class C { } function F() { } const arrow = () => 1, bound = F.bind(null), calls = [];
+  class Own { static [Symbol.hasInstance](v) { return v === 5; } }
+  class Asks { static get [Symbol.hasInstance]() { calls.push('asked'); return undefined; } }
+  const px = new Proxy(C, { get(t, k) { if (calls.length < 5) calls.push(String(k)); return t[k]; } }), foreign = require('vm').runInNewContext('[Array, Object, function G() {}, []]');
+  const getter = Object.defineProperty(() => 1, 'prototype', { get() { return A.prototype; } });
+  const is = (v, c) => v instanceof c, one = (v, c) => { try { return is(v, c) ? 1 : 0; } catch (e) { return `${e.name}: ${e.message}`; } };
+  const classes = { A, B, C, F, Map, Array, Object, Function, bound, Own, Asks, px, getter, foreignArray: foreign[0], foreignObject: foreign[1], foreignFunction: foreign[2] };
+  const values = [new A(), new B(), new C(), new F(), new Map(), [], {}, F, Object.create(null), 5, 'a', null, undefined, new Proxy(new B(), {}), foreign[3], Symbol('s'), 5n, true];
+  for (const c of [A, B, C, F, Map, Array, Object]) hot(is, new B(), c);
+  for (const [name, c] of Object.entries(classes)) { let r; for (let i = 0; i < 40; i++) r = values.map((v) => one(v, c)).join(' '); say(name, r); }
+  say(calls.length > 5, calls[0]);
+  // what is no function, or has no prototype
+  for (const c of [arrow, {}, Object.create(Function.prototype), Object.create(A), 1, null, undefined]) { say(one({}, c)); say(one(1, c)); }
+  // and what changes
+  const changing = [A, B, C, F]; let n = 0; const all = () => { n = 0; for (let i = 0; i < ROUNDS; i++) if (is(values[i & 3], changing[(i >> 2) & 3])) n++; return n; };
+  say(all()); F.prototype = A.prototype; say(all()); Object.setPrototypeOf(C.prototype, A.prototype); say(all());
+  Object.defineProperty(C, Symbol.hasInstance, { value: () => true }); say(all()); Object.setPrototypeOf(B, { __proto__: Function.prototype, [Symbol.hasInstance]: () => false }); say(all());
+  F.prototype = 1; say(one(new C(), F), one(1, F)); delete A[Symbol.hasInstance]; say(one(values[1], A));
+}
