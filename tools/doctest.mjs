@@ -30,7 +30,7 @@ const o = { bin: path.join(ROOT, 'bode'), jobs: 2 }, wanted = [];
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (['--show', '--node'].includes(a[i])) o[a[i].slice(2)] = true;
   else if (['--bin', '--out'].includes(a[i])) o[a[i].slice(2)] = path.resolve(a[++i]);
-  else if (a[i] === '--from') (o.from ??= []).push(path.resolve(a[++i]));
+  else if (a[i] === '--from') { o.from = []; while (a[i + 1]?.endsWith('.json')) o.from.push(path.resolve(a[++i])); }
   else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
   else if (a[i] === '--shard') o.shard = a[++i].split('/').map(Number);
   else if (a[i].startsWith('--')) { console.error(`unknown option ${a[i]}`); process.exit(2); }
@@ -268,7 +268,7 @@ function alike(a, b, again, cut) {
   for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) { if (x[i] === z[i]) return false; if (vague(x[i]) !== vague(y[i])) sure = undefined; }
   return sure;
 }
-const parts = { code: (r) => `${r.code}`, out: (r) => normal(r.out), err: (r) => normal(r.err), files: (r) => Object.entries(r.files).map(([f, t]) => (/profile$|heapsnapshot$|\d\.log$/.test(f) ? f.replace(/\d+/g, 'N') : `${f}: ${t}`)).sort().join('\n'), asked: (r) => r.asked.join('\n').replace(/no answer/g, '') };
+const parts = { code: (r) => `${r.code}`, out: (r) => normal(r.out), err: (r) => normal(r.err), files: (r) => Object.entries(r.files).map(([f, t]) => (/profile$|heapsnapshot$|\d\.log$/.test(f) ? f.replace(/\d+/g, 'N') : `${f}: ${t}`)).sort().join('\n'), asked: (r) => r.asked.join('\n').replace(/no answer|HTTP\/1\.0 400 Bad Request[^]*?WebSockets request was expected\s*/g, '').trim() }; // (a debugged program is there for a moment only)
 /** The parts in which the results differ: [name, surely]. */
 function compare(node, bode, again) {
   const out = [];
@@ -329,7 +329,7 @@ if (o.from) {
 let bad = 0, unsteady = 0, known = 0;
 for (const r of results) {
   if (o.node) console.log(`${r.id} ${r.node.stopped ? 'stopped' : r.node.code} ${JSON.stringify(r.node.err.split('\n').find((l) => /Error/.test(l)) ?? '')}`);
-  if (r.differs.length === 0) { if (stays.has(r.id)) console.log(`${r.id} is in stays.txt, but the same`); continue; }
+  if (r.differs.length === 0) { if (o.show && stays.has(r.id)) console.log(`${r.id} is in stays.txt, but the same`); continue; }
   if (stays.has(r.id)) { known++; continue; }
   const sure = r.differs.some(([, s]) => s);
   if (sure) bad++; else unsteady++;
