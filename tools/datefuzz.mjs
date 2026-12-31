@@ -62,7 +62,8 @@ function child(locales, seed, count, from) {
       else if (kind === 6) result = f.resolvedOptions();
       else if (kind === 7) {
         const instant = Temporal.Instant.fromEpochMilliseconds(start), there = instant.toZonedDateTimeISO('UTC').withCalendar(f.resolvedOptions().calendar);
-        result = [there.toPlainDate(), there.toPlainDateTime(), there.toPlainTime(), there.toPlainDate().toPlainYearMonth(), there.toPlainDate().toPlainMonthDay(), instant].filter((_, i) => !isStyled(o) || lacking(o)[i]).map((v) => { try { return f.format(v); } catch (e) { return `${e.name}: ${e.message}`; } });
+        const plain = there.toPlainDateTime(), isThere = plain.toZonedDateTime(o.timeZone ?? 'UTC').toPlainDateTime().equals(plain); // (a time that the zone skips is another one in V8)
+        result = [there.toPlainDate(), plain, there.toPlainTime(), there.toPlainDate().toPlainYearMonth(), there.toPlainDate().toPlainMonthDay(), instant].filter((_, i) => (isThere || i !== 1) && (!isStyled(o) || lacking(o)[i])).map((v) => { try { return f.format(v); } catch (e) { return `${e.name}: ${e.message}`; } });
       } else result = f.format(start);
     } catch (e) { result = `${e.name}: ${e.message}`; }
     print(locales.length * USUAL.length + n, `${locale} ${JSON.stringify(o)} ${start} ${end - start} ${['format', 'format', 'format', 'parts', 'range', 'parts of a range', 'options', 'Temporal'][kind]}`, result);

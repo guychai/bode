@@ -57,3 +57,11 @@ for (const locale of ['en', 'de', 'ja']) for (const value of [zoned, zoned.toPla
   console.log(value.toLocaleString(locale, { timeZone: value === zoned ? undefined : 'UTC' }));
   if (value !== zoned && locale !== 'ja') console.log(value.toLocaleString(locale, { timeZone: 'UTC', ...(value.day === undefined && value.hour !== undefined ? {} : { dateStyle: 'long' }) }));
 }
+// (its long pattern is longer than what ICU looks at)
+console.log(new Intl.DateTimeFormat('tok', { dateStyle: 'long', calendar: 'iso8601' }).format(Temporal.PlainYearMonth.from('2011-02')));
+{
+  const f = new Intl.DateTimeFormat('tok', { dateStyle: 'long', timeStyle: 'full', timeZone: 'UTC' }), dates = new Temporal.PlainDate(1942, 5, 3);
+  for (const value of [dates, dates.withCalendar('gregory').toPlainYearMonth()]) console.log(f.format(value));
+}
+// a day alone, in two eras
+for (const locale of ['en', 'fr', 'ja']) for (const o of [{ day: 'numeric' }, { month: 'short' }]) console.log(new Intl.DateTimeFormat(locale, { ...o, calendar: 'japanese', timeZone: 'UTC' }).formatRange(Date.UTC(2019, 3, 3), Date.UTC(2019, 4, 5)));
