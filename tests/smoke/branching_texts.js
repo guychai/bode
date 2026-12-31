@@ -43,6 +43,11 @@ for (let round = 0; round < 400; round++) {
   assert.strictEqual(s, [text, 'Az'].join(''));
   assert.strictEqual(`${x}<${x + 'D'}>${q + 'E'}`, [text, '<', text, 'D>', text, 'BE'].join(''));
   assert.deepStrictEqual(ends(x, 'm', q), [[text, 'm'].join(''), [text, text, 'B'].join(''), [text, text, 'Bm'].join(''), [text, 'm', text, 'Bm'].join('')]);
+  // (not read before, behind texts that are always copied, and behind those that begin a buffer)
+  for (const first of ['f', 'f'.repeat(63), 'f'.repeat(64), 'f'.repeat(200)]) {
+    const again = x + (round & 7), behind = first + again;
+    assert.strictEqual(behind + '.', [first, text, round & 7, '.'].join(''));
+  }
   for (let i = 0; i < 5; i++) assert.strictEqual(kept[i], ['q'.repeat(n - 8), String(round).padStart(6, '0'), '.'.repeat(i), '!'].join(''));
   // as names, in comparisons and as numbers
   const o = { [p]: 1, [q]: 2 }; o[x + 'A']++; assert.deepStrictEqual(Object.values(o), [2, 2]);
