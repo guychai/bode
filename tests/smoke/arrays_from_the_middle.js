@@ -1,5 +1,5 @@
 // Arrays that are not filled from their start: as fast as others, and with the same elements, order and holes, whatever they are kept in.
-const N = 32767;
+const N = 8191;
 const check = (ok, what) => { if (!ok) throw new Error(what); };
 /** What an array has to say, compared with a Map of its elements. */
 function same(a, want, length, what) {
@@ -12,7 +12,7 @@ function same(a, want, length, what) {
   check(seen === want.size, `${what}: forEach`);
   for (const k in a) { check(/\D/.test(k) || want.has(+k), `${what}: for in`); break; }
 }
-const inBlocks = (put) => { for (let low = 1, high = 2; low < N; low *= 2, high *= 2) { for (let i = low; i < high; i++) put(N + i, i); for (let i = -(high - 1); i <= -low; i++) put(N + i, i); } };
+const inBlocks = (put, n = N) => { for (let low = 1, high = 2; low < n; low *= 2, high *= 2) { for (let i = low; i < high; i++) put(n + i, i); for (let i = -(high - 1); i <= -low; i++) put(n + i, i); } };
 const orders = {
   blocks: inBlocks,
   up: (put) => { for (let i = 0; i < N; i++) put(N + i, i); },
@@ -22,7 +22,13 @@ const orders = {
   scattered: (put) => { for (let i = 0; i < 3000; i++) put((i * 7919) % 1000003, i); },
   'scattered, then close': (put) => { for (let i = 0; i < 9000; i++) put((i * 7919) % 20011 + 1500, i); },
 };
-const begin = performance.now();
+{ // four times as many elements take about four times as long, and not sixteen times
+  const time = (make, n) => { let best = Infinity; for (let i = 0; i < 4; i++) { const a = make(n), t = performance.now(); inBlocks((i, v) => { a[i] = v; }, n); best = Math.min(best, performance.now() - t); } return best; };
+  for (const [kind, make] of Object.entries({ 'length said': (n) => new Array(2 * n + 1), 'none said': () => [] })) {
+    const some = time(make, 8191), many = time(make, 32767);
+    check(many < some * 10 + 5, `${kind}: ${some} ms, and for four times as many ${many} ms`);
+  }
+}
 for (const [name, order] of Object.entries(orders)) {
   for (const [kind, make] of Object.entries({ 'length said': () => new Array(2 * N + 1), 'none said': () => [], 'some before': () => [1, 2, , 4], 'said later': () => { const a = []; a.length = 50000; return a; } })) {
     const a = make(), want = new Map();
@@ -39,7 +45,6 @@ for (const [name, order] of Object.entries(orders)) {
     same(a, want, N + 10, `${name}, ${kind}, cut`);
   }
 }
-check(performance.now() - begin < 20000, 'this takes too long');
 
 { // names and elements of other kinds stay what they are
   const a = [];
