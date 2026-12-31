@@ -1,0 +1,605 @@
+/// The JIT: what a regular expression looks at before it tries anything.
+///
+/// `ahead` tells for each of the next three units which ones a way through a program can go on with. Two things come of it. An alternation of many ways, as in
+/// `while|for|if`, looks the units up in tables that have a bit for each way: what is left after an AND are the ways worth a try, and a jump leads straight to the first
+/// one (`dispatch`). And a search passes over places where no way can begin, eight at a time (`sift`): two tables of 16 bytes, by the lower and the upper half of a unit,
+/// say which ways a unit is good for, in the manner of Teddy from Hyperscan.
+///
+/// Units from 128 on count as one and the same. That lets through more than it has to, which only takes time: whoever is let through still looks at everything.
+namespace bode
+
+priv const RX_SHUFFLE: u32 = 0x0F3800
+priv const RX_LESS: u32 = 0x0FD9
+priv const RX_MINUS: u32 = 0x0FF9
+
+/// So many units are looked at.
+const RX_AHEAD: u64 = 3
+/// Units that are told apart, and one for all others.
+const RX_KINDS: u64 = 129
+/// Alternations with fewer ways are tried one after the other; of one with more, those from here on are one way.
+const RX_WAYS_LEAST: u64 = 4
+const RX_WAYS_MOST: u64 = 64
+
+/// How often units come up, roughly as in sources and messages; the last one is for all from 128 on.
+const RX_OFTEN: [u16; 129] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 25, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    150, 2, 8, 1, 2, 1, 2, 8, 12, 12, 5, 2, 12, 8, 14, 9, 8, 5, 4, 3, 3, 3, 3, 3, 3, 3, 7, 8, 5, 9, 5, 2,
+    2, 5, 3, 5, 4, 6, 3, 2, 2, 5, 1, 1, 3, 3, 4, 3, 4, 1, 4, 5, 5, 2, 1, 2, 1, 1, 1, 3, 3, 3, 1, 4,
+    2, 45, 10, 25, 24, 80, 14, 13, 22, 48, 3, 6, 30, 18, 47, 45, 17, 2, 44, 42, 60, 20, 8, 8, 4, 11, 2, 5, 2, 5, 1, 0,
+    8,
+]
+/// The sum of these.
+const RX_OFTEN_ALL: u64 = 1115
+
+/// Units that a way can go on with; `any` if it can also end there, or nobody knows.
+@derive(Copy)
+pub struct RxUnits {
+    low: u64 = 0
+    high: u64 = 0
+    other: bool = false
+    any: bool = false
+}
+
+priv const ANY_UNITS: RxUnits = RxUnits { low: 0, high: 0, other: false, any: true }
+
+priv fn RxUnits.has(s: RxUnits, u: u64) -> bool {
+    if s.any { return true }
+    if u >= 128 { return s.other }
+    ((if u < 64 { s.low } else { s.high }) >> (u % 64).to_u32()) & 1 != 0
+}
+
+priv fn RxUnits.add(mut s: RxUnits, set: [u32]) {
+    for i in 0..set.len() / 2 {
+        for u in set[2 * i].to_u64()..std.num.min(set[2 * i + 1].to_u64() + 1, 128) {
+            let bit = 1u64 << (u % 64).to_u32()
+            if u < 64 { s.low = s.low | bit } else { s.high = s.high | bit }
+        }
+        if set[2 * i + 1] >= 128 { s.other = true; return }
+    }
+}
+
+priv fn RxUnits.join(mut s: RxUnits, o: RxUnits) {
+    s.low = s.low | o.low
+    s.high = s.high | o.high
+    s.other = s.other || o.other
+    s.any = s.any || o.any
+}
+
+priv fn RxUnits.meets(s: RxUnits, o: RxUnits) -> bool { s.any || o.any || s.low & o.low != 0 || s.high & o.high != 0 || (s.other && o.other) }
+
+/// How many of 1024 units of a text are among them.
+priv fn RxUnits.share(s: RxUnits) -> u64 {
+    if s.any { return 1024 }
+    let sum: u64 = if s.other { RX_OFTEN[128].to_u64() } else { 0 }
+    let (low, high) = (s.low, s.high)
+    while low != 0 { sum += RX_OFTEN[low.trailing_zeros()].to_u64(); low = low & (low - 1) }
+    while high != 0 { sum += RX_OFTEN[64 + high.trailing_zeros()].to_u64(); high = high & (high - 1) }
+    sum * 1024 / RX_OFTEN_ALL
+}
+
+/// The same as ranges.
+priv fn RxUnits.ranges(s: RxUnits) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for u in 0..128u64 { if s.has(u) { out.push(u.to_u32()); out.push(u.to_u32()) } }
+    if s.other { out.push(128); out.push(0xFFFF) }
+    set_normalize(out.view_of())
+}
+
+/// An alternation that is looked up.
+pub struct RxChain {
+    /// Where each way begins, and RX_AHEAD entries for each of them.
+    ways: Vec<u64> = []
+    units: Vec<RxUnits> = []
+    /// How many units are looked at.
+    deep: u64 = 1
+    /// More than one way can be left.
+    many: bool = false
+    /// Labels of the tables, and of the code that goes on with the next way.
+    table: u32 = 0
+    again: u32 = 0
+}
+
+/// How a search passes over places.
+pub struct RxSieve {
+    deep: u64 = 0
+    /// Each unit has bits of its own, which say exactly which ones are meant; else they are those of the ways.
+    exact: bool = true
+    /// For each unit looked at the table by its lower half and the one by its upper half.
+    tables: Vec<Vec<u8>> = []
+    cost: u64 = 0xFFFFFFFF
+}
+
+// ---------------------------------------------------------------- finding out
+
+/// Which units ways from `pc` on can go on with.
+priv fn Rc.ahead(c: Rc, p: RxProg, pc: u64) -> Vec<RxUnits> {
+    let out: Vec<RxUnits> = Vec.filled(RX_AHEAD, RxUnits {})
+    // instructions that can be the next one, and how many characters a repetition has taken
+    let now: Vec<(u64, u64)> = [(pc, 0)]
+    for k in 0..RX_AHEAD {
+        let seen: Vec<(u64, u64)> = []
+        let next: Vec<(u64, u64)> = []
+        let far = false
+        while now.try_pop() is .Some(at) {
+            if seen.contains(at) { continue }
+            seen.push(at)
+            let (w, count) = at
+            if seen.len() > 100 { out[k].any = true; break }
+            let ins = p.code[w]
+            match ins.op {
+                RO_CHAR | RO_SET | RO_STAR => {
+                    if ins.flag & RIF_BACK != 0 { out[k].any = true; break }
+                    let star = ins.op == RO_STAR
+                    if !star || count < ins.max {
+                        let set = c.taken[w].view_of()
+                        if c.unicode && set.len() > 0 && set[set.len() - 1] > 0xFFFF { far = true; out[k].other = true }
+                        out[k].add(set)
+                        next.push(if star { (w, count + 1) } else { (w + 1, 0) })
+                    }
+                    if star && count >= ins.min { now.push((w + 1, 0)) }
+                },
+                RO_JMP | RO_LOOK => now.push((ins.a.to_u64(), 0)),
+                RO_SPLIT => { now.push((ins.a.to_u64(), 0)); now.push((ins.b.to_u64(), 0)) },
+                RO_REP_INIT => now.push((if p.code[w + 1].min > 0 { p.code[w + 1].b.to_u64() } else { w + 1 }, 0)),
+                RO_REP_LOOP => { now.push((ins.b.to_u64(), 0)); now.push((ins.c.to_u64(), 0)) },
+                RO_REP_END => now.push((ins.b.to_u64(), 0)),
+                RO_SAVE | RO_BOL | RO_WORDB | RO_REP_ENTER => now.push((w + 1, 0)),
+                RO_BUF => if ins.a == 0 { now.push((w + 1, 0)) } else { out[k].any = true; break },
+                // the text or the match may end there, or this cannot tell
+                _ => { out[k].any = true; break },
+            }
+        }
+        if out[k].any {
+            for j in k..RX_AHEAD { out[j] = ANY_UNITS }
+            return out
+        }
+        // the next unit may be the other half of a pair
+        if far {
+            for j in k + 1..RX_AHEAD { out[j] = ANY_UNITS }
+            return out
+        }
+        now = move next
+    }
+    out
+}
+
+/// The ways of the alternation that begins at `pc`, and the choices between them; only one if there is none.
+priv fn Rc.ways_from(c: Rc, p: RxProg, pc: u64) -> (Vec<u64>, Vec<u64>) {
+    let ways: Vec<u64> = []
+    let splits: Vec<u64> = []
+    let at = pc
+    while p.code[at].op == RO_SPLIT && p.code[at].a.to_u64() == at + 1 && ways.len() + 1 < RX_WAYS_MOST {
+        // (nobody else may come there)
+        if at != pc && (c.comes[at] != 1 || p.code[at - 1].op != RO_JMP) { break }
+        ways.push(at + 1)
+        splits.push(at)
+        at = p.code[at].b.to_u64()
+    }
+    ways.push(at)
+    (ways, splits)
+}
+
+/// Finds the alternations that are worth tables.
+pub fn Rc.study_chains(mut c: Rc, p: RxProg) {
+    let n = p.code.len()
+    c.comes = Vec.filled(n + 1, 0u32)
+    c.chain_at = Vec.filled(n, NONE)
+    c.chained = Vec.filled(n, false)
+    for ins in p.code {
+        match ins.op {
+            RO_JMP | RO_LOOK => c.comes[ins.a.to_u64()] += 1,
+            RO_SPLIT => { c.comes[ins.a.to_u64()] += 1; c.comes[ins.b.to_u64()] += 1 },
+            RO_REP_LOOP => { c.comes[ins.b.to_u64()] += 1; c.comes[ins.c.to_u64()] += 1 },
+            RO_REP_END => c.comes[ins.b.to_u64()] += 1,
+            _ => {},
+        }
+    }
+    for pc in 0..n {
+        if p.code[pc].op != RO_SPLIT || c.chained[pc] { continue }
+        let (ways, splits) = c.ways_from(p, pc)
+        let m = ways.len()
+        if m < RX_WAYS_LEAST { continue }
+        let units: Vec<RxUnits> = []
+        for w in ways { for u in c.ahead(p, w) { units.push(u) } }
+        // how many units pay: one more costs little, a way that is tried for nothing much more (in cycles)
+        let deep: u64 = 0
+        let least: u64 = 0
+        for d in 1..RX_AHEAD + 1 {
+            let tried: u64 = 0
+            for i in 0..m {
+                let good: u64 = 1024
+                for k in 0..d { good = good * units[i * RX_AHEAD + k].share() / 1024 }
+                tried += good
+            }
+            // (one after the other, with a look at the first unit)
+            if d == 1 { least = m * 3 + tried * 20 / 1024 }
+            let cost = 12 + d * 2 + tried * 20 / 1024
+            if cost < least { least = cost; deep = d }
+        }
+        if deep == 0 { continue }
+        let many = false
+        for i in 0..m - 1 {
+            // which way is left after this one
+            let left = false
+            for j in i + 1..m {
+                let both = true
+                for k in 0..deep { if !units[i * RX_AHEAD + k].meets(units[j * RX_AHEAD + k]) { both = false; break } }
+                if both { left = true; break }
+            }
+            c.leaves[splits[i]] = left
+            c.chained[splits[i]] = true
+            many = many || left
+        }
+        c.chain_at[pc] = c.chains.len().to_u32()
+        c.chains.push(RxChain { ways, units, deep, many })
+    }
+}
+
+/// The two tables that let through the units of `s` and as few others as possible.
+priv fn exact_tables(s: RxUnits) -> (Vec<u8>, Vec<u8>) {
+    let low: Vec<u8> = Vec.filled(16, 0u8)
+    let high: Vec<u8> = Vec.filled(16, 0u8)
+    // upper halves with the same lower ones share a bit
+    let rows: Vec<u32> = []
+    for h in 0..9u64 {
+        let row: u32 = 0
+        for l in 0..(if h < 8 { 16u64 } else { 1 }) { if s.has(h * 16 + l) { row = row | (1u32 << l.to_u32()) } }
+        if row == 0 { continue }
+        let b: u64 = 0
+        while b < rows.len() && rows[b] != row { b += 1 }
+        if b == rows.len() { if b < 8 { rows.push(row) } else { b = 7; rows[b] = rows[b] | row } }
+        high[h] = high[h] | (1u8 << b.to_u8())
+    }
+    for b in 0..rows.len() { for l in 0..16u64 { if rows[b] & (1u32 << l.to_u32()) != 0 { low[l] = low[l] | (1u8 << b.to_u8()) } } }
+    (low, high)
+}
+
+/// The units that a pair of tables lets through, by bit.
+priv fn let_through(low: Vec<u8>, high: Vec<u8>, bit: u8) -> RxUnits {
+    let r = RxUnits {}
+    for u in 0..RX_KINDS {
+        if low[u % 16] & high[u / 16] & bit == 0 { continue }
+        if u == 128 { r.other = true } else if u < 64 { r.low = r.low | (1u64 << u.to_u32()) } else { r.high = r.high | (1u64 << (u - 64).to_u32()) }
+    }
+    r
+}
+
+/// Tenths of cycles for each place that is passed, when `steps` instructions pass eight and so many of 1024 have to be tried.
+priv fn cost_of(steps: u64, tried: u64) -> u64 { steps * 10 / 24 + tried * 250 / 1024 }
+
+/// How many of 1024 places have such units in a row.
+priv fn share_of(s: Vec<RxUnits>) -> u64 { s[0].share() * s[1].share() / 1024 * s[2].share() / 1024 }
+
+/// How a search for the program finds places to try, if that is quicker than to look at one unit after the other; and which units a match can begin with.
+/// `few` is how many units these are if they are at most four, for `seek`, and otherwise 0.
+pub fn Rc.find_sieve(c: Rc, p: RxProg, few: u64) -> (RxSieve, RxUnits) {
+    let q: u64 = 0
+    while p.code[q].op == RO_SAVE || p.code[q].op == RO_BOL || p.code[q].op == RO_WORDB { q += 1 }
+    let (ways, _) = c.ways_from(p, q)
+    let m = ways.len()
+    let units: Vec<RxUnits> = []
+    let all: Vec<RxUnits> = Vec.filled(RX_AHEAD, RxUnits {})
+    for w in ways {
+        let u = c.ahead(p, w)
+        for k in 0..RX_AHEAD { all[k].join(u[k]); units.push(u[k]) }
+        if u[0].any { return (RxSieve {}, ANY_UNITS) }
+    }
+    let first = all[0]
+    if c.halves { return (RxSieve {}, first) }
+    // one unit after the other, or up to four of them at a time
+    let best = RxSieve { cost: if few > 0 { cost_of(4 + 2 * few, first.share()) } else { 27 + first.share() * 150 / 1024 } }
+    // a place between the halves of a pair may only be tried if the first half was not worth it by itself: so only that is looked at
+    let deepest = if c.unicode && first.other { 1 } else { RX_AHEAD }
+    let tables: Vec<Vec<u8>> = []
+    let tried: u64 = 1024
+    for k in 0..deepest {
+        if all[k].any { break }
+        let (low, high) = exact_tables(all[k])
+        tried = tried * let_through(low, high, 255).share() / 1024
+        tables.push(low)
+        tables.push(high)
+        let cost = cost_of(6 + 13 * (k + 1), tried)
+        if cost < best.cost { best = RxSieve { deep: k + 1, exact: true, tables: tables.clone(), cost } }
+    }
+    if m < 2 { return (best, first) }
+    // with a bit for each way: a way that begins like another one shares its bit when there are more than eight
+    let sets: Vec<RxUnits> = []
+    let shares: Vec<u64> = []
+    for i in 0..m {
+        let mine = units[i * RX_AHEAD..(i + 1) * RX_AHEAD].to_vec()
+        if shares.len() < 8 {
+            shares.push(share_of(mine))
+            for u in mine { sets.push(u) }
+            continue
+        }
+        let (to, least, now) = (0u64, 0xFFFFFFFFu64, 0u64)
+        for b in 0..8u64 {
+            let both: Vec<RxUnits> = []
+            for k in 0..RX_AHEAD { let u = sets[b * RX_AHEAD + k]; u.join(mine[k]); both.push(u) }
+            let s = share_of(both)
+            if s - std.num.min(shares[b], s) < least { least = s - std.num.min(shares[b], s); to = b; now = s }
+        }
+        for k in 0..RX_AHEAD { sets[to * RX_AHEAD + k].join(mine[k]) }
+        shares[to] = now
+    }
+    tables = []
+    let good: Vec<u64> = Vec.filled(shares.len(), 1024u64)
+    for k in 0..deepest {
+        let low: Vec<u8> = Vec.filled(16, 0u8)
+        let high: Vec<u8> = Vec.filled(16, 0u8)
+        tried = 0
+        for b in 0..good.len() {
+            let bit = 1u8 << b.to_u8()
+            for u in 0..RX_KINDS { if sets[b * RX_AHEAD + k].has(u) { low[u % 16] = low[u % 16] | bit; high[u / 16] = high[u / 16] | bit } }
+            good[b] = good[b] * let_through(low, high, bit).share() / 1024
+            tried += good[b]
+        }
+        tables.push(low)
+        tables.push(high)
+        let cost = cost_of(8 + 11 * (k + 1), std.num.min(tried, 1024))
+        if cost < best.cost { best = RxSieve { deep: k + 1, exact: false, tables: tables.clone(), cost } }
+    }
+    (best, first)
+}
+
+/// The units a match begins with, as `find_sieve` gives them, for those who had found out nothing.
+pub fn first_ranges(s: RxUnits) -> Vec<u32> { s.ranges() }
+
+// ---------------------------------------------------------------- code
+
+/// The unit `k` after the position narrows down the ways in r9, or gives the first ones. r10 is where the tables are. Changes rax.
+priv fn Rc.look_up(mut c: Rc, k: u64, wide: bool) {
+    let far = c.a.label()
+    let back = c.a.label()
+    c.a.load16(RAX, mem_x(RSI, RDX, 1, k.to_i32() * 2))
+    c.a.cmp32_i(RAX, 127)
+    c.a.jcc(CC_A, far)
+    c.a.bind(back)
+    c.late.push(RxLate { kind: RC_WIDE, label: far, x: back })
+    let row = mem_x(R10, RAX, if wide { 3 } else { 2 }, (k * RX_KINDS * (if wide { 8 } else { 4 })).to_i32())
+    if k == 0 { if wide { c.a.load64(R9, row) } else { c.a.load32(R9, row) } } else if wide { c.a.and64_m(R9, row) } else { c.a.and32_m(R9, row) }
+}
+
+/// An alternation: goes to the first way that can be the right one, and leaves the others for later.
+pub fn Rc.dispatch(mut c: Rc, pc: u64) {
+    let id = c.chain_at[pc]
+    let i = id.to_u64()
+    let no = c.failing(pc)
+    let wide = c.chains[i].ways.len() > 32
+    let deep = c.chains[i].deep
+    let near = c.a.label()
+    let got = c.a.label()
+    c.chains[i].table = c.a.label()
+    c.chains[i].again = c.a.label()
+    c.a.address(R10, c.chains[i].table)
+    c.a.lea(RAX, mem(RDX, deep.to_i32()))
+    c.a.cmp(RAX, RCX)
+    c.a.jcc(CC_A, near)
+    c.late.push(RxLate { kind: RC_NEAR, label: near, x: id, y: got })
+    for k in 0..deep { c.look_up(k, wide) }
+    c.a.bind(got)
+    c.a.test(R9, R9)
+    c.a.jcc(CC_E, no)
+    if c.chains[i].many { c.late.push(RxLate { kind: RC_WAYS, label: c.chains[i].again, x: id }) }
+    c.pick(i)
+}
+
+/// Where the addresses of the ways are, behind the tables.
+priv fn ways_offset(ch: RxChain) -> u64 { (ch.deep * RX_KINDS * (if ch.ways.len() > 32 { 8 } else { 4 }) + 7) & ~7 }
+
+/// Goes to the first of the ways in r9, of which there is one. Changes rax.
+priv fn Rc.pick(mut c: Rc, i: u64) {
+    if c.chains[i].many {
+        let last = c.a.label()
+        c.a.lea(RAX, mem(R9, -1))
+        c.a.and64(RAX, R9)
+        c.a.jcc(CC_E, last)
+        c.room()
+        c.a.store64(mem(R8, 0), RAX)
+        c.a.store64(mem(R8, 8), RDX)
+        c.push_way(2, c.chains[i].again)
+        c.a.bind(last)
+    }
+    c.a.lowest_bit64(RAX, R9)
+    c.a.jmp_mem(mem_x(R10, RAX, 3, ways_offset(c.chains[i]).to_i32()))
+}
+
+/// The same units where the text ends before the last one.
+pub fn Rc.look_near(mut c: Rc, i: u64, got: u32) {
+    let deep = c.chains[i].deep
+    let wide = c.chains[i].ways.len() > 32
+    let ends: Vec<u32> = []
+    for k in 0..deep {
+        let end = c.a.label()
+        ends.push(end)
+        c.a.lea(RAX, mem(RDX, k.to_i32()))
+        c.a.cmp(RAX, RCX)
+        c.a.jcc(CC_AE, end)
+        c.look_up(k, wide)
+    }
+    c.a.jmp(got)
+    for k in 0..deep {
+        // those that need no more
+        let mask: u64 = 0
+        for w in 0..c.chains[i].ways.len() { if c.chains[i].units[w * RX_AHEAD + k].any { mask = mask | (1u64 << w.to_u32()) } }
+        c.a.bind(ends[k])
+        if k == 0 { c.a.imm(R9, mask.cast_signed()) } else { c.a.imm(RAX, mask.cast_signed()); c.a.and64(R9, RAX) }
+        c.a.jmp(got)
+    }
+}
+
+/// The way before this one has failed: takes the entry off the stack that `pick` has left.
+pub fn Rc.next_way(mut c: Rc, i: u64) {
+    c.a.sub_i(R8, 16)
+    c.a.load64(R9, mem(R8, 0))
+    c.a.load64(RDX, mem(R8, 8))
+    c.a.address(R10, c.chains[i].table)
+    c.pick(i)
+}
+
+/// Moves the position to the first place that may be worth a try and goes to `hit`, or goes on when there are few units left. Changes rax, r9 and the vector registers.
+pub fn Rc.sift(mut c: Rc, s: RxSieve, hit: u32) {
+    let top = c.a.label()
+    let found = c.a.label()
+    let rest = c.a.label()
+    c.a.lea(R9, mem(RCX, -8 - (s.deep.to_i32() - 1)))
+    c.a.cmp(RDX, R9)
+    c.a.jcc(CC_G, rest)
+    let edge = c.splat(0x80)
+    let half = c.splat(0x0F)
+    let upper = c.splat(0xFF00)
+    c.a.load128_l(0, edge)
+    c.a.load128_l(1, half)
+    c.a.load128_l(2, upper)
+    c.a.bind(top)
+    for k in 0..s.deep {
+        // at most 128
+        c.a.load128(3, mem_x(RSI, RDX, 1, k.to_i32() * 2))
+        c.a.fmov(4, 3)
+        c.a.vec(RX_LESS, 4, 0)
+        c.a.vec(RX_MINUS, 3, 4)
+        // its halves; in each second byte one that gives 0
+        c.a.fmov(4, 3)
+        c.a.vec_shift(0x0F71, 2, 4, 4)
+        c.a.fand(3, 1)
+        c.a.for_bits(3, 2)
+        let low = c.table_of(s.tables[2 * k])
+        let high = c.table_of(s.tables[2 * k + 1])
+        c.a.load128_l(5, low)
+        c.a.vec(RX_SHUFFLE, 5, 3)
+        c.a.load128_l(6, high)
+        c.a.vec(RX_SHUFFLE, 6, 4)
+        c.a.fand(5, 6)
+        if s.exact { c.a.fzero(6); c.a.equal16(5, 6) }
+        if k == 0 { c.a.fmov(7, 5) } else if s.exact { c.a.for_bits(7, 5) } else { c.a.fand(7, 5) }
+    }
+    if !s.exact { c.a.fzero(6); c.a.equal16(7, 6) }
+    // ones are where nothing can begin
+    c.a.mask8(RAX, 7)
+    c.a.xor32_i(RAX, 0xFFFF)
+    c.a.jcc(CC_NE, found)
+    c.a.add_i(RDX, 8)
+    c.a.cmp(RDX, R9)
+    c.a.jcc(CC_LE, top)
+    c.a.jmp(rest)
+    c.a.bind(found)
+    c.a.lowest_bit(RAX, RAX)
+    c.a.shr32_i(RAX, 1)
+    c.a.add(RDX, RAX)
+    c.a.jmp(hit)
+    c.a.bind(rest)
+}
+
+/// 16 bytes among the constants.
+priv fn Rc.table_of(mut c: Rc, bytes: Vec<u8>) -> u32 {
+    for (b, l) in c.halves_of { if b == bytes { return l } }
+    let l = c.a.label()
+    c.halves_of.push((bytes.clone(), l))
+    l
+}
+
+/// The tables, behind all code: every label has its place by now.
+pub fn Rc.write_chains(mut c: Rc) {
+    for (b, l) in c.halves_of {
+        c.a.bind(l)
+        for x in b { c.a.data(x) }
+    }
+    for i in 0..c.chains.len() {
+        while (c.a.code.len() & 7) != 0 { c.a.data(0) }
+        // (one that no code was made for has no label)
+        if c.chains[i].table == 0 { continue }
+        c.a.bind(c.chains[i].table)
+        let m = c.chains[i].ways.len()
+        let size: u64 = if m > 32 { 8 } else { 4 }
+        for k in 0..c.chains[i].deep {
+            for u in 0..RX_KINDS {
+                let mask: u64 = 0
+                for w in 0..m { if c.chains[i].units[w * RX_AHEAD + k].has(u) { mask = mask | (1u64 << w.to_u32()) } }
+                for b in 0..size { c.a.data(((mask >> (b * 8).to_u32()) & 255).to_u8()) }
+            }
+        }
+        while (c.a.code.len() & 7) != 0 { c.a.data(0) }
+        for w in c.chains[i].ways {
+            let to = c.a.address_of(c.at[w])
+            for b in 0..8u32 { c.a.data(((to >> (b * 8)) & 255).to_u8()) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- characters in a row
+
+/// The instructions from `pc` on that take one unit each, one after the other, and what each takes (as the instruction that has it); nothing jumps between them.
+pub fn Rc.row_from(c: Rc, p: RxProg, pc: u64) -> (u64, Vec<u64>) {
+    let sets: Vec<u64> = []
+    let n: u64 = 0
+    while pc + n < p.code.len() && sets.len() < 16 {
+        let ins = p.code[pc + n]
+        if (n > 0 && c.target[pc + n]) || ins.flag & RIF_BACK != 0 { break }
+        let times: u64 = match ins.op { RO_CHAR | RO_SET => 1, RO_STAR => if ins.min == ins.max && ins.min <= 8 { ins.min } else { 0 }, _ => 0 }
+        if times == 0 || !is_narrow(c, c.taken[pc + n].view_of()) { break }
+        for _ in 0..times { sets.push(pc + n) }
+        n += 1
+    }
+    (n, sets)
+}
+
+/// A set that is one unit, or two that differ in one bit: the unit with that bit, and the bit.
+priv fn one_or_both(s: [u32]) -> Option<(u64, u64)> {
+    if s.len() == 2 && s[0] == s[1] { return .Some((s[0].to_u64(), 0)) }
+    if s.len() != 4 || s[0] != s[1] || s[2] != s[3] { return .None }
+    let bit = s[2] - s[0]
+    if bit & (bit - 1) != 0 || s[0] & bit != 0 { return .None }
+    .Some((s[2].to_u64(), bit.to_u64()))
+}
+
+/// Takes a row of characters or goes to `no`: the end of the text is looked at once, and letters are compared up to four at a time. Changes rax and r9.
+pub fn Rc.take_row(mut c: Rc, sets: Vec<u64>, no: u32) {
+    let n = sets.len()
+    c.a.lea(RAX, mem(RDX, n.to_i32()))
+    c.a.cmp(RAX, RCX)
+    c.a.jcc(CC_A, no)
+    let i: u64 = 0
+    while i < n {
+        let k: u64 = 0
+        let v: u64 = 0
+        let bits: u64 = 0
+        while k < 4 && i + k < n {
+            let .Some((u, bit)) = one_or_both(c.taken[sets[i + k]].view_of()) else { break }
+            v = v | (u << (16 * k).to_u32())
+            bits = bits | (bit << (16 * k).to_u32())
+            k += 1
+        }
+        let place = mem_x(RSI, RDX, 1, i.to_i32() * 2)
+        if k == 3 { k = 2; v = v & 0xFFFFFFFF; bits = bits & 0xFFFFFFFF }
+        if k == 4 {
+            if bits == 0 { c.a.imm(RAX, v.cast_signed()); c.a.cmp_m(RAX, place) } else {
+                c.a.load64(RAX, place)
+                c.a.imm(R9, bits.cast_signed())
+                c.a.or64(RAX, R9)
+                c.a.imm(R9, v.cast_signed())
+                c.a.cmp(RAX, R9)
+            }
+            c.a.jcc(CC_NE, no)
+        } else if k == 2 {
+            if bits == 0 { c.a.cmp32_mi(place, v.to_u32().cast_signed()) } else {
+                c.a.load32(RAX, place)
+                c.a.or32_i(RAX, bits.to_u32().cast_signed())
+                c.a.cmp32_i(RAX, v.to_u32().cast_signed())
+            }
+            c.a.jcc(CC_NE, no)
+        } else {
+            k = 1
+            let set = c.taken[sets[i]].clone()
+            c.a.load16(RAX, place)
+            c.member(set.view_of(), 0, 0xFFFF, no, false)
+        }
+        i += k
+    }
+    c.a.add_i(RDX, n.to_i32())
+}
+
+test "how often units come up" {
+    let sum: u64 = 0
+    for n in RX_OFTEN { sum += n.to_u64() }
+    assert sum == RX_OFTEN_ALL
+}
