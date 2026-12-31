@@ -2102,6 +2102,9 @@ Assignments to global variables, those that scripts share and those that are pro
 shape again. Without that each `delete` would make a dictionary. The same goes, in objects of up to
 `PROPS_FEW` properties, for one in the middle (`shape_without`): the object then takes the shape of what is left, in its order. Both only for names that were
 deleted just before (`goes_often`).
+Hot code does the first of these itself, for objects of any shape (`jit_delete`, shared code from `jit_shared_take`): the last property of an ordinary object that nobody
+watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to the interpreter, with nothing done, and the first `delete` of a name is always such a case, since
+only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -2583,7 +2586,8 @@ A pattern in there only counts if its programs show a fault that is there: try a
 all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
+`BODE_JIT` is how many may be made. `map` prints address, length and function of each piece, for a profiler, and `ops` also where each
+instruction begins: `tools/bench/apps.mjs --layers` reads both.
 
 ## The event loop
 
