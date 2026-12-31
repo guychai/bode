@@ -44,8 +44,10 @@ for (const v of [undefined, null, 0, 'x']) now(`assert.fail(${v})`, () => failur
 let out = '';
 const console2 = new Console({ stdout: new Writable({ write(c, e, done) { out += c; done(); } }) });
 now('table, properties are looked at first', () => console2.table('a', 'x'));
-process.removeAllListeners('warning').on('warning', (w) => { if (w.message.startsWith('Count')) lines.push(w.message); });
+process.removeAllListeners('warning').on('warning', (w) => { if (/^(?:Count|sys) /.test(w.message)) lines.push(w.message); });
 console2.count(null); console2.countReset(null); console2.count('q'); console2.countReset('q');
+
+require('sys');
 
 // Buffer, crypto, http, net
 now('write, offset', () => Buffer.alloc(2).write(1, -1));
