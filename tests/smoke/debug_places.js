@@ -141,7 +141,7 @@ pick(o); more(add, 1); more(() => { throw new Error('no'); }, 1, 2);
 const g = gen(1); g.next(); g.next(5); g.next();
 `, lines = program.split('\n');
 /** Runs the program, with `act` at each pause, and tells of the pauses. */
-function run(name, act, before = () => {}) {
+function run(name, act, before, text = program) {
   const seen = [];
   const hear = ({ params: { callFrames: [top], reason, hitBreakpoints } }) => {
     const { lineNumber, columnNumber } = top.location, value = top.returnValue;
@@ -149,7 +149,7 @@ function run(name, act, before = () => {}) {
     seen.push(`${hitBreakpoints.length ? 'hit ' : ''}${top.functionName}@${lineNumber + 1}:${columnNumber}${value ? `=${value.description ?? value.value}` : ''}`);
     act(seen.length);
   };
-  const script = new vm.Script(`(function () {\n${program}})`, { filename: `steps ${name}.js`, lineOffset: -1 }), f = script.runInThisContext();
+  const script = new vm.Script(`(function () {\n${text}})`, { filename: `steps ${name}.js`, lineOffset: -1 }), f = script.runInThisContext();
   before();
   s.on('Debugger.paused', hear);
   f();
@@ -159,8 +159,8 @@ function run(name, act, before = () => {}) {
 const at = (lineNumber, columnNumber = 0) => ask('Debugger.setBreakpointByUrl', { url: urls.get(id), lineNumber, columnNumber });
 const clear = ({ breakpointId }) => ask('Debugger.removeBreakpoint', { breakpointId });
 let first;
-// (behind a return that `finally` holds up, and behind `yield*`, V8 loses a step into: that is left out)
-run('into', (n) => ask(n < 98 ? 'Debugger.stepInto' : 'Debugger.resume'), () => { first = at(0); });
+// (behind a return that `finally` holds up, and behind `yield*`, V8 loses a step into: this program ends before that)
+run('into', () => ask('Debugger.stepInto'), () => { first = at(0); }, program.replace(/ more\(\(\) =>[^]*/, '\n'));
 clear(first);
 run('over', () => ask('Debugger.stepOver'), () => { first = at(0); });
 clear(first);
