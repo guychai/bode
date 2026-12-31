@@ -175,8 +175,9 @@ const plurals = {};
 const decimal = (n) => { const [whole, rest = ""] = String(n).split("."), all = (whole + rest).replace(/^0+/, ""); return { digits: all.replace(/0+$/, ""), point: all === "" ? 0 : all.length - rest.length }; };
 const tried = [...Array(221).keys(), 1000, 1001, 2000, 21000, 10000, 100000, 1000000, 2000000, 1.5, 0.1, 0.2, 0.5, 1.1, 2.1, 1.2, 3.3, 0.11, 10.1, 11.1, 5.6, 0.01];
 function pluralRule(L, type) {
-  const rules = new Intl.PluralRules(L, { type }), want = tried.map((n) => rules.select(n));
-  for (const name of Object.keys(plurals[type])) if (tried.every((n, i) => plurals.select([, , name, name], decimal(n), 0, 0, type) === want[i])) return name;
+  // (zeros after the decimal point count in some of them)
+  const samples = [0, 1, 2].map((places) => { const rules = new Intl.PluralRules(L, { type, minimumFractionDigits: places }); return tried.map((n) => [decimal(n), places, rules.select(n)]); }).flat();
+  for (const name of Object.keys(plurals[type])) if (samples.every(([d, places, want]) => plurals.select([, , name, name], d, places, 0, type) === want)) return name;
   throw new Error(`${L}: no rule for ${type} plurals`);
 }
 
@@ -303,11 +304,11 @@ const resolves = (name, t) => new Intl[name](t, name === "DisplayNames" ? { type
 const wanted = process.argv.slice(2), all = locales();
 for (const [language, tags] of Object.entries(all)) {
   if (wanted.length > 0 && !wanted.includes(language)) continue;
-  const base = dataOf(language), looks = new Map([[print(language), 0]]), variants = {}, hubs = [["", base]];
+  const base = dataOf(language), rules = (tag) => ["cardinal", "ordinal"].map((type) => pluralRule(tag, type)), looks = new Map([[print(language) + rules(language), 0]]), variants = {}, hubs = [["", base]];
   // Variants are kept as what differs from the language, or from a variant that many others are like.
   const isHub = (tag) => /-(?:[A-Z][a-z]{3}|001|150|419|GB|MX)$/.test(tag);
   for (const tag of [...tags.filter(isHub), ...tags.filter((t) => !isHub(t))]) {
-    const look = print(tag);
+    const look = print(tag) + rules(tag);
     if (looks.has(look)) { variants[tag] = looks.get(look); continue; }
     const data = dataOf(tag), ways = hubs.map(([hub, d]) => { const changes = difference(d, data); return changes === undefined ? (hub === "" ? 0 : `=${hub}`) : `${hub}^${pack(changes)}`; });
     variants[tag] = ways.reduce((a, b) => (`${a}`.length <= `${b}`.length ? a : b));
