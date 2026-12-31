@@ -36,13 +36,34 @@ fn Bt.make_cell(mut b: Bt, intkey: bool, rowid: i64, data: [u8]) -> Vec<u8> need
 /// saved with its key.
 pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) needs { Sys } fails { SqlErr } {
     b.relieve()
+    let end = !c.index && side < 0 && c.near == NEAR_END && rowid > c.mark && b.still(c)
+    b.changes(mut c)
     if c.state == CU_INVALID && c.path.len() == 0 { c.path.push(Step { no: c.root }) }
     else if c.state == CU_INVALID { c.path.truncate(1); c.path[0] = Step { no: c.root } }
-    let cell = b.make_cell(!c.index, rowid, data)?
     let d = c.path.len() - 1
     let i = b.node(c.path[d].no)?
-    b.touch(i)
     let at = c.path[d].at
+    if side != 0 && b.pages[i].leaf && b.auto_vacuum == 0 && data.len() <= b.max_local(!c.index) {
+        // the usual case: a new entry that fits is written into the page at once
+        let n = varint_len(data.len()) + (if c.index { 0 } else { varint_len(rowid.cast_unsigned()) }) + data.len()
+        if std.num.max(n, 4) + 2 <= b.free_bytes(i)? {
+            b.touch(i)
+            if b.pages[i].ncell > 0 && side < 0 { at += 1; c.path[d].at = at }
+            let p = b.new_cell(i, at, std.num.max(n, 4))?
+            p = put_varint(mut b.pages[i].data, p, data.len())
+            if !c.index { p = put_varint(mut b.pages[i].data, p, rowid.cast_unsigned()) }
+            b.pages[i].data.copy_from_slice(p, data, 0, data.len())
+            for k in n..4 { b.pages[i].data[p + data.len() + k - n] = 0 }
+            c.version = b.version
+            c.skip = 0
+            c.state = CU_VALID
+            if end { b.know(mut c, NEAR_END, rowid, -1) }
+            return
+        }
+    }
+    let cell = b.make_cell(!c.index, rowid, data)?
+    i = b.node(c.path[d].no)?
+    b.touch(i)
     if side == 0 {
         // replaced where it is; in an inner index page the child stays
         let old = b.cell(i, at)?
@@ -54,6 +75,17 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
             whole.push_bytes(cell[0..real])
             cell = move whole
         }
+        if cell.len() == old.size && old.overflow == 0 && b.pages[i].leaf {
+            // as long as the old one: written over it
+            let to = b.cell_at(i, at)?
+            if to + cell.len() > b.usable { fail corrupt() }
+            b.pages[i].data.copy_from_slice(to, cell.view_of(), 0, cell.len())
+            if b.auto_vacuum != 0 { b.map_cell(c.path[d].no, cell.view_of(), true, b.pages[i].intkey)? }
+            c.version = b.version
+            c.skip = 0
+            c.state = CU_VALID
+            return
+        }
         b.drop_cell(i, at, old.size)?
     } else if b.pages[i].ncell > 0 && side < 0 { at += 1; c.path[d].at = at }
     c.version = b.version
@@ -63,7 +95,8 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
     i = b.node(c.path[d].no)?
     if cell.len() + 2 <= b.free_bytes(i)? {
         b.put_cell(i, at, cell.view_of())?
-        if side == 0 { b.balance(mut c, [], false)? }
+        // (a page that a shorter entry leaves emptier stays as it is, as in SQLite)
+        if end { b.know(mut c, NEAR_END, rowid, -1) }
         return
     }
     if c.index { c.key.clear(); c.key.push_bytes(data) } else { c.rowid = rowid }
@@ -71,6 +104,8 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
     c.state = CU_SAVED
     c.path.clear()
 }
+/// The tree is about to change: what cursors know of their places there is no longer so.
+fn Bt.changes(mut b: Bt, mut c: Cursor) { c.near = 0; let k = (c.root & 63).to_u64(); b.edits[k] = b.edits[k].wrapping_add(1) }
 /// The size of a leaf cell without the padding of very short ones.
 fn cell_size(b: Bt, cell: [u8], index: bool) -> u64 {
     let r = b.read_cell(cell, 0, true, !index)
@@ -81,6 +116,7 @@ fn cell_size(b: Bt, cell: [u8], index: bool) -> u64 {
 pub fn Bt.delete(mut b: Bt, mut c: Cursor) needs { Sys } fails { SqlErr } {
     b.relieve()
     if c.state != CU_VALID || c.version != b.version || c.skip != 0 { b.restore(mut c)?; if c.state == CU_INVALID || c.skip != 0 { return } }
+    b.changes(mut c)
     let i = b.top(c)?
     if b.pages[i].leaf { b.delete_leaf(mut c)?; return }
     // an entry of an inner page: the one before it, which is in a leaf, takes its place
@@ -453,6 +489,8 @@ pub fn Bt.create_tree(mut b: Bt, index: bool) -> u32 needs { Sys } fails { SqlEr
 /// Deletes all entries of a tree; `drop` also gives its root back. Returns how many entries there were. Cursors on other trees stay valid.
 pub fn Bt.clear_tree(mut b: Bt, root: u32, drop: bool) -> u64 needs { Sys } fails { SqlErr } {
     if drop { b.version += 1 }
+    let k = (root & 63).to_u64()
+    b.edits[k] = b.edits[k].wrapping_add(1)
     let n = b.clear_node(root, 0)?
     if drop { return n }
     let i = b.write(root)?
