@@ -53,7 +53,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `tests/` | Baselines of both test suites, and smoke tests |
 
 Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/zone_names.blood`, `src/zone_data.blood`,
-`src/temporal_calendar_tables.blood`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
+`src/temporal_calendar_tables.blood`, `src/words.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
 
