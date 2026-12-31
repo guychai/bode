@@ -27,3 +27,15 @@ console.log(numbers([1.5, 2, -0, 0.25, 1e-3]), numbers([1, 2, 3]));
 const json = [...texts, '0.0000000000000000001', '-0.0000000000000000001', '0.1234567890123456789', '0.12345678901234567890', '1.0000000000000000000', '00', '-00.5', '01.5', '0.5', '0.', '-0.5e1', '0e5', '1E-2', '1.5E+3', '1.5e', '-'];
 const parsed = json.map((t) => { try { return told(JSON.parse(t)); } catch (e) { return `${e.name}: ${e.message}`; } });
 console.log(parsed.reduce(mix, 7), parsed.slice(0, 24).join('|'), parsed.slice(-16).join('|'), JSON.stringify(JSON.parse(`{"a":[1.5,-0.25,0.0,12345678901234567.5 , -7],"b":0.1}`)));
+// other bases: rounded once if the base is a power of two, however long the text, and like V8 for the others
+let seed = 7; const below = (n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff, (seed >> 8) % n), digits = '0123456789abcdefghijklmnopqrstuvwxyz';
+for (const base of [2, 4, 8, 16, 32, 3, 7, 10, 20, 35, 36]) {
+  let h = 7;
+  for (let i = 0; i < 400; i++) {
+    let t = ''; for (let k = 1 + below(i % 50 === 9 ? 1100 : 80); k > 0; k--) t += digits[below(5) ? below(base) : below(2) * (base - 1)];
+    h = mix(h, `${parseInt(t, base)}`); const p = { 2: '0b', 8: '0o', 16: '0x' }[base];
+    if (p) h = mix(h, `${Number(p + t)} ${(0, eval)(p + t)} ${base === 8 && t[0] !== '0' ? (0, eval)(`0${t}`) : ''}`);
+  }
+  console.log(base, h);
+}
+console.log(parseInt('0x20000000000001', 16), parseInt('100000000000000000000000000000000000000000000000000001', 2), 0x20000000000003, 0x20000000000001_8, 0x40000000000004000000, 0x20000000000001000001, parseInt('9007199254740993'), parseInt('-00012px'), parseInt('0b1'), parseInt('zz', 36), parseInt('9', 9), parseInt('-0'), parseInt('8'.repeat(400)), parseInt('f'.repeat(400), 16));
