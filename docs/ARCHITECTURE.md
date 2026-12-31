@@ -1665,6 +1665,8 @@ CPU time, one large file loads in half of the time, and what then runs for long 
   that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
 - **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
   is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is not V8's format.** `bytenode`, which ships programs as the cached data of V8 without their text, writes into the head of such data at places that it knows, and so does not work: bode's needs the text,
+  for functions that nobody had called yet and for `toString`.
 - **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
   only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
   read and write the same ones at the same time.
