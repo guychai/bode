@@ -300,14 +300,15 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
         let array = a.label()
         vm.jit_shared_place(mut a, table, sets, .Some((digits, array)))
         if sets { vm.jit.set_key = a.here() } else { vm.jit.get_key = a.here() }
-        vm.jit_shared_key(mut a, named, find, array, sets, false)
+        let by_number = vm.jit_shared_key(mut a, named, find, array, sets, false)
+        if sets { vm.jit.set_index = by_number } else { vm.jit.get_index = by_number }
     }
     let named = a.here()
     vm.jit.own_name = named
     vm.jit_shared_own(mut a)
     vm.jit.own_key = a.here()
     let array = a.label()
-    vm.jit_shared_key(mut a, named, find, array, false, true)
+    let _ = vm.jit_shared_key(mut a, named, find, array, false, true)
 }
 
 /// Whether the object with number eax itself has a property of the name in ecx: rax is then something else than 0, that of WORDS_NOTHING for no. 0 if the interpreter has to
@@ -384,9 +385,81 @@ priv fn jit_shared_index(mut a: Asm) {
     a.ret()
 }
 
+/// Where the shared code puts an element of a typed array that it read.
+const WORDS_ELEMENT: i32 = 585
+
+/// Element rcx, any integer, of the typed array at address rdx: rax is where its value lies, that of WORDS_NOTHING if there is no such element. Goes to `zero` for what is
+/// left to the interpreter.
+priv fn Vm.jit_shared_typed(vm: Vm, mut a: Asm, zero: u32) {
+    let l = vm.jit.layout
+    let none = a.label()
+    let bad = a.label()
+    let good = a.label()
+    a.cmp8_mi(mem(RDX, l.typed_tracks.to_i32()), 0)
+    a.jcc(CC_NE, zero)
+    // (a negative index can come as one without its upper half)
+    a.cmp64_mi(mem(RDX, l.typed_len.to_i32()), 0x1FFFFFFF)
+    a.jcc(CC_A, zero)
+    a.load32(RAX, mem(RDX, l.typed_buffer.to_i32()))
+    a.times(RAX, RAX, l.obj_size.to_i32())
+    a.add(RAX, R13)
+    a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    a.jcc(CC_NE, zero)
+    a.cmp8_mi(mem(RAX, l.buffer_detached.to_i32()), 0)
+    a.jcc(CC_NE, zero)
+    a.cmp_m(RCX, mem(RDX, l.typed_len.to_i32()))
+    a.jcc(CC_AE, none)
+    a.load32(RAX, mem(RAX, l.buffer_slot.to_i32()))
+    a.imul_i(RAX, RAX, std.mem.size_of<Vec<u8>>().to_i32())
+    a.add_m(RAX, mem(R15, l.v_bufs))
+    a.push(RSI)
+    a.push(RDI)
+    a.load64(RDI, mem(RDX, l.typed_offset.to_i32()))
+    a.load64(RSI, mem(RDX, l.typed_len.to_i32()))
+    a.load8(RDX, mem(RDX, l.typed_kind.to_i32()))
+    for kind in [TA_UINT8, TA_INT32, TA_UINT32, TA_FLOAT64, TA_INT8, TA_UINT8C, TA_INT16, TA_UINT16, TA_FLOAT32] {
+        let next = a.label()
+        let shift = match ta_elem_size(kind) { 1 => 0u8, 2 => 1, 4 => 2, _ => 3 }
+        a.cmp32_i(RDX, kind.to_i32())
+        a.jcc(CC_NE, next)
+        // it lies within the bytes, unless these were made fewer
+        a.lea(RSI, mem_x(RDI, RSI, shift, 0))
+        a.cmp_m(RSI, mem(RAX, 8))
+        a.jcc(CC_A, bad)
+        a.add_m(RDI, mem(RAX, 0))
+        let at = mem_x(RDI, RCX, shift, 0)
+        if kind == TA_FLOAT64 || kind == TA_FLOAT32 {
+            if kind == TA_FLOAT32 { a.fload_single(0, at) } else { a.fload(0, at) }
+            a.fcmp(0, 0)
+            a.jcc(CC_NP, good)
+            a.imm(RAX, CELL_NAN.cast_signed())
+            a.from_bits(0, RAX)
+        } else {
+            load_whole(mut a, kind, RAX, at)
+            a.from_int(0, RAX)
+        }
+        a.jmp(good)
+        a.bind(next)
+    }
+    a.bind(bad)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.jmp(zero)
+    a.bind(good)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.fstore(mem(R15, WORDS_ELEMENT * 8), 0)
+    a.lea(RAX, mem(R15, WORDS_ELEMENT * 8))
+    a.ret()
+    a.bind(none)
+    a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
+    a.ret()
+}
+
 /// The same for a key at address rdx: also elements of arrays, by numbers and by texts of these. With `own` only whether the object itself has it, as
 /// `Vm.jit_shared_own` says. `array` becomes the place for element ecx of the array with the number eax at address rdx.
-priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32, sets: bool, own: bool) {
+/// What comes back is where to go with an integer in rcx instead, any at all.
+priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32, sets: bool, own: bool) -> u64 {
     let l = vm.jit.layout
     let zero = a.label()
     let text = a.label()
@@ -403,8 +476,11 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32,
     a.fcmp_m(0, mem(RDX, 8))
     a.jcc(CC_P, zero)
     a.jcc(CC_NE, zero)
+    let by_number = a.here()
+    let typed = a.label()
+    let large = a.label()
     a.cmp_i(RCX, 0x1FFFFFFF)
-    a.jcc(CC_A, zero)
+    a.jcc(CC_A, if own || sets { zero } else { large })
     let index = a.label()
     a.bind(index)
     a.mov32(RDX, RAX)
@@ -416,7 +492,7 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32,
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_E, plain)
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_arguments.to_u8())
-    a.jcc(CC_NE, zero)
+    a.jcc(CC_NE, if own || sets { zero } else { typed })
     a.bind(plain)
     a.or32_i(RCX, (NAME_INDEX | (if sets { NAME_SET } else { 0 })).cast_signed())
     a.jmp_to(named)
@@ -535,11 +611,23 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32,
         a.add_m(RAX, mem(RDX, l.o_elems.to_i32()))
         a.ret()
     }
+    if !own && !sets {
+        // (no index: also what a typed array does not have)
+        a.bind(large)
+        a.mov32(RDX, RAX)
+        a.times(RDX, RDX, l.obj_size.to_i32())
+        a.add(RDX, R13)
+        a.bind(typed)
+        a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_typed.to_u8())
+        a.jcc(CC_NE, zero)
+        vm.jit_shared_typed(mut a, zero)
+    }
     a.bind(zero)
     // whoever gets 0 calls the getter that is noted: that of an earlier look must not stay
     if !sets { a.store64_i(mem(R15, WORDS_GETTER * 8), 0) }
     a.imm(RAX, 0)
     a.ret()
+    by_number
 }
 
 /// The name whose text is that of the string at address rdx: its number in ecx, with NAME_INDEX if that is an index; NAME_NOWHERE if there is none, or NONE if that cannot
@@ -1508,9 +1596,17 @@ pub fn Jc.can_be_key(c: Jc, k: u64) -> bool { let t = c.slots[k].ty; t <= TY_SOM
 pub fn Jc.find_key(mut c: Jc, i: u64, k: u64, sets: bool) -> u32 {
     let slow = c.other_way()
     c.fills()
-    c.address_of(RDX, k, WORDS_KEY)
-    c.any_object(i, slow)
-    c.a.call_to(if sets { c.set_key } else { c.get_key })
+    let s = c.slots[k]
+    if s.ty == TY_INT && (s.at == AT_REG || s.at == AT_HALF || s.at == AT_CONST) {
+        c.any_object(i, slow)
+        // (the upper half of a register is not always what it should be. A negative number becomes a large one so, and both are none for the shared code)
+        if s.at == AT_CONST { if s.k is .Num(x) { c.a.imm(RCX, x.to_i64()) } else { c.give_up(11) } } else if s.at == AT_HALF { c.a.mov32(RCX, s.reg) } else { c.a.mov(RCX, s.reg) }
+        c.a.call_to(if sets { c.set_index } else { c.get_index })
+    } else {
+        c.address_of(RDX, k, WORDS_KEY)
+        c.any_object(i, slow)
+        c.a.call_to(if sets { c.set_key } else { c.get_key })
+    }
     c.a.test(RAX, RAX)
     c.a.jcc(CC_E, slow)
     slow
@@ -1546,6 +1642,9 @@ priv fn Vm.jit_sample_of(mut vm: Vm, c: Jc, i: u64, k: u64) -> Value needs { Uni
             let at = n / 2
             if key is .Num(x) && x >= 0.0 && x < n.to_f64() { at = x.to_u64() }
             sample = vm.objs[oi].elems[at].get()
+        } else if key is .Num(_) && vm.objs[oi].kind is .TypedArray { .. } && vm.jit_can_view(o) {
+            let n = vm.ta_view(o).len
+            if n > 0 { sample = vm.ta_get(o, n / 2) }
         } else if key is .Num(x) && x >= 0.0 && x < 4294967295.0 && vm.objs[oi].kind is .Array { .. } {
             let at = vm.find_prop(o, .Idx(x.to_u32()))
             if at != NONE { sample = vm.jit_sample(o, .Idx(x.to_u32())) }
@@ -1613,6 +1712,80 @@ pub fn Vm.jit_set_key(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.mov(p, RAX)
     c.store_heap(mem(p, 0), v)
     c.may_have_grown()
+    c.assigned(2, dropped)
+}
+
+/// The first time that `o[k] = v` finds no element there. From then on the code for that instruction looks for the end of the array itself.
+pub fn Vm.jit_append_way(mut vm: Vm, mut c: Jc) -> u32 {
+    let v = c.top()
+    let (i, k) = (v - 2, v - 1)
+    let o = c.object(i)
+    if o == NONE || !(vm.objs[o.to_u64()].kind is .Array { .. }) || c.guess(i) != TY_OBJ || !c.has_index(k) { return vm.jit_set_key(mut c) }
+    let at = c.pc.to_u64()
+    if c.noted(JR_HOLE) == 0 { c.f.notes[at] = c.f.notes[at] | (1u32 << (JR_HOLE.to_u32() * 3)).to_u16() }
+    vm.jit_append_at(mut c)
+}
+
+/// `o[k] = v` for an array, where that is often one element more than there are. What the shared code looks at for each of them (`jit_shared_key`) is only looked at once
+/// here, as long as nothing is called.
+pub fn Vm.jit_append_at(mut vm: Vm, mut c: Jc) -> u32 {
+    let v = c.top()
+    let (i, k) = (v - 2, v - 1)
+    let dropped = vm.jit_then_pop(c)
+    c.settle()
+    if !c.need(i, TY_OBJ) || !c.need_int(k) { return c.step() }
+    let l = c.l
+    let d = c.object_at(i)
+    let (p, n) = c.elements(i)
+    let r = c.reg(k)
+    let id = c.known_as(i)
+    let own = if c.rc[n.to_u64()] > 1 { c.take() } else { n }
+    let slow = c.other_way()
+    if c.at.base == 0 { c.way_does(WAY_KEY) }
+    let elems = l.o_elems.to_i32()
+    if c.fact(CA_GROWS, id) is .None {
+        no_numbers(mut c.a, l, d, RAX, slow)
+        c.a.cmp8_mi(mem(d, l.o_extensible.to_i32()), 1)
+        c.a.jcc(CC_NE, slow)
+        c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
+        c.a.jcc(CC_NE, slow)
+        c.a.load32(RAX, mem(d, l.o_proto.to_i32()))
+        c.a.cmp32_m(RAX, mem(R15, WORDS_PLAIN * 8))
+        c.a.jcc(CC_NE, slow)
+        c.a.times(RAX, RAX, l.obj_size.to_i32())
+        no_elements(mut c.a, l, RAX, slow)
+        c.a.load32(RAX, mem(R15, l.v_epoch))
+        c.a.cmp32_m(RAX, mem(R15, WORDS_PLAIN * 8 + 4))
+        c.a.jcc(CC_NE, slow)
+        c.add_fact(Fact { kind: CA_GROWS, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+    }
+    let there = c.a.label()
+    let known = c.a.label()
+    if own != n { c.a.mov(own, n) }
+    c.a.cmp(r, n)
+    c.a.jcc(CC_B, there)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp_m(r, mem(d, elems + 16))
+    c.a.jcc(CC_AE, slow)
+    // (one that was made with a length may have it already)
+    c.a.cmp32_m(r, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_B, known)
+    c.a.lea(RAX, mem(r, 1))
+    c.a.store32(mem(d, l.array_len.to_i32()), RAX)
+    c.a.bind(known)
+    // (stored, not added to: a number that each round reads from memory and writes back takes longer than all the rest)
+    c.a.add_i(own, 1)
+    c.a.store64(mem(d, elems + 8), own)
+    c.a.bind(there)
+    // others may be the same array
+    let j: u64 = 0
+    while j < c.facts.len() {
+        let f = c.facts[j]
+        if f.kind == CA_LIST || ((f.kind == CA_ELEMS || f.kind == CA_WHOLE) && f.slot != id) { c.drop_fact(j); continue }
+        if f.kind == CA_ELEMS && f.r2 != own { c.hold(own); c.let_go(f.r2); c.facts[j].r2 = own }
+        j += 1
+    }
+    c.store_beside(mem_x(p, r, 3, 0), v)
     c.assigned(2, dropped)
 }
 

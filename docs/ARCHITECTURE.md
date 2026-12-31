@@ -154,6 +154,14 @@ the benchmarks. Each of them counts the same, however long it runs. Otherwise th
 Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
 Compare speeds only between builds made the same way.
 
+**Old systems.** The binary starts wherever Node's does, with glibc 2.28 and newer, whatever it was built with. A linker takes the newest version of each
+C function that it finds, so a build on a new system asks for that system's: `fmod` of 2.38, `pthread_create` of 2.34. `tools/glibc.sh` therefore gives it libraries
+that have nothing but names, those of `tools/glibc/symbols.txt` in their oldest version, and a start of our own (`start.s`), as that of new systems needs glibc 2.34: it runs the
+initialisers itself, and has `fstat`, `lstat`, `atexit` and `pthread_atfork`, which old systems have only in a part that is linked in. The functions behind the names are still the system's, so nothing is
+slower, and a function that is not in the list is an error of the linker. What glibc has only since 2.29 is asked of the kernel (`getdents64`, `pidfd_open`), or looked
+for while bode runs: without `posix_spawn_file_actions_addchdir_np` a child that starts in a folder is made with `fork`. `tools/oldtest.sh` starts the binary in containers of old
+systems, with the smoke tests and the addons, and looks at the versions that it asks for. The processor has to know AVX2 (`x86-64-v3`), which Node does not ask for.
+
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
@@ -215,6 +223,10 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   file sixteen at a time, so that the processor fetches them together (0.1 %).
 - **Loading files** costs more in the loader's own JavaScript than in the system: `node_paths.blood` normalizes paths and turns them into file URLs, and what is there is asked once while
   the outermost `require` runs (`known` in `cjs/loader.js`), as in Node. All system calls of loading jsdom's 1100 files take 2 % of its time.
+  Tried, and dropped: a thread that finds and parses files before the program comes to them (the parser notes what a text asks for, the thread takes that in the order of loading and stays 2 MB of
+  source ahead). Programs of many files started 5 to 15 % sooner by the clock, but took 9 to 20 % more processor time (jsdom, css and misc of tests/packages) and up to 16 % more memory. On two
+  halves of one core it was 37 % more processor time and nothing gained. Finding the files a second time is only a part of that; the rest is the work of two threads on one memory. With 512 KB
+  ahead memory grew by 2 to 5 %, but css gained nothing any more.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
   Buffers in one system call). Each does the usual case and otherwise says that it did not: the
@@ -1746,7 +1758,8 @@ nobody knows what comes, and then it is the register that was used longest ago. 
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
 share it. Who reads just 32 bits asks `Jc.low` or `Jc.int32` instead, and must not use the result for addresses, comparisons or arithmetic of 64 bits, for calls, or for what others read later. A new place that
-matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers. The words
+matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers: that a sum
+of 32 bits goes round a loop as a half was tried and gained nothing in 16 positions of the code, where one position alone had shown half the time. The words
 of `AT_RAW` follow the same rule by their type: of a value of up to 31 bits the lower half counts alone (`Slot.is_wide`). A value of 31 bits always fits 32 bits with its sign; a result that can be 2^31
 has 32 of them (`up_to`). The assembler
 looks at this too: it knows which registers hold halves (`Asm.halves`), and one that is used as a whole or in an address makes the code unfit (`Asm.misused`), whether that path is ever
@@ -1771,6 +1784,10 @@ the length of a typed array, is left to its getter (`not_typed_length`).
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
 ajv's compiler about a quarter faster, and its whole test suite takes half the time. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
+
+**Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is
+room. The shared code answers all of it for each element (`jit_shared_key`). Where a place adds elements, the code for it asks once (`jit_append_at`, the fact `CA_GROWS`), and after that only
+whether the index is the number of elements and whether there is room, until something is called.
 
 **Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
 After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
@@ -2148,6 +2165,10 @@ than there are registers. So `put_beside` writes both into `vm.jit.words` when t
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
 What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+Programs read past the end of typed arrays, as parsers do that look at the next byte. Such a read left machine code, and after three of them that place never came back to it. Where it happened twice,
+the code now makes undefined itself (`jit_get_outside`), a store outside goes past the store, and the shared code for places that meet many kinds of objects reads every kind of typed array
+(`jit_shared_typed`). Keys that are no indexes at all, as -1 or 1.5, are never looked up on prototypes there.
 
 **Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
 it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is

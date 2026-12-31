@@ -1,10 +1,13 @@
 // Messages that are too large for the memory: an error for who sends them, and for who gets them, but not the end of the process.
 'use strict';
 const { MessageChannel, Worker, receiveMessageOnPort } = require('node:worker_threads'), { spawnSync } = require('node:child_process'), fs = require('node:fs'), v8 = require('node:v8');
+v8.setFlagsFromString('--expose-gc');
+const gc = require('node:vm').runInNewContext('gc');
 const MB = 1 << 20, SIZE = 200 * MB;
 /** From now on the process gets so many bytes more. */
 function limit(more) {
   spawnSync('true'); // the first child makes room for machine code, which is not to be counted
+  gc(); // what is dead has to go now: later it would make room that is not to be there
   const now = Number(/^VmSize:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'latin1'))[1]) * 1024;
   const r = spawnSync('prlimit', ['--pid', `${process.pid}`, `--as=${more === Infinity ? 'unlimited' : now + more}:unlimited`]);
   if (r.status !== 0) throw new Error(`prlimit: ${r.error ?? r.stderr}`);
@@ -39,7 +42,7 @@ async function main() {
   port1.postMessage(big); port1.postMessage('abc'); port1.postMessage(big);
   limit(150 * MB);
   tell('taken', () => receiveMessageOnPort(port2)); tell('taken', () => receiveMessageOnPort(port2));
-  limit(150 * MB); // (what the first one had is free again)
+  limit(150 * MB); // (what the first one had is free again, which makes no room either)
   await new Promise((r) => { port2.once('messageerror', (e) => { console.log('messageerror', String(e)); r(); }); port2.on('message', (m) => { console.log('message', m.length ?? m); r(); }); });
   await worker.terminate();
 }
