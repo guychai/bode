@@ -96,7 +96,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
   lie like the values of properties, but it has no shape.
   An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
-  and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`).
+  and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
+  that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
@@ -2215,11 +2216,17 @@ and hold an object are pinned as they are met (`jit_fix_global`), and are consta
 (`Vm.outdate`), as does a script that declares a `let` of such a name. The methods on them that the library keeps are pinned already, and `prototype` of a built-in class never changes, so `Math.floor` or
 `new Map` compare nothing at all (`jit_is_fixed`).
 
+**Names in brackets.** For the compiler, `o['name']` is `o.name` (`Compiler.node`), while messages and positions still see what was written. A name or symbol in a variable that is read from a number, a text or a
+boolean value is looked for in the prototype when the code is made, as with a point (`jit_get_of_plain`). A character behind the end of a text is undefined as long as the prototypes of texts have no numbers for names
+(`jit_unit_or`), and `x == 'text'` is only true for that text or an object, if the text is no number. Modules that hand on what others export are objects with hundreds of getters, which have no shape: their getters are called
+from the entry of their own table (`jit_get_placed`).
+
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
 In a round of such a loop as little as possible may be asked anew. That the list is an array and the callback this closure holds until somebody assigns to the variable, so versions of the code inside a
 loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
-what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop.
+what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop. The callback may be bound, in which case its target counts, or
+native, if it only makes a value of what it is given (`map(Number)`, `filter(Boolean)`; `only_makes` has the list): `Vm.stand_callback`. Traces show such a native function, but no other that the stand-in calls.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
@@ -2320,7 +2327,9 @@ machine code knows stay in use while there is such code (`vm.jit.brands`), or a 
 are properties of the class itself, as it has them only once. Debuggers and heap snapshots are told of the methods as if each object had them (`private_props`, `heap_prop`).
 
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
-turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. Where many functions
+are called at one place, the shared code for calls puts the target, its `this` and its arguments in the place of the bound function and begins again (`unbind` in jit_run.blood), up to 16 times; how many arguments a call has
+is therefore read from the stack when it leaves the code there. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
 symbols included. A computed key that the rest leaves out waits in a local of its own; the code is made for the key that it met there. For
 another shape or key the code goes on in a piece that knows all that was known before (`jit_look_again`), a few times: after an ordinary exit nobody would know any more that the object to be filled is new.
 
