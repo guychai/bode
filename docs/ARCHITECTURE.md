@@ -2142,7 +2142,7 @@ either. Of most functions there is only ever one closure (`FuncProto.closures`, 
 compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
 functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
 door; a function without code has a door that leads to the interpreter. A door belongs to one realm, as code does: contexts that ran the same script share its functions, and a caller of one context must
-not get into code of another one, which has that one's prototypes in it.
+not get into code of another one, which has that one's prototypes in it. So each realm has doors of its own.
 The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
 
 The interpreter honours `Frame.ret`
@@ -2288,11 +2288,11 @@ list of the arguments that is made in place, and without one a call of what it s
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
 `tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
-Contexts that ran the same script share its functions, and a function has machine code for one realm at a time, whose objects are in it. When it gets hot in another realm, that takes it over (`jit_take`): it is
-compiled anew, frames that are in the old code stay there, and callers in the realm before find the interpreter behind its door. So does a function that is to become a part of what another realm compiles.
-Programs that make a context for each piece of their work, as jest does for each file of tests, would run the same modules in the interpreter from the second on otherwise. For contexts that take turns this would be
-worse than nothing, as each would have a part of its functions without code: who had a function before only gets it back while the realm that has it rests, and has to find it hot for longer each time
-(`jit_may_take`). The heat of a function in other realms than that of its code is counted apart (`JT_CODE`), so that nobody asks for code at each call that there will be none for.
+Contexts that ran the same script share its functions, and machine code has objects of one realm in it: `table`, `fun_of` and `doors` of `JitState` tell which functions have code in the realm at work, and
+`jit_switch` puts them away with the rest when another one goes to work (`RealmCode`). Machine code finds the table through the Vm at each call, so it gets the right one, and compares the realm of the closure as
+before. What was learned about a function (`grown`, `mended` and others) holds for all realms. A context has no table before it has run some 300 calls (`warmth`), as most never do; the
+pages of a table that nobody writes to take no memory. Programs that make a context for each piece of their work, as jest does for each file of tests, ran the same modules in the interpreter from the second on before
+that. The code of a realm that is gone counts as dead. `tools/bench/contexts.mjs` measures both that and contexts that take turns.
 
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and where to go on (`WORDS_AFTER`), and tell the rest in the number of the
 exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, back into machine code, next native, with nothing between them that one of them does not need. The table of exits is not asked,

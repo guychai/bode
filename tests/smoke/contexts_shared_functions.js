@@ -1,6 +1,6 @@
 'use strict';
-// Functions of one script get hot in one context after the other, and by turns. Each time their machine code is for another one, while frames, generators and async
-// functions of the contexts before are still in the old code. What they see has to be that of their own context all the same.
+// Functions of one script get hot in one context after the other, and by turns, while frames, generators and async functions of the other contexts are in the middle of
+// them. Each context has machine code of its own for them, and what they see has to be what is built in there.
 const vm = require('node:vm');
 
 const source = `(() => {
@@ -57,7 +57,7 @@ for (let round = 0; round < 60; round++) {
 console.log(seen.slice(-9).join(' '), seen.length);
 console.log(running.map((g) => g.next().value).join(' '));
 
-// a calls b calls a, and what is called takes the code that the caller is in
+// a calls b calls a, in the same function each time
 console.log(a.there(3000, () => b.there(3000, () => a.there(3000, () => c.there(3000, () => b.inner(1))))));
 for (let i = 0; i < 12; i++) console.log(i, all[i % 3].there(900, () => all[(i + 1) % 3].there(900, () => all[i % 3].inner(i))));
 

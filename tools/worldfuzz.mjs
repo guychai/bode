@@ -11,7 +11,7 @@
 // Of 100 programs one or two differ from Node where V8 is not true to the standard: then all ways of bode say the same. --self leaves these out: it takes bode without
 // machine code instead of Node to compare with.
 // --realms has several contexts work with each other's objects while their built-ins change, half of the time by functions of one script that all of them run; after any change of what
-// outdates machine code (src/epochs.blood), or of whose it is (`jit_take`).
+// outdates machine code (src/epochs.blood), or of what each of them has for itself (`jit_switch`).
 // --only takes just the cases whose text contains TEXT. --show prints the program of --seed.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -97,7 +97,7 @@ function pairWhen(a, b) { if (a > b) return { x: b, y: a }; return { x: a, y: b 
 const pairs = (o, i) => { const p = { x: o.x, y: i }; return p; };
 class More extends Map { at(k) { return this.get(k); } }
 class Row extends Array { last() { return this[this.length - 1]; } }
-// (with --realms: one script whose function runs in three contexts by turns, \`step\` calls in each, or in a new one each time. Its machine code goes from one to the next.)
+// (with --realms: one script whose function runs in three contexts by turns, \`step\` calls in each, or in a new one each time. Each has machine code of its own for it.)
 const helpers = new vm.Script('const pairOf = ' + pairOf + ', pairs = ' + pairs + ';' + halves + pairSeen + pairLate + pairWhen);
 const shared = (source, step, fresh) => {
   const script = new vm.Script('(' + source + ')'), all = [];
