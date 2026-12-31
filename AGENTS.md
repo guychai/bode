@@ -93,11 +93,13 @@ node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with
 node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
+node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
+node tools/wasmdamage.mjs --count 30                      # the modules of WebAssembly's suite with bytes changed and hostile imports, likewise; after changes of the checks of modules, or of the JavaScript side
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
 node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
 node tools/datefuzz.mjs                                   # dates, times and ranges of them in all languages and calendars, with random options, likewise; after changes of lib/internal/intl/patterns.js, datetime.js, zones.js or calendar.js
@@ -126,6 +128,7 @@ node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a 
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 
 - GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time
