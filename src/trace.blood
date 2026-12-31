@@ -135,10 +135,13 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
     // (as in V8, which looks for functions that a program has written or that are built in, and takes no notice of bound ones, proxies and other objects)
     let skipping = until is .Obj(o) && (vm.objs[o.to_u64()].kind is .Closure { .. } || vm.objs[o.to_u64()].kind is .Native { .. })
     if skipping {
-        // an `until` function that is not running hides every frame
+        // an `until` function that is not running hides every frame, unless it waits for what runs
         let found = false
         for f in vm.frames { if vm.same_value(f.func, until) { found = true } }
-        if !found { return }
+        if !found {
+            if vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_) { vm.async_sites(limit, until, mut out) }
+            return
+        }
     }
     let n: u64 = 0
     // number of a frame whose caller stepped it
@@ -234,7 +237,7 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
         out.push(.Num((if waits { f.pc } else if f.pc > 0 { f.pc - 1 } else { 0 }).to_f64()))
         out.push(.Num((if f.construct { RF_CONSTRUCT } else if waits { RF_ASYNC } else { 0 }).to_f64()))
     }
-    if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, mut out) }
+    if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, .Undef, mut out) }
 }
 
 /// How traces show the functions of the script that `proto` belongs to.
@@ -245,11 +248,17 @@ priv fn Vm.is_floor(vm: Vm, f: Value) -> bool needs { Units } {
     false
 }
 
-/// The frames waiting for the running promise reaction: async functions suspended at `await`.
-priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
+/// Most functions among which `until` is looked for: those that wait can do so in a circle.
+const WAITING_MOST: u64 = 100000
+
+/// The frames waiting for the running promise reaction: async functions suspended at `await`. If `until` is a function, only those that wait for it.
+priv fn Vm.async_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) needs { Units } {
+    let skipping = !(until is .Undef)
+    let looked: u64 = 0
     let p = vm.reaction_result(vm.node.reacting, vm.node.settling)
     let n: u64 = 0
-    while n < limit {
+    while n < limit && looked < WAITING_MOST {
+        looked += 1
         let .Obj(po) = p else { return }
         let Kind.Promise { state, .. } = vm.objs[po.to_u64()].kind else { return }
         if state != 0 { return }
@@ -264,7 +273,9 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             let Kind.Generator { slot, .. } = vm.objs[g.to_u64()].kind else { return }
             let frame = vm.gens.data[slot.to_u64()].frame
             let stack = vm.gens.data[slot.to_u64()].stack.view_of()
-            if vm.veil(frame.proto) == VEIL_NONE {
+            if skipping {
+                if vm.same_value(frame.func, until) { skipping = false }
+            } else if vm.veil(frame.proto) == VEIL_NONE {
                 out.push(frame.func)
                 let b = frame.base.to_u64()
                 out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
@@ -274,7 +285,9 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
                 n += 1
             }
         } else if vm.waiting_record(h) is .Some(r) {
-            if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
+            if skipping {
+                if vm.same_value(vm.rec_get(r, 3), until) { skipping = false }
+            } else if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
                 out.push(vm.rec_get(r, 3))
                 out.push(.Undef)
                 out.push(.Num(0.0))
@@ -288,12 +301,14 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             if eid >= N_PROMISE + 83 && eid <= N_PROMISE + 86 {
                 let .Obj(eo) = e else { return }
                 let .Obj(rec) = vm.native_data(eo) else { return }
-                out.push(e)
-                out.push(.Undef)
-                out.push(.Num(0.0))
-                out.push(vm.rec_get(rec, 1))
-                out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
-                n += 1
+                if !skipping {
+                    out.push(e)
+                    out.push(.Undef)
+                    out.push(.Num(0.0))
+                    out.push(vm.rec_get(rec, 1))
+                    out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
+                    n += 1
+                }
             }
         }
         p = vm.reaction_result(h, to)
