@@ -32,10 +32,10 @@ for image; do
   echo "== $image"
   tag=packtest-$(echo "$image" | tr -c 'a-z0-9\n' -)
   docker rm -f "$tag" > /dev/null 2>&1
-  # the compilers, with the network
+  # the compilers, with the network, and what Node needs beyond the C and the C++ library
   docker run --name "$tag" "$image" sh -c '
-    if command -v dnf; then dnf -qy install gcc-toolset-13-gcc-c++ make python3.12 findutils tar gzip procps-ng && ln -sf python3.12 /usr/bin/python3
-    else apt-get -q update && apt-get -qy install g++ make python3 procps; fi' > "$work/prepare.txt" 2>&1 || { tail -20 "$work/prepare.txt"; fail "$image cannot be prepared"; continue; }
+    if command -v dnf; then dnf -qy install gcc-toolset-13-gcc-c++ make python3.12 libatomic findutils tar gzip procps-ng && ln -sf python3.12 /usr/bin/python3
+    else apt-get -q update && apt-get -qy install g++ make python3 libatomic1 procps; fi' > "$work/prepare.txt" 2>&1 || { tail -20 "$work/prepare.txt"; fail "$image cannot be prepared"; continue; }
   docker commit "$tag" "$tag" > /dev/null && docker rm "$tag" > /dev/null
   for who in node bode; do (
     if [ $who = node ]; then tarball=$work/$node; else tarball=$work/one/bode.tar.gz; fi
@@ -51,8 +51,8 @@ for image; do
   # what only bode has
   want "is Node $version"; want '/tmp/home/it/bin/node /tmp/home/it node'; want '/tmp/elsewhere'; want 'again 1 ENOENT'; want 'fatal error: openssl/evp.h: No such file or directory'
   [ $bad = 0 ] || sed '/^== OWN$/,$!d' "$work/$tag-bode.txt"
-  # as root into /usr/local, as most containers have Node
-  docker run --rm --network none -v "$work/one/bode.tar.gz:/it.tar.gz:ro" "$tag" sh -c 'tar -xzf /it.tar.gz -C /usr/local --strip-components=1 --no-same-owner && cd /tmp && node -p "process.execPath + process.config.variables.node_prefix" && npm root -g && printf "#!/usr/bin/env node\nconsole.log(7 * 6)\n" > x && chmod +x x && ./x' > "$work/root.txt" 2>&1
+  # as root into /usr/local, as most containers have Node, and in the image as it comes
+  docker run --rm --network none -v "$work/one/bode.tar.gz:/it.tar.gz:ro" "$image" sh -c 'tar -xzf /it.tar.gz -C /usr/local --strip-components=1 --no-same-owner && cd /tmp && node -p "process.execPath + process.config.variables.node_prefix" && npm root -g && printf "#!/usr/bin/env node\nconsole.log(7 * 6)\n" > x && chmod +x x && ./x' > "$work/root.txt" 2>&1
   if [ "$(cat "$work/root.txt")" = "$(printf '/usr/local/bin/node/usr/local\n/usr/local/lib/node_modules\n42')" ]; then echo "ok   in /usr/local"; else fail "$image: in /usr/local"; cat "$work/root.txt"; fi
   docker rmi "$tag" > /dev/null
 done
