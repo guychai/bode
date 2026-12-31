@@ -10,5 +10,5 @@ for (const q of ['SELECT DISTINCT x FROM t', 'SELECT DISTINCT x FROM t ORDER BY 
   const rows = db.prepare(q).all().map((r) => Object.values(r).join());
   console.log(q, '|', rows.length, rows.slice(0, 40).join(' '));
 }
-// (SQLite 3.54 gives NULL for the first of these: it goes on to the next x after the first row, whether that counted or not)
-console.log('sum(DISTINCT x) FILTER', db.prepare('SELECT sum(DISTINCT x) FILTER (WHERE y = 11) AS n FROM t').get().n === (process.versions.bode || !/^3\.54/.test(process.versions.sqlite) ? 13 : null));
+// (SQLite 3.54 and 3.55 give NULL for the first of these: they go on to the next x after the first row, whether that counted or not)
+console.log('sum(DISTINCT x) FILTER', db.prepare('SELECT sum(DISTINCT x) FILTER (WHERE y = 11) AS n FROM t').get().n === (process.versions.bode || !/^3\.5[45]/.test(process.versions.sqlite) ? 13 : null));
