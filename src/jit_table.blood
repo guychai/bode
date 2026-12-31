@@ -134,8 +134,104 @@ pub fn Vm.has_typed_length(mut vm: Vm, o: u32) -> bool needs { Units } {
     vm.builtin_id(vm.prop_getter(h.to_u64(), at.to_u64())) == N_TYPED_LENGTH && vm.jit_pin(h, at)
 }
 
+/// Objects with many indexes as names, as the large numbers of jsbn: where all of them are, by shape, as the table of places would be full of a few shapes. Four words for
+/// each: the shape and how many indexes lie one behind the other (0 if hardly any do); one end of them, and -1 if they go down from there; the place of that one in `elems`;
+/// and a shape that was asked for in vain, with how often it has to be so until the interpreter is to `enter_run`.
+const RUNS: u64 = 256
+const RUN_ASKED: u64 = 4
+const RUN_REFUSED: u64 = 1000
+
+/// The index that is the name of property `k` of objects with shape `s`, which have `n`: NONE if it is none, or not one like those of arrays.
+priv fn Vm.run_index(vm: Vm, s: u32, n: u64, k: u64) -> u32 {
+    if k >= n { return NONE }
+    let (key, flags) = vm.shape_entry(s, k)
+    match key { .Idx(j) => if flags == F_DEFAULT { j } else { NONE }, _ => NONE }
+}
+
+/// Notes where the indexes of shape `s`, of an object with property `key` at place `at`, are.
+priv fn Vm.enter_run(mut vm: Vm, s: u32, n: u64, asked: u64) {
+    let i = (s.to_u64() & (RUNS - 1)) * 4
+    if vm.jit.runs.len() == 0 || vm.jit.runs[i + 3] != s.to_u64() | (RUN_REFUSED << 32) { return }
+    vm.jit.runs[i + 3] = 0
+    // (one of the first properties, which are not in `elems`, or one that is not there: the run may be there all the same)
+    let at = if asked < NEAR { NEAR } else if asked < n { asked } else { n.saturating_sub(1) }
+    let first = vm.run_index(s, n, at)
+    let down = first != NONE && ((first > 0 && vm.run_index(s, n, at + 1) == first - 1) || (at > 0 && vm.run_index(s, n, at - 1) == first + 1))
+    let step: u32 = if down { NONE } else { 1 }
+    let from = at
+    while from > NEAR && first != NONE && vm.run_index(s, n, from - 1) != NONE && vm.run_index(s, n, from - 1).wrapping_add(step) == vm.run_index(s, n, from) { from -= 1 }
+    let to = at
+    while vm.run_index(s, n, to + 1) != NONE && vm.run_index(s, n, to).wrapping_add(step) == vm.run_index(s, n, to + 1) { to += 1 }
+    let many = if first == NONE || at < NEAR || to - from < 7 { 0 } else { to - from + 1 }
+    vm.jit.runs[i] = s.to_u64() | (many << 32)
+    if many > 0 {
+        vm.jit.runs[i + 1] = vm.run_index(s, n, from).to_u64() | (if down { 0xFFFFFFFF00000000 } else { 0 })
+        vm.jit.runs[i + 2] = from - NEAR
+    }
+}
+
+/// Element ecx of the ordinary object at address rdx, by the runs: returns with its address in rax. If they do not tell, rax, rcx and rdx are as they were; `ask` is where to
+/// go if the interpreter is to look.
+priv fn Vm.jit_shared_run(vm: Vm, mut a: Asm, sets: bool, ask: u32) {
+    let l = vm.jit.layout
+    let other = a.label()
+    let out = a.label()
+    a.push(RSI)
+    a.push(RAX)
+    a.load32(RAX, mem(RDX, l.o_shape.to_i32()))
+    a.mov32(RSI, RAX)
+    a.and32_i(RSI, (RUNS - 1).to_i32())
+    a.shl_i(RSI, 5)
+    a.push(RDX)
+    a.imm(RDX, vm.jit.runs_at.cast_signed())
+    a.add(RSI, RDX)
+    a.pop(RDX)
+    a.cmp32_m(RAX, mem(RSI, 0))
+    a.jcc(CC_NE, other)
+    a.mov32(RAX, RCX)
+    a.sub32_m(RAX, mem(RSI, 8))
+    a.xor32_m(RAX, mem(RSI, 12))
+    a.sub32_m(RAX, mem(RSI, 12))
+    a.cmp32_m(RAX, mem(RSI, 4))
+    a.jcc(CC_AE, out)
+    a.add_m(RAX, mem(RSI, 16))
+    a.shl_i(RAX, 3)
+    a.add_m(RAX, mem(RDX, l.o_elems.to_i32()))
+    a.pop(RSI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(other)
+    if !sets {
+        // (who only adds has another shape each time; dictionaries have a number each, of which nothing is noted)
+        let again = a.label()
+        a.cmp32_i(RAX, DICT_BIT.cast_signed())
+        a.jcc(CC_AE, out)
+        a.cmp32_m(RAX, mem(RSI, 24))
+        a.jcc(CC_E, again)
+        a.store32(mem(RSI, 24), RAX)
+        a.store32_i(mem(RSI, 28), RUN_ASKED.to_i32())
+        a.jmp(out)
+        a.bind(again)
+        a.cmp32_mi(mem(RSI, 28), 0)
+        let now = a.label()
+        a.jcc(CC_E, now)
+        a.add32_mi(mem(RSI, 28), -1)
+        a.jmp(out)
+        a.bind(now)
+        // (nor of some others: they are asked for again after a long time only)
+        a.store32_i(mem(RSI, 28), RUN_REFUSED.to_i32())
+        a.pop(RAX)
+        a.pop(RSI)
+        a.jmp(ask)
+    }
+    a.bind(out)
+    a.pop(RAX)
+    a.pop(RSI)
+}
+
 /// Empties the table. Its memory stays where it is: machine code knows the address.
 pub fn Vm.jit_clear_places(mut vm: Vm) {
+    if vm.jit.runs.len() == 0 { vm.jit.runs = Vec.filled(RUNS * 4, 0u64) } else { for i in 0..RUNS * 4 { vm.jit.runs[i] = 0 } }
     vm.jit.words[WORDS_ARRAY.to_u64()] = NO_ARRAY
     if vm.jit.places.len() == 0 { vm.jit.places = Vec.filled(PLACES * 4, 0xFFFFFFFFFFFFFFFFu64); return }
     for i in 0..PLACES { vm.jit.places[i * 4] = 0xFFFFFFFFFFFFFFFF }
@@ -171,6 +267,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     }
     if vm.is_dict(oi) || vm.jit.places.len() == 0 { return false }
     let shape = vm.shape_of(o)
+    if a & NAME_INDEX != 0 && vm.objs[oi].kind is .Ordinary && vm.is_shared(shape) { let at = vm.find_prop(o, place_key(a)); vm.enter_run(shape, vm.prop_count(oi), if at == NONE { NONE.to_u64() } else { at.to_u64() }) }
     if vm.objs[oi].kind is .Array { .. } && vm.prop_count(oi) == 0 {
         if vm.proto_at(oi) is .Obj(p) { vm.jit.words[WORDS_ARRAY.to_u64()] = p.to_u64() | (shape.to_u64() << 32) }
     }
@@ -282,6 +379,7 @@ pub fn Vm.jit_enter_class(mut vm: Vm, v: Value) -> bool needs { Units } {
 pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_clear_places()
     let table = Native.words_at(mut vm.jit.places, 0, 0)
+    vm.jit.runs_at = Native.words_at(mut vm.jit.runs, 0, 0)
     vm.jit.look_up = a.here()
     a.push(RSI)
     vm.jit_shared_search(mut a, LOOK_GET)
@@ -507,11 +605,15 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, digits: u64
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_array.to_u8())
     a.jcc(CC_E, array)
     let plain = a.label()
+    let given = a.label()
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_E, plain)
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_arguments.to_u8())
     a.jcc(CC_NE, if own || sets { zero } else { typed })
+    a.jmp(given)
     a.bind(plain)
+    if !own { vm.jit_shared_run(mut a, sets, zero) }
+    a.bind(given)
     a.or32_i(RCX, (NAME_INDEX | (if sets { NAME_SET } else { 0 })).cast_signed())
     a.jmp_to(named)
     a.bind(symbol)
