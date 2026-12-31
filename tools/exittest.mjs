@@ -82,6 +82,15 @@ const OTHERS = {
   Map: 'let s = 0; const M = new Map([[1, 2]]); function a(i) { s += M.get(i & 1) ?? 0; }',
   instanceof: 'let s = 0; class Q {} const q = new Q(); function a(i) { s += q instanceof Q ? 1 : 0; }',
   'switch of text': 'let s = 0; const V = ["a", "b", "c"]; function a(i) { switch (V[i % 3]) { case "a": s++; break; case "b": s += 2; break; default: s += 3; } }',
+  'symbol as condition': 'let s = 0; const V = [Symbol(), undefined]; function a(i) { s += V[i & 1] ? 1 : 2; }',
+  'typeof a symbol': 'let s = 0; const V = [Symbol(), 1]; function a(i) { if (typeof V[i & 1] === "symbol") s++; }',
+  'pop of nothing': 'let s = 0; const A = []; function a(i) { if (A.pop() === undefined) s++; }',
+  'shift of nothing': 'let s = 0; const A = []; function a(i) { if (A.shift() === undefined) s++; }',
+  'filter(Boolean)': 'let s = 0; const V = ["a", "", {}, 0]; function a(i) { s = V.filter(Boolean).length; }',
+  'parseInt of a number': 'let s = 0; function a(i) { s = parseInt(i / 3 + 1, 10); }',
+  'Math.random': 'let s = 0; function a(i) { s = Math.random(); }',
+  'slice of arguments': 'let s = 0; function g() { return Array.prototype.slice.call(arguments, 1); } function a(i) { s = g(i, 1, 2).length; }',
+  'Array.from(arguments)': 'let s = 0; function g() { return Array.from(arguments); } function a(i) { s = g(i, 1, 2).length; }',
   'optional call': 'let s = 0; const O = { f() { return 1; } }; function a(i) { s += O.f?.() + (O.g?.() ?? 1); }',
 };
 for (const [name, code] of Object.entries(OTHERS)) programs.set(name, code);

@@ -795,9 +795,16 @@ pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
 pub fn Vm.jit_args_list(mut vm: Vm, mut c: Jc, base: u64, id: u32, x: u64, from: u64, through: u32, pops: u64) -> u32 needs { Units } {
     let p = vm.intr[I_ARRAY_PROTO]
     let o = c.object(x)
-    if o == NONE || p == NONE || c.guess(x) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 { return NONE }
-    let n = if through == NONE { vm.args_in_line(o) } else { vm.args_count(o) }
-    let shape = vm.shape_of(o)
+    if p == NONE || c.guess(x) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 { return NONE }
+    let (n, shape) = (NONE, NONE)
+    if o != NONE {
+        n = if through == NONE { vm.args_in_line(o) } else { vm.args_count(o) }
+        shape = vm.shape_of(o)
+    } else if c.args_made.0 != NONE && c.identity(x) == c.args_made.0 && (through != NONE || vm.raw_kinds().kinds & RAW_ARRAY != 0) {
+        // it was just made here, of as many as there are now
+        n = c.args_made.1
+        shape = c.args_made.2
+    }
     if n == NONE || n > LIST_MOST || shape <= DICT_SHAPE { return NONE }
     if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) || (through != NONE && !c.need_native(base + 1, through)) || !c.need(x, TY_OBJ) { return NONE }
     let l = c.l
@@ -833,7 +840,7 @@ pub fn Vm.jit_args_list(mut vm: Vm, mut c: Jc, base: u64, id: u32, x: u64, from:
     for j in 0..count {
         c.a.fload(0, value_place(l, s, RAX, (from + j).to_u32()))
         c.a.fstore(mem(RBP, (j * 8).to_i32()), 0)
-        like.push(vm.prop_value(o.to_u64(), from + j))
+        like.push(if o != NONE { vm.prop_value(o.to_u64(), from + j) } else { vm.stack[vm.frames[vm.frames.len() - 1].base.to_u64() + from + j] })
     }
     c.pops(pops)
     let made = c.push_new_array()
@@ -1435,8 +1442,12 @@ pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.load64(n, mem(d, elems + 8))
     c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
     c.a.jcc(CC_NE, slow)
+    // (undefined if there is nothing)
+    c.a.imm(RAX, Cell.of(.Undef).bits.cast_signed())
+    c.a.from_bits(v, RAX)
     c.a.sub_i(n, 1)
-    c.a.jcc(CC_B, slow)
+    let nothing = c.a.label()
+    c.a.jcc(CC_B, nothing)
     c.a.mov(RCX, n)
     c.a.shl_i(RCX, 3)
     c.a.add_m(RCX, mem(d, elems))
@@ -1445,6 +1456,7 @@ pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.fload(v, mem(RCX, 0))
     c.a.store64(mem(d, elems + 8), n)
     c.a.store32(mem(d, l.array_len.to_i32()), n)
+    c.a.bind(nothing)
     c.drop_lengths()
     c.pops(2)
     c.push_pack(v, sample)
@@ -1475,8 +1487,12 @@ pub fn Vm.jit_take_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.load64(n, mem(d, elems + 8))
     c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
     c.a.jcc(CC_NE, slow)
+    // (undefined if there is nothing)
+    c.a.imm(RAX, Cell.of(.Undef).bits.cast_signed())
+    c.a.from_bits(v, RAX)
     c.a.sub_i(n, 1)
-    c.a.jcc(CC_B, slow)
+    let done = c.a.label()
+    c.a.jcc(CC_B, done)
     c.a.cmp_i(n, SHIFT_MOST)
     c.a.jcc(CC_A, slow)
     c.a.load64(RCX, mem(d, elems))
@@ -1487,7 +1503,6 @@ pub fn Vm.jit_take_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.store32(mem(d, l.array_len.to_i32()), n)
     // the others move down
     let more = c.a.label()
-    let done = c.a.label()
     c.a.mov(RAX, n)
     c.a.shl_i(RAX, 3)
     c.a.jcc(CC_E, done)
@@ -1880,6 +1895,20 @@ priv fn Jc.push_new_array(mut c: Jc) -> u32 {
     id
 }
 
+/// The shapes of `arguments` with 0, 1 and up to `most` of them. Empty if there are none for one.
+priv fn Vm.shapes_of_args(mut vm: Vm, strict: bool, most: u32) -> Vec<u32> {
+    let shapes: Vec<u32> = []
+    let begun = vm.root_shape(.Obj(vm.intr[I_OBJECT_PROTO]), 0)
+    for i in 0..most + 1 {
+        let made = begun
+        for k in [(PropKey.Atom(A_LENGTH), F_HIDDEN), (PropKey.Sym(SYM_ITERATOR), F_HIDDEN), (PropKey.Atom(A_CALLEE), if strict { F_ACCESSOR } else { F_HIDDEN })] { made = vm.next_shape(made, k.0, k.1) }
+        if made <= DICT_SHAPE { return [] }
+        shapes.push(made)
+        begun = vm.next_shape(begun, .Idx(i), F_DEFAULT)
+    }
+    shapes
+}
+
 /// `arguments` of a function that does not tie it to its parameters, as `Vm.make_arguments`.
 pub fn Vm.jit_arguments(mut vm: Vm, mut c: Jc) -> u32 {
     let frame = vm.frames[vm.frames.len() - 1]
@@ -1893,15 +1922,8 @@ pub fn Vm.jit_arguments(mut vm: Vm, mut c: Jc) -> u32 {
     if strict { thrower = vm.thrower_pair() }
     // up to `most` are taken here: each number of them makes another shape
     let most = std.num.max(argc, 5)
-    let shapes: Vec<u32> = []
-    let begun = vm.root_shape(.Obj(p), 0)
-    for i in 0..most + 1 {
-        let made = begun
-        for k in [(PropKey.Atom(A_LENGTH), F_HIDDEN), (PropKey.Sym(SYM_ITERATOR), F_HIDDEN), (PropKey.Atom(A_CALLEE), if strict { F_ACCESSOR } else { F_HIDDEN })] { made = vm.next_shape(made, k.0, k.1) }
-        if made <= DICT_SHAPE { return c.step() }
-        shapes.push(made)
-        begun = vm.next_shape(begun, .Idx(i), F_DEFAULT)
-    }
+    let shapes = vm.shapes_of_args(strict, most)
+    if shapes.len() == 0 { return c.step() }
     let l = c.l
     c.vacate()
     let slow = c.other_way()
@@ -1954,6 +1976,7 @@ pub fn Vm.jit_arguments(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.pop(RSI)
     c.push_reg(TY_OBJ, RSI)
     let id = c.name_made_here(c.top())
+    c.args_made = (id, argc, shapes[argc.to_u64()])
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
     c.pc + 1
 }
