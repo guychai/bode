@@ -74,3 +74,10 @@ console.log(both(tag), '|', both(one));
   const call = (o, k, x) => o[k](x), m = { get f() { return function (x) { return this === m ? x + 1 : 'wrong'; }; } }, over = Object.create(m);
   console.log(hot(call, m, 'f', 1), hot(call, over, 'f', 1));
 }
+// getters by name of several classes at one place
+{
+  const make = (n) => new (Function('n', 'return class K' + n + ' { get q() { return n + (this.own ?? 0); } }')(n))(), list = Array.from({ length: 12 }, (_, i) => Object.assign(make(i), i % 5 === 4 ? { own: 100 } : {}));
+  for (const n of [1, 2, 3, 4, 5, 12]) { const f = Function('o', 'return o.q'), g = Function('l', 'n', 'let s = 0; for (let i = 0; i < 4000; i++) s += l[i % n].q; return s'); let s = 0; for (let i = 0; i < 4000; i++) s += f(list[i % n]); console.log(n, s, g(list, n)); }
+  const two = [make(1), make(2)], h = (o) => o.q; let s = ''; for (let i = 0; i < 6000; i++) { if (i === 3000) Object.defineProperty(Object.getPrototypeOf(two[1]), 'q', { get() { return 7; }, configurable: true }); if (i === 4000) Object.defineProperty(two[0], 'q', { value: 'own' }); if (i === 5000) Object.setPrototypeOf(two[1], null); const v = h(two[i & 1]); if (i % 1000 > 997) s += v + ' '; }
+  console.log(s);
+}
