@@ -1,0 +1,85 @@
+/// The memory of `--secure-heap`: private keys of Diffie-Hellman and ECDH lie there instead of among other buffers.
+///
+/// One region per engine, made when the first key asks for it: locked, so that it is never written to swap, left out of core dumps, and with
+/// a page before and behind it that nobody can touch. Each key is an ArrayBuffer of its own over a part of it, and the collector zeroes the
+/// part when it frees the buffer. Arithmetic works on copies elsewhere, as OpenSSL's does in part. Unaudited, like all cryptography here.
+namespace bode
+
+priv const SECURE_PAGE: u64 = 4096
+
+/// `blocks` are the parts that are taken, in the order of their places: where, how long, and the slot of the buffer.
+pub struct SecureHeap { base: u64 = 0, size: u64 = 0, blocks: Vec<(u64, u64, u32)> = [], failed: bool = false }
+
+/// 1 when the region is there, 2 when it is but could not be locked, 0 when there is none.
+priv fn Vm.secure_start(mut vm: Vm, size: u64) -> u64 needs { Io } {
+    if vm.node.secure.base != 0 { return 1 }
+    if vm.node.secure.failed || size < 16 || size > (1u64 << 40) || !foreign_bytes_work() { vm.node.secure.failed = true; return 0 }
+    let room = (size + SECURE_PAGE - 1) & ~(SECURE_PAGE - 1)
+    let at = Libc.mmap_at(0, room + 2 * SECURE_PAGE, 0, 0x4022, -1, 0)
+    if at >= 0xFFFFFFFFFFFFF000 { vm.node.secure.failed = true; return 0 }
+    // in the place of the middle: private, without a file, fixed and locked
+    let state: u64 = 1
+    if Libc.mmap_at(at + SECURE_PAGE, room, 3, 0x2032, -1, 0) != at + SECURE_PAGE {
+        state = 2
+        if Libc.mmap_at(at + SECURE_PAGE, room, 3, 0x32, -1, 0) != at + SECURE_PAGE {
+            let _ = Libc.munmap_at(at, room + 2 * SECURE_PAGE)
+            vm.node.secure.failed = true
+            return 0
+        }
+    }
+    if Native.madvise(at + SECURE_PAGE, room, 16) != 0 { state = 2 }
+    vm.node.secure.base = at + SECURE_PAGE
+    vm.node.secure.size = size
+    state
+}
+
+/// The first gap of that length: its place, and where in `blocks` it comes.
+priv fn SecureHeap.gap(h: SecureHeap, n: u64) -> (u64, u64)? {
+    let from: u64 = 0
+    for i in 0..h.blocks.len() {
+        let (at, len, _) = h.blocks[i]
+        if at - from >= n { return .Some((from, i)) }
+        from = at + len
+    }
+    if h.size - from >= n { .Some((from, h.blocks.len())) } else { .None }
+}
+
+/// The part of a buffer that is gone, zeroed.
+pub fn Vm.secure_free(mut vm: Vm, slot: u32, mut bytes: Vec<u8>) {
+    for i in 0..vm.node.secure.blocks.len() {
+        if vm.node.secure.blocks[i].2 != slot { continue }
+        for k in 0..bytes.len() { bytes[k] = 0 }
+        let _ = try vm.node.secure.blocks.remove(i)
+        return
+    }
+}
+
+pub fn Vm.secure_end(mut vm: Vm) needs { Libc } {
+    if vm.node.secure.base == 0 { return }
+    let room = (vm.node.secure.size + SECURE_PAGE - 1) & ~(SECURE_PAGE - 1)
+    let _ = Libc.munmap_at(vm.node.secure.base - SECURE_PAGE, room + 2 * SECURE_PAGE)
+    vm.node.secure.base = 0
+}
+
+/// secureHeap(): how many bytes are taken. secureHeap(0, size): makes the region, see `secure_start`. secureHeap(n, least): an ArrayBuffer of n bytes there, or undefined.
+pub fn Vm.sys_secure(mut vm: Vm, base: u64, argc: u64) -> Value needs { Io } {
+    if argc == 0 {
+        let used: u64 = 0
+        for (_, len, _) in vm.node.secure.blocks { used += len }
+        return .Num(used.to_f64())
+    }
+    let n = vm.int_arg(base, argc, 0).cast_unsigned()
+    let second = vm.int_arg(base, argc, 1).cast_unsigned()
+    if n == 0 { return .Num(vm.secure_start(second).to_f64()) }
+    if vm.node.secure.base == 0 || n > vm.node.secure.size { return .Undef }
+    let step = if second > 16 && second <= vm.node.secure.size { second } else { 16 }
+    let len = (n + step - 1) / step * step
+    let found = vm.node.secure.gap(len)
+    // keys that nobody has any more may still have their places
+    if found is .None { vm.full_gc(); found = vm.node.secure.gap(len) }
+    let .Some((at, i)) = found else { return .Undef }
+    let slot = vm.buf_new(foreign_bytes(vm.node.secure.base + at, n))
+    vm.bufs.foreign.insert(slot, NONE)
+    let _ = try vm.node.secure.blocks.insert(i, (at, len, slot))
+    .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: n, resizable: false }, vm.proto_of(I_ARRAY_BUFFER_PROTO), CLASS_OBJECT))
+}
