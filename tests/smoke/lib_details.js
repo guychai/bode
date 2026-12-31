@@ -86,6 +86,12 @@ process.env.NODE_DEBUG = 'mine';
 now('NODE_DEBUG set by the program', () => util.debuglog('mine').enabled);
 now('_extend, the last key first', () => util._extend({ z: 1 }, { a: 1, b: 2 }));
 
+// process, os
+now('userInfo, any encoding', () => Buffer.from(require('os').userInfo({ encoding: 'hex' }).username, 'hex').toString() === require('os').userInfo().username);
+for (const o of [{ ref: 1 }, { [Symbol.for('nodejs.ref')]: 5, ref: () => {} }, { [Symbol.for('nodejs.ref')]: 0, ref() { this.seen = true; } }]) now('process.ref', () => { process.ref(o); return o.seen; });
+now('setgroups, all are looked at first', () => process.setgroups(['no such group', {}]));
+{ const flags = process.allowedNodeEnvironmentFlags; now('allowedNodeEnvironmentFlags', () => [flags.keys === flags.values, flags[Symbol.iterator] === flags.values, flags.has('_r'), show(flags.values()).slice(0, 14)]); }
+
 now('dgram, connect to null', () => { const s = require('dgram').createSocket('udp4'); try { s.connect(1, null); } finally { s.close(); } });
 
 // zlib
