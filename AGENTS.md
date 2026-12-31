@@ -120,6 +120,7 @@ node tools/wycheproof.mjs                                 # the published vector
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
+node tools/bench/connections.mjs --bin ./old --bin ./bode --bin node   # what connections cost at both ends: handshakes of TLS, answers over https and HTTP/2, messages of WebSockets
 node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
 node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a request waits for the collector where many objects live, at work and at rest
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js

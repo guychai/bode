@@ -5,9 +5,10 @@
 /// much data: ECB, CBC, CTR and GCM. Everything else about a cipher (its keys, its last block, its tag) stays where it was.
 namespace bode
 
-/// Where the code is; all zero without it.
+/// Where the code is; all zero without it. `wide`: the processor does two blocks at once (VAES and VPCLMULQDQ), which CTR and GHASH use for sixteen blocks and more;
+/// GHASH then needs sixteen powers of H instead of eight.
 @derive(Copy)
-pub struct AesKit { tried: bool = false, ready: bool = false, encrypt: u64 = 0, decrypt: u64 = 0, ctr: u64 = 0, cbc_enc: u64 = 0, cbc_dec: u64 = 0, ghash: u64 = 0 }
+pub struct AesKit { tried: bool = false, ready: bool = false, encrypt: u64 = 0, decrypt: u64 = 0, ctr: u64 = 0, cbc_enc: u64 = 0, cbc_dec: u64 = 0, ghash: u64 = 0, wide: bool = false }
 
 /// What the code gets: addresses of the round keys, the data, the chaining block and the powers of H, and two numbers.
 priv const K_KEYS: i32 = 0
@@ -26,6 +27,19 @@ priv const AESENCLAST: u32 = 0x0F38DD
 priv const AESDEC: u32 = 0x0F38DE
 priv const AESDECLAST: u32 = 0x0F38DF
 priv const PCLMUL: u32 = 0x0F3A44
+// the same for 32 bytes (Asm.wide)
+priv const W_XOR: u32 = 0x101EF
+priv const W_ADD: u32 = 0x101FE
+priv const W_SHUFFLE: u32 = 0x10200
+priv const W_AESENC: u32 = 0x102DC
+priv const W_AESENCLAST: u32 = 0x102DD
+priv const W_CLMUL: u32 = 0x10344
+priv const W_LOAD: u32 = 0x2016F
+priv const W_STORE: u32 = 0x2017F
+/// 16 bytes into both halves; y as the upper half of x; the upper half of a register (which comes first here), as 16 bytes
+priv const W_TWICE: u32 = 0x1025A
+priv const W_INSERT: u32 = 0x10338
+priv const W_UPPER: u32 = 0x10339
 
 /// Loads the arguments: the keys to rdi, the rounds * 16 to r8, the data to rdx, the number of blocks to rcx, the chaining block to rsi.
 priv fn aes_enter(mut a: Asm) {
@@ -87,6 +101,70 @@ priv const KIT_ECB: u8 = 0
 priv const KIT_CTR: u8 = 1
 priv const KIT_CBC: u8 = 2
 
+/// CTR for as long as there are sixteen blocks. xmm15 counts, xmm13 turns bytes round, and xmm12 is one.
+priv fn ctr_wide(mut a: Asm) {
+    let rest = a.label()
+    a.cmp_i(RCX, 16)
+    a.jcc(CC_B, rest)
+    // two counters, one ahead of the other, which go on by two
+    a.fmov(14, 15)
+    a.vec(PADDD, 14, 12)
+    a.vec(PADDD, 12, 12)
+    a.wide_n(W_INSERT, 15, 15, 14, 1)
+    a.wide_n(W_INSERT, 12, 12, 12, 1)
+    a.wide_n(W_INSERT, 13, 13, 13, 1)
+    let again = a.label()
+    a.bind(again)
+    a.wide_m(W_TWICE, 14, 0, RDI, 0)
+    for i in 0..8u8 { a.wide(W_SHUFFLE, i, 15, 13); a.wide(W_ADD, 15, 15, 12); a.wide(W_XOR, i, i, 14) }
+    // r10 goes through the keys up to the last one, at r11
+    a.mov(R10, RDI)
+    a.mov(R11, RDI)
+    a.add(R11, R8)
+    a.add_i(R10, 16)
+    let round = a.label()
+    a.bind(round)
+    a.wide_m(W_TWICE, 14, 0, R10, 0)
+    for i in 0..8u8 { a.wide(W_AESENC, i, i, 14) }
+    a.add_i(R10, 16)
+    a.cmp(R10, R11)
+    a.jcc(CC_NE, round)
+    a.wide_m(W_TWICE, 14, 0, R10, 0)
+    for i in 0..8u8 {
+        a.wide(W_AESENCLAST, i, i, 14)
+        a.wide_m(W_XOR, i, i, RDX, i.to_i32() * 32)
+        a.wide_m(W_STORE, i, 0, RDX, i.to_i32() * 32)
+    }
+    a.add_i(RDX, 256)
+    a.sub_i(RCX, 16)
+    a.cmp_i(RCX, 16)
+    a.jcc(CC_AE, again)
+    a.wide_end()
+    a.bind(rest)
+}
+
+/// The products of a step of GHASH over sixteen blocks at rdx, added up as `ghash_step` leaves them to `ghash_fold`.
+priv fn ghash_wide(mut a: Asm) {
+    a.wide_n(W_INSERT, 13, 13, 13, 1)
+    for i in 0..3u8 { a.wide(W_XOR, i, i, i) }
+    for i in 0..8i32 {
+        a.wide_m(W_LOAD, 3, 0, RDX, i * 32)
+        a.wide(W_SHUFFLE, 3, 3, 13)
+        // the upper half of ymm15 is zero
+        if i == 0 { a.wide(W_XOR, 3, 3, 15) }
+        // the powers lie the other way round: H^(16 - 2i) for the first block of the two, and the one below it
+        a.wide_m(W_TWICE, 4, 0, R9, (15 - 2 * i) * 16)
+        a.wide_mn(W_INSERT, 4, 4, R9, (14 - 2 * i) * 16, 1)
+        for (part, to) in [(0x00u8, 0u8), (0x11, 1), (0x10, 2), (0x01, 2)] {
+            a.wide_n(W_CLMUL, 5, 3, 4, part)
+            a.wide(W_XOR, to, to, 5)
+        }
+    }
+    for i in 0..3u8 { a.wide_n(W_UPPER, i, 0, i + 3, 1) }
+    a.wide_end()
+    for i in 0..3u8 { a.vec(PXOR, i, i + 3) }
+}
+
 /// One step of GHASH over `n` blocks at rdx, with xmm15 as state (its bytes the other way round) and the powers of H at r9, H itself first.
 priv fn ghash_step(mut a: Asm, n: u8) {
     // xmm0, 1 and 2: the low, high and middle parts of the sum of products
@@ -102,6 +180,10 @@ priv fn ghash_step(mut a: Asm, n: u8) {
             a.vec(PXOR, to, 5)
         }
     }
+    ghash_fold(mut a)
+}
+/// The state from the sum of products.
+priv fn ghash_fold(mut a: Asm) {
     a.fmov(3, 2)
     a.vec_shift(0x0F73, 7, 3, 8)
     a.vec_shift(0x0F73, 3, 2, 8)
@@ -149,9 +231,9 @@ priv fn ghash_step(mut a: Asm, n: u8) {
 }
 
 /// The code for a place in memory, or none when the labels do not work out.
-pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
+pub fn aes_code(at: u64, wide: bool) -> std.Option<(Vec<u8>, AesKit)> {
     let a = Asm.at(at)
-    let kit = AesKit { tried: true, ready: true }
+    let kit = AesKit { tried: true, ready: true, wide }
     let turn = a.label()
     let one = a.label()
     a.bind(turn)
@@ -175,6 +257,7 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
     a.load128_l(12, one)
     a.load128(15, mem(RSI, 0))
     a.vec(PSHUFB, 15, 13)
+    if wide { ctr_wide(mut a); a.load128_l(12, one) }
     aes_loops(mut a, KIT_CTR, true)
     a.vec(PSHUFB, 15, 13)
     a.store128(mem(RSI, 0), 15)
@@ -212,9 +295,20 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
     a.load128_l(13, turn)
     a.load128(15, mem(RSI, 0))
     a.vec(PSHUFB, 15, 13)
+    let sixteens = a.label()
     let eights = a.label()
     let ones = a.label()
     let done = a.label()
+    if wide {
+        a.bind(sixteens)
+        a.cmp_i(RCX, 16)
+        a.jcc(CC_B, eights)
+        ghash_wide(mut a)
+        ghash_fold(mut a)
+        a.add_i(RDX, 256)
+        a.sub_i(RCX, 16)
+        a.jmp(sixteens)
+    }
     a.bind(eights)
     a.cmp_i(RCX, 8)
     a.jcc(CC_B, ones)
@@ -239,7 +333,7 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
 }
 
 /// Runs `code` over the whole blocks of `data`.
-pub fn aes_run(code: u64, mut keys: [u8], rounds: u64, mut data: [u8], mut chain: [u8], mut powers: [u8]) needs { Native } requires chain.len == 16 && keys.len >= rounds * 16 + 16 && powers.len >= 128 {
+pub fn aes_run(code: u64, mut keys: [u8], rounds: u64, mut data: [u8], mut chain: [u8], mut powers: [u8]) needs { Native } requires chain.len == 16 && keys.len >= rounds * 16 + 16 && powers.len >= 256 {
     if data.len < 16 { return }
     let w: [u64; 6] = [Native.place_of(mut keys, 0, 0), rounds, Native.place_of(mut data, 0, 0), data.len / 16, Native.place_of(mut chain, 0, 0), Native.place_of(mut powers, 0, 0)]
     let _ = Native.call2(code, Native.words_at(mut w, 0, 0), 0)
@@ -255,22 +349,13 @@ pub fn Vm.aes_kit(mut vm: Vm) -> AesKit needs { Io } {
     let at = Libc.mmap_at(0, 8192, 3, 0x22, -1, 0)
     if at == 0xFFFFFFFFFFFFFFFF { return vm.node.kit }
     vm.node.own.regions.push((at, 8192))
-    // which instructions there are: rbx is the caller's
-    let q = Asm.at(at)
-    q.push(RBX)
-    q.imm(RAX, 1)
-    q.data(0x0F)
-    q.data(0xA2)
-    q.mov32(RAX, RCX)
-    q.pop(RBX)
-    q.ret()
-    let _ = Native.copy_in(at, q.code.view_of(), q.code.len())
-    if Native.mprotect(at, 8192, 5) != 0 { return vm.node.kit }
-    let has = Native.call0(at)
     // carry-less products, byte shuffles, AES
     let wanted: u64 = (1 << 1) | (1 << 9) | (1 << 25)
-    if has & wanted != wanted { return vm.node.kit }
-    let .Some((code, kit)) = aes_code(at) else { return vm.node.kit }
+    if vm.cpu_features(at, 1, RCX) & wanted != wanted { return vm.node.kit }
+    // the last two for 32 bytes at once; with AVX2 all of bode is built
+    let both: u64 = (1 << 9) | (1 << 10)
+    let wide = vm.cpu_features(at, 0, RAX) >= 7 && vm.cpu_features(at, 7, RCX) & both == both
+    let .Some((code, kit)) = aes_code(at, wide) else { return vm.node.kit }
     if code.len() > 8192 || Native.mprotect(at, 8192, 3) != 0 { return vm.node.kit }
     let _ = Native.copy_in(at, code.view_of(), code.len())
     if Native.mprotect(at, 8192, 5) != 0 { return vm.node.kit }
