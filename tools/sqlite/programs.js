@@ -199,7 +199,7 @@ const kinds = {
     const fill = (t, m) => { const c = cols(t).length || 1; run(`${numbers(rnd(50), m)} INSERT ${of(['', '', '', 'OR IGNORE', 'OR REPLACE', 'OR FAIL'])} INTO ${q(t)} SELECT ${/rtree/.test(t.sql) ? ['i', ...Array.from({ length: c - 1 }, (_, k) => `i + ${k}`)].join() : Array.from({ length: c }, (_, k) => of(['i', `'w' || (i % ${3 + k})`, `'w3 v' || i`, "hex(zeroblob(i * 5))"])).join()} FROM n`); };
     // (a trigger in temp names no table: a rename in another database changes such a name in SQLite, whichever table it means)
     const make = () => {
-      const d = of(['main', 'main', 'main', 'o', 'temp']), name = `t${n++ % 12}`, t = any(tables());
+      const d = of(['main', 'main', 'main', 'o', 'temp']), name = d === 'temp' && !rnd(4) ? any(tables().filter((t) => t.d !== 'temp')).name : `t${n++ % 12}`, t = any(tables());
       switch (rnd(12)) {
         case 0: run(`CREATE TABLE ${d}.${name}(a INTEGER PRIMARY KEY${way()} AUTOINCREMENT, b UNIQUE${way()}, c${rnd(3) ? ` UNIQUE${way()}` : ''})`); break;
         case 1: run(`CREATE TABLE ${d}.${name}(a, b, c, PRIMARY KEY(b, a)${way()}, UNIQUE(c, a)${way()}) WITHOUT ROWID`); break;
@@ -214,8 +214,19 @@ const kinds = {
       }
       fill({ name, d, sql: names('table').find((x) => x.name === name && x.d === d)?.sql ?? '' }, 1 + rnd(60));
     };
-    // (has a table with an index the name of one in temp? SQLite 3.54 then takes that one for the index: VACUUM leaves the table without, and renaming or dropping anything fails if it is virtual)
-    const hidden = (kind = () => true) => { const all = tables(); return names('index').some((x) => x.sql && x.d !== 'temp' && all.some((t) => t.d === 'temp' && kind(t) && new RegExp(`\\bON "?${t.name}\\b`, 'i').test(x.sql))); };
+    // (has a table with an index the name of one in temp? SQLite 3.54 then takes that one for the index: VACUUM fails or leaves the table without, and renaming or dropping anything can fail)
+    const hidden = (d) => { const all = tables(); return names('index').some((x) => x.sql && x.d !== 'temp' && (!d || x.d === d) && all.some((t) => t.d === 'temp' && new RegExp(`\\bON "?${t.name}\\b`, 'i').test(x.sql))); };
+    // VACUUM in that case: what it gives and whether the database is as before, in a line that sqlitefuzz.mjs knows. The program ends with it, as the two go on with other files; Node looks at the one that is left
+    const vacuum = (sql, d) => {
+      const rows = (ask) => { try { return db.prepare(ask).all().map((o) => JSON.stringify(Object.values(o).map(val))).sort(); } catch (e) { return [e.message]; } };
+      const schema = () => rows(`SELECT type, tbl_name, name, sql FROM ${d}.sqlite_schema`), contents = () => JSON.stringify(tables().filter((t) => t.d === d).map((t) => [t.name, rows(`SELECT * FROM ${q(t)}`)]));
+      const was = schema(), had = contents(), temp = tables().filter((t) => t.d === 'temp').map((t) => t.name); let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; }
+      const is = schema(), lost = was.filter((l) => !is.includes(l)).map((l) => JSON.parse(l));
+      const how = contents() !== had || is.some((l) => !was.includes(l)) ? 'changed' : !lost.length ? 'as before' : lost.every(([type, of]) => type === 'index' && temp.includes(of)) ? 'without the indexes' : 'changed';
+      lines.push(`HIDDEN ${sql} -> ${r}, ${how}`); s.whole(db); db.close();
+      const from = d === 'o' ? other : at; if (from !== ':memory:') { fs.mkdirSync(`${dir}/files`, { recursive: true }); fs.copyFileSync(from, `${dir}/files/${seed}.db`); }
+      s.clean();
+    };
     for (let i = 4 + rnd(6); i > 0; i--) make();
     look();
     for (let i = 14 + rnd(16); i > 0; i--) {
@@ -223,11 +234,11 @@ const kinds = {
       switch (rnd(18)) {
         case 0: case 1: case 2: run(`DROP TABLE ${q(t)}`); break;
         case 3: { const type = of(['view', 'index', 'trigger', 'index']), x = any(names(type).filter((x) => x.sql)); run(`DROP ${type} ${q(x)}`); break; }
-        case 4: case 5: if (!hidden(virtual)) run(`ALTER TABLE ${q(t)} RENAME TO ${rnd(3) ? `t${n++ % 12}` : `"n ${n++}"`}`); break;
-        case 6: if (c.length && !hidden(virtual)) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
-        case 7: if (c.length && !hidden(virtual)) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
+        case 4: case 5: if (!hidden()) run(`ALTER TABLE ${q(t)} RENAME TO ${rnd(3) ? `t${n++ % 12}` : `"n ${n++}"`}`); break;
+        case 6: if (c.length && !hidden()) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
+        case 7: if (c.length && !hidden()) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
         case 8: run(`ALTER TABLE ${q(t)} ADD COLUMN c${n++} DEFAULT ${of(['5', "'w3'", 'NULL'])}`); break;
-        case 9: case 10: { const sql = `${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`; if (!hidden()) run(sql); break; }
+        case 9: case 10: { const pragma = rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `, d = rnd(4) ? 'main' : 'o', sql = `${pragma}VACUUM${d === 'o' ? ' o' : ''}`; if (!db.isTransaction && hidden(d)) { vacuum(sql, d); return; } run(sql); break; }
         case 11: if (!tx) { run('BEGIN'); tx = true; } else { run(of(['COMMIT', 'ROLLBACK'])); tx = false; } break;
         case 12: run(`SAVEPOINT x; DROP TABLE ${q(t)}; ${rnd(2) ? 'CREATE TABLE sx(a UNIQUE); ' : ''}ROLLBACK TO x; RELEASE x`); break;
         case 13: run(of(['REINDEX', 'ANALYZE', 'PRAGMA incremental_vacuum', 'PRAGMA o.incremental_vacuum'])); break;
@@ -277,7 +288,7 @@ const kinds = {
     db.close(); s.clean();
   },
 };
-/** What is in the copies that `alters` left in the folder of a program: said by Node of both. */
+/** What is in the copies that `alters` and `schemas` left in the folder of a program: said by Node. */
 function files() {
   for (const f of fs.readdirSync(dir).sort()) {
     const db = new DatabaseSync(`${dir}/${f}`, { readOnly: true }), ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };

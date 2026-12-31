@@ -30,8 +30,11 @@ const run = (file, argv, seconds = 200) => new Promise((resolve) => {
   p.stdout.setEncoding('utf8').on('data', (d) => { out += d; }); p.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
   p.on('error', (e) => { err += e.message; }); p.on('close', (code, signal) => { clearTimeout(t); resolve({ out, err, code, signal }); });
 });
-let bad = 0;
+let bad = 0, faults = 0;
 const report = (text) => { if (++bad <= show) console.log(text); };
+
+/** A fault of SQLite 3.54: VACUUM makes the indexes of the new file again and finds a table of TEMP that has the name of the one that is meant. If that has no such columns, VACUUM fails, else the index is lost. Is this that, and bode right? */
+const tempFault = (want, got) => /^HIDDEN .*VACUUM( o)? -> ((virtual tables may not be indexed|no such column: .+), as before|ok, without the indexes)$/.test(want) && got === want.replace(/ -> .*/, ' -> ok, as before');
 
 /** Ten seeds at a time, each kind with both programs. */
 async function compare(kind, seeds, dir) {
@@ -41,9 +44,14 @@ async function compare(kind, seeds, dir) {
     const [x, y] = await Promise.all([0, 1].map(async (i) => { const d = path.join(dir, `${i}`, 'files'), r = await run(process.execPath, [programs, 'files', d]); fs.rmSync(d, { recursive: true, force: true }); return (r.out + r.err).trimEnd().split('\n'); })), at = x.findIndex((l, i) => l !== y[i]);
     if (at >= 0 || x.length !== y.length) report(`alters, what Node reads in a file:\n  written by Node: ${x[at]}\n  written by bode: ${y[at]}`);
   }
+  if (kind === 'schemas') {
+    const d = path.join(dir, '1', 'files');
+    if (fs.existsSync(d)) for (const l of (await run(process.execPath, [programs, 'files', d]).then((r) => (r.out + r.err).trimEnd().split('\n')))) if (!/^\d+\.db ok /.test(l)) report(`schemas, what Node reads in a file that bode has made with VACUUM: ${l}`);
+    for (const i of [0, 1]) fs.rmSync(path.join(dir, `${i}`, 'files'), { recursive: true, force: true });
+  }
   const parts = (r) => r.out.split('== ').slice(1).map((t) => t.trimEnd().split('\n')), n = parts(a), o = parts(b);
   n.forEach((want, i) => {
-    const got = o[i] ?? [], at = want.findIndex((l, j) => l !== got[j]);
+    const got = o[i] ?? [], at = want.findIndex((l, j) => { if (l === got[j]) return false; if (!tempFault(l, got[j])) return true; faults++; return false; });
     if (at < 0 && got.length === want.length) return;
     report(`${kind}, seed ${seeds[i]}, step ${at}:\n  ${want.slice(Math.max(1, at - 4), at).join('\n  ')}\n  Node: ${want[at]}\n  bode: ${got[at] ?? (b.err.slice(-800) || b.signal || 'nothing')}`);
   });
@@ -121,5 +129,5 @@ for (const kind of args.length ? args : known) {
   else for (let i = 0; i < count; i += 10) work.push((dir) => compare(kind, Array.from({ length: Math.min(10, count - i) }, (_, j) => first + i + j), path.join(dir, kind)));
 }
 try { await Promise.all(Array.from({ length: jobs }, async (_, i) => { while (work.length) await work.shift()(path.join(tmp, `${i}`)); })); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
-console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'} (--seed ${first})`);
+console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'}${faults ? `, ${faults} times VACUUM went wrong in Node by a fault of SQLite with TEMP tables` : ''} (--seed ${first})`);
 process.exitCode = bad ? 1 : 0;
