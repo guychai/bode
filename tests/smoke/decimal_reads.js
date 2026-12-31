@@ -23,3 +23,7 @@ const show = (f) => { const r = []; for (let k = 0; k < 40; k++) for (const x of
 console.log(show((x) => parseFloat(x)), '|', show((x) => Number(x)), '|', show((x) => parseInt(x)));
 const numbers = (l) => { let s = 0; for (let k = 0; k < 300; k++) for (const x of l) { const v = parseFloat(x); s += v; if (Object.is(v, -0)) s = NaN; } return s; };
 console.log(numbers([1.5, 2, -0, 0.25, 1e-3]), numbers([1, 2, 3]));
+// JSON has a grammar of its own: no zeros before, nothing without digits on both sides of the point
+const json = [...texts, '0.0000000000000000001', '-0.0000000000000000001', '0.1234567890123456789', '0.12345678901234567890', '1.0000000000000000000', '00', '-00.5', '01.5', '0.5', '0.', '-0.5e1', '0e5', '1E-2', '1.5E+3', '1.5e', '-'];
+const parsed = json.map((t) => { try { return told(JSON.parse(t)); } catch (e) { return `${e.name}: ${e.message}`; } });
+console.log(parsed.reduce(mix, 7), parsed.slice(0, 24).join('|'), parsed.slice(-16).join('|'), JSON.stringify(JSON.parse(`{"a":[1.5,-0.25,0.0,12345678901234567.5 , -7],"b":0.1}`)));
