@@ -242,11 +242,10 @@ function differences(name, node, bode) {
 }
 
 if (o.in) {
-  if (!OVERLAYS) { console.error('--in needs a bubblewrap with overlays, 0.11 or later'); process.exit(2); }
   const { tree } = await prepare(o.in);
   for (const [who, exe] of [['node', NODE], ['bode', o.bin]]) {
     console.log(`--- ${who}`);
-    const r = spawnSync('bwrap', [...sandbox({ exe, tree, env: { ...SUITES[o.in].env, SUITE_RESULTS: '/tmp/results' } }), '--', ...names], { stdio: ['ignore', 'inherit', 'inherit'], timeout: LIMIT * 1000, killSignal: 'SIGKILL' });
+    const r = spawnSync('bwrap', [...sandbox({ exe, tree, keep: true, env: { ...SUITES[o.in].env, SUITE_RESULTS: '/tmp/results' } }), '--', ...names], { stdio: ['ignore', 'inherit', 'inherit'], timeout: LIMIT * 1000, killSignal: 'SIGKILL' });
     console.log(`--- exit ${r.status ?? r.signal}`);
   }
   process.exit();
