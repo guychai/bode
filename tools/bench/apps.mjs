@@ -197,7 +197,8 @@ async function sampled(name) {
     const keys = [...new Set(got.flat().flatMap((t) => [...t[what].keys()]))].map((k) => [k, Math.max(...bins.map((_, b) => value(b, what, k, 'all')))]).filter(([, v]) => v >= 0.05).sort((x, y) => y[1] - x[1]).slice(0, rows);
     if (keys.length === 0) return;
     console.log(`\n${`${name}: ${what}`.padEnd(64)}${bins.map((_, b) => columns.map((c) => (columns.length > 1 ? c : `(${b + 1})`).padStart(10)).join('')).join('  |')}`);
-    for (const [k] of keys) console.log(`${k.slice(-62).padEnd(64)}${bins.map((_, b) => columns.map((c) => value(b, what, k, c).toFixed(2).padStart(10)).join('')).join('  |')}`);
+    // (files end with what tells them apart, names of C++ begin with it)
+    for (const [k] of keys) console.log(`${(what === 'others' ? k.slice(0, 62) : k.slice(-62)).padEnd(64)}${bins.map((_, b) => columns.map((c) => value(b, what, k, c).toFixed(2).padStart(10)).join('')).join('  |')}`);
   };
   console.log(`\n${name}, microseconds of a request: ${bins.map((b, i) => `(${i + 1}) ${b}`).join(', ')}`);
   print('layers', COLUMNS, o.layers);
