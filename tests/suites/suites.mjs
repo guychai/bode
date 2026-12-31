@@ -415,6 +415,7 @@ export const SUITES = {
   runners: { version: 'TypeScript, bundlers, watchers', files: 'runners', run: [['program', 'run.sh']], limit: 600 },
   data: { version: 'libraries for databases', files: 'data', run: [['program', 'run.sh']], limit: 600 },
   net: { version: 'servers and clients of many protocols', files: 'net', run: [['program', 'run.sh']], limit: 600 },
+  kinds: { version: 'code generators, parsers, what patches require', files: 'kinds', run: [['program', 'run.sh']], limit: 600 },
   browsers: { version: 'puppeteer-core, playwright-core', files: 'browsers', run: [['program', 'run.sh']] },
   apps: { version: 'next, astro, vite, vitepress', files: 'apps', run: [['program', 'run.sh']], limit: 600 },
 };

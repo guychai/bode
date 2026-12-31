@@ -49,6 +49,20 @@ function lintTables(texts) {
   return problems;
 }
 
+/** Numbers of the functions of `sys` that two have, or that call_native() takes for the stubs of V8's functions. */
+function lintNumbers(texts) {
+  const problems = [], taken = new Map(), all = [...texts.values()].join('\n');
+  const number = (name) => +(new RegExp(`const ${name}: u32 = (\\d+)`).exec(all)?.[1] ?? NaN);
+  const base = number('N_NODE'), first = number('N_V8_TRAP') - base, last = number('N_V8_CALL') - base;
+  if (!(first <= last)) return ['the numbers of the stubs of V8 are not found'];
+  for (const [, name, id] of (texts.get('node_bind.blood') ?? '').matchAll(/\("(\w+)", (\d+)\)/g)) {
+    if (+id >= first && +id <= last) problems.push(`src/node_bind.blood: sys.${name} has the number ${id}, which belongs to the stubs of V8's functions`);
+    if (taken.has(id)) problems.push(`src/node_bind.blood: sys.${name} has the number of sys.${taken.get(id)}`);
+    taken.set(id, name);
+  }
+  return problems;
+}
+
 /** What is wrong, a line for each. */
 export function lintSource(dir = src) {
   const problems = [], words = [], texts = new Map();
@@ -66,7 +80,7 @@ export function lintSource(dir = src) {
       }
     });
   }
-  return [...problems, ...lintTables(texts)];
+  return [...problems, ...lintNumbers(texts), ...lintTables(texts)];
 }
 
 /** Ends the program if there is something. */
