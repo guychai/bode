@@ -1,8 +1,9 @@
 /// SHA-384 and SHA-512 as machine code written at run time, for processors with AVX2, BMI1 and BMI2.
 ///
 /// The loop in crypto_hash.blood, and the one of Blood's library, stay for other processors and for `--jitless`, and give the same. Without these instructions they
-/// take up to twice as long. Two blocks go side by side through the message schedule, one in each half of the 32 bytes of a register, and one after the other
-/// through the rounds. Nothing here depends on the message but how many blocks it has.
+/// take up to twice as long. Two blocks go through the message schedule side by side, one in each half of the 32 bytes of a register, while the rounds of the first
+/// one run: other parts of the processor do that, so it costs nearly nothing. The second block then has only its rounds. Within a round the order of the sums counts:
+/// what comes from the newest number is added last, as the next round waits for that. Nothing here depends on the message but how many blocks it has.
 namespace bode
 
 /// Where the code is; zero without it.
@@ -13,6 +14,7 @@ pub struct ShaKit { tried: bool = false, wide: u64 = 0 }
 priv const OLD_RSP: i32 = 1280
 priv const DATA: i32 = 1288
 priv const LEFT: i32 = 1296
+priv const LAST: i32 = 1304
 priv const FRAME: i32 = 1344
 
 /// The registers of the vectors that are none of the schedule's.
@@ -21,6 +23,7 @@ priv const T2: u8 = 11
 priv const T3: u8 = 12
 priv const T4: u8 = 13
 priv const TURN: u8 = 9
+priv const EIGHTH: u8 = 8
 
 /// An instruction with three operands (`Asm.vex`).
 priv fn Asm.vex_rr(mut a: Asm, map: u8, pp: u8, wide: bool, long: bool, op: u8, reg: u8, second: u8, rm: u8) {
@@ -46,62 +49,90 @@ priv fn Asm.vshr(mut a: Asm, d: u8, s: u8, n: u8) { a.vex_rr(1, 1, false, true, 
 priv fn Asm.vshl(mut a: Asm, d: u8, s: u8, n: u8) { a.vex_rr(1, 1, false, true, 0x73, 6, d, s); a.data(n) }
 priv fn Asm.vjoin(mut a: Asm, d: u8, hi: u8, lo: u8) { a.vex_rr(3, 1, false, true, 0x0F, d, hi, lo); a.data(8) }
 
-/// The row of the frame at `to` + `at`: register `x` plus the constants at r12 + `at` / 2.
+/// The row of the frame at `to` + `at`: register `x` plus the constants at rsi + `at` / 2.
 priv fn Asm.sha_row(mut a: Asm, x: u8, to: u8, at: i32) {
-    a.vex_m(2, 1, true, 0x5A, T1, 0, R12, at / 2)
+    a.vex_m(2, 1, true, 0x5A, T1, 0, RSI, at / 2)
     a.vadd(T1, T1, x)
     a.vex_m(1, 2, true, 0x7F, T1, 0, to, at)
 }
 
-/// All rounds of the block whose sums begin `lane` bytes into each row.
-priv fn Asm.sha_rounds(mut a: Asm, lane: i32) {
+/// Row `j` of the next eight: register j, which holds the numbers of sixteen places before.
+priv fn Asm.sha_step(mut a: Asm, j: u8) {
+    a.vjoin(T1, (j + 1) & 7, j)
+    a.vjoin(T2, (j + 5) & 7, (j + 4) & 7)
+    let before = (j + 7) & 7
+    a.vadd(j, j, T2)
+    // turned by 1 and by 8, and shifted by 7
+    a.vshr(T2, T1, 7)
+    a.vshr(T3, T1, 1)
+    a.vshl(T4, T1, 63)
+    a.vex_rr(2, 1, false, true, 0x00, T1, T1, EIGHTH)
+    a.vxor(T2, T2, T3)
+    a.vxor(T1, T1, T4)
+    a.vxor(T1, T1, T2)
+    a.vadd(j, j, T1)
+    // turned by 19 and by 61, and shifted by 6
+    a.vshr(T1, before, 6)
+    a.vshl(T3, before, 3)
+    a.vshr(T4, before, 19)
+    a.vxor(T1, T1, T3)
+    a.vxor(T1, T1, T4)
+    a.vshl(T3, T3, 42)
+    a.vshr(T4, T4, 42)
+    a.vxor(T1, T1, T3)
+    a.vxor(T1, T1, T4)
+    a.vadd(j, j, T1)
+    a.sha_row(j, RBP, 256 + j.to_i32() * 32)
+}
+
+/// `n` rounds, 8 or 16, whose sums are at rbp + `lane`; with `steps` after each two of them a row of the schedule for sixteen rounds later, which other parts of the processor do.
+priv fn Asm.sha_some(mut a: Asm, n: u64, lane: i32, steps: bool) {
     let names: [u8; 8] = [RAX, RBX, RCX, RDX, R8, R9, R10, R11]
-    for i in 0..8u64 { a.load64(names[i], mem(RDI, i.to_i32() * 8)) }
-    a.lea(RBP, mem(RSP, lane))
-    a.lea(RSI, mem(RSP, lane + 1280))
     // the bits in which the second and the third of the eight numbers are not the same
     let (differ, last) = (R15, R14)
-    a.mov(differ, RBX)
-    a.xor64(differ, RCX)
-    let again = a.label()
-    a.align()
-    a.bind(again)
-    for i in 0..8u64 {
+    for i in 0..n {
         // after each round the numbers move on by one name
         let r: [u8; 8] = [0; 8]
-        for k in 0..8u64 { r[k] = names[(k + 8 - i) & 7] }
+        for k in 0..8u64 { r[k] = names[(k + 16 - i) & 7] }
         let (x, y, e, h) = (r[0], r[1], r[4], r[7])
-        a.add_m(h, mem(RBP, (i / 2).to_i32() * 32 + (i & 1).to_i32() * 8))
-        a.rotate_x(true, R12, e, 14)
+        // what comes from `e` last: the number before has just been made, and all others wait for it
+        a.add_m(h, mem(RBP, lane + (i / 2).to_i32() * 32 + (i & 1).to_i32() * 8))
+        a.andn(R13, e, r[6])
+        a.rotate_x(true, R12, e, 41)
+        a.add(h, R13)
         a.rotate_x(true, R13, e, 18)
         a.xor64(R12, R13)
-        a.rotate_x(true, R13, e, 41)
+        a.rotate_x(true, R13, e, 14)
         a.xor64(R12, R13)
-        a.add(h, R12)
-        a.mov(R12, e)
-        a.and64(R12, r[5])
-        a.andn(R13, e, r[6])
-        a.add(h, R12)
+        a.mov(R13, e)
+        a.and64(R13, r[5])
         a.add(h, R13)
-        a.add(r[3], h)
-        a.rotate_x(true, R12, x, 28)
-        a.rotate_x(true, R13, x, 34)
-        a.xor64(R12, R13)
-        a.rotate_x(true, R13, x, 39)
-        a.xor64(R12, R13)
         a.add(h, R12)
+        a.add(r[3], h)
         // what most of the three have: the second, but where it differs from both others
         a.mov(last, x)
         a.xor64(last, y)
         a.and64(differ, last)
         a.xor64(differ, y)
         a.add(h, differ)
+        a.rotate_x(true, R12, x, 39)
+        a.rotate_x(true, R13, x, 34)
+        a.xor64(R12, R13)
+        a.rotate_x(true, R13, x, 28)
+        a.xor64(R12, R13)
+        a.add(h, R12)
         std.mem.swap(mut differ, mut last)
+        if steps && i & 1 == 1 { a.sha_step((i / 2).to_u8()) }
     }
-    a.add_i(RBP, 128)
-    a.cmp(RBP, RSI)
-    a.jcc(CC_NE, again)
-    for i in 0..8u64 { a.add_to(mem(RDI, i.to_i32() * 8), names[i]) }
+}
+/// The state in the registers, and back.
+priv fn Asm.sha_begin(mut a: Asm) {
+    for (i, r) in [(0i32, RAX), (1, RBX), (2, RCX), (3, RDX), (4, R8), (5, R9), (6, R10), (7, R11)] { a.load64(r, mem(RDI, i * 8)) }
+    a.mov(R15, RBX)
+    a.xor64(R15, RCX)
+}
+priv fn Asm.sha_end(mut a: Asm) {
+    for (i, r) in [(0i32, RAX), (1, RBX), (2, RCX), (3, RDX), (4, R8), (5, R9), (6, R10), (7, R11)] { a.add_to(mem(RDI, i * 8), r) }
 }
 
 /// Code that takes the addresses of the state and of whole blocks, and their number, which is not 0.
@@ -109,10 +140,13 @@ priv fn sha512_code(at: u64) -> std.Option<(Vec<u8>, u64)> {
     let a = Asm.at(at)
     let sums = a.label()
     let turn = a.label()
+    let eighth = a.label()
     a.bind(sums)
     for x in SHA512_K { for k in 0..8u32 { a.data(((x >> (k * 8)) & 255).to_u8()) } }
     a.bind(turn)
     for i in 0..16u8 { a.data(i ^ 7) }
+    a.bind(eighth)
+    for i in 0..16u8 { a.data((i & 8) | ((i + 1) & 7)) }
     a.align()
     let start = a.here()
     let kept: [u8; 6] = [RBX, RBP, R12, R13, R14, R15]
@@ -137,58 +171,46 @@ priv fn sha512_code(at: u64) -> std.Option<(Vec<u8>, u64)> {
     a.bind(both)
     a.address(R12, turn)
     a.vex_m(2, 1, true, 0x5A, TURN, 0, R12, 0)
-    a.address(R12, sums)
+    a.vex_m(2, 1, true, 0x5A, EIGHTH, 0, R12, 16)
+    a.mov(RBX, RSI)
+    a.address(RSI, sums)
     for j in 0..8u8 {
         let from = j.to_i32() * 16
-        a.vex_m(1, 2, false, 0x6F, j, 0, RSI, from)
+        a.vex_m(1, 2, false, 0x6F, j, 0, RBX, from)
         a.vex_m(3, 1, true, 0x38, j, j, RCX, from)
         a.data(1)
         a.vex_rr(2, 1, false, true, 0x00, j, j, TURN)
         a.sha_row(j, RSP, j.to_i32() * 32)
     }
-    a.lea(RBP, mem(RSP, 256))
-    a.lea(RSI, mem(RSP, 1280))
+    // the first block, and the schedule of both
+    a.lea(RBP, mem(RSP, 0))
+    a.lea(R12, mem(RSP, 1024))
+    a.store64(mem(RSP, LAST), R12)
+    a.sha_begin()
     let again = a.label()
     a.align()
     a.bind(again)
-    a.add_i(R12, 128)
-    for j in 0..8u8 {
-        a.vjoin(T1, (j + 1) & 7, j)
-        a.vjoin(T2, (j + 5) & 7, (j + 4) & 7)
-        let before = (j + 7) & 7
-        a.vadd(j, j, T2)
-        // turned by 1 and by 8, and shifted by 7
-        a.vshr(T2, T1, 7)
-        a.vshl(T3, T1, 56)
-        a.vshr(T1, T1, 1)
-        a.vxor(T2, T2, T1)
-        a.vshr(T1, T1, 7)
-        a.vxor(T2, T2, T3)
-        a.vshl(T3, T3, 7)
-        a.vxor(T2, T2, T1)
-        a.vxor(T2, T2, T3)
-        a.vadd(j, j, T2)
-        // turned by 19 and by 61, and shifted by 6
-        a.vshr(T1, before, 6)
-        a.vshl(T3, before, 3)
-        a.vshr(T4, before, 19)
-        a.vxor(T1, T1, T3)
-        a.vxor(T1, T1, T4)
-        a.vshl(T3, T3, 42)
-        a.vshr(T4, T4, 42)
-        a.vxor(T1, T1, T3)
-        a.vxor(T1, T1, T4)
-        a.vadd(j, j, T1)
-        a.sha_row(j, RBP, j.to_i32() * 32)
-    }
+    a.sha_some(16, 0, true)
+    a.add_i(RSI, 128)
     a.add_i(RBP, 256)
-    a.cmp(RBP, RSI)
+    a.cmp_m(RBP, mem(RSP, LAST))
     a.jcc(CC_NE, again)
-
-    a.sha_rounds(0)
+    a.sha_some(16, 0, false)
+    a.sha_end()
     a.add64_mi(mem(RSP, LEFT), -1)
     a.jcc(CC_E, end)
-    a.sha_rounds(16)
+    // the second block
+    a.lea(RBP, mem(RSP, 0))
+    a.lea(RSI, mem(RSP, 1280))
+    a.sha_begin()
+    let more = a.label()
+    a.align()
+    a.bind(more)
+    a.sha_some(8, 16, false)
+    a.add_i(RBP, 128)
+    a.cmp(RBP, RSI)
+    a.jcc(CC_NE, more)
+    a.sha_end()
     a.add64_mi(mem(RSP, DATA), 256)
     a.add64_mi(mem(RSP, LEFT), -1)
     a.jcc(CC_NE, two)
