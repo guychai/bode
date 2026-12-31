@@ -162,7 +162,13 @@ class Maker {
     const r = this.r, name = () => r.of(['p', 'p', 'q', 'u']), v = () => r.of(['j', 'j * 1.5', '-0', '(j + 1) | 0', 'x', 'undefined', 'null', '{ a: j, b: 1 }', '{ b: j, a: 2, z: 3 }', 'one', 'two', '"t"', 'j & 1 ? one : j']);
     const from = () => r.of(['one', 'one', 'two', 'two', 'j & 1 ? one : two', 'few[j % 4]', 'o', 'null', '{ p: j }', `{ ${name()}: ${v()}, ${name()}: ${v()} }`, 'a']);
     const part = () => r.of([() => `...${from()}`, () => `...${from()}`, () => `${name()}: ${v()}`, () => `${name()}: ${v()}`, () => `${name()}: ${v()}`, () => `[${r.of(['"p"', 'key', 'j & 1 ? "q" : "u"'])}]: ${v()}`, () => `get w() { return j; }`])();
-    const made = () => `{ ${Array.from({ length: 2 + r.int(4) }, part).join(', ')} }`, read = () => `a.${name()}`;
+    // (behind a spread or a computed name, V8 puts an accessor after the properties that follow it, and a name that comes twice where it is the second time, against the standard:
+    // accessors come last there, and names once)
+    const made = () => {
+      const l = Array.from({ length: 2 + r.int(4) }, part), at = l.findIndex((t) => t[0] === '.' || t[0] === '['), names = l.map((t) => /^\w+:/.exec(t)?.[0]);
+      if (at >= 0) { const late = l.filter((t, i) => i > at && (t[0] === 'g' || !names[i] || names.lastIndexOf(names[i]) === i)); l.splice(at + 1, l.length, ...late.sort((x, y) => (x[0] === 'g') - (y[0] === 'g'))); }
+      return `{ ${l.join(', ')} }`;
+    }, read = () => `a.${name()}`;
     const make = () => r.of([made, made, made, () => `Object.assign(${made()}, ${from()})`, () => `Object.assign(${made()}, ${from()}, ${made()})`, () => `(({ ${name()}, ...rest }) => rest)(${made()})`, () => `(({ p, q, ...rest }) => ({ p: ${v()}, ...rest, q, ...${from()} }))(${made()})`,
       () => `Object.defineProperty(${made()}, "p", { value: ${v()} })`, () => `new (class extends Made { p = ${v()}; ${r.of(['q', 'u', 'p'])} = ${v()}; constructor(...l) { super(...l); this.${name()} = ${v()}; } })(${v()})`])();
     const use = () => r.of([() => `n += Number(${read()}) || 1`, () => `n += ${read()}?.a | 0`, () => `n += ${read()}?.b | 0`, () => `t += typeof ${read()} + ${read()}`, () => `if (Object.is(${read()}, -0)) n += 7`, () => `a.${name()} = ${v()}`, () => `t += ${read()}?.z`, () => `Object.assign(a, ${from()})`, () => `delete a.${name()}`])();
@@ -203,7 +209,7 @@ class Maker {
     const buffer = (k) => (k.startsWith('Float') ? `(apart.${k} ??= new ArrayBuffer(24, { maxByteLength: 40 }))` : 'room');
     const views = r.chance(0.4) ? [r.of(kinds)] : Array.from({ length: 2 + r.int(4) }, () => r.of(kinds));
     return `${pad}{ const room = new ArrayBuffer(24, { maxByteLength: 40 }), apart = {}, views = [${views.map((k) => r.of([`new ${k}(${r.of([0, 5, 8, 16])}).fill(${r.int(300) - 90})`, `new ${k}(${buffer(k)}, 8, 1)`, `new ${k}(${buffer(k)})`, `${k}.from([1.5, -2, 300, 7e9])`])).join(', ')}${r.of(['', '', ', [1, , 3]', ', "text"', ', { 1: 5, "-1": 6 }'])}];\n`
-      + `${pad}  const go = (v, j) => { let t = 0, u, gone = 0, sum = 0; try { for (let i = ${r.of(['0', '0', '-2'])}; i < ${r.of(['v.length + 2', 'v.length + 1', '12', 'v.length'])}; i++) { ${Array.from({ length: 1 + r.int(4) }, use).join(' ')} } } catch (e) { gone = e.name; } return [t, String(u), gone, sum]; };\n`
+      + `${pad}  const go = (v, j) => { let t = 0, u, gone = 0, sum = 0; try { for (let i = ${r.of(['0', '0', '-2'])}; i < ${r.of(['v.length + 2', 'v.length + 1', '12', 'v.length'])}; i++) { ${Array.from({ length: 1 + r.int(4) }, use).join(' ')} if (i > 40) break; } } catch (e) { gone = e.name; } return [t, String(u), gone, sum]; };\n`
       + `${pad}  for (let j = 0; j < ${r.of([40, 120, 400])}; j++) { const v = views[j % views.length], a = go(v, j); if (j % 19 < 2) log(a.join(), typeof v === "object" ? Object.values(v).join() : v); } }\n`;
   }
   /** Numbers of all sizes, most with a fraction, as texts and back. */
@@ -866,7 +872,7 @@ class Maker {
     const own = [...vars, 'j'], step = () => r.of([() => change(own, 4).replace(/\bx\b/g, 'j'), () => change(own, 4).replace(/\bx\b/g, 'j'), () => `t += Number(${calls(own, 4)});`, () => `{ let u = j; const q = () => { u += 2; v += u; }; q(); ${r.of(['q();', 't += u;', ''])} }`, () => `{ const q = (x) => { ${r.of(vars)} += x; t += x; }; q(${e(own)}); }`,
       () => `if (j % 9 === 4) kept.push(() => ${r.of(['j++', 'u += j', 'v', 't'])});`, () => `if (kept.length > 6) t += Number(kept.shift()());`, () => `list.forEach((x) => { ${r.of(vars)} += x; });`, () => `for (let m = 0; m < 3; m++) { ${change(own, 4).replace(/\bx\b/g, 'm')} }`])();
     return `${pad}if (TURN) { const make = (text, other) => { let u = 0, v = 1, w = ${r.of(['2', '0.5', '2 ** 31 - 9', '"s"'])};\n${bodies}`
-      + `${pad}      const run = (n) => { let t = 0; const kept = [], list = [1, 2, 3]; for (let j = 0; j < n; j++) { ${Array.from({ length: 1 + r.int(4) }, step).join(' ')} if (typeof w === "string" && w.length > 90) w = 3; if (typeof v === "string" && v.length > 90) v = 4; if (typeof u === "string" && u.length > 90) u = 5; if (typeof t === "string") t = t.length; } return text + t + "," + kept.map((q) => q()); };\n`
+      + `${pad}      const run = (n) => { let t = 0; const kept = [], list = [1, 2, 3]; let left = 200; for (let j = 0; j < n && left-- > 0; j++) { ${Array.from({ length: 1 + r.int(4) }, step).join(' ')} if (typeof w === "string" && w.length > 90) w = 3; if (typeof v === "string" && v.length > 90) v = 4; if (typeof u === "string" && u.length > 90) u = 5; if (typeof t === "string") t = t.length; } return text + t + "," + kept.map((q) => q()); };\n`
       + `${pad}      return { f, g, run, told: () => [u, v, w].map(String).join() }; };\n${pad}  try { const one = make("some text", null), two = make("another", one); for (let i = 0; i < ${r.of([3, 30])}; i++) { log(one.run(${r.of([5, 30])}), two.run(${r.of([4, 40])}), one.told(), two.told()); } } catch (e) { log(String(e)); } }\n`;
   }
   /** Variables that are read for the last time as an operand that has to live on: over what the interpreter does, over calls, and while registers are short. */
