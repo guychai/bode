@@ -150,15 +150,13 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
             g.aggs[ag].fns[i].distinct = g.cursor()
             let c = g.coll(g.a.item(e.list, 0).e)
             let k = g.key(KeyInfo { coll: [if c < 0 { 0 } else { c.to_u8() }], order: [0], n: 1 })
-            g.op4(.OpenEphemeral, g.aggs[ag].fns[i].distinct, 0, 0, k)
-            let _ = g.plan("USE TEMP B-TREE FOR ${g.a.text(e.s)}(DISTINCT)")
+            g.aggs[ag].fns[i].open = g.op4(.OpenEphemeral, g.aggs[ag].fns[i].distinct, 0, 0, k)
         }
         if e.order != 0 {
             g.aggs[ag].fns[i].order_cur = g.cursor()
             let k0 = g.sort_key(e.order, 0)
             let k = g.key(move k0)
             g.op4(.SorterOpen, g.aggs[ag].fns[i].order_cur, g.a.len(e.order).to_i32() + g.a.len(e.list).to_i32(), 0, k)
-            let _ = g.plan("USE TEMP B-TREE FOR ${g.a.text(e.s)}(ORDER BY)")
         }
     }
     if group == 0 {
@@ -177,7 +175,9 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
             for f in g.aggs[ag].fns { if (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1 { seen = -1 } }
             if g.aggs[ag].cols.len() > 0 && seen == 0 { let used = false; for f in g.aggs[ag].fns { used = true }; seen = g.reg(); g.op(.Integer, 0, seen, 0) } else { seen = 0 }
             g.reset_acc(ag)
-            let w = g.where_begin(s.src, s.where_, minmax, 0, mm_flag, 0)?
+            let unlike = g.lone_distinct(ag, 0)
+            let w = g.where_begin(s.src, s.where_, minmax, unlike, mm_flag | (if unlike != 0 { W_WANT_DISTINCT } else { 0 }), 0)?
+            if unlike != 0 { g.distinct_comes(ag, w.distinct) }
             g.accumulate(ag, seen)?
             if minmax != 0 && w.ordered > 0 {
                 // the first row has the largest value; the smallest one comes after those that are NULL
@@ -213,7 +213,7 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
     let by_group = false
     if sort.on && g.a.len(sort.order) == g.a.len(group) {
         by_group = true
-        for i in 0..g.a.len(group) { if g.a.lists_same_item(sort.order, group, i) == false { by_group = false } }
+        for i in 0..g.a.len(group) { if !g.same_as_group(g.a.item(sort.order, i).e, group, i) { by_group = false } }
         if by_group { for i in 0..g.a.len(group) { g.a.lists[group.to_u64()].items[i].sort = g.a.item(sort.order, i).sort } }
     }
     let key = g.sort_key(group, 0)
@@ -224,8 +224,11 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
     g.op(.Integer, 0, have, 0)
     g.op(.Null, 0, amem, amem + n - 1)
     g.op(.Gosub, reset_ret, reset, 0)
-    let w = g.where_begin(s.src, s.where_, group, 0, W_GROUP | (if by_group { W_SORT_ORDER } else { 0 }), 0)?
+    let unlike = g.lone_distinct(ag, group)
+    let w = g.where_begin(s.src, s.where_, group, unlike, W_GROUP | (if by_group { W_SORT_ORDER } else { 0 }) | (if unlike != 0 { W_WANT_DISTINCT } else { 0 }), 0)?
     let sorted = w.ordered >= g.a.len(group)
+    // a sorter for the groups keeps no other order
+    if unlike != 0 && (sorted || w.distinct == WD_UNIQUE) { g.distinct_comes(ag, w.distinct) }
     let top: i32 = 0
     let done = g.label()
     let sort_open_p: i32 = -1
@@ -293,7 +296,33 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
 }
 /// A term of GROUP BY before it was analyzed.
 fn Gen.group_expr(g: Gen, e: u32) -> (u32, u32) { let i = g.group_copy.len(); while i > 0 { i -= 1; let (k, o) = g.group_copy[i]; if k == e { return (k, o) } }; (e, e) }
-fn Ast.lists_same_item(a: Ast, x: u32, y: u32, i: u64) -> bool { a.differ(a.item(x, i).e, a.item(y, i).e, -1) == 0 }
+/// Whether a term of ORDER BY, which was analyzed, is that term of GROUP BY.
+fn Gen.same_as_group(g: Gen, e: u32, group: u32, i: u64) -> bool {
+    let x = g.a.e(e)
+    if x.op == .AggCol && x.tab == -2 { return x.col == i.to_i32() }
+    let (_, o) = g.group_expr(g.a.item(group, i).e)
+    g.a.differ(e, o, -1) == 0
+}
+/// The only aggregate function, if it is f(DISTINCT x): the terms of GROUP BY and x, whose order the loops may give. 0: none.
+fn Gen.lone_distinct(mut g: Gen, ag: u64, group: u32) -> u32 {
+    if g.aggs[ag].fns.len() != 1 || g.aggs[ag].fns[0].distinct < 0 { return 0 }
+    let l: Vec<Item> = []
+    if group != 0 { for i in 0..g.a.len(group) { let (_, o) = g.group_expr(g.a.item(group, i).e); l.push(Item { e: g.a.copy_expr(o) }) } }
+    let x = g.a.item(g.a.e(g.aggs[ag].fns[0].e).list, 0).e
+    l.push(Item { e: g.agg_plain(g.a.copy_expr(x)) })
+    g.a.list_of(l)
+}
+/// The loops give the values of f(DISTINCT x) without or beside their like: no tree is needed.
+fn Gen.distinct_comes(mut g: Gen, ag: u64, mode: u8) {
+    if mode != WD_UNIQUE && mode != WD_ORDERED { return }
+    let f = g.aggs[ag].fns[0].clone()
+    let seen = if mode == WD_ORDERED { g.reg() } else { 0 }
+    g.aggs[ag].fns[0].mode = mode
+    g.aggs[ag].fns[0].seen = seen
+    g.code[f.open.to_u64()] = Ins { op: .Noop }
+    if f.empty > 0 { g.code[f.empty.to_u64()] = if seen > 0 { Ins { op: .Integer, p2: seen } } else { Ins { op: .Noop } } }
+    if f.note > 0 { g.code[f.note.to_u64()] = Ins { op: .Noop } }
+}
 
 /// The expression with columns read from their tables again.
 fn Gen.agg_plain(mut g: Gen, e: u32) -> u32 {
@@ -389,9 +418,16 @@ pub fn Gen.index_key(mut g: Gen, t: TabRef, i: u64) -> i32 {
 
 fn Gen.reset_acc(mut g: Gen, ag: u64) {
     if g.aggs[ag].n > 0 { g.op(.Null, 0, g.aggs[ag].first, g.aggs[ag].first + g.aggs[ag].n - 1) }
-    for f in g.aggs[ag].fns.clone() {
-        if f.distinct >= 0 { g.op(.ResetSorter, f.distinct, 0, 0) }
-        if f.order_cur >= 0 { g.op(.ResetSorter, f.order_cur, 0, 0) }
+    for i in 0..g.aggs[ag].fns.len() {
+        let f = g.aggs[ag].fns[i].clone()
+        if f.distinct >= 0 {
+            if f.mode == WD_ORDERED { g.op(.Integer, 0, f.seen, 0) }
+            else if f.mode != WD_UNIQUE {
+                g.aggs[ag].fns[i].empty = g.op(.ResetSorter, f.distinct, 0, 0)
+                g.aggs[ag].fns[i].note = g.plan("USE TEMP B-TREE FOR ${g.a.text(g.a.e(f.e).s)}(DISTINCT)")
+            }
+        }
+        if f.order_cur >= 0 { g.op(.ResetSorter, f.order_cur, 0, 0); let _ = g.plan("USE TEMP B-TREE FOR ${g.a.text(g.a.e(f.e).s)}(ORDER BY)") }
     }
 }
 fn AggFunc.clone_(f: AggFunc) -> AggFunc { f.clone() }
@@ -419,11 +455,7 @@ fn Gen.accumulate(mut g: Gen, ag: u64, seen: i32) needs { Sys } fails { SqlErr }
         } else if n > 0 { r = g.temp_range(n); g.exprs(e.list, r, false)? }
         if f.distinct >= 0 {
             if next == 0 { next = g.label() }
-            let t = g.temp()
-            g.op4(.Found, f.distinct, next, r + order_n, 1)
-            g.op(.MakeRecord, r + order_n, 1, t)
-            g.op(.IdxInsert, f.distinct, t, r + order_n)
-            g.free(t)
+            g.only_new(f.mode, f.distinct, f.seen, r + order_n, 1, e.list, next)
         }
         if f.order_cur >= 0 { g.op(.SorterInsert, f.order_cur, r, order_n + n); g.free_range(r, order_n + n) }
         else {

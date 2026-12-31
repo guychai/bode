@@ -24,8 +24,10 @@ pub struct VCur {
     /// The rowid to go to once a column is needed.
     deferred: bool = false
     target: i64 = 0
-    /// The record under the cursor and where its columns are, as far as they were looked for.
+    /// The record under the cursor and where its columns are, as far as they were looked for. Of a long one `row` has only the beginning.
     row: Vec<u8> = []
+    /// How long the record is.
+    size: u64 = 0
     /// It had one of more than 64 KB, whose memory is not kept.
     big: bool = false
     fresh: bool = false
@@ -60,6 +62,7 @@ fn VCur.clear(mut u: VCur) {
     u.at = 0
     u.head = 0
     u.body = 0
+    u.size = 0
     u.seq = 0
     u.rows = []
     u.pos = 0
@@ -188,7 +191,11 @@ fn Conn.finish_seek(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlE
     if c.bts[b].seek_row(mut v.cur[i].c, t)? != 0 { fail corrupt() }
     v.stat[4] += 0
 }
-/// Reads the record under a cursor, unless that has happened.
+/// Of a longer record only so many bytes are read until more is asked for: whoever wants one column of a large row should not
+/// pay for all the others, whose bytes may be in hundreds of pages.
+const ROW_WHOLE: u64 = 1024
+const ROW_START: u64 = 256
+/// Reads the record under a cursor, or its beginning with all of the header.
 fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr } {
     if v.cur[i].deferred { c.finish_seek(mut v, i)? }
     let row = std.mem.replace(mut v.cur[i].row, [])
@@ -200,13 +207,14 @@ fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr 
             // the row is gone
             if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true; v.cur[i].row = move row; return }
         }
-        c.bts[b].data(mut v.cur[i].c, mut row)?
-    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) } }
+        v.cur[i].size = c.bts[b].data_at(mut v.cur[i].c, 0, ROW_START, ROW_WHOLE, mut row)?
+    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) }; v.cur[i].size = row.len() }
     v.cur[i].types.clear()
     v.cur[i].offs.clear()
     if row.len() == 0 { v.cur[i].head = 0; v.cur[i].at = 0; v.cur[i].body = 0 }
     else {
         let (h, at) = varint(row.view_of(), 0)
+        if h > row.len() && h <= v.cur[i].size && h <= 98307 { row.clear(); let _ = c.bts[b].data_at(mut v.cur[i].c, 0, h, h, mut row)? }
         if h > row.len() || h > 98307 { v.cur[i].row = move row; fail corrupt() }
         v.cur[i].head = h
         v.cur[i].at = at
@@ -215,6 +223,17 @@ fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr 
     if row.len() > 65536 { v.cur[i].big = true }
     v.cur[i].row = move row
     v.cur[i].fresh = true
+}
+/// Reads what is missing of the record under a cursor.
+fn Conn.whole_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr } {
+    if !v.cur[i].fresh { c.load_row(mut v, i)? }
+    if v.cur[i].row.len() >= v.cur[i].size { return }
+    let row = std.mem.replace(mut v.cur[i].row, [])
+    let from = row.len()
+    let n = v.cur[i].size - from
+    let _ = c.bts[v.cur[i].bt].data_at(mut v.cur[i].c, from, n, n, mut row)?
+    if row.len() > 65536 { v.cur[i].big = true }
+    v.cur[i].row = move row
 }
 /// Finds out where column `k` of the record is; false if the record is shorter.
 @inline
@@ -231,27 +250,54 @@ fn VCur.find_col(mut u: VCur, k: u64) -> bool {
     true
 }
 /// Puts column `k` of the row of a cursor into register `to`: written there at once, since a value that is handed on goes through
-/// the memory twice. `other`: the constant for records that end before.
-fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64, to: u64, other: u64) needs { Sys } fails { SqlErr } {
+/// the memory twice. `other`: the constant for records that end before. `how`: not the value itself is wanted but what the instruction after it
+/// would make of it (COL_*), so that a large one need not be read.
+fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64, to: u64, other: u64, how: u8) needs { Sys } fails { SqlErr } {
+    if c.column_value(mut v, i, k, to, other, how)? { return }
+    if how != 0 { let z = c.about(v.r[to], how); v.r[to] = move z }
+}
+/// How to take a column: whether it is NULL, `typeof`, `length`, `octet_length`.
+pub const COL_NULL: u8 = 1
+pub const COL_TYPE: u8 = 2
+pub const COL_LENGTH: u8 = 3
+pub const COL_BYTES: u8 = 4
+fn Conn.about(c: Conn, v: Val, how: u8) -> Val {
+    match how { COL_NULL => if v is .Null { .Null } else { .Int(1) }, COL_TYPE => type_name(v), COL_LENGTH => length_of(v), _ => c.octets_of(v) }
+}
+@inline
+fn Conn.column_value(mut c: Conn, mut v: Vdbe, i: u64, k: u64, to: u64, other: u64, how: u8) -> bool needs { Sys } fails { SqlErr } {
     if v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0 {
         // of a record in a register: read there
         let x: Option<Val> = if v.r[v.cur[i].reg] is .Blob(d) { col_of(d.view_of(), k, v.cur[i].c.info.enc)? } else { .None }
         v.r[to] = match move x { .Some(y) => y, .None => if other != 0 { v.prog.vals[other].clone() } else { .Null } }
-        return
+        return false
     }
     if v.cur[i].kind == CK_ROWS {
         let p = v.cur[i].pos
         v.r[to] = if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { .Null } else { v.cur[i].rows[p][k].clone() }
-        return
+        return false
     }
-    if v.cur[i].null_row { v.r[to] = .Null; return }
-    if !v.cur[i].fresh { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { v.r[to] = .Null; return } }
-    if !v.cur[i].find_col(k) { v.r[to] = if other != 0 { v.prog.vals[other].clone() } else { .Null }; return }
+    if v.cur[i].null_row { v.r[to] = .Null; return false }
+    if !v.cur[i].fresh { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { v.r[to] = .Null; return false } }
+    if !v.cur[i].find_col(k) { v.r[to] = if other != 0 { v.prog.vals[other].clone() } else { .Null }; return false }
     let t = v.cur[i].types[k]
     let at = v.cur[i].offs[k]
     let n = serial_len(t)
-    if t > 0 && t < 10 && t != 7 && at + n <= v.cur[i].row.len() { v.r[to] = .Int(decode_int(v.cur[i].row.view_of(), t, at)); return }
-    v.r[to] = decode(v.cur[i].row.view_of(), t, at, v.cur[i].c.info.enc)
+    if t > 0 && t < 10 && t != 7 && at + n <= v.cur[i].row.len() { v.r[to] = .Int(decode_int(v.cur[i].row.view_of(), t, at)); return false }
+    let enc = v.cur[i].c.info.enc
+    if how != 0 && t >= 12 && at + n <= v.cur[i].size {
+        let blob = (t & 1) == 0
+        if how <= COL_TYPE || blob || how == COL_BYTES && enc == UTF8 {
+            v.r[to] = match how { COL_NULL => .Int(1), COL_TYPE => text_val(if blob { "blob" } else { "text" }), _ => .Int(n.to_i64()) }
+            return true
+        }
+    }
+    if at + n <= v.cur[i].row.len() || at + n > v.cur[i].size { v.r[to] = decode(v.cur[i].row.view_of(), t, at, enc); return false }
+    // it is behind what was read
+    let part = v.r[to].take_bytes()
+    let _ = c.bts[v.cur[i].bt].data_at(mut v.cur[i].c, at, n, n, mut part)?
+    v.r[to] = if t >= 12 && (t & 1) == 0 { .Blob(move part) } else if t >= 12 && enc == UTF8 { .Text(move part) } else { decode(part.view_of(), t, 0, enc) }
+    false
 }
 /// Column `k` of a record, or none if it ends before.
 fn col_of(rec: [u8], k: u64, enc: u8) -> Option<Val> fails { SqlErr } {
@@ -270,7 +316,7 @@ fn Val.take_bytes(mut v: Val) -> Vec<u8> {
 }
 /// The rowid at the end of an index entry.
 fn Conn.index_rowid(mut c: Conn, mut v: Vdbe, i: u64) -> i64 needs { Sys } fails { SqlErr } {
-    if !v.cur[i].fresh { c.load_row(mut v, i)? }
+    c.whole_row(mut v, i)?
     let _ = v.cur[i].find_col(1000000)
     let n = v.cur[i].types.len()
     if n == 0 { fail corrupt() }
@@ -355,10 +401,12 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
     loop {
         let pc = v.pc
         let o = v.prog.ops[pc]
+        // (read by itself: out of the copy the processor has it later, and it waits for this)
+        let what = v.prog.ops[pc].op
         let b = v.base
         v.pc = pc + 1
         v.stat[3] += 1
-        match o.op {
+        match what {
             .Init | .Goto => {
                 if o.p2 != 0 { v.pc = o.p2.to_u64() }
                 ticks += 1
@@ -509,7 +557,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .IfNotOpen => { if v.cur[v.cbase + o.p1.to_u64()].kind == CK_NONE { v.pc = o.p2.to_u64() } },
             .Column => {
                 let i = v.cbase + o.p1.to_u64()
-                c.column(mut v, i, o.p2.to_u64(), b + o.p3.to_u64(), o.p4.to_u64())?
+                c.column(mut v, i, o.p2.to_u64(), b + o.p3.to_u64(), o.p4.to_u64(), o.p5.to_u8())?
             },
             .TypeCheck => c.type_check(mut v, o)?,
             .Affinity => { for i in 0..o.p2.to_u64() { let a = v.prog.affs[o.p4.to_u64()][i]; if a > AFF_BLOB { apply_affinity(mut v.r[b + o.p1.to_u64() + i], a) } } },
@@ -719,7 +767,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let out = v.r[b + o.p2.to_u64()].take_bytes()
                 if v.cur[i].kind == CK_TREE && !v.cur[i].fresh && !v.cur[i].deferred && v.cur[i].c.state == CU_VALID { let bt = v.cur[i].bt; c.bts[bt].data(mut v.cur[i].c, mut out)? }
                 else {
-                    if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                    c.whole_row(mut v, i)?
                     out.push_bytes(v.cur[i].row.view_of())
                 }
                 v.r[b + o.p2.to_u64()] = .Blob(move out)
@@ -811,7 +859,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .IdxRowid => { let i = v.cbase + o.p1.to_u64(); if v.cur[i].null_row { v.r[b + o.p2.to_u64()] = .Null } else { let x = c.index_rowid(mut v, i)?; v.r[b + o.p2.to_u64()] = .Int(x) } },
             .IdxLE | .IdxGT | .IdxLT | .IdxGE => {
                 let i = v.cbase + o.p1.to_u64()
-                if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                c.whole_row(mut v, i)?
                 let k = b + o.p3.to_u64()
                 let r = record_cmp(v.cur[i].row.view_of(), v.r[k..k + o.p4.to_u64()], v.cur[i].c.info, 0)
                 let yes = match o.op { .IdxLE => r <= 0, .IdxGT => r > 0, .IdxLT => r < 0, _ => r >= 0 }
