@@ -2221,6 +2221,12 @@ what is known of the first value (nothing) made each `a + b` in the callback a w
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
+`replace` and `replaceAll` of a string with a function go the same way. A native function finds all matches before the first call and says where they are (`parts_to_put`; up to 127
+places machine code finds itself, `jit_shared_parts`), or that something is not as it was made, in which case the native `replace` does it all. The rest is a loop that joins the pieces, of which the callback becomes a part, for patterns with up to three groups and no names.
+
+**Names in `with`** (`jit_dyn.blood`), which templates are made of. `DynProbe` asks one object whether it has the name. That is told by its shape, as long as `vm.epoch` stays, and so is where the value lies;
+where it has not, nothing is left of the question but the look at the shape. Objects that are something special, those with `Symbol.unscopables` and dictionaries are for the interpreter (scope_dynamic.blood).
+
 **Proxies** (`jit_proxy.blood`). An access to a proxy with a trap `get`, `has` or `set` becomes a call of a small stand-in (`trapGet` and others), which calls the trap and then runs the instruction
 `Trapped`. That looks whether the target contradicts what the trap said; it cannot if no property of it has to stay, which `ShapeInfo.fixed` tells. Both are calls like any other and mostly become a
 part of the caller. Traces and profiles leave these stand-ins out, and so does `f.caller`. Each access compares the shape of the handler, which with `vm.epoch` tells whether there is a trap and where; a
@@ -2566,7 +2572,8 @@ A pattern in there only counts if its programs show a fault that is there: try a
 all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
+`BODE_JIT` is how many may be made. `map` prints address, length and function of each piece, for a profiler, and `ops` also where each
+instruction begins: `tools/bench/apps.mjs --layers` reads both.
 
 ## The event loop
 
