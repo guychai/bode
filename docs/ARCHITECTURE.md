@@ -1978,7 +1978,8 @@ rarely in the processor's caches. So code that calls a function it knows goes st
 either. Of most functions there is only ever one closure (`FuncProto.closures`, `jit_is_only`), and the number of that one says all: no other object gets it while there is code that
 compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
 functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
-door; a function without code has a door that leads to the interpreter.
+door; a function without code has a door that leads to the interpreter. A door belongs to one realm, as code does: contexts that ran the same script share its functions, and a caller of one context must
+not get into code of another one, which has that one's prototypes in it.
 The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
 
 The interpreter honours `Frame.ret`
