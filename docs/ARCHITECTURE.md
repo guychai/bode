@@ -1704,6 +1704,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   `late_options.js` start applications from snapshots with options that their snapshots were made without.
 - **Switches for globals** (`--experimental-websocket`, `--webstorage` and others) are a table in `lib/internal/globals.js`. It is gone through when the library loads and again in `renew`,
   where it changes only what differs. A new switch belongs there and in `renewed`; `tools/imagetest.mjs` has a list of options that must not lead to the slow start.
+- **What `--permission` checks has to be what is used.** The program can replace the methods of Buffer and `process.cwd()`, give a URL that is another one each time it is asked, and set every
+  property of a server. So a path is taken from its argument once (`getValidatedPath`, `guardedCall`), bytes are read with the helpers of `lib/internal/fs_utils.js` and not with Buffer's methods, and
+  `resolve` of `internal/process/permission` asks the system for the folder. What the library does later with a file, such as removing that of a local socket, it keeps in a WeakMap or a private field, never in a
+  property. `tests/smoke/permission_ways.js` tries the ways around.
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
