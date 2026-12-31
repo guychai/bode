@@ -1300,15 +1300,22 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **Files beside a database** (log, its index, journal) hold what is in it, so they get its permissions and, made by root, its owner (`os_open_beside`). A log that belongs to somebody else can be
   read without writing anything: through the index of a program that is at work with it (`Wal.shm_ro`), else through one of our own in memory, made anew when the log has grown (`Wal.aside`).
 - **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
-  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). One call of a native binds, runs and gives the result.
+  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). A `Vdbe` lies in a list of one, so that only a handle moves. One call of a native binds, runs and gives the result.
 - **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
-  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it.
+  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it. Entries of indexes do the same: `NoConflict` and `Found` note the key (`NEAR_KEY`),
+  and the `IdxInsert` of the same registers goes there. The free bytes of a page are counted, with the checks of its free blocks, once after it was read (`Page.free`); `new_cell` and `drop_cell` keep the number.
+- **Many rows are changed in one pass** (`Where.one_pass` 2), as in SQLite and in its order: the loop goes on from where `Insert` or `Delete` leaves its cursor, on the row or with its key. Not if the index of the loop
+  changes, nor with triggers, foreign keys or a subquery in `WHERE`: then the rowids are collected first. `DISTINCT` over an index with long runs of the same value searches for the next one (`Gen.told_by`).
 - **Registers are written in place.** A `Val` that a function gives back goes through the memory in parts and is read in one piece, which the processor waits for; so `Conn.column` gets the register and writes there.
 - **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
   a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
   database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
-- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
-  Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
+- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible, and `EXPLAIN QUERY PLAN` gives the same lines but for rare cases
+  (`tests/smoke/sqlite_plans.js`). It has no `STAT4`, and filters (`Filter`, `FilterAdd`) only before automatic indexes and sets of `IN`.
+- **A large row** is read only as far as somebody asks: `load_row` takes the beginning, `Conn.column` the rest of what it needs (`Bt.data_at`), and `length()`, `typeof()` and `IS NULL` of a
+  column do not read it at all (`COL_*` in `p5` of `Column`). So `row` may be shorter than `size`; whoever needs the whole record calls `Conn.whole_row`.
+  A record that lies in one page as a whole is not copied at all: `VCur.direct` says where in the page it begins, and `Conn.in_page` whether that still holds. Whoever reads columns asks `Conn.look` first.
+- **`ORDER BY` with `LIMIT`** keeps only the rows that can still be among the first (`SorterRoom`), and computes the columns of a row only if it is kept.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
   securely merges everything. FTS4's automerge joins whole levels. SQLite reads all of it, and the other way round.
 - **Not there**: extensions in C (`loadExtension()` fails), shared cache of databases in memory, the `memdb` VFS, and
@@ -1316,7 +1323,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
 - **Damaged files** are input like any other. A record is only read through what checks its header against the size of its cell
-  (`VCur.whole()` in `src/sql/vm.blood`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
+  (`VCur.find_col()` and `Bt.data_at()`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
   "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
   repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
   Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses. A page below a root that has no cells is damage too:
@@ -1738,7 +1745,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
-  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables have little room.
 - **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
   `need` ends the program if the image is not used, `check` compares the tables, those of each thread as well, with a sum of those that were written.
