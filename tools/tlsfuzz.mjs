@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A man in the middle damages TLS connections: bits turned, records lost, doubled, swapped, cut, lengths made huge, in the handshake and after it. Both ends are in one program, and the same is
 // done in Node. A connection has to end with an error of TLS or go on as if nothing was, both ends must come to their end, and what arrives must be the beginning of what was sent.
-// Which error it is may differ from Node's where the messages are not alike byte for byte; "WRONG" must never be there.
+// The messages of both are laid out alike, so the same byte is damaged; why an error may differ all the same is in `known`. "WRONG" must never be there.
 //
 //   node tools/tlsfuzz.mjs [--only 1.2|1.3] and the options of tools/fuzz_cases.mjs (needs third_party/node, for its keys)
 import fs from 'node:fs';
@@ -17,8 +17,8 @@ const TEXT = [Buffer.from('ask '.repeat(5)), Buffer.alloc(40000, 'answer ')];
 globalThis.play = (o, damage) => new Promise((done) => {
   const states = [], wrong = [];
   let open = 2, over = false;
-  /** Two ends of a line; what goes from end i passes through damage(i, record number, record). */
-  const ends = [0, 1].map((i) => new Duplex({ read() {}, final(cb) { cut(1 - i); cb(); }, destroy(e, cb) { cut(1 - i); cb(); }, write(b, enc, cb) { pass(i, b); setImmediate(cb); } }));
+  /** Two ends of a line; what goes from end i passes through damage(i, record number, record). What is written in pieces goes together, as on a socket: where Node's buffers end is not to be seen. */
+  const ends = [0, 1].map((i) => new Duplex({ read() {}, final(cb) { cut(1 - i); cb(); }, destroy(e, cb) { cut(1 - i); cb(); }, write(b, enc, cb) { pass(i, b); setImmediate(cb); }, writev(list, cb) { pass(i, Buffer.concat(list.map((x) => x.chunk))); setImmediate(cb); } }));
   const cut = (i) => setImmediate(() => { if (!ends[i].destroyed && !ends[i].over) { ends[i].over = true; ends[i].push(null); } });
   const held = [Buffer.alloc(0), Buffer.alloc(0)], count = [0, 0];
   // when nothing goes on the line any more, as something was lost, it is cut
@@ -71,8 +71,21 @@ function damage(r) {
   ])();
   return `let last, hold = 0; const f = (i, n, b) => { if (i === ${i} && n === ${n}) { ${change} } if (i === ${i} && hold) { hold = 0; return Buffer.concat([b, last]); } return b; };`;
 }
+/** What stays different, and why. */
+function known(a, b) {
+  const code = (side, t) => new RegExp(`${side} \\w+,\\d+,\\w+,(\\w*)`).exec(t)?.[1] ?? '', both = (t) => [code('client', t), code('server', t)];
+  const octets = (t) => t.replace(/ERR_SSL_(FIRST_OCTET_INVALID|LAST_OCTET_INVALID|SLEN_RECOVERY_FAILED|INVALID_PADDING|DATA_TOO_LARGE_FOR_MODULUS|BAD_SIGNATURE)/g, 'RSA');
+  if (octets(a) === octets(b)) return 'what is wrong first in a damaged RSA signature is up to chance';
+  const [ca, sa] = both(a), [cb, sb] = both(b);
+  const asn1 = /^ERR_SSL_(ASN1_LIB|WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|TYPE_NOT_CONSTRUCTED|NOT_ENOUGH_DATA|UNEXPECTED_EOC|\w*LENGTH_MISMATCH|FIELD_MISSING|BAD_OBJECT_HEADER|\w+_PADDING|ILLEGAL_\w+|INVALID_\w+|\w+_IS_WRONG_LENGTH|MSTRING_\w+|UNSUPPORTED_\w+)$/;
+  if ((cb === 'ERR_SSL_ASN1_LIB' && asn1.test(ca) && sa === sb) || (sb === 'ERR_SSL_ASN1_LIB' && asn1.test(sa) && ca === cb)) return 'OpenSSL says what its reader of ASN.1 stumbled over in a certificate';
+  if (/^ERR_SSL_(WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|NOT_ENOUGH_DATA)$/.test(ca) && (sa === sb || /^(ERR_SSL_(PROVIDER_SIGNATURE_FAILURE|BAD_SIGNATURE|DIGEST_CHECK_FAILED))?$/.test(sb))) return 'the names of authorities in a CertificateRequest are not read, as nobody can ask for them: the error is that of what follows';
+  if (cb === 'ERR_SSL_UNSOLICITED_EXTENSION') return 'an extension nobody asked for ends the connection (RFC 8446, section 4.2); OpenSSL passes over those that it does not know';
+  if (/^ERR_SSL_(BAD_LEGACY_VERSION|VERSION_TOO_LOW)$/.test(sa) && sa === sb) return 'the alert is in a record of a version that exists, not of the one from the damaged ClientHello';
+  return undefined;
+}
 await compare({
-  name: 'tlsfuzz', head: HEAD,
+  name: 'tlsfuzz', head: HEAD, known, again: 2,
   sources: (seed, cases) => {
     const r = new Random(seed);
     return Array.from({ length: cases }, () => {
