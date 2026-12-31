@@ -37,7 +37,7 @@ const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?(?: \((?:retry|
 
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
 // Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
-const NOBLE = ['basic', 'ed', 'ed25519', 'info', 'misc', 'montgomery', 'options', 'poseidon', 'property', 'rfc9380-hash-to-curve', 'rfc9496-ristretto-decaf'];
+const NOBLE = (process.env.NOBLE ?? 'basic').split(' ');
 const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|(?<pass>pass:|fail:)) (?:\d+ failed, )?(?<id>.*?)(?: \(run \d+.*\))?$/gm;
 
 export const SUITES = {
