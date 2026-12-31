@@ -11,7 +11,7 @@
 ///     debugBreak(place, on)
 ///     debugScripts(from): describes the scripts from that number on
 ///     debugStack(limit, until): the stack for messages
-///     debugFunction(f): script, line and column of its parameters, line and column of its source
+///     debugFunction(f): script, line and column of its parameters, line and column of its source, number of its code
 ///     profileStart(cpu, interval), profileStop(cpu): see profile.blood
 ///     heapSnapshot(head, tail, numbers): bytes
 ///     debugPure(...): code without side effects
@@ -19,7 +19,7 @@
 ///     heapObject(id): object of a snapshot
 ///     debugSource(script): its text
 ///     debugPrivates(o): name, value, getter, setter of its private members ...
-///     debugPlace(v, thrown): script, line, column where v was thrown last; or function, this, state and place of a generator;
+///     debugPlace(v, thrown): script (undefined for a text that is none), line, column where v was thrown last; or function, this, state and place of a generator;
 ///         or function, this and arguments of a bound function
 namespace bode
 
@@ -73,7 +73,7 @@ pub fn Vm.params_start(vm: Vm, p: u64) -> u32 {
 }
 
 /// [name, script, line, column, function, this, index, is in the library, start of the function (2), is async,
-/// constructs, has `arguments`].
+/// constructs, has `arguments`, [what it is about to return] or undefined].
 priv fn Vm.frame_info(mut vm: Vm, i: u64) -> Value needs { Units } {
     let f = vm.frames[i]
     let p = f.proto.to_u64()
@@ -89,12 +89,13 @@ priv fn Vm.frame_info(mut vm: Vm, i: u64) -> Value needs { Units } {
     let name = if vm.scripts[script.to_u64()].wrapper == f.proto { "" } else { vm.frame_label(f.func, f.proto, f.this_val) }
     let has_arguments = vm.protos[p].outer != NONE && vm.protos[p].kind != FK_ARROW && vm.protos[p].kind != FK_CLASS_FIELD_INIT
     let this = if f.this_val is .Empty { Value.Undef } else { f.this_val }
+    let returns = if i + 1 != vm.dbg.frames || vm.dbg.returning is .Empty { Value.Undef } else { Value.Obj(vm.new_array([vm.dbg.returning])) }
     .Obj(vm.new_array([vm.str_value(name), .Num(script.to_f64()), line, col, f.func, this, .Num(i.to_f64()), .Bool(vm.scripts[script.to_u64()].library),
-        from_line, from_col, .Bool(vm.protos[p].is_async), .Bool(f.construct), .Bool(has_arguments)]))
+        from_line, from_col, .Bool(vm.protos[p].is_async), .Bool(f.construct), .Bool(has_arguments), returns]))
 }
 
 /// [number, name, is of the library, was evaluated, is a module, first line and column, last line and column, length in bytes,
-/// script and place it was evaluated from].
+/// script and place it was evaluated from, is the one with the last syntax error].
 priv fn Vm.script_info(mut vm: Vm, i: u64) -> Value needs { Units } {
     let (from, to) = vm.own_source(i)
     let (lines, col) = source_end(vm.scripts[i].src[from..to])
@@ -103,7 +104,7 @@ priv fn Vm.script_info(mut vm: Vm, i: u64) -> Value needs { Units } {
     let is_module = vm.mods.by_script.lookup(i.to_u32()) is .Some(_)
     let origin_script = if origin == NONE || origin.to_u64() >= vm.protos.len() { Value.Undef } else { Value.Num(vm.protos[origin.to_u64()].script.to_f64()) }
     .Obj(vm.new_array([.Num(i.to_f64()), vm.str_value(name), .Bool(library), .Bool(evaluated), .Bool(is_module), .Num(line_offset.to_f64()), .Num(column_offset.to_f64()),
-        .Num(lines.to_f64()), .Num(col.to_f64()), .Num((to - from).to_f64()), origin_script]))
+        .Num(lines.to_f64()), .Num(col.to_f64()), .Num((to - from).to_f64()), origin_script, .Bool(vm.dbg.syntax != NONE && vm.dbg.syntax_script.to_u64() == i)]))
 }
 
 /// The stack as [name, script or undefined, url, line, column, is async] for each frame, lines and columns from 0.
@@ -186,6 +187,7 @@ priv fn Vm.debug_evaluate(mut vm: Vm, source: u32, objects: Vec<Value>, this: Va
         vm.env_set(env, 0, o)
         vm.env_set(env, 1, .Bool(is_with))
     }
+    if fi < vm.dbg.frames { env = vm.private_scope(fi, env, mut scopes) }
     let caller = vm.realm
     vm.enter_realm(realm)
     let compiled = try vm.compile_eval_source(source, EvalSite { scopes, this_kind: FK_NORMAL, at_top: false, strict })
@@ -196,6 +198,38 @@ priv fn Vm.debug_evaluate(mut vm: Vm, source: u32, objects: Vec<Value>, this: Va
     } else { Result<Value, Throw>.Err(Throw {}) }
     vm.enter_realm(caller)
     r?
+}
+
+/// A scope with the private names of the classes around the code of frame `fi`: they are no properties that JavaScript could give.
+priv fn Vm.private_scope(mut vm: Vm, fi: u64, env: u32, mut scopes: Vec<Scope>) -> u32 needs { Units } {
+    let bindings: Vec<Binding> = []
+    let names: Vec<Value> = []
+    let mark = vm.dbg.refs.len()
+    let _ = vm.frame_scopes(fi)
+    for r in mark..vm.dbg.refs.len() {
+        let s = vm.dbg.refs[r]
+        let vars = vm.notes_of(s.proto).vars
+        for i in 0..s.count {
+            let b = vars[(s.first + i).to_u64()]
+            // (those that no closure uses are in registers, which are gone unless they are the frame's own)
+            if b.name < PRIVATE_NAMES || b.name == NONE || !b.is_env && s.env != NONE { continue }
+            let v = vm.debug_var(r, i)
+            if !(v is .Sym(_)) { continue }
+            // that of an inner class hides one outside
+            let hidden = false
+            for x in bindings { if x.name == b.name { hidden = true } }
+            if hidden { continue }
+            bindings.push(Binding { name: b.name, kind: BK_VAR, is_env: true, slot: names.len().to_u32() })
+            names.push(v)
+        }
+    }
+    vm.dbg.refs.truncate(mark)
+    if names.len() == 0 { return env }
+    let size = names.len().to_u32()
+    let e = vm.new_env(size, env)
+    for i in 0..names.len() { vm.env_set(e, i.to_u32(), names[i]) }
+    scopes.push(Scope { bindings: move bindings, has_env: true, env_size: size, is_func: false, fn_index: 0, dyn: DYN_NONE })
+    e
 }
 
 pub fn Vm.sys_inspector(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
@@ -269,7 +303,7 @@ pub fn Vm.sys_inspector(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs
             let script = vm.protos[proto.to_u64()].script
             let (line, col) = vm.zero_based(script, vm.params_start(proto.to_u64()))
             let (from_line, from_col) = vm.zero_based(script, vm.protos[proto.to_u64()].src_start)
-            .Obj(vm.new_array([.Num(script.to_f64()), line, col, from_line, from_col]))
+            .Obj(vm.new_array([.Num(script.to_f64()), line, col, from_line, from_col, .Num(proto.to_f64())]))
         },
         // profileStart(cpu, every)
         491 => { vm.start_profile(vm.to_boolean(a0), if a1 is .Num(n) { n } else { 1000000.0 }); .Undef },
@@ -331,6 +365,8 @@ pub fn Vm.sys_inspector(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs
         499 => {
             if vm.to_boolean(a1) {
                 if vm.dbg.syntax != NONE && a0.obj_id() == vm.dbg.syntax {
+                    // in a text that is no script: what JSON.parse(), eval() or Function() was given
+                    if vm.dbg.syntax_script == NONE { return .Obj(vm.new_array([.Undef, .Num(vm.dbg.syntax_line.to_f64() - 1.0), .Num(vm.dbg.syntax_column.to_f64() - 1.0)])) }
                     let (line, col) = vm.zero_based(vm.dbg.syntax_script, vm.dbg.syntax_pos)
                     return .Obj(vm.new_array([.Num(vm.dbg.syntax_script.to_f64()), line, col]))
                 }
