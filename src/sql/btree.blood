@@ -75,14 +75,16 @@ fn Bt.parse(mut b: Bt, i: u64) fails { SqlErr } {
     b.pages[i].intkey = k == 5
     b.pages[i].ncell = be16(b.pages[i].data, h + 3).to_u64()
     b.pages[i].cells = h + (if leaf { 8 } else { 12 })
-    if b.pages[i].cells + b.pages[i].ncell * 2 > b.usable { fail corrupt() }
+    // (the smallest cell and its pointer take 6 bytes)
+    if b.pages[i].cells + b.pages[i].ncell * 2 > b.usable || b.pages[i].ncell > (b.usable - 8) / 6 { fail corrupt() }
     b.pages[i].init = true
 }
 /// The offset of cell `c` of the page at `i`.
 @inline
 pub fn Bt.cell_at(b: Bt, i: u64, c: u64) -> u64 fails { SqlErr } {
+    if c >= b.pages[i].ncell { fail corrupt() }
     let at = be16(b.pages[i].data, b.pages[i].cells + c * 2).to_u64()
-    if at + 4 > b.usable || c >= b.pages[i].ncell { fail corrupt() }
+    if at + 4 > b.usable { fail corrupt() }
     at
 }
 fn Bt.right(b: Bt, i: u64) -> u32 { be32(b.pages[i].data, b.pages[i].hdr + 8) }
@@ -104,7 +106,9 @@ pub fn Bt.read_cell(b: Bt, d: [u8], at: u64, leaf: bool, intkey: bool) -> Cell {
     let p = at
     if !leaf { p += 4 }
     if intkey && !leaf { let (k, e) = varint(d, p); return Cell { rowid: k.cast_signed(), at: e, size: e - at } }
-    let (len, e) = varint(d, p)
+    let (whole, e) = varint(d, p)
+    // lengths have 32 bits
+    let len = whole & 0xFFFFFFFF
     p = e
     let rowid: i64 = 0
     if intkey { let (k, e2) = varint(d, p); rowid = k.cast_signed(); p = e2 }
@@ -122,7 +126,9 @@ pub fn Bt.read_cell(b: Bt, d: [u8], at: u64, leaf: bool, intkey: bool) -> Cell {
 pub fn Bt.cell(b: Bt, i: u64, c: u64) -> Cell fails { SqlErr } {
     let at = b.cell_at(i, c)?
     let r = b.read_cell(b.pages[i].data.view_of(), at, b.pages[i].leaf, b.pages[i].intkey)
-    if r.at + r.local > b.usable { fail corrupt() }
+    if at + r.size > b.usable || r.at + r.local > b.usable { fail corrupt() }
+    // the rest is in other pages: there must be some, and room for it in the file
+    if r.local < r.len && (r.overflow == 0 || r.len > b.n_pages.to_u64() * b.page_size) { fail corrupt() }
     r
 }
 /// Appends `n` bytes of a cell's payload from `from` on.
@@ -319,7 +325,7 @@ pub fn record_cmp(rec: [u8], key: [Val], info: KeyInfo, tie: i32) -> i32 {
         // without making a copy, for the usual cases
         if t >= 12 && info.enc == UTF8 && (t & 1) == 1 && info.coll[k] == COLL_BINARY {
             match key[k] {
-                .Text(b) | .Json(b) => { let end = std.num.min(rec.len(), body + len); r = bytes_cmp(rec[std.num.min(body, end)..end], b.view_of()) },
+                .Text(b) | .Json(b) => { let end = std.num.min(rec.len(), body.saturating_add(len)); r = bytes_cmp(rec[std.num.min(body, end)..end], b.view_of()) },
                 .Blob(_) => r = -1,
                 _ => r = 1,
             }
@@ -333,7 +339,7 @@ pub fn record_cmp(rec: [u8], key: [Val], info: KeyInfo, tie: i32) -> i32 {
             }
             return r
         }
-        body += len
+        body = body.saturating_add(len)
     }
     tie
 }
@@ -504,6 +510,7 @@ fn Bt.allocate_from(mut b: Bt, near: u32, exact: bool, most: u32) -> u32 needs {
                 } else {
                     // its first leaf takes over
                     let first = be32(b.pages[b.page(trunk)?].data, 8)
+                    if first < 2 || first > b.n_pages { fail corrupt() }
                     let rest: Vec<u8> = []
                     let q = b.page(trunk)?
                     rest.push_bytes(b.pages[q].data[12..8 + n * 4])
@@ -555,7 +562,7 @@ fn Bt.allocate_from(mut b: Bt, near: u32, exact: bool, most: u32) -> u32 needs {
 pub fn Bt.release_page(mut b: Bt, no: u32) needs { Sys } fails { SqlErr } {
     if no < 2 || no > b.n_pages { fail corrupt() }
     let free = b.header(36)?
-    b.set_header(36, free + 1)?
+    b.set_header(36, free.wrapping_add(1))?
     if b.secure_delete == 1 { let _ = b.fresh(no)? }
     b.set_map(no, PM_FREE, 0)?
     let trunk = b.header(32)?
@@ -596,15 +603,18 @@ fn Bt.free_bytes(b: Bt, i: u64) -> u64 fails { SqlErr } {
     if top == 0 { top = 65536 }
     let n = b.pages[i].data[h + 7].to_u64()
     let end = b.pages[i].cells + b.pages[i].ncell * 2
-    if top < end { fail corrupt() }
+    if top < end || top > b.usable { fail corrupt() }
     n += top - end
+    // free blocks: behind the space in the middle, in ascending order, and never next to each other
     let at = be16(b.pages[i].data, h + 1).to_u64()
-    let turns: u64 = 0
+    let least = top
     while at != 0 {
-        if at + 4 > b.usable || turns > b.usable { fail corrupt() }
-        n += be16(b.pages[i].data, at + 2).to_u64()
+        if at < least || at + 4 > b.usable { fail corrupt() }
+        let size = be16(b.pages[i].data, at + 2).to_u64()
+        if at + size > b.usable { fail corrupt() }
+        n += size
+        least = at + size + 4
         at = be16(b.pages[i].data, at).to_u64()
-        turns += 1
     }
     if n > b.usable { fail corrupt() }
     n
@@ -634,7 +644,7 @@ fn Bt.make_room(mut b: Bt, i: u64, n: u64) -> u64 fails { SqlErr } {
     let gap = b.pages[i].cells + b.pages[i].ncell * 2
     let top = be16(b.pages[i].data, h + 5).to_u64()
     if top == 0 { top = 65536 }
-    if top < gap { fail corrupt() }
+    if top < gap || top > b.usable { fail corrupt() }
     // a free block that fits, if the cell pointer still has room
     if gap + 2 <= top {
         let before = h + 1
@@ -642,6 +652,7 @@ fn Bt.make_room(mut b: Bt, i: u64, n: u64) -> u64 fails { SqlErr } {
         while at != 0 {
             if at + 4 > b.usable { fail corrupt() }
             let size = be16(b.pages[i].data, at + 2).to_u64()
+            if at + size > b.usable { fail corrupt() }
             if size >= n {
                 let rest = size - n
                 if rest < 4 {
@@ -656,6 +667,7 @@ fn Bt.make_room(mut b: Bt, i: u64, n: u64) -> u64 fails { SqlErr } {
             }
             before = at
             at = be16(b.pages[i].data, at).to_u64()
+            if at != 0 && at <= before { fail corrupt() }
         }
     }
     if gap + 2 + n > top {
@@ -677,7 +689,8 @@ fn Bt.give_back(mut b: Bt, i: u64, from: u64, n: u64) fails { SqlErr } {
     let before = h + 1
     let at = be16(b.pages[i].data, before).to_u64()
     let top = be16(b.pages[i].data, h + 5).to_u64()
-    while at != 0 && at < start { before = at; at = be16(b.pages[i].data, at).to_u64(); if at != 0 && at <= before { fail corrupt() } }
+    while at != 0 && at < start { before = at; at = be16(b.pages[i].data, at).to_u64(); if (at != 0 && at <= before) || at + 4 > b.usable { fail corrupt() } }
+    if at + 4 > b.usable { fail corrupt() }
     let frag: u64 = 0
     let end = start + size
     let next = at
