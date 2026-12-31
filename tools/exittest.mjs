@@ -126,9 +126,29 @@ const OTHERS = {
   'symbol in': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } } class B extends A {} const L = [new A(), new B(), {}, []]; let s = 0; function a(i) { if (T in L[i & 3]) s++; }`,
   'getter of the prototype': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } get p() { return 1; } } class B extends A { get [T]() { return 'B'; } } let s; function a(i) { const o = (i & 1 ? A : B).prototype; s = o[T]; s = o.p; }`,
   'getter by key': `const T = Symbol('t'), K = ['p', 'q', T, 'p']; class A { get p() { return 1; } get q() { return 2; } get [T]() { return 3; } } const o = new A(); let s = 0; function a(i) { s += o[K[i & 3]]; }`,
+  // small library functions, and what they are called with
+  'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
+  'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
+  reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
+  'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
+  'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
+  'instanceof of many classes': 'let s = 0; class A {} class B extends A {} class C {} function F() {} const V = [A, B, C, F, Map, Array, Object], O = new B(); function is(v, c) { return v instanceof c; } function a(i) { if (is(O, V[i % 7])) s++; }',
+  'for…of over a derived map': 'let s = 0; class Q extends Map {} const M = new Q([["a", 1], ["b", 2]]); function a(i) { for (const [k, v] of M) s += v; }',
+  'for…of over a derived set': 'let s = 0; class Q extends Set {} const M = new Q([1, 2]); function a(i) { for (const v of M) s += v; }',
+  // (nobody but the loop at the beginning does something here)
+  ...Object.fromEntries(Object.entries({ object: 'O', 'new object': '({ x })', array: '[x]', 'bare object': 'B' }).map(([k, v]) => [`async function gives ${k}`,
+    `const O = { x: 1 }, B = Object.create(null); async function g(x) { return ${v}; } async function h(x) { await 1; return ${v}; } (async () => { for (let i = 0; i < 30000; i++) await g(i); })(); (async () => { for (let i = 0; i < 30000; i++) await h(i); })(); function a() {}`])),
+  'await of an object': 'const O = { x: 1 }; let s = 0; async function m() { for (let i = 0; i < 1000; i++) { const r = await O; s += r.x; } } (async () => { for (let i = 0; i < 30; i++) await m(); })(); function a() {}',
+  'for…of as TypeScript writes it': 'let s = 0; const V = [1, 2]; function values(o) { const m = typeof Symbol === "function" && o[Symbol.iterator]; if (m) return m.call(o); } function a(i) { for (let f = values(V), g = f.next(); !g.done; g = f.next()) s += g.value; }',
   // small callbacks
   ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
     reduce: '(r, p) => r + p.id, 0', reduceRight: '(r, p) => r + p.id, 0' }).map(([m, f]) => [`small ${m}`, `const L = Array.from({ length: 20 }, (_, i) => ({ id: i, a: { id: i % 9 } })); let s = 0; function a(i) { L.${m}(${f}); }`])),
+  // templates
+  'names in with': `const o = { q: 1, f() { return 2; }, L: [1, 2] }, f = new Function('o', 'g', 'i', 'let x = 0; with (o) { x = q; x += f() + L.length; x += g(i); } return x;'), g = (x) => x & 1; let s = 0; function a(i) { s += f(o, g, i); }`,
+  'names in with, seldom there': `const o = [{ q: 1 }, { r: 2 }, { q: 3, r: 1 }, {}], f = new Function('o', 'q', 'r', 'with (o) { return q + r; }'); let s = 0; function a(i) { s += f(o[i & 3], 5, 6); }`,
+  'names in a callback in with': `const o = { L: [{ n: 1 }, { n: 2 }], t: 3 }, f = new Function('o', 'let sum = 0; with (o) { L.forEach(function (p) { sum += p.n + t; }); } return sum;'); let s = 0; function a(i) { s += f(o); }`,
+  'lower case': `const H = ['Content-Type', 'x-by', 'ETag'], o = { 'content-type': 1, 'x-by': 2, etag: 3 }; let s = 0; function a(i) { s += o[H[i % 3].toLowerCase()]; }`,
+  'empty texts': `const T = ['', 'a', 'bc']; let s = 0; function a(i) { let x = ''; x += T[i % 3]; x += ''; x = x + T[(i + 1) % 3]; s += x.length; }`,
   'reduce without a start': `const L = [1, 2, 3, 4, 5, 6, 7, 8]; let s = 0; function a(i) { s = L.reduce((x, y) => x + y) + L.reduceRight((x, y) => x + y); }`,
 };
 for (const [name, code] of Object.entries(OTHERS)) programs.set(name, code);

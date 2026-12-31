@@ -376,7 +376,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
         }
         if fl & (RF_NATIVE | RF_COMBINATOR) != 0 {
             out.push(CallSite {
-                func: raw[i], this_val: raw[i + 1], name: vm.function_label(raw[i], NONE), file: "", line: 0, col: 0, construct,
+                func: raw[i], this_val: raw[i + 1], name: vm.native_label(raw[i]), file: "", line: 0, col: 0, construct,
                 top_level: false, arrow: false, strict: false, is_async: fl & RF_ASYNC != 0, native: true,
                 index: if fl & RF_COMBINATOR != 0 { pc.to_u32() } else { NONE },
             })
@@ -414,6 +414,16 @@ pub fn Vm.function_label(vm: Vm, f: Value, proto: u32) -> str needs { Units } {
     }
     if proto == NONE { "" } else { vm.str_to_utf8(vm.compiled_name(proto)) }
 }
+/// The name of a built-in function in a trace. V8 has names of its own for the methods of DataView, whatever their `name` is.
+priv fn Vm.native_label(vm: Vm, f: Value) -> str needs { Units } {
+    let id = vm.native_id(f)
+    if id != NONE && id >= N_DATAVIEW + 10 && id < N_DATAVIEW + 50 {
+        let sets = id >= N_DATAVIEW + 30
+        let n = dv_type_name((id - N_DATAVIEW - (if sets { 30 } else { 10 })).to_u8())
+        return if sets { "DataView.prototype.set$n" } else { "DataView.prototype.get$n" }
+    }
+    vm.function_label(f, NONE)
+}
 /// The name in the source, else the one made up.
 pub fn Vm.compiled_name(vm: Vm, proto: u32) -> u32 {
     let p = proto.to_u64()
@@ -426,6 +436,18 @@ pub fn Vm.frame_label(vm: Vm, func: Value, proto: u32, this: Value) -> str needs
     if vm.protos[p].kind == FK_CLASS_FIELD_INIT { return if vm.is_callable(this) { "<static_initializer>" } else { "<instance_members_initializer>" } }
     let name = vm.function_label(func, proto)
     if name == "" && vm.protos[p].kind == FK_METHOD && vm.is_callable(this) { "<static_initializer>" } else { name }
+}
+
+/// calledByPackage(): whether the code of the program that is nearest to this call lies in a folder node_modules.
+pub fn Vm.called_by_package(vm: Vm) -> bool {
+    let i = vm.frames.len()
+    while i > 0 {
+        i -= 1
+        let s = vm.protos[vm.frames[i].proto.to_u64()].script.to_u64()
+        if s >= vm.scripts.len() || vm.scripts[s].library || vm.scripts[s].name == "" { continue }
+        return vm.scripts[s].name.contains("/node_modules/")
+    }
+    false
 }
 
 /// The innermost `limit` JavaScript frames.
@@ -984,18 +1006,19 @@ priv fn Vm.custom_prepare(mut vm: Vm, of: Value) -> Value needs { Io } fails { T
     let g = vm.realm_global(r)
     let name = vm.intern_str("Error")
     let there = if r == 0 { vm.own_data(g, "Error") } else { vm.get(g, .Atom(name))? }
-    let found = vm.prepare_of(there)
+    let found = vm.prepare_of(there)?
     if !(found is .Undef) || vm.realms[r.to_u64()].shadow != NONE { return found }
     let p = vm.intr_in(0, I_ERROR_PROTO)
     if p == NONE { return .Undef }
     let own = vm.own_data(p, "constructor")
-    vm.prepare_of(own)
+    vm.prepare_of(own)?
 }
 
-priv fn Vm.prepare_of(mut vm: Vm, ctor: Value) -> Value needs { Units } {
+/// (a getter there is asked, and what it throws comes out, as in Node)
+priv fn Vm.prepare_of(mut vm: Vm, ctor: Value) -> Value needs { Io } fails { Throw } {
     let .Obj(e) = ctor else { return .Undef }
     let k = vm.intern_str("prepareStackTrace")
-    let f = vm.peek_data(e, .Atom(k))
+    let f = vm.get(e, .Atom(k))?
     if !vm.is_callable(f) { return .Undef }
     if f is .Obj(c) && vm.node.default_prepare is .Obj(d) && c == d { return .Undef }
     f
@@ -1014,10 +1037,17 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
     let mark = vm.handles.len()
     vm.handles.push(v)
     let sites = vm.resolve_sites(raw, 1)
-    let custom = vm.custom_prepare(raw[0])?
-    let own = custom is .Undef
     // (none in the midst of another one, or without room to call it)
     let can = !vm.node.preparing && !vm.too_deep() && vm.frames.len() + 10 < vm.max_frames
+    let custom: Value = .Undef
+    if can {
+        vm.node.preparing = true
+        let asked = try vm.custom_prepare(raw[0])
+        vm.node.preparing = false
+        match asked { .Ok(f) => { custom = f }, .Err(_) => { fail Throw {} } }
+    }
+    let own = custom is .Undef
+    vm.handles.push(custom)
     let theirs = !own && can
     // V8 makes the first line only now, so it shows a name and a message that were set later
     let head = if theirs { vm.stack_header(o) } else { vm.live_header(o)? }
@@ -1026,11 +1056,14 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
     if (theirs || can && vm.node.map_stacks) && vm.is_callable(vm.node.prepare) {
         // (`stack` read by them is what it is without them: the slot still has the trace, and `preparing` is set)
         let list = vm.sites_array(sites)
-        let given: Vec<Value> = [.Obj(o), list, if theirs { custom } else { Value.Undef }, head]
+        // the hook gets an array of the realm of the error
+        let r = if raw[0] is .Obj(f) { vm.function_realm(f) } else { vm.realm }
+        let arrays = if theirs && r != 0 { vm.intr_in(r, I_ARRAY_PROTO) } else { NONE }
+        let given: Vec<Value> = [.Obj(o), list, if theirs { custom } else { Value.Undef }, head, if arrays == NONE { Value.Undef } else { .Obj(arrays) }]
         let hook = vm.node.prepare
         if vm.realms[vm.realm.to_u64()].host is .Obj(h) {
             hook = .Obj(h)
-            given = [vm.str_value("prepare"), given[0], given[1], given[2], given[3]]
+            given = [vm.str_value("prepare"), given[0], given[1], given[2], given[3], given[4]]
         }
         vm.node.preparing = true
         let r = try vm.call(hook, .Undef, given)

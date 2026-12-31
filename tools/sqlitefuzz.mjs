@@ -59,7 +59,7 @@ async function compare(kind, seeds, dir) {
   }
   if (kind === 'schemas') {
     const d = path.join(dir, '1', 'files');
-    if (fs.existsSync(d)) for (const l of (await run(process.execPath, [programs, 'files', d]).then((r) => (r.out + r.err).trimEnd().split('\n')))) if (!/^\d+\.db ok /.test(l)) report(`schemas, what Node reads in a file that bode has made with VACUUM: ${l}`);
+    if (fs.existsSync(d)) for (const l of (await run(process.execPath, [programs, 'files', d]).then((r) => (r.out + r.err).trimEnd().split('\n')))) if (!/^\d+\.\w+\.db ok /.test(l)) report(`schemas, what Node reads in a file that bode has made with VACUUM: ${l}`);
     for (const i of [0, 1]) fs.rmSync(path.join(dir, `${i}`, 'files'), { recursive: true, force: true });
   }
   const parts = (r) => r.out.split('== ').slice(1).map((t) => t.trimEnd().split('\n')), n = parts(a), o = parts(b);

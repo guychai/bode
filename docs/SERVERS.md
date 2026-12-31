@@ -1,6 +1,6 @@
 # Where the time of a request goes
 
-How things stand is in the last section, "What a connection costs"; before it, in the order of time, what was found and changed.
+How things stand is in the last sections, from "What a connection costs" on; before them, in the order of time, what was found and changed.
 
 Taken on 2026-12-27 at the head of `feat/speed4`, before phase 5 of the work on speed. Three servers, 16 connections that stay open, a request at a time on each: `hello` (`res.end('hello world')`), `express` (JSON in and out) and
 `proxy` (undici in front of another server). The profiles were taken on a machine that was busy with other work, and scaled to the CPU time measured when it was quiet: shares count, not the last digit.
@@ -373,6 +373,45 @@ What was looked at and left:
 - **Large answers over HTTP/2** are copied once into frames, and once more when they are sealed.
 - **WebSockets with compression**: steps of zlib's streams, which work in other threads and are waited for.
 
+# Whole applications
+
+Taken on 2026-12-31 with `tools/bench/apps.mjs` on GitHub's machines (run 52952743248; three machines took three applications each, so compare within a row): nine small applications with the packages that people use, each over 16 connections, with a mix of requests that a user makes one after
+the other. bode / Node. The percentiles are at a steady load, the same for both: half of what the slower one can do.
+
+| | CPU of a request, µs | 50th, ms | 99th, ms | first answer from a cold start, ms | memory at most, MB | after 10 s of rest, MB |
+|---|---|---|---|---|---|---|
+| `shop`: Express, EJS, sessions | 272 / 220 | 1.33 / 0.87 | 13.3 / 12.8 | 133 / 123 | 74.1 / 123 | 58.2 / 97.1 |
+| `notes`: Koa, Pug | 122 / 81.8 | 0.32 / 0.14 | 7.20 / 4.95 | 268 / 242 | 101 / 59.3 | 75.7 / 44.4 |
+| `nest`: NestJS, compiled | 166 / 118 | 1.67 / 0.23 | 8.90 / 6.79 | 478 / 462 | 113 / 87.4 | 89.8 / 58.6 |
+| `accounts`: Fastify, schemas, JWT | 37.7 / 23.8 | 0.08 / 0.06 | 4.65 / 4.10 | 142 / 129 | 96.8 / 64.5 | 78.4 / 36.5 |
+| `graph`: Apollo, GraphQL | 183 / 103 | 1.21 / 0.20 | 8.35 / 7.64 | 178 / 158 | 125 / 182 | 79.1 / 52.8 |
+| `chat`: socket.io, compression | 152 / 136 | 0.62 / 0.23 | 6.74 / 5.58 | 59.9 / 61.9 | 88.9 / 58.3 | 73.5 / 44.4 |
+| `passage`: http-proxy, 4 MB each way | 606 / 674 | 1.26 / 1.15 | 11.3 / 10.4 | 39.5 / 43.7 | 51.8 / 141 | 38.1 / 96.2 |
+| `pages`: React, as a stream | 560 / 253 | 0.67 / 0.30 | 6.23 / 5.39 | 51.9 / 57.0 | 53.2 / 101 | 36.0 / 34.1 |
+| `stock`: Hono, node:sqlite | 169 / 98.4 | 0.22 / 0.14 | 3.54 / 3.28 | 48.2 / 69.7 | 53.3 / 52.5 | 36.8 / 35.1 |
+
+So single requests are at 1.1 to 1.3 times the time of Node, and whole applications at 0.9 to 2.2. The network has little part in it: the same functions of `http`, `net` and streams are at the top of both profiles, with close
+to the same time. What takes longer is what the applications do between the request and the answer:
+
+- **Strings made of pieces**, in templates (EJS, Pug), in React's streams and in what GraphQL prints: joined ones are made flat when the next function looks into them.
+- **`in` with names that are inherited**, getters on prototypes (Koa's `ctx`, Hono's `c.req`), and `filter` with small functions: repaired in the engine meanwhile, and in the figures above.
+- **Statements of `node:sqlite`**: from the call to the first row.
+- **`Reflect.apply` with a native function**: 135 ns, Node 15 to 70. And an object of a class that extends `Uint8Array`: 200 ns, Node 40.
+
+These lie in the engine or in SQLite. What lay in the library, and is repaired (ns, on a busy machine):
+
+| | before | now | Node |
+|---|---|---|---|
+| `crypto.timingSafeEqual` (JWT, sessions) | 1,520 | 220 | 75 |
+| `headers.forEach` with four names | 1,670 | 180 | 220 |
+| `new Headers({ … })` with four names | 2,590 | 1,730 | 1,830 |
+| `tracingChannel.hasSubscribers` (Fastify asks for each request) | 114 | 18 | 5 |
+
+- **`url.parse`** asks whether a package calls it, for a warning. That took 15 µs, as it made a list of all call sites; now the frames are asked. http-proxy, Apollo and others call it for each request.
+- **The first lookup of a name**: `require('dns')` and a name that does not exist took 7.9 ms and take 2.6 (Node 3.4). All questions of a lookup go through one socket, as in the C library, and names are looked at without patterns.
+
+`node tools/bench/apps.mjs --each NAME` has the cost of each kind of request, and `--profile 30` the functions in which the time goes, with those of Node beside them.
+
 # After the headers that come again
 
 Counted on 2026-12-31: of the 45,000 instructions that a request of `hello` takes outside of the kernel, reading its head took 7,000, and these read the same bytes as for the request before. What clients send again
@@ -388,3 +427,23 @@ writable or destroyed. What it brings, µs of processor time, the least of 10 ro
 
 3 % of `hello`, perhaps 6 % of `json`, and nothing that could be told from the noise for the others. The rest is flat: four ticks take 260 instructions each, writing the text of an answer 1,300, and telling the
 listeners 1,300. `proxy` reads and writes two heads for each request and has the most left.
+
+# After the work on templates
+
+Processor time of a request in microseconds, before, after and Node, in turns on one machine of GitHub, two times (`node tools/bench/apps.mjs pages notes stock shop`):
+
+| | before | after | Node |
+|---|---|---|---|
+| React's pages | 340, 370 | 280, 299 | 174, 172 |
+| Koa with Pug | 51.5, 53.6 | 44.4, 44.8 | 24.6, 26.5 |
+| Express with EJS | 124, 129 | 108, 113 | 90, 97 |
+| Hono with SQLite | 81.6, 81.5 | 80.8, 78.2 | 49.3, 46.9 |
+
+What it was: names inside of `with` went to the interpreter (83 % of a page by EJS), React's functions with more than a hundred locals cleared them one by one (9 to 12 %), sums began with an empty text by a
+call (12 % of the joins of Pug), names of headers were made in lower case and looked up anew each time, and each response made of a text was asked whether it is form data by an exception (a fifth of what
+`new Response(text)` and all around it took in Hono, without its server for Node). "Templates" in ARCHITECTURE.md says how it is now.
+
+What remains is spread out. A page by React is 3 to 4 million instructions with two exits: a tenth is writing
+1,400 small pieces into the buffer of a stream (or 6 % joining them to a text), and the rest lies all over React's functions. A request to Koa without the network is 80,000, of which a setter that is called by a
+computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) takes 4 %, as the interpreter does it, `Object.create` 2 % and the memory of
+closures and lists 5 %. In Pug, a third is appending 2,000 short texts to the page.
