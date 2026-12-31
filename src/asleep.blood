@@ -1,0 +1,152 @@
+/// What of the library's image stays as it is, and what of it sleeps.
+///
+/// *It stays*: strings, symbols, BigInts, programs of regular expressions and scripts of the image are never freed, as no collection could give back memory
+/// that lies in the file. So a collection need not look for the names in the code of the library, which was most of what a tidy one did.
+///
+/// *It is shut*: a place of the image's table that has no object gets none, by marks as well. New objects come behind the table, where they lie close together: among
+/// those of the library each would take a page of the file for itself.
+///
+/// *It sleeps*: what only the modules behind the door know. Every program starts with the modules that all need; those for networks (`asleep` in
+/// lib/internal/image.js) are loaded in the image as well, but nothing that a program can reach refers to them. An object of the image holds them, the door, which only
+/// `wakeImage` hands out, when the first of them is asked for (lib/internal/bootstrap/realm.js). Until then nobody can write to such an object, so an engine does not
+/// make copies of their lists, and a collection takes them for marked without looking at one. What they refer to outside is a root meanwhile (`border`).
+///
+/// Which objects these are is found out when the image is made, with the marking of the collector: all that is not marked without the door.
+namespace bode
+
+pub struct Asleep {
+    /// Strings. Places without one are among them, which stay so.
+    texts: u64 = 0
+    syms: u64 = 0
+    bigints: u64 = 0
+    progs: u64 = 0
+    /// Instructions.
+    code: u64 = 0
+    /// The last script (`Script.serial`).
+    serial: u64 = 0
+    /// Marks for the places that are shut, as in `vm.heap.marks`, and how many these are.
+    shut: Vec<u64> = []
+    holes: u64 = 0
+    /// Marks for the objects that sleep, likewise; none when they are awake.
+    marks: Vec<u64> = []
+    /// Those of them that have lists, which still lie in the image.
+    listed: Vec<u32> = []
+    /// Objects that are awake and that sleeping ones refer to.
+    border: Vec<u32> = []
+    door: u32 = 4294967295
+}
+
+/// Whether script `s` is one of the image.
+@inline
+pub fn Vm.of_image(vm: Vm, s: u32) -> bool { let n = vm.scripts[s.to_u64()].serial; n != 0 && n <= vm.asleep.serial }
+
+/// Whether object `o` sleeps.
+pub fn Vm.sleeps(vm: Vm, o: u64) -> bool { o / GROUP < vm.asleep.marks.len() && vm.asleep.marks[o / GROUP] >> (o % GROUP).to_u32() & 1 != 0 }
+
+/// A collection begins, and no mark is set yet.
+pub fn Vm.mark_image(mut vm: Vm) {
+    for i in 0..vm.asleep.shut.len() { vm.heap.marks[i] = vm.asleep.shut[i] }
+    for i in 0..vm.asleep.marks.len() { vm.heap.marks[i] |= vm.asleep.marks[i] }
+    let whole = vm.asleep.texts / 8
+    let all: u64 = 0x0101010101010101
+    for i in 0..whole { vm.heap.text_marks[i] = all }
+    let rest = (vm.asleep.texts % 8).to_u32()
+    if rest > 0 { vm.heap.text_marks[whole] = all >> (64 - rest * 8) }
+    for i in 0..vm.asleep.bigints { if !vm.bigints.vals[i].free { vm.bigints.vals[i].mark = true } }
+}
+
+/// Before an image is written, after a collection: finds what is asleep behind `door`. `start` is what the image's copies run.
+pub fn Vm.put_asleep(mut vm: Vm, start: Value, door: Value) needs { Io } {
+    vm.asleep = Asleep {}
+    vm.asleep.texts = vm.strs.len()
+    vm.free_strs = []
+    vm.asleep.syms = vm.syms.len()
+    vm.asleep.bigints = vm.bigints.vals.len()
+    vm.asleep.progs = vm.rx.progs.len()
+    vm.asleep.code = vm.code.len()
+    vm.asleep.serial = vm.tidy.spare.serial
+    // (else one of a program could take a place where nothing is freed)
+    vm.tidy.spare.syms = []
+    vm.tidy.spare.progs = []
+    vm.bigints.free = []
+    for g in 0..vm.heap.marks.len() {
+        let free: u64 = 0
+        for i in 0..GROUP { if vm.objs[g * GROUP + i].kind is .Free { free |= 1u64 << i.to_u32() } }
+        vm.asleep.shut.push(free)
+        vm.asleep.holes += std.u64.popcount(free)
+        vm.heap.marks[g] |= free
+    }
+    let .Obj(door) = door else { return }
+    let all = vm.heap.marks.clone()
+    let (values, long) = (vm.heap.values, vm.heap.long)
+    // what runs now is not in the image
+    let stack = std.mem.take(mut vm.stack)
+    let frames = std.mem.take(mut vm.frames)
+    let handlers = std.mem.take(mut vm.handlers)
+    let handles = std.mem.take(mut vm.handles)
+    for i in 0..vm.heap.marks.len() { vm.heap.marks[i] = 0 }
+    vm.weak_holders.clear()
+    vm.shapes_unseen()
+    let work: Vec<Value> = [start]
+    vm.collect_roots(mut work)
+    for o in vm.former.values() { work.push(.Obj(o)) }
+    vm.mark_drain(mut work)
+    vm.mark_ephemerons(mut work)
+    vm.weak_holders.clear()
+    vm.stack = move stack
+    vm.frames = move frames
+    vm.handlers = move handlers
+    vm.handles = move handles
+    let awake = std.mem.replace(mut vm.heap.marks, all)
+    vm.heap.values = values
+    vm.heap.long = long
+    for i in 0..vm.bigints.vals.len() { vm.bigints.vals[i].mark = false }
+    // (somebody else knows it, so that all is awake)
+    if awake[door.to_u64() / GROUP] >> (door.to_u64() % GROUP).to_u32() & 1 != 0 { return }
+    let refs: Vec<Value> = []
+    let border: Map<u32, bool> = Map.new()
+    for g in 0..awake.len() {
+        let bits = vm.heap.marks[g] & ~awake[g] & ~vm.asleep.shut[g]
+        vm.asleep.marks.push(bits)
+        while bits != 0 {
+            let o = g * GROUP + bits.trailing_zeros()
+            bits &= bits - 1
+            if vm.objs[o].elems.len() > 0 { vm.asleep.listed.push(o.to_u32()) }
+            refs.push(vm.proto_at(o))
+            for k in 0..std.num.min(vm.prop_count(o), NEAR) { refs.push(vm.objs[o].vals[k].get()) }
+            for v in vm.objs[o].elems { refs.push(v.get()) }
+            vm.mark_kind(o.to_u32(), mut refs)
+            // (the keys of weak ones, too: nothing clears them meanwhile)
+            match vm.objs[o].kind {
+                .MapData { slot, weak: true, .. } => {
+                    for v in vm.maps.data[slot.to_u64()].keys { refs.push(v) }
+                    for v in vm.maps.data[slot.to_u64()].vals { refs.push(v) }
+                },
+                .WeakRef(v) => refs.push(v),
+                _ => {},
+            }
+            while refs.try_pop() is .Some(v) {
+                let .Obj(to) = v else { continue }
+                if awake[to.to_u64() / GROUP] >> (to.to_u64() % GROUP).to_u32() & 1 != 0 { border.insert(to, true) }
+            }
+        }
+    }
+    for o in border.keys() { vm.asleep.border.push(o) }
+    vm.asleep.border.sort_unstable()
+    vm.asleep.door = door
+    // (what these are only matters to a collection)
+    vm.heap.values = values
+    vm.heap.long = long
+}
+
+/// Somebody asks for what sleeps: from here on these are objects like all others. What the door is, or `undefined` if nothing sleeps.
+pub fn Vm.wake_image(mut vm: Vm) -> Value needs { Io } {
+    if vm.asleep.marks.len() == 0 { return .Undef }
+    own_lists(mut vm.objs, vm.asleep.listed)
+    let door = vm.asleep.door
+    vm.asleep.marks = []
+    vm.asleep.listed = []
+    vm.asleep.border = []
+    vm.asleep.door = NONE
+    .Obj(door)
+}

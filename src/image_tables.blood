@@ -13,6 +13,7 @@
 ///     new in vm: library: compilers, as all functions are compiled
 ///     new in vm: flat_units looked long_names long_next weak_holders kept fresh jobs prom out exit_code result exc stack frames handlers handles joins job_floor natives waiters below: of what runs
 ///     new in vm: deadline ticks terminating sigint allocs gc_threshold heap_limit heap_full stack_top stack_size stack_floor call_floor max_frames refusal immutables: of one engine
+///     new in vm: fused: those of the image are `fused_first`
 ///     new in vm: jit pages known_code key_lists index_free index_free_proto index_free_epoch index_free_array raw json sites bound text: made again when needed
 ///     new in vm: dbg prof: nothing is copied while these are at work
 ///     new in vm.heap: clean late ahead text_at text_end text_sum text_need text_had text_len text_marks bufs rounds lived since last_end new_large table ended took rested unfreed yields gave_up asks ask_until sized stops longest: of a collection; `heap_copied`
@@ -236,6 +237,21 @@ priv fn Sheet.spread<T: std.Storable>(s: Sheet, t: Tables, fd: i32, narrow: bool
     std.mem.replace(mut l.v, [])
 }
 
+/// Gives the objects `listed`, in rising order, lists that this engine may write to, in place of those of the image.
+pub fn own_lists(mut objs: Vec<Obj>, listed: Vec<u32>) needs { Native, std.Unsafe } {
+    // their pages at once, as long as they lie one behind the other: that takes less time than coming for each (MADV_POPULATE_WRITE; a system that does not know it changes nothing)
+    let table = words_of(mut objs)[0]
+    let size = std.mem.size_of<Obj>()
+    let i: u64 = 0
+    while i < listed.len() {
+        let from = (table + listed[i].to_u64() * size) & ~4095
+        let end = from
+        while i < listed.len() && (table + listed[i].to_u64() * size) & ~4095 <= end { end = (table + (listed[i].to_u64() + 1) * size + 4095) & ~4095; i += 1 }
+        if end - from > 4096 { let _ = Native.madvise(from, end - from, 23) }
+    }
+    for o in listed { let own = objs[o.to_u64()].elems.view_of().to_vec(); objs[o.to_u64()].elems = own }
+}
+
 // ---------------------------------------------------------------- the tables
 
 /// What an engine begins with. The names are those of `Vm` and its parts.
@@ -246,6 +262,7 @@ struct Tables {
     objs: Sheet = Sheet {}
     /// The objects that have lists, which each engine needs for itself: machine code writes to them.
     listed: Vec<u32> = []
+    asleep: Asleep = Asleep {}
     marks: Vec<u64> = []
     watched: Vec<u32> = []
     asked: Vec<u64> = []
@@ -336,8 +353,9 @@ fn Vm.fill_tables(mut vm: Vm, mut b: Block, start: Value) -> Tables needs { Io }
     let t = Tables { base: b.base, start }
     t.objs = b.lay(mut vm.objs, vm.objs.cap())
     let objs: Vec<Obj> = t.objs.open()
-    for i in 0..objs.len() { if objs[i].elems.len() > 0 { t.listed.push(i.to_u32()); b.freeze(mut objs[i].elems) } else { forget(std.mem.take(mut objs[i].elems)) } }
+    for i in 0..objs.len() { if objs[i].elems.len() > 0 { if !vm.sleeps(i) { t.listed.push(i.to_u32()) }; b.freeze(mut objs[i].elems) } else { forget(std.mem.take(mut objs[i].elems)) } }
     forget(move objs)
+    t.asleep = vm.asleep.clone()
     t.marks = vm.heap.marks.clone()
     t.watched = vm.heap.watched.clone()
     t.asked = vm.heap.asked.clone()
@@ -370,7 +388,8 @@ fn Vm.fill_tables(mut vm: Vm, mut b: Block, start: Value) -> Tables needs { Io }
     forget(move protos)
     t.code = b.lay(mut vm.code, 0)
     t.ics = b.lay(mut vm.ics, 0)
-    t.fused = b.constant(mut vm.fused)
+    let fused = vm.fused_all()
+    t.fused = b.constant(mut fused)
     t.joined = vm.joined.clone()
     t.spare = vm.tidy.spare.clone()
     t.code_live = vm.tidy.code_live + vm.tidy.code_new
@@ -438,7 +457,8 @@ fn Tables.engine(mut t: Tables, fd: i32, narrow: bool) -> Vm needs { Io } {
     vm.objs = t.objs.spread(t, fd, narrow)
     vm.pages.lent = if narrow { 0 } else { t.objs.pages(std.mem.size_of<Obj>()) }
     // (the lists that lie in the block are constants until here)
-    for o in t.listed { let own = vm.objs[o.to_u64()].elems.view_of().to_vec(); vm.objs[o.to_u64()].elems = own }
+    own_lists(mut vm.objs, t.listed)
+    vm.asleep = std.mem.replace(mut t.asleep, Asleep {})
     vm.heap.marks = std.mem.take(mut t.marks)
     vm.heap.watched = std.mem.take(mut t.watched)
     vm.heap.asked = std.mem.take(mut t.asked)
@@ -456,7 +476,7 @@ fn Tables.engine(mut t: Tables, fd: i32, narrow: bool) -> Vm needs { Io } {
     vm.protos = t.protos.spread(t, fd, narrow)
     vm.former = std.mem.take(mut t.former)
     vm.code = t.code.spread(t, fd, narrow)
-    vm.fused = std.mem.take(mut t.fused)
+    vm.fused_first = std.mem.take(mut t.fused)
     vm.joined = std.mem.take(mut t.joined)
     vm.shapes = std.mem.replace(mut t.shapes, Shapes {})
     vm.shapes.info = t.shape_info.spread(t, fd, narrow)
@@ -559,6 +579,9 @@ fn Tables.describe(t: Tables) -> str needs { Io } {
     let maps: u64 = 0
     for m in t.maps.data { maps += m.keys.len() + m.vals.len() }
     let out = ""
+    let sleep: u64 = 0
+    for w in t.asleep.marks { sleep += std.u64.popcount(w) }
+    out.push("  asleep: $sleep objects, ${t.asleep.listed.len()} with lists; ${t.asleep.holes} free places are shut; they refer to ${t.asleep.border.len()} others\n")
     out.push("  sheets: objects ${t.objs.len} (${kb(t.objs.len * std.mem.size_of<Obj>())} KB), strings ${t.strs.len} (${kb(t.strs.len * std.mem.size_of<JsStr>())}), atoms ${kb(t.atoms.len * 8)} KB, functions ${t.protos.len} (${kb(t.protos.len * std.mem.size_of<FuncProto>())}), code ${kb(t.code.len * 16)} KB, caches ${kb(t.ics.len * 16)} KB, shapes ${t.shape_info.len} (${kb(t.shape_info.len * std.mem.size_of<ShapeInfo>())})\n")
     out.push("  copied: lists ${t.listed.len()} with $elems values on $pages pages, buffers ${t.bufs.len()} ($bytes bytes), maps ${t.maps.data.len()} with $maps values, steps ${t.shapes.known.len()}, tables of keys ${t.shapes.tables.len()}, scripts ${t.scripts.len()}, programs ${t.rx_progs.len()}, modules ${t.mods.recs.len()}\n")
     out
