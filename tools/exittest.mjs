@@ -136,6 +136,7 @@ const OTHERS = {
   'field of a class derived from Map': 'let s = 0; class Q extends Map { x = 1; y = 2; #z = 3; z() { return this.#z; } } function a(i) { const q = new Q(); s += q.x + q.y + q.z(); }',
   'new Map of pairs': 'let s = 0; function a(i) { s += new Map([[i, 1], ["a", 2]]).size + new Map(undefined).size; }',
   'new Set of a list': 'let s = 0; function a(i) { s += new Set([i, 1, "a", 1]).size + new Set([]).size; }',
+  'typeof and instanceof of what a callback shares': 'const V = [{ a: 1, b: "x", d: null, e: [1, "z"] }, { a: 2 }, { q: "u", r: undefined }], K = [Date, RegExp]; let s = 0; function a(i) { const stack = [V[i % 3]]; while (stack.length > 0) { const v = stack.pop(); if (v === null || typeof v !== "object" || v instanceof Map) continue; if (K.some((t) => v instanceof t)) continue; for (const k in v) stack.push(v[k]); s++; } }',
   'instanceof of many classes': 'let s = 0; class A {} class B extends A {} class C {} function F() {} const V = [A, B, C, F, Map, Array, Object], O = new B(); function is(v, c) { return v instanceof c; } function a(i) { if (is(O, V[i % 7])) s++; }',
   'for…of over a derived map': 'let s = 0; class Q extends Map {} const M = new Q([["a", 1], ["b", 2]]); function a(i) { for (const [k, v] of M) s += v; }',
   'for…of over a derived set': 'let s = 0; class Q extends Set {} const M = new Q([1, 2]); function a(i) { for (const v of M) s += v; }',

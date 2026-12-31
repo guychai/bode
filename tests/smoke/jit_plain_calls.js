@@ -183,3 +183,13 @@ const hot = (f, ...args) => { let r; for (let i = 0; i < ROUNDS; i++) r = f(...a
   const mine = [m([[1, 2]]), s([1, 2])]; Array.prototype[Symbol.iterator] = it;
   console.log(...mine.map(show), show(m([[1, 2]])));
 }
+
+// ---- typeof and instanceof of variables that callbacks share
+{
+  class A { } class B { } let C = A; const many = [1, 'a', undefined, null, true, new A(), {}, [1], 1.5, 5n, Symbol('s'), new Proxy(new A(), {}), new Proxy(() => 1, {}), Object.create(null), () => 1, new Map(), class { }, Math.max, (() => 1).bind(null)];
+  const names = (list) => { const r = {}; for (const v of list) { const t = typeof v, is = v instanceof C; if ([1, 2].some((x) => v === x) && t !== 'number') say('never'); r[t] = (r[t] ?? 0) + 1; if (is) r.is = (r.is ?? 0) + 1; } return JSON.stringify(r); };
+  for (let i = 0; i < ROUNDS / 10; i++) names(many); say(names(many)); C = B; say(names(many)); C = Object; say(names(many));
+  C = { [Symbol.hasInstance]: (v) => v === null }; say(names(many)); C = {}; say(attempt(() => names(many))); C = 1; say(attempt(() => names([{}])));
+  const early = () => { const r = [() => typeof late, () => late instanceof A].map((f) => attempt(f)); let late = new A(); return [...r, typeof late, (() => late instanceof A)()].join(); };
+  say(hot(early));
+}
