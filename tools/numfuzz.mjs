@@ -46,7 +46,8 @@ function child(locales, seed, count, from) {
     // (Node writes ranges with the digits of the language if an option asks for Latin ones)
     if ((kind === 4 || kind === 5) && o.numberingSystem === 'latn') delete o.numberingSystem;
     const result = attempt(() => {
-      if (kind === 8) { const p = new Intl.PluralRules(locale, { ...o, type: below(2) ? 'cardinal' : 'ordinal' }); return [[a, b, 0, 1, 2, 3, 5, 11, 21, 1.5, 1e3, 1e6].map((v) => p.select(v)), p.resolvedOptions()]; }
+      // (plural forms of BigInts and long texts are those of the standard, see "STANDARD" in number.js)
+      if (kind === 8) { const p = new Intl.PluralRules(locale, { ...o, type: below(2) ? 'cardinal' : 'ordinal' }); return [[Number(a), Number(b), 0, 1, 2, 3, 5, 11, 21, 1.5, 1e3, 1e6].map((v) => p.select(v)), p.resolvedOptions()]; }
       if (kind === 9) { const r = new Intl.RelativeTimeFormat(locale, { style: of(['long', 'short', 'narrow']), numeric: of(['always', 'auto']) }), unit = of(['second', 'minute', 'hours', 'day', 'week', 'months', 'quarter', 'year']); return [a, b, 0, -0, 1, -1, 2, -2, 5, -1.5, 1e3].map((v) => attempt(() => [r.format(v, unit), r.formatToParts(v, unit)])); }
       const f = new Intl.NumberFormat(locale, o);
       if (kind === 3) return f.formatToParts(a);
