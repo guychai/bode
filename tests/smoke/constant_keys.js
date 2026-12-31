@@ -1,4 +1,5 @@
 'use strict';
+process.env.TZ = 'UTC';
 // `x[KEY]` with a name or symbol that is always the same, for values of all kinds at one place, as libraries ask whether something is one of theirs: before and after the
 // code is hot, and with prototypes that change.
 const IS = '@@__IS_ONE__@@', SY = Symbol('one'), NUM = '3', LEN = 'length', MINUS = '-1', NOT = 'nobody has this';
