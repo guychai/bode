@@ -126,6 +126,18 @@ const OTHERS = {
   'symbol in': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } } class B extends A {} const L = [new A(), new B(), {}, []]; let s = 0; function a(i) { if (T in L[i & 3]) s++; }`,
   'getter of the prototype': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } get p() { return 1; } } class B extends A { get [T]() { return 'B'; } } let s; function a(i) { const o = (i & 1 ? A : B).prototype; s = o[T]; s = o.p; }`,
   'getter by key': `const T = Symbol('t'), K = ['p', 'q', T, 'p']; class A { get p() { return 1; } get q() { return 2; } get [T]() { return 3; } } const o = new A(); let s = 0; function a(i) { s += o[K[i & 3]]; }`,
+  // small library functions, and what they are called with
+  'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
+  'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
+  reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
+  'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
+  'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
+  'for…of over a derived map': 'let s = 0; class Q extends Map {} const M = new Q([["a", 1], ["b", 2]]); function a(i) { for (const [k, v] of M) s += v; }',
+  'for…of over a derived set': 'let s = 0; class Q extends Set {} const M = new Q([1, 2]); function a(i) { for (const v of M) s += v; }',
+  // (nobody but the loop at the beginning does something here)
+  ...Object.fromEntries(Object.entries({ object: 'O', 'new object': '({ x })', array: '[x]', 'bare object': 'B' }).map(([k, v]) => [`async function gives ${k}`,
+    `const O = { x: 1 }, B = Object.create(null); async function g(x) { return ${v}; } async function h(x) { await 1; return ${v}; } (async () => { for (let i = 0; i < 30000; i++) await g(i); })(); (async () => { for (let i = 0; i < 30000; i++) await h(i); })(); function a() {}`])),
+  'for…of as TypeScript writes it': 'let s = 0; const V = [1, 2]; function values(o) { const m = typeof Symbol === "function" && o[Symbol.iterator]; if (m) return m.call(o); } function a(i) { for (let f = values(V), g = f.next(); !g.done; g = f.next()) s += g.value; }',
   // small callbacks
   ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
     reduce: '(r, p) => r + p.id, 0', reduceRight: '(r, p) => r + p.id, 0' }).map(([m, f]) => [`small ${m}`, `const L = Array.from({ length: 20 }, (_, i) => ({ id: i, a: { id: i % 9 } })); let s = 0; function a(i) { L.${m}(${f}); }`])),
