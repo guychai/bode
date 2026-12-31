@@ -574,6 +574,17 @@ priv fn Jc.arith(mut c: Jc) -> u32 {
     if !is_num(ta) || !is_num(tb) {
         if c.op is .Add | .Sub | .Mul | .Div | .Mod { if c.both_big(a, b) { return c.big_arith(a, b) } }
         if c.op is .Add { let r = c.add_texts(); if r != NONE { return r } }
+        if c.op is .Add && ((ta == TY_UNDEF && is_num(tb)) || (is_num(ta) && tb == TY_UNDEF)) {
+            // (`undefined + 1`: as where Handlebars adds to a path that there is not)
+            for (i, t) in [(a, ta), (b, tb)] {
+                let want = if t == TY_UNDEF { TY_UNDEF } else { TY_NUM }
+                let have = c.slots[i].ty
+                if have <= TY_SOME && have != want { c.presume(i, want) } else if have != want && !(want == TY_NUM && have == TY_INT) { return c.step() }
+            }
+            c.pops(2)
+            c.push_k(.Num(std.f64.NAN))
+            return c.pc + 1
+        }
         if !c.make_numbers(a, b, c.op is .Add, c.op is .Add) { return c.step() }
     }
     let op = c.op
@@ -2924,7 +2935,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
             c.a.bind(past)
             c.assigned(2, dropped)
         },
-        .Ordinary => vm.jit_set_key(mut c),
+        .Ordinary | .Arguments => vm.jit_set_key(mut c),
         _ => c.step(),
     }
 }
@@ -3937,8 +3948,10 @@ priv fn Vm.jit_go_on(mut vm: Vm, mut c: Jc, fun: u32, f: u32, argc: u64) -> u32 
 pub fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32, last: u32) -> u32 {
     let o = c.object(from + 2)
     let made = c.fact(CA_LIST, c.identity(from + 2))
-    if c.guess(from + 2) != TY_OBJ || (made is .None && (o == NONE || !vm.is_array(o) || !vm.all_dense(o))) { return NONE }
-    let like = if made is .Some(f) { c.lists[list_of(f.v)].like.clone() } else { vm.elems_copy(o.to_u64()) }
+    let args = if made is .None && o != NONE { vm.jit_count_args(o) } else { NONE }
+    if c.guess(from + 2) != TY_OBJ || (made is .None && args == NONE && (o == NONE || !vm.is_array(o) || !vm.all_dense(o))) { return NONE }
+    let like: Vec<Value> = []
+    if args != NONE { for j in 0..args.to_u64() { like.push(vm.prop_value(o.to_u64(), j)) } } else { like = if made is .Some(f) { c.lists[list_of(f.v)].like.clone() } else { vm.elems_copy(o.to_u64()) } }
     let n = like.len()
     let native = if c.at.base == 0 { vm.jit_calls_native(c, from) } else { NONE }
     if n > 8 { return NONE }
@@ -3950,7 +3963,17 @@ pub fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32, last: 
     let l = c.l
     let d = c.object_at(from + 2)
     let e = c.take()
-    if made is .None {
+    if args != NONE {
+        // (the shape says how many there were, and that each is a property like any other; what `length` is, can have changed)
+        c.need_shape(from + 2, d, vm.shape_of(o))
+        let out = c.side(JR_SHAPE)
+        let length = c.value_in(d, args, e)
+        c.a.load64(RAX, length)
+        c.a.imm(RCX, Cell.of(.Num(n.to_f64())).bits.cast_signed())
+        c.a.cmp(RAX, RCX)
+        c.a.jcc(CC_NE, out)
+        c.a.load64(e, mem(d, l.o_elems.to_i32()))
+    } else if made is .None {
         let out = c.side(JR_SHAPE)
         c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
         c.a.jcc(CC_NE, out)
@@ -3967,11 +3990,14 @@ pub fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32, last: 
     } else { c.a.load64(e, mem(d, l.o_elems.to_i32())) }
     let f = c.object(from)
     c.hold(e)
+    if args != NONE { c.hold(d) }
     let fun = if native == NONE { vm.jit_may_pass(mut c, from, from + 1) } else { NONE }
     c.let_go(e)
+    if args != NONE { c.let_go(d) }
     if (fun == NONE && c.at.base != 0) || c.failed { return NONE }
     // the function and `this` move down, and the elements take the place of the array
     c.pin(e)
+    if args != NONE { c.pin(d) }
     c.extra = 0
     c.pc = last
     c.pop()
@@ -3979,11 +4005,26 @@ pub fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32, last: 
     for _ in base..from { c.release(base); let _ = try c.slots.remove(base) }
     c.seen = Seen {}
     c.moves += 1
-    for j in 0..n { c.push_cell(TY_SOME, e, (j * 8).to_i32(), like[j]) }
+    for j in 0..n {
+        if args == NONE { c.push_cell(TY_SOME, e, (j * 8).to_i32(), like[j]) }
+        else if j < NEAR { c.push_cell(TY_SOME, d, (l.o_vals.to_u64() + j * 8).to_i32(), like[j]) }
+        else { c.push_cell(TY_SOME, e, ((j - NEAR) * 8).to_i32(), like[j]) }
+    }
     if native == NONE { return vm.jit_go_on(mut c, fun, f, n) }
     c.op = .Call(n.to_u32())
     c.pins = 0
     c.call_out(n.to_u32(), c.native)
+}
+
+/// How many arguments `o` has if it is an `arguments` as `Vm.make_arguments` makes it, whose values a program may have changed: they are its first properties, and `length` comes next. NONE for all else.
+priv fn Vm.jit_count_args(mut vm: Vm, o: u32) -> u32 {
+    let i = o.to_u64()
+    if !(vm.objs[i].kind is .Arguments) || vm.shape_of(o) <= DICT_SHAPE { return NONE }
+    let at = vm.find_prop(o, .Atom(A_LENGTH))
+    if at == NONE || at > 8 || vm.prop_flags(i, at.to_u64()) & F_ACCESSOR != 0 { return NONE }
+    if !(vm.prop_value(i, at.to_u64()) is .Num(n) && n == at.to_f64()) { return NONE }
+    for j in 0..at { if vm.find_prop(o, .Idx(j)) != j || vm.prop_flags(i, j.to_u64()) & F_ACCESSOR != 0 { return NONE } }
+    at
 }
 
 /// The number of the native function that slot `at` had, if a call of it is no more than that; or NONE.
