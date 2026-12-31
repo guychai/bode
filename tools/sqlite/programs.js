@@ -32,6 +32,7 @@ const kinds = {
   pages(seed) {
     const { rnd, file, clean, go, say, whole } = setup(seed), db = new DatabaseSync([file, '', ':memory:'][Math.max(0, rnd(5) - 2)]), run = (sql) => go(db, sql);
     run(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${['WAL', 'WAL', 'WAL', 'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY'][rnd(7)]}; PRAGMA synchronous=0; PRAGMA cache_size=${rnd(4) ? 10 : -2000}; PRAGMA cache_spill=${rnd(8) ? 10 : 0}`);
+    if (process.env.ROOMY) db.exec('PRAGMA cache_size=-200000; PRAGMA temp.cache_size=-200000'); // (says the same, or little memory makes a difference)
     const temp = rnd(3) === 0; run(`CREATE ${temp ? 'TEMP ' : ''}TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID`); if (rnd(2)) run('CREATE INDEX i ON t(b, c)');
     let open = 0, tx = false;
     for (let i = 15 + rnd(40); i > 0; i--) {
