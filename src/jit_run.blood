@@ -294,6 +294,8 @@ pub struct JitState {
     /// Machine code that copies code to its place, 0 if there is none (`jit_take_twin`). How much of the memory that takes.
     writer: u64 = 0
     floor: u64 = 0
+    /// See `jit_flush`.
+    flush: u64 = 0
     /// The same memory at another address, where it can be written to and not run; 0 if there is none.
     twin: u64 = 0
     /// Do without it.
@@ -643,6 +645,15 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     let _ = Native.madvise(vm.jit.room + LARGE_PAGE, size - LARGE_PAGE, 14)
     if !vm.jit.twinless && address_room(8) == 8 { vm.jit_take_twin() }
     if vm.jit.room == 0 { vm.jit.on = false; return }
+    if ARM64 {
+        // (in a page that never had code the system itself does what `flush` is for)
+        let a = Asm.at(vm.jit.room + vm.jit.used)
+        a.arm_flush()
+        let at = a.base
+        if !vm.jit_install(a.code) { vm.jit.on = false; return }
+        vm.jit.flush = at
+        vm.jit.floor = vm.jit.used
+    }
     vm.jit.words[2] = JIT_ROUNDS
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_MATH.to_u64()] = std.ffi.CFn.raw(Libc.math_function())
@@ -675,6 +686,7 @@ priv fn Vm.jit_take_twin(mut vm: Vm) needs { Io } {
     if vm.jit.twin == 0 { return }
     let a = Asm.at(room)
     // writer(to, from, length)
+    if ARM64 { a.arm_writer(vm.jit.twin.wrapping_sub(room)) } else {
     a.imm(RAX, vm.jit.twin.wrapping_sub(room).cast_signed())
     a.add(RDI, RAX)
     a.mov(RCX, RDX)
@@ -682,6 +694,7 @@ priv fn Vm.jit_take_twin(mut vm: Vm) needs { Io } {
     // (by its other address the processor may not notice that code has changed)
     a.read_anew()
     a.ret()
+    }
     if !a.finish() { return }
     let _ = Native.copy_in(vm.jit.twin, a.code.view_of(), a.code.len())
     vm.jit.used = (a.code.len() + 15) & ~15
@@ -730,6 +743,9 @@ pub fn code_does_not_fit() needs { Io } {
     Native.abort()
 }
 
+/// The processor forgets what it knows of the `n` bytes of code at `at`, which are new. One for x86-64 notices by itself.
+pub fn Vm.jit_flush(vm: Vm, at: u64, n: u64) needs { Io } { if ARM64 && vm.jit.flush != 0 { let _ = Native.call2(vm.jit.flush, at, n) } }
+
 /// Copies code to `at`, in the `len` bytes of pages from `from` on, which are writable meanwhile and cannot be run. False if the system refuses that; then what was
 /// there before can still be run, as functions may return into it.
 pub fn put_code(from: u64, len: u64, at: u64, code: [u8]) -> bool needs { Io } {
@@ -764,10 +780,12 @@ priv fn Vm.jit_write_code(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     // (large pages as a whole, or they would be taken apart)
     let end = at + code.len()
     let first = vm.jit.room + LARGE_PAGE
-    let from = at & ~((if at < first { JIT_PAGE } else { LARGE_PAGE }) - 1)
-    let last = (if end <= first { JIT_PAGE } else { LARGE_PAGE }) - 1
+    let small = if ARM64 { page_size() } else { JIT_PAGE }
+    let from = at & ~((if at < first { small } else { LARGE_PAGE }) - 1)
+    let last = (if end <= first { small } else { LARGE_PAGE }) - 1
     let len = ((end + last) & ~last) - from
     if !put_code(from, len, at, code.view_of()) { vm.jit.on = false; return false }
+    vm.jit_flush(at, code.len())
     vm.jit.used += (code.len() + 15) & ~15
     true
 }
@@ -891,7 +909,7 @@ pub fn Vm.jit_more_doors(mut vm: Vm) needs { Io } {
     if vm.jit.writer == 0 || vm.jit.last_door - vm.jit.next_door >= DOORS_LEAST * DOOR_BYTES || vm.jit_space() < 0x100000 { return }
     let at = vm.jit.room + vm.jit.used
     let a = Asm.at(at)
-    for _ in 0..DOORS_MADE { a.jmp_to(vm.jit.missed); while a.code.len() % DOOR_BYTES != 0 { a.code.push(0xCC) } }
+    for _ in 0..DOORS_MADE { a.jmp_to(vm.jit.missed); while a.code.len() % DOOR_BYTES != 0 { a.code.push(if ARM64 { 0 } else { 0xCC }) } }
     if vm.jit_install(mut a.code) { vm.jit.next_door = at; vm.jit.last_door = at + DOORS_MADE * DOOR_BYTES }
 }
 
@@ -1069,7 +1087,8 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_rx(mut a)
     vm.jit_shared_generators(mut a)
     vm.jit_shared_jobs(mut a)
-    if !a.finish() || !vm.jit_install(mut a.code) { vm.jit.on = false; return }
+    if a.misused && vm.jit.log { vm.write_err("jit: off, shared code is not right: ${a.misuse[0]} ${a.misuse[1]} ${a.misuse[2]} at ${a.misuse_at}\n") }
+    if !a.finish() || a.misused || !vm.jit_install(mut a.code) { vm.jit.on = false; return }
     if !vm.jit.map { return }
     let l = vm.jit.layout
     vm.write_err("jit: frames ${Native.words_at(mut vm.jit.words, 0, 0)} ${l.v_frames} ${l.frame_size} ${l.f_proto}\n")
@@ -1080,6 +1099,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
 fn jit_prologue(mut a: Asm, l: JitLayout) {
+    a.enter_c()
     for r in [RBP, RBX, R12, R13, R14, R15] { a.push(r) }
     a.mov(R15, RDI)
     a.load64(RAX, mem(R15, WORDS_SP * 8))
@@ -1113,7 +1133,7 @@ fn jit_epilogue(mut a: Asm, even: bool) {
     a.pop(RCX)
     a.store64(mem(R15, WORDS_SP * 8), RCX)
     for r in [R15, R14, R13, R12, RBX, RBP] { a.pop(r) }
-    if even { a.ret() } else { a.pop(RCX); a.jmp_reg(RCX) }
+    if even || ARM64 { a.leave_c() } else { a.pop(RCX); a.jmp_reg(RCX) }
 }
 
 /// What `enter` and `call_in` give besides the numbers of exits: the function has returned, with its result where it was on the stack;
@@ -1482,7 +1502,7 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.and_i(RSP, -16)
     for x in 0u8..16 { a.store128(mem(RSP, x.to_i32() * 16), x) }
     for r in 8u8..12 { a.store64(mem(RSP, 256 + (r.to_i32() - 8) * 8), r) }
-    a.call_reg(RAX)
+    a.call_c(RAX)
     for x in 0u8..16 { a.load128(x, mem(RSP, x.to_i32() * 16)) }
     for r in 8u8..12 { a.load64(r, mem(RSP, 256 + (r.to_i32() - 8) * 8)) }
     a.mov(RSP, RBP)
@@ -1609,7 +1629,7 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.load64(RDI, mem(RBX, l.o_elems.to_i32()))
     a.bind(first)
     a.imm(RAX, realloc.cast_signed())
-    a.call_reg(RAX)
+    a.call_c(RAX)
     for x in 0..16u8 { a.load128(x, mem(RSP, x.to_i32() * 16)) }
     a.load64(RCX, mem(RSP, 256))
     a.load64(RDX, mem(RSP, 264))
@@ -1982,6 +2002,7 @@ pub fn Vm.jit_handle(mut vm: Vm, id: u64) -> bool needs { Io } fails { Throw } {
 priv fn Vm.jit_leads_to(vm: Vm, back: u64, at: u64) -> bool needs { Io } {
     if back == at { return true }
     if at == 0 || back < vm.jit.room || back - vm.jit.room > vm.jit.size - 5 { return false }
+    if ARM64 { return arm_jump_of(peek32(back), back) == at }
     peek8(back) == 0xE9 && back.wrapping_add(5).wrapping_add(peek32(back + 1).cast_signed().to_i64().cast_unsigned()) == at
 }
 

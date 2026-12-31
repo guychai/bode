@@ -1,0 +1,344 @@
+/// What each method of `Asm` does, on the processor that this is built for: a line for each piece of code, with a sum of all that registers, flags and memory
+/// are afterwards for many inputs. tools/asmtest.mjs builds this with jit_asm.blood and compares with what an x86-64 processor made of it (tests/asm/x86-64.txt).
+///
+///   asm                 all pieces: name and sum
+///   asm NAME            what it is given and what comes out
+namespace bode
+
+pub shareable extern service C {
+    fn words_at(@ptr mut words: [u64], c: i32, n: u64) -> u64 = "memset"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_words_in(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy"
+    fn copy_words_out(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn mmap_at(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn mprotect(at: u64, n: u64, protection: i32) -> i32 = "mprotect"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn call1(f: u64, a: u64) -> u64;
+}
+pub bundle Io = { C, std.sys.Stdio, std.Unsafe }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    provide { std.Unsafe } { provide { std.sys.Host, C } { run(if args.len() > 1 { args[1] } else { "" }) } }
+    0
+}
+
+// The memory that a piece works on, in words: registers before and after, those for doubles before and after, conditions, and data.
+const IN: i32 = 0
+const XIN: i32 = 16
+const OUT: i32 = 48
+const XOUT: i32 = 64
+const CCS: i32 = 96
+const DATA: i32 = 128
+const WORDS: u64 = 256
+const INPUTS: u64 = 60
+
+struct Case { name: str, ccs: Vec<u8>, v: i64, code: fn(mut Asm, i64) }
+struct Cases { all: Vec<Case> = [] }
+fn Cases.add(mut c: Cases, name: str, ccs: [u8], code: fn(mut Asm, i64)) { c.with(name, ccs, 0, code) }
+/// One that gets a number.
+fn Cases.with(mut c: Cases, name: str, ccs: [u8], v: i64, code: fn(mut Asm, i64)) { c.all.push(Case { name: name.clone(), ccs: ccs.to_vec(), v, code }) }
+
+const NO: [u8; 0] = []
+const OF_SUB: [u8; 14] = [CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_S, CC_NS, CC_L, CC_GE, CC_LE, CC_G]
+const OF_ADD: [u8; 12] = [CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_S, CC_NS, CC_L, CC_GE, CC_LE, CC_G]
+const OF_SHIFT: [u8; 4] = [CC_E, CC_NE, CC_S, CC_NS]
+const OF_NARROW: [u8; 6] = [CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A]
+const OF_DOUBLES: [u8; 8] = [CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_P, CC_NP]
+const OF_MUL: [u8; 2] = [CC_O, CC_NO]
+const OF_BIT: [u8; 2] = [CC_B, CC_AE]
+
+const NUMBERS: [i32; 26] = [0, 1, -1, 2, 7, -8, 15, 63, 127, 128, -128, -129, 255, 256, 4095, 4096, -4096, 4097, 65535, 65536, 0x123456, 0x1000000, 0x7FFFFFFF, -2147483648, -2147483647, 0x55555555]
+const PLACES: [i32; 20] = [0, 8, -8, 1, 3, 255, 256, 257, -256, -257, 1000, 4096, 32760, 32761, 32768, 65536, 0x123458, 0x1000000, -0x123457, 0x7FFFFF00]
+const WHOLE: [i64; 18] = [0, 1, -1, 0xFFFF, 0x10000, 0xFFFFFFFF, 0x100000000, -4096, -65536, -65537, 0x7FFFFFFFFFFFFFFF, -0x7FFFFFFFFFFFFFFF - 1, 0x5555555555555555, 0x00FF00FF00FF00FF, 0x123456789ABCDEF0, 0x7FF8000000000000, -0x7000000000000, 0xFFFF0000FFFF]
+
+fn cases() -> Vec<Case> {
+    let c = Cases {}
+    integers(mut c)
+    numbers(mut c)
+    memory(mut c)
+    jumps(mut c)
+    doubles(mut c)
+    c.all
+}
+
+fn integers(mut c: Cases) {
+    c.add("mov", NO, { mut a, _ => a.mov(RAX, RBX); a.mov(R8, R12) })
+    c.add("mov32", NO, { mut a, _ => a.mov32(RAX, RBX); a.mov32(RCX, RCX) })
+    c.add("add", OF_ADD, { mut a, _ => a.add(RAX, RBX) })
+    c.add("sub", OF_SUB, { mut a, _ => a.sub(RAX, RBX) })
+    c.add("cmp", OF_SUB, { mut a, _ => a.cmp(RAX, RBX) })
+    c.add("cmp32", OF_SUB, { mut a, _ => a.cmp32(RAX, RBX) })
+    c.add("add32", OF_ADD, { mut a, _ => a.add32(RAX, RBX) })
+    c.add("sub32", OF_SUB, { mut a, _ => a.sub32(RAX, RBX) })
+    c.add("test", OF_SUB, { mut a, _ => a.test(RAX, RBX) })
+    c.add("test32", OF_SUB, { mut a, _ => a.test32(RAX, RBX) })
+    c.add("and64", OF_SUB, { mut a, _ => a.and64(RAX, RBX) })
+    c.add("and32", OF_SUB, { mut a, _ => a.and32(RAX, RBX) })
+    c.add("or64", OF_SUB, { mut a, _ => a.or64(RAX, RBX) })
+    c.add("or32", OF_SUB, { mut a, _ => a.or32(RAX, RBX) })
+    c.add("xor64", OF_SUB, { mut a, _ => a.xor64(RAX, RBX) })
+    c.add("xor32", OF_SUB, { mut a, _ => a.xor32(RAX, RBX) })
+    c.add("xor32 self", OF_SUB, { mut a, _ => a.xor32(RAX, RAX) })
+    c.add("or, a move, a condition", OF_SUB, { mut a, _ => a.or64(RDX, RBX); a.mov(R9, RCX); a.load64(R10, mem(RDI, 8)) })
+    c.add("sub_borrow", OF_SUB, { mut a, _ => a.sub(RAX, RBX); a.sub_borrow(RCX, RDX) })
+    c.add("sub_borrow_m", OF_SUB, { mut a, _ => a.sub_m(RAX, mem(RDI, 0)); a.sub_borrow_m(RCX, mem(RDI, 8)); a.sub_borrow_m(RDX, mem(RDI, 4096)) })
+    c.add("mulx", NO, { mut a, _ => a.mulx(R9, R8, RDI, 16); a.mulx(RCX, RDX, RDI, 24) })
+    c.add("imul", NO, { mut a, _ => a.imul(RAX, RBX) })
+    c.add("imul_checked", OF_MUL, { mut a, _ => a.imul_checked(RAX, RBX) })
+    c.add("imul_checked self", OF_MUL, { mut a, _ => a.imul_checked(RAX, RAX) })
+    c.add("imul32", NO, { mut a, _ => a.imul32(RAX, RBX) })
+    c.add("multiply64u", NO, { mut a, _ => a.multiply64u(RBX) })
+    c.add("multiply64u by rdx", NO, { mut a, _ => a.multiply64u(RDX) })
+    c.add("neg", OF_SUB, { mut a, _ => a.neg(RAX) })
+    c.add("not", NO, { mut a, _ => a.not64(RAX); a.not32(RBX) })
+    c.add("swap", NO, { mut a, _ => a.swap64(RAX); a.swap32(RBX); a.swap64(R9); a.swap32(R10) })
+    c.add("extend", NO, { mut a, _ => a.extend32(RAX, RBX); a.extend8(RCX, RDX); a.extend16(R8, R9); a.extend8(RSI, RSI) })
+    // (dividends and divisors that do not trap there)
+    c.add("divide", NO, { mut a, _ => a.sar_i(RAX, 1); a.or32_i(RBX, 2); a.and_i(RBX, 0x7FFFFFFE); a.divide(RBX) })
+    c.add("divide by less than 0", NO, { mut a, _ => a.sar_i(RAX, 1); a.or32_i(RBX, 2); a.and_i(RBX, 0x7FFFFFFE); a.neg(RBX); a.divide(RBX) })
+    c.add("divide32", NO, { mut a, _ => a.shl_i(RAX, 33); a.shr_i(RAX, 33); a.or32_i(RBX, 2); a.and_i(RBX, 0x7FFFFFFE); a.divide32(RBX) })
+    c.add("divide32u", NO, { mut a, _ => a.imm(RDX, 0); a.or32_i(RBX, 2); a.divide32u(RBX) })
+    c.add("divide64u", NO, { mut a, _ => a.imm(RDX, 0); a.or32_i(RBX, 2); a.divide64u(RBX) })
+    c.add("lowest_bit", NO, { mut a, _ => a.or32_i(RBX, 0x100000); a.lowest_bit(RAX, RBX); a.lowest_bit64(RCX, RBX) })
+    c.add("highest_bit64", NO, { mut a, _ => a.or32_i(RBX, 1); a.highest_bit64(RAX, RBX) })
+    c.add("test_bit", OF_BIT, { mut a, _ => a.test_bit(RAX, RBX) })
+    c.add("set_bit", OF_BIT, { mut a, _ => a.set_bit(RAX, RBX) })
+    c.add("clear_bit", OF_BIT, { mut a, _ => a.clear_bit(RAX, RBX) })
+    c.add("shifts by rcx", NO, { mut a, _ => a.shl_c(RAX); a.shr_c(RBX); a.sar_c(RDX); a.shl32_c(R8); a.shr32_c(R9); a.sar32_c(R10) })
+    c.add("cmp8_i", OF_NARROW, { mut a, _ => a.cmp8_i(RAX, 200) })
+    c.add("cmp8_i 2", OF_NARROW, { mut a, _ => a.cmp8_i(RBP, 0) })
+    for n in [1u8, 2, 7, 15, 31] {
+        c.with("shl32_i $n", OF_SHIFT, n.to_i64(), { mut a, x => let n = x.to_u8(); a.shl32_i(RAX, n) })
+        c.with("shr32_i $n", OF_SHIFT, n.to_i64(), { mut a, x => let n = x.to_u8(); a.shr32_i(RAX, n) })
+        c.with("sar32_i $n", OF_SHIFT, n.to_i64(), { mut a, x => let n = x.to_u8(); a.sar32_i(RAX, n) })
+        c.with("rol32_i $n", NO, n.to_i64(), { mut a, x => let n = x.to_u8(); a.rol32_i(RAX, n) })
+        c.with("shld32_i $n", NO, n.to_i64(), { mut a, x => let n = x.to_u8(); a.shld32_i(RAX, RBX, n); a.shrd32_i(RCX, RDX, n) })
+    }
+    for n in [0u8, 1, 4, 32, 47, 63] {
+        let ccs: Vec<u8> = if n == 0 { [] } else { OF_SHIFT.to_vec() }
+        c.with("shl_i $n", ccs.view_of(), n.to_i64(), { mut a, x => let n = x.to_u8(); a.shl_i(RAX, n) })
+        c.with("shr_i $n", ccs.view_of(), n.to_i64(), { mut a, x => let n = x.to_u8(); a.shr_i(RAX, n) })
+        c.with("sar_i $n", ccs.view_of(), n.to_i64(), { mut a, x => let n = x.to_u8(); a.sar_i(RAX, n) })
+    }
+    for i in 0..OF_SUB.len() {
+        let k = OF_SUB[i]
+        c.with("cmov $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); a.cmp(RAX, RBX); a.cmov(k, RCX, RDX) })
+        c.with("cmov32 $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); a.cmp32(RAX, RBX); a.cmov(k, RCX, RDX) })
+    }
+}
+
+fn numbers(mut c: Cases) {
+    for i in 0..WHOLE.len() { let v = WHOLE[i]; c.with("imm $v", NO, v, { mut a, v => a.imm(RAX, v); a.imm(R12, v) }) }
+    for i in 0..NUMBERS.len() {
+        let v = NUMBERS[i]
+        c.with("add_i $v", OF_ADD, v.to_i64(), { mut a, x => let v = x.to_i32(); a.add_i(RAX, v) })
+        c.with("sub_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.sub_i(RAX, v) })
+        c.with("and_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.and_i(RAX, v) })
+        c.with("cmp_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.cmp_i(RAX, v) })
+        c.with("cmp32_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.cmp32_i(RAX, v) })
+        c.with("add32_i $v", OF_ADD, v.to_i64(), { mut a, x => let v = x.to_i32(); a.add32_i(RAX, v) })
+        c.with("sub32_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.sub32_i(RAX, v) })
+        c.with("and32_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.and32_i(RAX, v) })
+        c.with("or32_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.or32_i(RAX, v) })
+        c.with("xor32_i $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.xor32_i(RAX, v) })
+        c.with("imul_i $v", NO, v.to_i64(), { mut a, x => let v = x.to_i32(); a.imul_i(RAX, RBX, v); a.imul32_i(RCX, RDX, v) })
+        if v > 0 { c.with("times $v", NO, v.to_i64(), { mut a, x => let v = x.to_i32(); a.times(RAX, RBX, v) }) }
+        c.with("lea $v", NO, v.to_i64(), { mut a, x => let v = x.to_i32(); a.lea(RAX, mem(RBX, v)); a.lea(RCX, mem_x(RCX, RDX, 2, v)); a.lea(R8, mem_x(R9, R8, 0, v)); a.lea(R10, mem_x(R11, R12, 3, 0)) })
+        c.with("store_i $v", NO, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64_i(mem(RDI, 0), v); a.store32_i(mem(RDI, 12), v); a.store8_i(mem(RDI, 17), (v & 255).to_u8()) })
+        c.with("cmp64_mi $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.cmp64_mi(mem(RDI, 0), v) })
+        c.with("cmp32_mi $v", OF_SUB, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.cmp32_mi(mem(RDI, 0), v) })
+        c.with("cmp16_mi $v", OF_NARROW, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.cmp16_mi(mem(RDI, 0), (v & 0xFFFF).to_u16()) })
+        c.with("cmp8_mi $v", OF_NARROW, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.cmp8_mi(mem(RDI, 0), (v & 0xFF).to_u8()) })
+        c.with("test8_mi $v", OF_SHIFT[0..2], v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.test8_mi(mem(RDI, 0), (v & 0xFF).to_u8()) })
+        c.with("add64_mi $v", OF_ADD, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.add64_mi(mem(RDI, 0), v) })
+        c.with("add32_mi $v", OF_ADD, v.to_i64(), { mut a, x => let v = x.to_i32(); a.store64(mem(RDI, 0), RAX); a.add32_mi(mem(RDI, 0), v) })
+        c.with("add64_mi far $v", OF_ADD, v.to_i64(), { mut a, x => let v = x.to_i32(); a.lea(RSI, mem(RDI, 0x1234567)); a.add64_mi(mem(RSI, -0x1234567), v) })
+    }
+}
+
+fn memory(mut c: Cases) {
+    for i in 0..PLACES.len() {
+        let d = PLACES[i]
+        c.with("load at $d", NO, d.to_i64(), { mut a, x => let d = x.to_i32();
+            a.lea(RSI, mem(RDI, 0 - d))
+            a.load64(RAX, mem(RSI, d)); a.load32(RBX, mem(RSI, d)); a.load16(RCX, mem(RSI, d)); a.load8(RDX, mem(RSI, d))
+            a.load32_s(R8, mem(RSI, d)); a.load16_s(R9, mem(RSI, d)); a.load8_s(R10, mem(RSI, d))
+            a.fload(0, mem(RSI, d)); a.load128(1, mem(RSI, d)); a.fload_bits32(2, mem(RSI, d)); a.fload_single(3, mem(RSI, d)); a.load_high(4, mem(RSI, d))
+            a.lea(RSI, mem(RSI, d))
+        })
+        c.with("store at $d", NO, d.to_i64(), { mut a, x => let d = x.to_i32();
+            a.lea(RSI, mem(RDI, 0 - d))
+            a.store64(mem(RSI, d), RAX); a.store32(mem(RSI, d).plus(8), RBX); a.store16(mem(RSI, d).plus(16), RCX); a.store8(mem(RSI, d).plus(24), RBP)
+            a.fstore(mem(RSI, d).plus(32), 0); a.store128(mem(RSI, d).plus(40), 9); a.fstore_single(mem(RSI, d).plus(56), 2)
+            a.prefetch(mem(RSI, d)); a.prefetch_w(mem(RSI, d))
+            a.lea(RSI, mem(RSI, d))
+        })
+        for s in [0u8, 1, 2, 3] {
+            c.with("with an index at $d, $s", NO, d.to_i64() * 4 + s.to_i64(), { mut a, x => let (d, s) = ((x >> 2).to_i32(), (x & 3).to_u8())
+                a.lea(RSI, mem(RDI, 0 - d)); a.imm(R9, 5)
+                a.load64(RAX, mem_x(RSI, R9, s, d)); a.load32(RBX, mem_x(RSI, R9, s, d)); a.load16(RCX, mem_x(RSI, R9, s, d)); a.load8(RDX, mem_x(RSI, R9, s, d))
+                a.store64(mem_x(RSI, R9, s, d).plus(64), R11); a.store32(mem_x(RSI, R9, s, d).plus(72), R12)
+                a.load128(1, mem_x(RSI, R9, s, d)); a.fload(0, mem_x(RSI, R9, s, d)); a.load_high(2, mem_x(RSI, R9, s, d))
+                a.lea(RSI, mem(RSI, d))
+            })
+        }
+    }
+    c.add("add_m", OF_ADD, { mut a, _ => a.add_m(RAX, mem(RDI, 0)) })
+    c.add("sub_m", OF_SUB, { mut a, _ => a.sub_m(RAX, mem(RDI, 0)) })
+    c.add("cmp_m", OF_SUB, { mut a, _ => a.cmp_m(RAX, mem(RDI, 0)) })
+    c.add("cmp32_m", OF_SUB, { mut a, _ => a.cmp32_m(RAX, mem(RDI, 0)) })
+    c.add("cmp16_m", OF_NARROW, { mut a, _ => a.cmp16_m(RAX, mem(RDI, 0)) })
+    c.add("cmp_byte", OF_NARROW, { mut a, _ => a.cmp_byte(RAX, mem(RDI, 0)) })
+    c.add("cmp_byte same", OF_NARROW, { mut a, _ => a.store64(mem(RDI, 0), RBP); a.cmp_byte(RBP, mem(RDI, 0)) })
+    c.add("add_to", OF_ADD, { mut a, _ => a.add_to(mem(RDI, 0), RAX) })
+    c.add("or64_m", OF_SUB, { mut a, _ => a.or64_m(RAX, mem(RDI, 0)) })
+    c.add("xor64_m", OF_SUB, { mut a, _ => a.xor64_m(RAX, mem(RDI, 0)) })
+    for op in [0x23u32, 0x0B, 0x33] { c.with("bits32_m $op", OF_SUB, op.to_i64(), { mut a, x => let op = x.to_u32(); a.bits32_m(op, RAX, mem(RDI, 0)) }) }
+    c.add("bits32_m add", OF_ADD, { mut a, _ => a.bits32_m(0x03, RAX, mem(RDI, 0)) })
+    c.add("bits32_m sub", OF_SUB, { mut a, _ => a.bits32_m(0x2B, RAX, mem(RDI, 0)) })
+    c.add("copy_bytes", NO, { mut a, _ => a.imm(RCX, 21); a.mov(RSI, RDI); a.add_i(RDI, 41); a.copy_bytes() })
+    c.add("copy_bytes 0", NO, { mut a, _ => a.imm(RCX, 0); a.mov(RSI, RDI); a.add_i(RDI, 41); a.copy_bytes() })
+    c.add("push, pop", NO, { mut a, _ => a.push(RAX); a.push(R12); a.load64(RBX, mem(RSP, 8)); a.add64_mi(mem(RSP, 0), 5); a.pop(RCX); a.pop(RDX) })
+    c.add("the stack", NO, { mut a, _ => a.push(RBP); a.mov(RBP, RSP); a.sub_i(RSP, 300); a.and_i(RSP, -16); a.store128(mem(RSP, 16), 3); a.store64(mem(RSP, 0), RAX); a.load64(RBX, mem(RSP, 0)); a.load128(0, mem(RSP, 16)); a.mov(RSP, RBP); a.pop(RBP) })
+}
+
+fn jumps(mut c: Cases) {
+    for i in 0..OF_SUB.len() {
+        let k = OF_SUB[i]
+        c.with("jcc $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); let l = a.label(); a.cmp(RAX, RBX); a.imm(RCX, 1); a.jcc(k, l); a.imm(RCX, 2); a.bind(l) })
+        c.with("jcc after or $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); let l = a.label(); a.or64(RAX, RBX); a.imm(RCX, 1); a.jcc(k, l); a.imm(RCX, 2); a.bind(l) })
+        c.with("jcc_to $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); let (go, end) = (a.label(), a.label()); a.jmp(go); let to = a.here(); a.imm(RCX, 7); a.jmp(end); a.bind(go); a.cmp32(RAX, RBX); a.jcc_to(k, to); a.imm(RCX, 2); a.bind(end) })
+    }
+    for i in 0..OF_DOUBLES.len() {
+        let k = OF_DOUBLES[i]
+        c.with("jcc doubles $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); let l = a.label(); a.fcmp(0, 1); a.imm(RCX, 1); a.jcc(k, l); a.imm(RCX, 2); a.bind(l) })
+        c.with("jcc doubles, NaN out $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); let (l, n) = (a.label(), a.label()); a.fcmp(0, 1); a.imm(RCX, 1); a.jcc(CC_P, n); a.jcc(k, l); a.imm(RCX, 2); a.bind(l); a.bind(n) })
+        c.with("jcc_to doubles $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); let (go, end) = (a.label(), a.label()); a.jmp(go); let to = a.here(); a.imm(RCX, 7); a.jmp(end); a.bind(go); a.fcmp(0, 1); a.jcc_to(k, to); a.imm(RCX, 2); a.bind(end) })
+        c.with("cmov doubles $k", NO, k.to_i64(), { mut a, x => let k = x.to_u8(); a.fcmp(0, 1); a.cmov(k, RCX, RDX) })
+    }
+    c.add("loop", NO, { mut a, _ => let l = a.label(); a.imm(RCX, 10); a.imm(RAX, 0); a.align(); a.bind(l); a.add(RAX, RCX); a.sub_i(RCX, 1); a.jcc(CC_NE, l) })
+    c.add("call", NO, { mut a, _ => let (go, f, g) = (a.label(), a.label(), a.label()); a.jmp(go); a.bind(f); a.add_i(RAX, 5); a.call(g); a.ret(); a.bind(g); a.mov(RBX, RAX); a.ret(); a.bind(go); a.call(f); a.imm(RDX, 3) })
+    c.add("call_to, call_reg", NO, { mut a, _ => let (go, f) = (a.label(), a.label()); a.jmp(go); let to = a.here(); a.bind(f); a.add_i(RAX, 5); a.ret(); a.bind(go); a.call_to(to); a.lea_label(R10, f); a.call_reg(R10); a.address(R12, f); a.call_reg(R12) })
+    c.add("jmp_reg, jmp_mem", NO, { mut a, _ => let (f, g) = (a.label(), a.label()); a.lea_label(R10, f); a.jmp_reg(R10); a.imm(RAX, 1); a.bind(f); a.lea_label(R11, g); a.store64(mem(RDI, 0), R11); a.jmp_mem(mem(RDI, 0)); a.imm(RBX, 1); a.bind(g); a.imm(R10, 0); a.imm(R11, 0); a.store64_i(mem(RDI, 0), 0) })
+    c.add("data", NO, { mut a, _ => let (go, l) = (a.label(), a.label()); a.jmp(go); a.bind(l); for i in 0..19u8 { a.data(i * 3) }; a.bind(go); a.load128_l(0, l); a.load128_l(9, l); a.lea_label(RAX, l); a.load8(RAX, mem(RAX, 18)) })
+    c.add("again", NO, { mut a, _ => let from = a.code.len(); a.add(RAX, RBX); a.imul(RCX, RAX); let to = a.code.len(); a.again(from, to) })
+}
+
+fn doubles(mut c: Cases) {
+    c.add("fcmp", OF_DOUBLES, { mut a, _ => a.fcmp(0, 1) })
+    c.add("fcmp_m", OF_DOUBLES, { mut a, _ => a.fcmp_m(0, mem(RDI, 8)) })
+    c.add("fcompare", OF_DOUBLES, { mut a, _ => a.fnarrow(0, 0); a.fnarrow(1, 1); a.fcompare(true, 0, 1) })
+    c.add("fadd", NO, { mut a, _ => a.fadd(0, 1) })
+    c.add("fsub", NO, { mut a, _ => a.fsub(0, 1) })
+    c.add("fmul", NO, { mut a, _ => a.fmul(0, 1) })
+    c.add("fdiv", NO, { mut a, _ => a.fdiv(0, 1) })
+    c.add("fsqrt", NO, { mut a, _ => a.fsqrt(0, 1) })
+    c.add("fmov", NO, { mut a, _ => a.fmov(0, 1); a.fmov(9, 2); a.fmov(3, 10) })
+    c.add("fnarrow", NO, { mut a, _ => a.fnarrow(4, 1); a.fwiden(0, 4); a.fzero(4) })
+    for how in 0..4u8 { c.with("fround $how", NO, how.to_i64(), { mut a, x => let how = x.to_u8(); a.fround(0, 1, how) }) }
+    c.add("bits of doubles", NO, { mut a, _ => a.fxor(0, 1); a.fand(2, 3); a.for_bits(4, 5); a.fzero(6); a.fxor(7, 7) })
+    c.add("from_int", NO, { mut a, _ => a.from_int(0, RAX); a.from_int32(1, RBX); a.from_int32_m(2, mem(RDI, 4)) })
+    c.add("to_int", NO, { mut a, _ => a.to_int(RAX, 0); a.to_int(RBX, 1); a.to_int_m(RCX, mem(RDI, 0)); a.fstore(mem(RDI, 8), 2); a.to_int_m(RDX, mem(RDI, 8)) })
+    c.add("to_int and what does not fit", OF_MUL, { mut a, _ => a.to_int(RAX, 0); a.cmp_i(RAX, 1) })
+    c.add("fbits", NO, { mut a, _ => a.fbits(RAX, 2); a.from_bits(3, RBX); a.from_low_bits(4, RCX) })
+    c.add("low bits of doubles", NO, { mut a, _ => a.rm(0x66, false, 0x0F7E, 2, mem(RDI, 4)); a.rr(0x66, false, 0x0F7E, 2, RAX) })
+    c.add("fhigh", NO, { mut a, _ => a.load128(1, mem(RDI, 0)); a.fhigh(0, 1) })
+    c.add("vectors: units of bytes", NO, { mut a, _ => a.load128(0, mem(RDI, 0)); a.load128(1, mem(RDI, 16)); a.vec(0x0F60, 0, 1); a.load128(2, mem(RDI, 0)); a.vec(0x0F61, 2, 1); a.load128(3, mem(RDI, 0)); a.vec(0x0F6C, 3, 1); all(mut a) })
+    c.add("vectors: bytes of units", NO, { mut a, _ => a.load128(0, mem(RDI, 0)); a.load128(1, mem(RDI, 16)); a.vec(0x0F67, 0, 1); a.vec(0x0F67, 1, 1); a.load128(2, mem(RDI, 32)); a.vec_n(0x0F70, 3, 2, 0); all(mut a) })
+    c.add("vectors: equal", NO, { mut a, _ => a.load128(0, mem(RDI, 0)); a.load128(1, mem(RDI, 0)); a.store32(mem(RDI, 5), RAX); a.load128(2, mem(RDI, 0)); a.load128(3, mem(RDI, 0)); a.equal16(0, 2); a.vec(0x0F74, 1, 2); a.mask8(RAX, 0); a.mask8(RBX, 1); a.mask8(RCX, 3); all(mut a) })
+}
+
+/// What pieces with vectors leave in the first four of them.
+fn all(mut a: Asm) { for i in 0..4u8 { a.store128(mem(RDI, 64 + i.to_i32() * 16), i) } }
+
+// ---------------------------------------------------------------- running them
+
+const SOME: [u64; 22] = [0, 1, 2, 5, 63, 64, 127, 128, 200, 255, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFF, 0x100000000, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF80000000, 0xFFFFFFFFFFFFFFFE, 0x180000000, 0x3FFFFFFFF]
+const DOUBLES: [f64; 24] = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, -0.5, 3.7, -3.7, 1e300, -1e300, 9223372036854775808.0, -9223372036854775808.0, 9223372036854774784.0, 4503599627370497.5, 2147483648.0, 5e-324, 1e-310, 3.4028235677973366e38, 1.0000000596046448, -9223372036854777856.0, 1e10]
+
+struct Chance { s: u64 }
+@overflow(wrap)
+fn Chance.next(mut c: Chance) -> u64 { c.s = c.s + 0x9E3779B97F4A7C15; let z = c.s; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; z ^ (z >> 31) }
+fn Chance.word(mut c: Chance) -> u64 { let k = c.next() % 4; if k < 2 { SOME[c.next() % SOME.len()] } else if k == 2 { c.next() } else { c.next() >> (c.next() % 64).to_u32() } }
+fn Chance.double(mut c: Chance) -> u64 {
+    let k = c.next() % 12
+    if k < 8 { std.f64.to_bits(DOUBLES[c.next() % DOUBLES.len()]) } else if k == 8 { 0x7FF8000000000000 } else if k == 9 { if c.next() % 2 == 0 { 0x7FF0000000000000 } else { 0xFFF0000000000000 } } else { std.f64.to_bits(c.next().cast_signed().to_f64() / (1u64 << (c.next() % 60).to_u32()).to_f64()) }
+}
+
+fn hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    for i in 0..16u32 { let d = ((v >> (60 - i * 4)) & 15); s = "$s${digits[d..d + 1]}" }
+    s
+}
+
+@overflow(wrap)
+fn run(only: str) needs { Io } {
+    let size: u64 = 0x10000
+    let code = C.mmap_at(0, size * 2000, 3, 0x4022, -1, 0)
+    let state = C.calloc(WORDS, 8)
+    let wrong: u64 = 0
+    let list = cases()
+    // all are written before the first one is run: memory that never could be run needs no flushing
+    let good: Vec<bool> = []
+    for i in 0..list.len() {
+        let a = Asm.at(code + i * size)
+        a.enter_c()
+        let kept = [RBP, RBX, R12, R13, R14, R15]
+        for r in kept { a.push(r) }
+        a.mov(R15, RDI)
+        for x in 0..16u8 { a.load128(x, mem(R15, (XIN + x.to_i32() * 2) * 8)) }
+        for r in 0..15u8 { if r != RSP && r != RDI { a.load64(r, mem(R15, (IN + r.to_i32()) * 8)) } }
+        a.lea(RDI, mem(R15, DATA * 8))
+        (list[i].code)(mut a, list[i].v)
+        for r in 0..15u8 { if r != RSP { a.store64(mem(R15, (OUT + r.to_i32()) * 8), r) } }
+        for k in 0..list[i].ccs.len() { a.setcc(list[i].ccs[k], RAX); a.store64(mem(R15, (CCS + k.to_i32()) * 8), RAX) }
+        for x in 0..16u8 { a.store128(mem(R15, (XOUT + x.to_i32() * 2) * 8), x) }
+        for k in 0..6u64 { a.pop(kept[5 - k]) }
+        a.imm(RAX, 0x123456789)
+        a.leave_c()
+        let fine = a.finish() && !a.misused
+        if !fine { say("! ${list[i].name}: no code for it, ${a.misuse[0]} ${a.misuse[1]} ${a.misuse[2]}") }
+        good.push(fine)
+        let _ = C.copy_in(code + i * size, a.code.view_of(), a.code.len())
+        if only == list[i].name { let s = ""; for b in a.code { s = "$s${hex(b.to_u64())[14..16]}" }; say("code $s") }
+    }
+    let _ = C.mprotect(code, size * 2000, 5)
+    for i in 0..list.len() {
+        if !good[i] || (only != "" && only != list[i].name) { continue }
+        let rnd = Chance { s: 12345 }
+        let sum: u64 = 0xCBF29CE484222325
+        for n in 0..INPUTS {
+            let w: Vec<u64> = Vec.filled(WORDS, 0u64)
+            for r in 0..15u64 { w[r] = rnd.word() }
+            // (often two that are equal)
+            if n % 5 == 0 { w[3] = w[0] }
+            for x in 0..16u64 { w[XIN.to_u64() + x * 2] = rnd.double(); w[XIN.to_u64() + x * 2 + 1] = 0 }
+            if n % 5 == 0 { w[XIN.to_u64() + 2] = w[XIN.to_u64()] }
+            for d in 0..64u64 { w[DATA.to_u64() + d] = if d == 1 { rnd.double() } else if n % 2 == 0 { rnd.word() } else { rnd.next() } }
+            let _ = C.copy_words_in(state, w.view_of(), WORDS * 8)
+            let given = "rax ${hex(w[0])} rbx ${hex(w[3])} rcx ${hex(w[1])} rdx ${hex(w[2])} xmm0 ${hex(w[16])} xmm1 ${hex(w[18])}"
+            let r = C.call1(code + i * size, state)
+            let _ = C.copy_words_out(mut w, state, WORDS * 8)
+            let text = ""
+            for k in OUT.to_u64()..WORDS {
+                if k == OUT.to_u64() + 4 || k == OUT.to_u64() + 15 { continue }
+                let v = w[k]
+                // addresses are others each time, and the sign of a NaN that comes of a calculation is the processor's
+                if v >= state && v <= state + WORDS * 8 { v = v - state }
+                if v >= code && v < code + size * 2000 { v = 0xC0DE }
+                if k >= XOUT.to_u64() && k < CCS.to_u64() { if (k - XOUT.to_u64()) % 2 == 1 { continue }; if v & 0x7FFFFFFFFFFFFFFF > 0x7FF0000000000000 { v = 0x7FF8000000000000 } }
+                sum = (sum ^ v) * 0x100000001B3
+                sum = sum ^ (sum >> 29)
+                if only != "" { text = "$text $k:${hex(v)}" }
+            }
+            if r != 0x123456789 { say("! ${list[i].name}: the result did not come back"); break }
+            if only != "" { say("$n $given\n   $text") }
+        }
+        say("${list[i].name}: ${hex(sum)}")
+    }
+}

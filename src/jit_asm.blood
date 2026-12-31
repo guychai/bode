@@ -2,7 +2,7 @@
 ///
 /// It knows nothing of JavaScript. Methods are named after what they do rather than after mnemonics where the two differ
 /// (`load32`, `add_i`), take the destination first, and have two operands as the machine has. A second back end offers
-/// the same methods; it may use the registers that `jit_regs` leaves out for what it cannot do in one instruction.
+/// the same methods: jit_asm_arm64.blood, where `ARM64` is set.
 ///
 /// Integer methods work on 64 bits, those with 32 in their name on 32 and clear the upper half.
 namespace bode
@@ -59,7 +59,7 @@ pub fn Mem.plus(m: Mem, by: i32) -> Mem { Mem { base: m.base, index: m.index, sc
 
 /// A jump whose distance is still to be written, at `at`.
 @derive(Copy)
-priv struct Fixup { at: u32, label: u32 }
+struct Fixup { at: u32, label: u32 }
 
 const UNBOUND: u32 = 0xFFFFFFFF
 
@@ -78,6 +78,9 @@ pub struct Asm {
     /// One of them was used as a whole, or in an address: this code must not run. `misuse` tells which: the opcode, and the two registers.
     misused: bool = false
     misuse: [u32; 3] = [0; 3]
+    misuse_at: u64 = 0
+    /// What the flags are of (FL_* in jit_asm_arm64.blood). Only there.
+    flags: u32 = 0
 }
 
 /// The upper half of `d` counts from now on.
@@ -88,7 +91,7 @@ pub fn Asm.half(mut a: Asm, d: u8) { a.halves = a.halves | (1u32 << d.to_u32()) 
 @inline
 pub fn Asm.is_half(a: Asm, r: u8) -> bool { a.halves & (1u32 << r.to_u32()) != 0 }
 
-priv fn Asm.blame(mut a: Asm, op: u32, x: u8, y: u8) { if !a.misused { a.misused = true; a.misuse = [op, x.to_u32(), y.to_u32()] } }
+fn Asm.blame(mut a: Asm, op: u32, x: u8, y: u8) { if !a.misused { a.misused = true; a.misuse = [op, x.to_u32(), y.to_u32()]; a.misuse_at = a.code.len() } }
 
 /// What an instruction with these registers does to halves, and whether it may.
 priv fn Asm.look_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) {
@@ -137,6 +140,7 @@ pub fn Asm.here(a: Asm) -> u64 { a.base + a.code.len() }
 
 /// Fills up to a multiple of 16 bytes with instructions that do nothing, where a short loop begins: how fast that is should not depend on what comes before.
 pub fn Asm.align(mut a: Asm) {
+    if ARM64 { a.arm_align(); return }
     let left = (16 - a.here() % 16) % 16
     while left >= 3 { a.byte(0x0F); a.byte(0x1F); a.byte(0x00); left -= 3 }
     if left == 2 { a.byte(0x66) }
@@ -147,7 +151,7 @@ pub fn Asm.align(mut a: Asm) {
 priv fn Asm.byte(mut a: Asm, b: u8) { a.code.push(b) }
 
 @inline @overflow(wrap)
-priv fn Asm.word(mut a: Asm, v: u32) {
+fn Asm.word(mut a: Asm, v: u32) {
     a.code.push((v & 255).to_u8())
     a.code.push(((v >> 8) & 255).to_u8())
     a.code.push(((v >> 16) & 255).to_u8())
@@ -161,13 +165,14 @@ pub fn Asm.label(mut a: Asm) -> u32 {
     (a.labels.len() - 1).to_u32()
 }
 
-pub fn Asm.bind(mut a: Asm, l: u32) { a.labels[l.to_u64()] = a.code.len().to_u32(); a.settled = a.code.len() }
+pub fn Asm.bind(mut a: Asm, l: u32) { if ARM64 { a.arm_even(); a.flags = FL_NONE }; a.labels[l.to_u64()] = a.code.len().to_u32(); a.settled = a.code.len() }
 
 @inline
 pub fn Asm.is_bound(a: Asm, l: u32) -> bool { a.labels[l.to_u64()] != UNBOUND }
 
 /// By label: where the distance of the jump to it is written, or 0 if there is none or more than one.
 pub fn Asm.sites(a: Asm) -> Vec<u32> {
+    if ARM64 { return a.arm_sites() }
     let r: Vec<u32> = Vec.filled(a.labels.len(), 0)
     for f in a.fixups { let l = f.label.to_u64(); r[l] = if r[l] == 0 { f.at } else { UNBOUND } }
     for i in 0..r.len() { if r[i] == UNBOUND { r[i] = 0 } }
@@ -189,6 +194,7 @@ priv fn Asm.distance(mut a: Asm, l: u32) {
 /// Writes the distances of all jumps. False if one goes to a label that was never bound.
 @overflow(wrap)
 pub fn Asm.finish(mut a: Asm) -> bool {
+    if ARM64 { return a.arm_finish() }
     for i in 0..a.fixups.len() {
         let f = a.fixups[i]
         let to = a.labels[f.label.to_u64()]
@@ -205,6 +211,7 @@ pub fn Asm.finish(mut a: Asm) -> bool {
 @overflow(wrap)
 pub fn Asm.leads_to(a: Asm, l: u32) -> u64 {
     let at = a.labels[l.to_u64()].to_u64()
+    if ARM64 { return if at + 4 > a.code.len() { a.base + at } else { arm_jump_of(a.arm_code_at(at), a.base + at) } }
     if at + 5 > a.code.len() || a.code[at] != 0xE9 { return a.base + at }
     let d: u32 = 0
     for k in 0..4u64 { d = d | (a.code[at + 1 + k].to_u32() << (k.to_u32() * 8)) }
@@ -217,39 +224,51 @@ pub fn Asm.is_plain(a: Asm, from: u64) -> bool { a.settled <= from }
 /// Once more the code from offset `from` to `to`.
 pub fn Asm.again(mut a: Asm, from: u64, to: u64) { for i in from..to { let b = a.code[i]; a.byte(b) } }
 
-pub fn Asm.jmp(mut a: Asm, l: u32) { a.byte(0xE9); a.distance(l) }
-pub fn Asm.jcc(mut a: Asm, c: u8, l: u32) { a.byte(0x0F); a.byte(0x80 | c); a.distance(l) }
-pub fn Asm.call(mut a: Asm, l: u32) { a.byte(0xE8); a.distance(l) }
+pub fn Asm.jmp(mut a: Asm, l: u32) { if ARM64 { a.arm_to(0x14000000, l); return }; a.byte(0xE9); a.distance(l) }
+pub fn Asm.jcc(mut a: Asm, c: u8, l: u32) { if ARM64 { a.arm_jcc(c, l); return }; a.byte(0x0F); a.byte(0x80 | c); a.distance(l) }
+pub fn Asm.call(mut a: Asm, l: u32) { if ARM64 { a.arm_before_call(); a.arm_to(0x94000000, l); return }; a.byte(0xE8); a.distance(l) }
 
 /// To code outside of this piece, which has to be within 2 GB.
 @overflow(wrap)
 /// The distance to `to`, as it ends a jump.
 pub fn Asm.far(mut a: Asm, to: u64) { a.word((to - (a.here() + 4)).to_u32()); a.settled = a.code.len() }
-pub fn Asm.jmp_to(mut a: Asm, to: u64) { a.byte(0xE9); a.far(to) }
-pub fn Asm.jcc_to(mut a: Asm, c: u8, to: u64) { a.byte(0x0F); a.byte(0x80 | c); a.far(to) }
-pub fn Asm.call_to(mut a: Asm, to: u64) { a.byte(0xE8); a.far(to) }
+pub fn Asm.jmp_to(mut a: Asm, to: u64) { if ARM64 { a.arm_far(0x14000000, to); return }; a.byte(0xE9); a.far(to) }
+pub fn Asm.jcc_to(mut a: Asm, c: u8, to: u64) { if ARM64 { a.arm_jcc_to(c, to); return }; a.byte(0x0F); a.byte(0x80 | c); a.far(to) }
+pub fn Asm.call_to(mut a: Asm, to: u64) { if ARM64 { a.arm_before_call(); a.arm_far(0x94000000, to); return }; a.byte(0xE8); a.far(to) }
 pub fn Asm.jmp_reg(mut a: Asm, r: u8) { a.op_rr(0, false, 0xFF, 4, r) }
 pub fn Asm.jmp_mem(mut a: Asm, m: Mem) { a.op_rm(0, false, 0xFF, 4, m) }
 pub fn Asm.call_reg(mut a: Asm, r: u8) { a.op_rr(0, false, 0xFF, 2, r) }
-pub fn Asm.ret(mut a: Asm) { a.byte(0xC3) }
+pub fn Asm.ret(mut a: Asm) { if ARM64 { a.arm_ret(); return }; a.byte(0xC3) }
 /// Copies rcx bytes from rsi to rdi.
-pub fn Asm.copy_bytes(mut a: Asm) { a.byte(0xF3); a.byte(0xA4) }
+pub fn Asm.copy_bytes(mut a: Asm) { if ARM64 { a.arm_copy_bytes(); return }; a.byte(0xF3); a.byte(0xA4) }
 /// The processor forgets what it has read ahead of the code: `iretq` to the next instruction does that, and needs no rights. Uses rax and r8.
 pub fn Asm.read_anew(mut a: Asm) {
+    if ARM64 { a.word(0xD5033FDF); return }
     a.settled = a.code.len()
     for b in [
         0x49u8, 0x89, 0xE0, 0x8C, 0xD0, 0x50, 0x41, 0x50, 0x9C, // mov r8, rsp; mov eax, ss; push rax; push r8; pushfq
         0x8C, 0xC8, 0x50, 0x48, 0x8D, 0x05, 3, 0, 0, 0, 0x50, 0x48, 0xCF, // mov eax, cs; push rax; lea rax, [rip + 3]; push rax; iretq
     ] { a.byte(b) }
 }
-pub fn Asm.push(mut a: Asm, r: u8) { a.aside = (a.aside << 1) | (if a.is_half(r) { 1 } else { 0 }); if r >= 8 { a.byte(0x41) }; a.byte(0x50 | (r & 7)) }
-pub fn Asm.pop(mut a: Asm, r: u8) { if a.aside & 1 != 0 { a.half(r) } else { a.whole(r) }; a.aside = a.aside >> 1; if r >= 8 { a.byte(0x41) }; a.byte(0x58 | (r & 7)) }
+pub fn Asm.push(mut a: Asm, r: u8) { a.aside = (a.aside << 1) | (if a.is_half(r) { 1 } else { 0 }); if ARM64 { a.arm_push(r); return }; if r >= 8 { a.byte(0x41) }; a.byte(0x50 | (r & 7)) }
+pub fn Asm.pop(mut a: Asm, r: u8) { if a.aside & 1 != 0 { a.half(r) } else { a.whole(r) }; a.aside = a.aside >> 1; if ARM64 { a.arm_pop(r); return }; if r >= 8 { a.byte(0x41) }; a.byte(0x58 | (r & 7)) }
+
+/// Where C calls machine code, and back to it, with the result in rax: arm64 has a stack and registers for that which the rest does not look at.
+pub fn Asm.enter_c(mut a: Asm) { if ARM64 { a.arm_enter_c() } }
+pub fn Asm.leave_c(mut a: Asm) { if ARM64 { a.arm_leave_c() } else { a.ret() } }
+/// `enter_c`'s caller gets what the code at the address in `m` returns, which is entered with a jump or a call.
+pub fn Asm.run_for_c(mut a: Asm, m: Mem) { if ARM64 { a.arm_call_mem(m); a.arm_leave_c() } else { a.jmp_mem(m) } }
+/// Calls a function of C, whose address is in `r`. The result is in rax.
+pub fn Asm.call_c(mut a: Asm, r: u8) { if ARM64 { a.arm_call_c(r) } else { a.call_reg(r) } }
+/// Where nothing ever gets to: the program ends.
+pub fn Asm.trap(mut a: Asm) { if ARM64 { a.word(0xD4200000) } else { a.byte(0x0F); a.byte(0x0B) } }
 
 /// A byte that is no instruction.
 pub fn Asm.data(mut a: Asm, b: u8) { a.byte(b) }
 
 /// The address of a label.
 pub fn Asm.address(mut a: Asm, d: u8, l: u32) {
+    if ARM64 { a.arm_address(d, l); return }
     a.byte(if d >= 8 { 0x4C } else { 0x48 })
     a.byte(0x8D)
     a.byte(((d & 7) << 3) | 5)
@@ -270,6 +289,7 @@ priv fn Asm.opcode(mut a: Asm, op: u32) {
 @inline @overflow(wrap)
 priv fn Asm.op_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) {
     if a.halves != 0 { a.look_rr(prefix, wide, op, reg, rm) }
+    if ARM64 { a.arm_rr(prefix, wide, op, reg, rm); return }
     if prefix != 0 { a.byte(prefix) }
     let rex = (if wide { 8u8 } else { 0u8 }) | ((reg >> 3) << 2) | (rm >> 3)
     if rex != 0 { a.byte(0x40 | rex) }
@@ -281,6 +301,7 @@ priv fn Asm.op_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) 
 @overflow(wrap)
 priv fn Asm.op_mem(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, m: Mem, low: bool) {
     if a.halves != 0 { a.look_mem(prefix, wide, op, reg, m) }
+    if ARM64 { a.arm_rm(prefix, wide, op, reg, m); return }
     if prefix != 0 { a.byte(prefix) }
     let x: u8 = if m.index == NO_REG { 0 } else { m.index >> 3 }
     let rex = (if wide { 8u8 } else { 0u8 }) | ((reg >> 3) << 2) | (x << 1) | (m.base >> 3)
@@ -305,10 +326,12 @@ priv fn Asm.op_rm(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, m: Mem) 
 
 /// Group 1 (add 0, or 1, and 4, sub 5, xor 6, cmp 7) with a constant.
 priv fn Asm.group(mut a: Asm, wide: bool, which: u8, r: u8, v: i32) {
+    if ARM64 { if a.halves != 0 { a.look_rr(0, wide, 0x81, which, r) }; a.arm_group(wide, which, r, v); return }
     if v >= -128 && v <= 127 { a.op_rr(0, wide, 0x83, which, r); a.byte((v.cast_unsigned() & 255).to_u8()) }
     else { a.op_rr(0, wide, 0x81, which, r); a.word(v.cast_unsigned()) }
 }
 priv fn Asm.group_m(mut a: Asm, wide: bool, which: u8, m: Mem, v: i32) {
+    if ARM64 { if a.halves != 0 { a.look_mem(0, wide, 0x81, which, m) }; a.arm_group_m(wide, which, m, v); return }
     if v >= -128 && v <= 127 { a.op_rm(0, wide, 0x83, which, m); a.byte((v.cast_unsigned() & 255).to_u8()) }
     else { a.op_rm(0, wide, 0x81, which, m); a.word(v.cast_unsigned()) }
 }
@@ -322,6 +345,7 @@ pub fn Asm.mov32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x89, s, d) }
 @overflow(wrap)
 pub fn Asm.imm(mut a: Asm, d: u8, v: i64) {
     a.whole(d)
+    if ARM64 { a.arm_imm(d, v); return }
     if v >= 0 && v <= 0xFFFFFFFF {
         if d >= 8 { a.byte(0x41) }
         a.byte(0xB8 | (d & 7))
@@ -356,12 +380,12 @@ pub fn Asm.store8(mut a: Asm, m: Mem, s: u8) { a.op_mem(0, false, 0x88, s, m, tr
 /// A constant, widened with its sign.
 /// All 64 bits of a register of which only the lower half means something, for who knows that.
 pub fn Asm.store_half(mut a: Asm, m: Mem, s: u8) { let h = a.halves; a.whole(s); a.store64(m, s); a.halves = h }
-pub fn Asm.store64_i(mut a: Asm, m: Mem, v: i32) { a.op_rm(0, true, 0xC7, 0, m); a.word(v.cast_unsigned()) }
-pub fn Asm.store32_i(mut a: Asm, m: Mem, v: i32) { a.op_rm(0, false, 0xC7, 0, m); a.word(v.cast_unsigned()) }
-pub fn Asm.store8_i(mut a: Asm, m: Mem, v: u8) { a.op_rm(0, false, 0xC6, 0, m); a.byte(v) }
+pub fn Asm.store64_i(mut a: Asm, m: Mem, v: i32) { if ARM64 { if a.halves != 0 { a.look_mem(0, true, 0xC7, 0, m) }; a.arm_store_i(LS_STORE64, m, v); return }; a.op_rm(0, true, 0xC7, 0, m); a.word(v.cast_unsigned()) }
+pub fn Asm.store32_i(mut a: Asm, m: Mem, v: i32) { if ARM64 { if a.halves != 0 { a.look_mem(0, false, 0xC7, 0, m) }; a.arm_store_i(LS_STORE32, m, v); return }; a.op_rm(0, false, 0xC7, 0, m); a.word(v.cast_unsigned()) }
+pub fn Asm.store8_i(mut a: Asm, m: Mem, v: u8) { if ARM64 { if a.halves != 0 { a.look_mem(0, false, 0xC7, 0, m) }; a.arm_store_i(LS_STORE8, m, v.to_i32()); return }; a.op_rm(0, false, 0xC6, 0, m); a.byte(v) }
 pub fn Asm.lea(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, true, 0x8D, d, m) }
 /// The address of a label in this piece of code.
-pub fn Asm.lea_label(mut a: Asm, d: u8, l: u32) { a.whole(d); a.byte(0x48 | ((d >> 3) << 2)); a.byte(0x8D); a.byte(5 | ((d & 7) << 3)); a.distance(l) }
+pub fn Asm.lea_label(mut a: Asm, d: u8, l: u32) { if ARM64 { a.arm_address(d, l); return }; a.whole(d); a.byte(0x48 | ((d >> 3) << 2)); a.byte(0x8D); a.byte(5 | ((d & 7) << 3)); a.distance(l) }
 /// The lower half as a signed number.
 pub fn Asm.extend32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x63, d, s) }
 pub fn Asm.extend8(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x0FBE, d, s) }
@@ -369,6 +393,7 @@ pub fn Asm.extend16(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x0FBF, d, s) }
 pub fn Asm.cmov(mut a: Asm, c: u8, d: u8, s: u8) { a.op_rr(0, true, 0x0F40 | c.to_u32(), d, s) }
 /// 1 or 0 in the whole register.
 pub fn Asm.setcc(mut a: Asm, c: u8, d: u8) {
+    if ARM64 { a.arm_setcc(c, d); return }
     a.whole(d)
     // the REX prefix makes registers 4 to 7 mean spl..dil, not ah..bh
     a.byte(0x40 | (d >> 3))
@@ -382,8 +407,11 @@ pub fn Asm.setcc(mut a: Asm, c: u8, d: u8) {
 pub fn Asm.add(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x01, s, d) }
 pub fn Asm.sub(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x29, s, d) }
 pub fn Asm.imul(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x0FAF, d, s) }
+/// The same where CC_O is asked for afterwards.
+pub fn Asm.imul_checked(mut a: Asm, d: u8, s: u8) { if ARM64 { if a.is_half(d) || a.is_half(s) { a.blame(0x0FAF, d, s) }; a.arm_mul_checked(d, s) } else { a.imul(d, s) } }
 /// d = s * v
 pub fn Asm.imul_i(mut a: Asm, d: u8, s: u8, v: i32) {
+    if ARM64 { if a.halves != 0 { a.look_rr(0, true, 0x69, d, s) }; a.arm_mul_i(true, d, s, v); return }
     if v >= -128 && v <= 127 { a.op_rr(0, true, 0x6B, d, s); a.byte((v.cast_unsigned() & 255).to_u8()) }
     else { a.op_rr(0, true, 0x69, d, s); a.word(v.cast_unsigned()) }
 }
@@ -414,18 +442,26 @@ pub fn Asm.sub32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x29, s, d) }
 pub fn Asm.and32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 4, d, v) }
 pub fn Asm.xor32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 6, d, v) }
 /// The bytes of `d` turned around: all 8, or the lower 4 and nothing above them.
-pub fn Asm.swap64(mut a: Asm, d: u8) { a.look_at(0x0FC8, d); a.byte(0x48 | (d >> 3)); a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
-pub fn Asm.swap32(mut a: Asm, d: u8) { if d >= 8 { a.byte(0x41) }; a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
+pub fn Asm.swap64(mut a: Asm, d: u8) { if ARM64 { a.look_at(0x0FC8, d); a.arm_swap(true, d); return }; a.look_at(0x0FC8, d); a.byte(0x48 | (d >> 3)); a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
+pub fn Asm.swap32(mut a: Asm, d: u8) { if ARM64 { a.arm_swap(false, d); return }; if d >= 8 { a.byte(0x41) }; a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
 pub fn Asm.neg(mut a: Asm, d: u8) { a.op_rr(0, true, 0xF7, 3, d) }
 pub fn Asm.not64(mut a: Asm, d: u8) { a.op_rr(0, true, 0xF7, 2, d) }
 pub fn Asm.not32(mut a: Asm, d: u8) { a.op_rr(0, false, 0xF7, 2, d) }
-priv fn Asm.shift(mut a: Asm, wide: bool, which: u8, d: u8, n: u8) { a.op_rr(0, wide, 0xC1, which, d); a.byte(n) }
+priv fn Asm.shift(mut a: Asm, wide: bool, which: u8, d: u8, n: u8) {
+    if ARM64 {
+        if a.halves != 0 { a.look_rr(0, wide, 0xC1, which, d) }
+        if which != 0 { a.arm_shift(wide, which, d, n) } else if wide { a.blame(0xC1, which, d) } else { a.arm_extr(d, d, d, (32 - n.to_u32()) & 31) }
+        return
+    }
+    a.op_rr(0, wide, 0xC1, which, d)
+    a.byte(n)
+}
 pub fn Asm.shl_i(mut a: Asm, d: u8, n: u8) { a.shift(true, 4, d, n) }
 pub fn Asm.shr_i(mut a: Asm, d: u8, n: u8) { a.shift(true, 5, d, n) }
 pub fn Asm.sar_i(mut a: Asm, d: u8, n: u8) { a.shift(true, 7, d, n) }
 /// `d` shifted to the left, or right, by 1 to 31 bits, which come out of `s`.
-pub fn Asm.shld32_i(mut a: Asm, d: u8, s: u8, n: u8) { a.op_rr(0, false, 0x0FA4, s, d); a.byte(n) }
-pub fn Asm.shrd32_i(mut a: Asm, d: u8, s: u8, n: u8) { a.op_rr(0, false, 0x0FAC, s, d); a.byte(n) }
+pub fn Asm.shld32_i(mut a: Asm, d: u8, s: u8, n: u8) { if ARM64 { a.arm_extr(d, d, s, 32 - n.to_u32()); return }; a.op_rr(0, false, 0x0FA4, s, d); a.byte(n) }
+pub fn Asm.shrd32_i(mut a: Asm, d: u8, s: u8, n: u8) { if ARM64 { a.arm_extr(d, s, d, n.to_u32()); return }; a.op_rr(0, false, 0x0FAC, s, d); a.byte(n) }
 pub fn Asm.rol32_i(mut a: Asm, d: u8, n: u8) { a.shift(false, 0, d, n) }
 pub fn Asm.shl32_i(mut a: Asm, d: u8, n: u8) { a.shift(false, 4, d, n) }
 pub fn Asm.shr32_i(mut a: Asm, d: u8, n: u8) { a.shift(false, 5, d, n) }
@@ -439,14 +475,14 @@ pub fn Asm.shl_c(mut a: Asm, d: u8) { a.op_rr(0, true, 0xD3, 4, d) }
 pub fn Asm.shr_c(mut a: Asm, d: u8) { a.op_rr(0, true, 0xD3, 5, d) }
 pub fn Asm.sar_c(mut a: Asm, d: u8) { a.op_rr(0, true, 0xD3, 7, d) }
 /// rax and rdx = quotient and remainder of rax by `s`, signed. Traps for 0, and for the least number by -1.
-pub fn Asm.divide(mut a: Asm, s: u8) { a.look_at(0x99, RAX); a.byte(0x48); a.byte(0x99); a.op_rr(0, true, 0xF7, 7, s) }
+pub fn Asm.divide(mut a: Asm, s: u8) { if ARM64 { a.look_at(0x99, RAX); a.look_at(0xF7, s); a.arm_divide(0x9AC00C00, s); return }; a.look_at(0x99, RAX); a.byte(0x48); a.byte(0x99); a.op_rr(0, true, 0xF7, 7, s) }
 /// rdx:rax = rax * s
 pub fn Asm.multiply64u(mut a: Asm, s: u8) { a.op_rr(0, true, 0xF7, 4, s) }
 /// The same with 32 bits and without signs: rdx has to be 0.
 /// rdx:rax by `s`, unsigned.
 pub fn Asm.divide64u(mut a: Asm, s: u8) { a.op_rr(0, true, 0xF7, 6, s) }
 pub fn Asm.divide32u(mut a: Asm, s: u8) { a.op_rr(0, false, 0xF7, 6, s) }
-pub fn Asm.divide32(mut a: Asm, s: u8) { a.byte(0x99); a.op_rr(0, false, 0xF7, 7, s) }
+pub fn Asm.divide32(mut a: Asm, s: u8) { if ARM64 { a.arm_divide(0x1AC00C00, s); return }; a.byte(0x99); a.op_rr(0, false, 0xF7, 7, s) }
 
 pub fn Asm.cmp(mut a: Asm, x: u8, y: u8) { a.op_rr(0, true, 0x39, y, x) }
 pub fn Asm.cmp32(mut a: Asm, x: u8, y: u8) { a.op_rr(0, false, 0x39, y, x) }
@@ -456,9 +492,9 @@ pub fn Asm.cmp_m(mut a: Asm, x: u8, m: Mem) { a.op_rm(0, true, 0x3B, x, m) }
 pub fn Asm.cmp32_m(mut a: Asm, x: u8, m: Mem) { a.op_rm(0, false, 0x3B, x, m) }
 /// Compares the lowest byte of a register.
 pub fn Asm.cmp_byte(mut a: Asm, x: u8, m: Mem) { a.op_mem(0, false, 0x3A, x, m, true) }
-pub fn Asm.cmp8_mi(mut a: Asm, m: Mem, v: u8) { a.op_rm(0, false, 0x80, 7, m); a.byte(v) }
+pub fn Asm.cmp8_mi(mut a: Asm, m: Mem, v: u8) { if ARM64 { if a.halves != 0 { a.look_mem(0, false, 0x81, 0, m) }; a.arm_cmp_mi(LS_LOAD8, m, v.to_i32()); return }; a.op_rm(0, false, 0x80, 7, m); a.byte(v) }
 /// Whether the lowest byte in memory has any of these bits.
-pub fn Asm.test8_mi(mut a: Asm, m: Mem, v: u8) { a.op_rm(0, false, 0xF6, 0, m); a.byte(v) }
+pub fn Asm.test8_mi(mut a: Asm, m: Mem, v: u8) { if ARM64 { if a.halves != 0 { a.look_mem(0, false, 0x81, 0, m) }; a.arm_test8_mi(m, v); return }; a.op_rm(0, false, 0xF6, 0, m); a.byte(v) }
 /// Compares the lowest 16 bits of a register.
 pub fn Asm.cmp16_m(mut a: Asm, x: u8, m: Mem) { a.op_rm(0x66, false, 0x3B, x, m) }
 /// The number of the lowest bit that is set; the source must not be 0.
@@ -470,8 +506,8 @@ pub fn Asm.test_bit(mut a: Asm, r: u8, n: u8) { a.op_rr(0, true, 0x0FA3, n, r) }
 pub fn Asm.set_bit(mut a: Asm, r: u8, n: u8) { a.op_rr(0, true, 0x0FAB, n, r) }
 pub fn Asm.clear_bit(mut a: Asm, r: u8, n: u8) { a.op_rr(0, true, 0x0FB3, n, r) }
 /// Compares the lowest byte.
-pub fn Asm.cmp8_i(mut a: Asm, r: u8, v: u8) { if r >= 4 { a.byte(0x40 | (r >> 3)) }; a.byte(0x80); a.byte(0xC0 | (7 << 3) | (r & 7)); a.byte(v) }
-pub fn Asm.cmp16_mi(mut a: Asm, m: Mem, v: u16) { a.op_rm(0x66, false, 0x81, 7, m); a.byte((v & 0xFF).to_u8()); a.byte((v >> 8).to_u8()) }
+pub fn Asm.cmp8_i(mut a: Asm, r: u8, v: u8) { if ARM64 { a.arm_cmp8_i(r, v); return }; if r >= 4 { a.byte(0x40 | (r >> 3)) }; a.byte(0x80); a.byte(0xC0 | (7 << 3) | (r & 7)); a.byte(v) }
+pub fn Asm.cmp16_mi(mut a: Asm, m: Mem, v: u16) { if ARM64 { if a.halves != 0 { a.look_mem(0, false, 0x81, 0, m) }; a.arm_cmp_mi(LS_LOAD16, m, v.to_i32()); return }; a.op_rm(0x66, false, 0x81, 7, m); a.byte((v & 0xFF).to_u8()); a.byte((v >> 8).to_u8()) }
 pub fn Asm.cmp32_mi(mut a: Asm, m: Mem, v: i32) { a.group_m(false, 7, m, v) }
 pub fn Asm.cmp64_mi(mut a: Asm, m: Mem, v: i32) { a.group_m(true, 7, m, v) }
 pub fn Asm.add64_mi(mut a: Asm, m: Mem, v: i32) { a.group_m(true, 0, m, v) }
@@ -501,16 +537,17 @@ pub fn Asm.load128(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, false, 0x0F10, d, m) 
 /// The upper half of `d` only.
 pub fn Asm.load_high(mut a: Asm, d: u8, m: Mem) { a.op_rm(0x66, false, 0x0F16, d, m) }
 pub fn Asm.store128(mut a: Asm, m: Mem, s: u8) { a.op_rm(0, false, 0x0F11, s, m) }
-pub fn Asm.load128_l(mut a: Asm, d: u8, l: u32) { if d >= 8 { a.byte(0x44) }; a.opcode(0x0F10); a.byte(((d & 7) << 3) | 5); a.distance(l) }
+pub fn Asm.load128_l(mut a: Asm, d: u8, l: u32) { if ARM64 { a.arm_load128_l(d, l); return }; if d >= 8 { a.byte(0x44) }; a.opcode(0x0F10); a.byte(((d & 7) << 3) | 5); a.distance(l) }
 /// Compares eight times 16 bits: ones where they are equal. And one bit for each byte.
 /// An operation on two vector registers; one with a number; and a shift by a number.
 pub fn Asm.vec(mut a: Asm, op: u32, d: u8, s: u8) { a.op_rr(0x66, false, op, d, s) }
-pub fn Asm.vec_n(mut a: Asm, op: u32, d: u8, s: u8, n: u8) { a.op_rr(0x66, false, op, d, s); a.byte(n) }
-pub fn Asm.vec_shift(mut a: Asm, op: u32, which: u8, d: u8, n: u8) { a.op_rr(0x66, false, op, which, d); a.byte(n) }
+pub fn Asm.vec_n(mut a: Asm, op: u32, d: u8, s: u8, n: u8) { if ARM64 { a.arm_vec(op, d, s, n); return }; a.op_rr(0x66, false, op, d, s); a.byte(n) }
+pub fn Asm.vec_shift(mut a: Asm, op: u32, which: u8, d: u8, n: u8) { if ARM64 { a.blame(op, which, d); return }; a.op_rr(0x66, false, op, which, d); a.byte(n) }
 
 /// Arithmetic on long numbers: hi:lo = rdx * [m + at], leaving the flags alone; additions with one of two independent carries
 /// (CF, or OF for the second); d -= [m + at] + CF. `m` is no register that needs more to be a base (rsp, r12, r13).
 pub fn Asm.mulx(mut a: Asm, hi: u8, lo: u8, m: u8, at: i32) {
+    if ARM64 { a.arm_mulx(hi, lo, m, at); return }
     a.byte(0xC4)
     a.byte((if hi < 8 { 0x80u8 } else { 0 }) | 0x40 | (if m < 8 { 0x20u8 } else { 0 }) | 2)
     a.byte(0x80 | ((15 - lo) << 3) | 3)
@@ -531,7 +568,7 @@ pub fn Asm.fmul(mut a: Asm, d: u8, s: u8) { a.op_rr(0xF2, false, 0x0F59, d, s) }
 pub fn Asm.fdiv(mut a: Asm, d: u8, s: u8) { a.op_rr(0xF2, false, 0x0F5E, d, s) }
 pub fn Asm.fsqrt(mut a: Asm, d: u8, s: u8) { a.op_rr(0xF2, false, 0x0F51, d, s) }
 /// Rounding `how`: 0 to even, 1 down, 2 up, 3 towards zero.
-pub fn Asm.fround(mut a: Asm, d: u8, s: u8, how: u8) { a.op_rr(0x66, false, 0x0F3A0B, d, s); a.byte(8 | how) }
+pub fn Asm.fround(mut a: Asm, d: u8, s: u8, how: u8) { if ARM64 { a.arm_fround(d, s, how); return }; a.op_rr(0x66, false, 0x0F3A0B, d, s); a.byte(8 | how) }
 /// 32 bits into the lowest part of `d`, whose rest becomes zero.
 pub fn Asm.fload_bits32(mut a: Asm, d: u8, m: Mem) { a.op_rm(0x66, false, 0x0F6E, d, m) }
 /// Sets the flags: CC_P for NaN, then CC_E, CC_B, CC_A and so on.
@@ -561,6 +598,7 @@ pub fn Asm.from_low_bits(mut a: Asm, d: u8, s: u8) { a.op_rr(0x66, false, 0x0F6E
 pub fn Asm.rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) { a.op_rr(prefix, wide, op, reg, rm) }
 pub fn Asm.rm(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, m: Mem) { a.op_rm(prefix, wide, op, reg, m) }
 pub fn Asm.rl(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, l: u32) {
+    if ARM64 { a.blame(op, reg, 0); return }
     if prefix != 0 { a.byte(prefix) }
     let rex = (if wide { 8u8 } else { 0u8 }) | ((reg >> 3) << 2)
     if rex != 0 { a.byte(0x40 | rex) }
@@ -572,6 +610,7 @@ pub fn Asm.grp(mut a: Asm, wide: bool, which: u8, r: u8, v: i32) { a.group(wide,
 pub fn Asm.fload_l(mut a: Asm, d: u8, l: u32) { a.rl(0xF2, false, 0x0F10, d, l) }
 /// d = s * v, 32 bits.
 pub fn Asm.imul32_i(mut a: Asm, d: u8, s: u8, v: i32) {
+    if ARM64 { if a.halves != 0 { a.look_rr(0, false, 0x69, d, s) }; a.arm_mul_i(false, d, s, v); return }
     if v >= -128 && v <= 127 { a.op_rr(0, false, 0x6B, d, s); a.byte((v.cast_unsigned() & 255).to_u8()) }
     else { a.op_rr(0, false, 0x69, d, s); a.word(v.cast_unsigned()) }
 }
@@ -580,11 +619,12 @@ pub fn Asm.fcompare(mut a: Asm, single: bool, x: u8, y: u8) { a.op_rr(if single 
 
 /// The three-byte prefix of the instructions with three registers: `map` 1 is 0F, 2 is 0F38, 3 is 0F3A; `pp` stands for none, 66, F3, F2; `long` is 32 bytes.
 pub fn Asm.vex(mut a: Asm, map: u8, pp: u8, wide: bool, long: bool, reg: u8, second: u8, rm: u8) {
+    if ARM64 { a.blame(0xC4, reg, rm); return }
     a.byte(0xC4)
     a.byte((if reg < 8 { 0x80u8 } else { 0 }) | 0x40 | (if rm < 8 { 0x20u8 } else { 0 }) | map)
     a.byte((if wide { 0x80u8 } else { 0 }) | ((15 - second) << 3) | (if long { 4u8 } else { 0 }) | pp)
 }
 /// d = s shifted by n, leaving the flags alone. `pp`: 1 left, 2 right with the sign, 3 right (bmi2).
-pub fn Asm.shift_x(mut a: Asm, pp: u8, wide: bool, d: u8, s: u8, n: u8) { a.vex(2, pp, wide, false, d, n, s); a.byte(0xF7); a.byte(0xC0 | ((d & 7) << 3) | (s & 7)) }
+pub fn Asm.shift_x(mut a: Asm, pp: u8, wide: bool, d: u8, s: u8, n: u8) { if ARM64 { a.blame(0xC4F7, d, s); return }; a.vex(2, pp, wide, false, d, n, s); a.byte(0xF7); a.byte(0xC0 | ((d & 7) << 3) | (s & 7)) }
 /// d = s rotated to the right by a number (bmi2).
-pub fn Asm.rotate_x(mut a: Asm, wide: bool, d: u8, s: u8, n: u8) { a.vex(3, 3, wide, false, d, 0, s); a.byte(0xF0); a.byte(0xC0 | ((d & 7) << 3) | (s & 7)); a.byte(n) }
+pub fn Asm.rotate_x(mut a: Asm, wide: bool, d: u8, s: u8, n: u8) { if ARM64 { a.blame(0xC4F0, d, s); return }; a.vex(3, 3, wide, false, d, 0, s); a.byte(0xF0); a.byte(0xC0 | ((d & 7) << 3) | (s & 7)); a.byte(n) }
