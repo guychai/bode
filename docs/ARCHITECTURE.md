@@ -2399,6 +2399,8 @@ children and threads (`last` 2).
   `test` is a keyword.
 - Parameters are read borrows unless marked `mut`/`move`, and the call site must repeat it:
   `f(mut vm, move ast)`.
+- No `std.mem.Arena`, nor `std.ffi.CStr` for texts that are made at run time, which needs one: the first arena takes 16 GB of the address space, which the system
+  writes into every dump of the memory from then on, and each one costs system calls. `ended`, `for_c` (`src/node_sys.blood`) and `c_copy` make texts for C.
 - Every fallible call needs `?`, even in tail position. `try expr` yields a `Result`, and both
   `r?` and `match r { .Err(e) => fail e }` work on it. Use `try { ... } catch { E { .. } => ... }`.
 - `Vec.pop`/`insert`/`remove` fail with `NotFound`. Write `v.pop() ?? default`,
