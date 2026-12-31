@@ -66,6 +66,9 @@ pub fn code_text(code: i32) -> str {
         _ => "unknown error",
     }
 }
+/// In `at`: the header of a record does not fit what comes after it. The integrity check reports that and does not fail.
+pub const TORN: i32 = -2
+pub fn torn() -> SqlErr { SqlErr { code: CORRUPT, msg: code_text(CORRUPT), at: TORN } }
 pub fn plain_err(code: i32) -> SqlErr { SqlErr { code, msg: code_text(code) } }
 pub fn logic_err(move msg: str) -> SqlErr { SqlErr { code: ERROR, msg: move msg } }
 
@@ -257,7 +260,7 @@ priv fn as_whole(r: f64, affs: [u8], at: u64) -> Option<i64> {
 /// The value of serial type `t` at `at`. What is cut off counts as NULL.
 pub fn decode(b: [u8], t: u64, at: u64, enc: u8) -> Val {
     let n = serial_len(t)
-    if at + n > b.len() { return .Null }
+    if n > b.len() || at > b.len() - n { return .Null }
     if t >= 12 {
         let part = b[at..at + n]
         if (t & 1) == 0 { return .Blob(part.to_vec()) }
@@ -289,6 +292,28 @@ priv fn read_be(b: [u8], at: u64, n: u64) -> u64 {
     u
 }
 
+/// Whether the first `n` columns of a record are where its header says: looks at what SQLite looks at when it reads a column.
+pub fn record_sound(b: [u8], n: u64) -> bool {
+    if b.len() == 0 { return true }
+    let (head, at) = varint(b, 0)
+    if head > b.len() || head > 98307 { return false }
+    if head == 0 { return true }
+    let body = head
+    let k: u64 = 0
+    while k < n && (at < head || k == 0) { let (t, next) = varint(b, at); at = next; body = body.saturating_add(serial_len(t)); k += 1 }
+    if at >= head { at == head && (k == 0 || body == b.len()) } else { body <= b.len() }
+}
+/// The rowid at the end of an entry of an index, or nothing if there is none.
+pub fn last_rowid(b: [u8]) -> Option<i64> {
+    let (head, _) = varint(b, 0)
+    if head < 3 || head > b.len() { return .None }
+    let t = b[head - 1].to_u64()
+    if t < 1 || t > 9 || t == 7 { return .None }
+    let n = serial_len(t)
+    if head + n > b.len() { return .None }
+    match decode(b, t, b.len() - n, UTF8) { .Int(x) => .Some(x), _ => .None }
+}
+
 /// All values of a record.
 pub fn unpack(b: [u8], enc: u8) -> Vec<Val> {
     let out: Vec<Val> = []
@@ -299,7 +324,7 @@ pub fn unpack(b: [u8], enc: u8) -> Vec<Val> {
         let (t, next) = varint(b, at)
         at = next
         out.push(decode(b, t, body, enc))
-        body += serial_len(t)
+        body = body.saturating_add(serial_len(t))
     }
     out
 }
@@ -418,6 +443,8 @@ pub fn text_val(s: str) -> Val { let b: Vec<u8> = []; b.push_str(s); .Text(b) }
 pub fn Val.to_int(v: Val) -> i64 {
     match v { .Null => 0, .Int(i) => i, .Real(r) => real_to_int(r), .Text(b) | .Json(b) | .Blob(b) => read_integer(b.view_of()) }
 }
+/// The page that a row of sqlite_schema names, or 0 if there can be no such page.
+pub fn Val.to_page(v: Val) -> u32 { let i = v.to_int(); if i < 0 || i > 4294967295 { 0 } else { i.to_u32() } }
 pub fn Val.to_real(v: Val) -> f64 {
     match v { .Null => 0.0, .Int(i) => i.to_f64(), .Real(r) => r, .Text(b) | .Json(b) | .Blob(b) => match read_number(b.view_of()).value { .Int(i) => i.to_f64(), .Real(r) => r, _ => 0.0 } }
 }
@@ -462,6 +489,20 @@ pub fn apply_affinity(mut v: Val, aff: u8) {
 }
 
 /// CAST(v AS a type of this affinity).
+/// Bytes and texts are the same thing to SQLite, in the encoding of the database. Texts are UTF-8 here, so with UTF-16
+/// a blob that is read as a text has to be translated, and a text that is read as bytes.
+pub fn as_text(v: Val, enc: u8) -> Val { if enc != UTF8 && v is .Blob(b) { .Text(from_utf16(b.view_of(), enc == UTF16BE)) } else { v.clone() } }
+pub fn as_bytes(v: Val, enc: u8) -> Vec<u8> {
+    let b = v.bytes()
+    if enc == UTF8 || v is .Blob(_) { return b }
+    to_utf16(b.view_of(), enc == UTF16BE)
+}
+/// cast() in a database with UTF-16.
+pub fn cast16(mut v: Val, aff: u8, enc: u8) {
+    if v is .Null { return }
+    if aff == AFF_BLOB || aff == AFF_NONE { let b = as_bytes(v, enc); v = .Blob(move b) }
+    else { let x = as_text(v, enc); v = move x; cast(mut v, aff) }
+}
 pub fn cast(mut v: Val, aff: u8) {
     if v is .Null { return }
     if aff == AFF_BLOB || aff == AFF_NONE { if !(v is .Blob(_)) { let b = v.bytes(); v = .Blob(move b) } }
