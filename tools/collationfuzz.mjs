@@ -86,13 +86,14 @@ function child(locale, seed, count, one) {
       const again = at % 4 === 0 ? sign(x.localeCompare(y, locale, o)) : r;
       h = [r, s, t, wrong ? 1 : 0, again].reduce(mixed, h);
       if (one !== undefined) for (const [p, q, n] of [[x, y, r], [y, z, s], [x, z, t]]) console.log(`${JSON.stringify(o)} ${show(p)} | ${show(q)}\t${n}${wrong ? ' and no order' : ''}`);
+      if (one !== undefined && at % 4 === 0) console.log(`localeCompare with ${JSON.stringify(o)} ${show(x)} | ${show(y)}\t${again}`);
     }
     if (one === undefined) console.log(`pairs ${at} ${h}`);
   }
 }
 
 const args = process.argv.slice(2);
-if (args[0] === '--child') { child(args[1], +args[2], +args[3], args[4]); process.exit(0); }
+if (args[0] === '--child') { child(args[1], +args[2], +args[3], args[4]); await new Promise((written) => process.stdout.write('', written)); process.exit(0); }
 
 const o = { count: 20000, seed: 1, bin: './bode', node: process.execPath, jobs: 2, show: 5 }, wanted = [];
 for (let i = 0; i < args.length; i++) {
@@ -113,16 +114,18 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
     const [ours, theirs] = [await run(o.bin, locale), await run(o.node, locale)];
     tried++;
     if (theirs[0].startsWith('failed')) throw new Error(`Node ${theirs[0]}`);
+    if (ours.length !== theirs.length && !ours[0].startsWith('failed')) ours.unshift(`failed: ${ours.length} lines of ${theirs.length}`);
     const where = theirs.map((t, i) => (t === ours[i] ? '' : t.split(' ').slice(0, 2).join(' '))).filter((t) => t !== '');
     if (where.length === 0) continue;
     bad++;
     const lines = [`${locale}: ${ours[0].startsWith('failed') ? ours[0] : `${where.filter((w) => w.startsWith('place')).length} blocks of characters and ${where.filter((w) => w.startsWith('pairs')).length} of texts differ`}`];
     // (a character that is somewhere else moves all behind it, so the first ones say most)
     for (const kind of ['place', 'pairs']) {
-      let shown = 0;
+      let shown = 0, same = [];
       for (const one of where.filter((w) => w.startsWith(kind)).slice(0, 12)) {
         if (shown >= o.show) break;
         const [x, y] = [await run(o.bin, locale, one), await run(o.node, locale, one)];
+        if (x.join('\n') === y.join('\n')) { same.push(one); continue; }
         for (let i = 0; i < y.length && shown < o.show; i++) {
           if (x[i] === y[i]) continue;
           const [[what, a], [, b]] = [(x[i] ?? '\t').split('\t'), y[i].split('\t')];
@@ -131,9 +134,11 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
           lines.push(`  ${what}: ${a}, in Node ${b} (${one})`);
         }
       }
+      // (then what was compared before them counts, which must never be)
+      if (same.length > 0) lines.push(`  the same as in Node when they are asked for alone: ${same.join(', ')}`);
     }
     console.log(lines.join('\n'));
   }
 }));
-console.log(`${tried} ways to sort, ${bad} with differences`);
+console.log(`${tried} ways to sort, ${bad} with differences (seed ${o.seed}, ${o.count} pairs each)`);
 process.exit(bad ? 1 : 0);
