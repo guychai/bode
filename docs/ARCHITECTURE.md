@@ -2000,9 +2000,10 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
-A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have one version more than the loop has
+A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have two versions more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
-the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). Each function has 32 such versions in all (`EXTRA_VERSIONS`): one with 60 branches in
+the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). The same goes for what the present round of the loop began with
+(`Level.round`, `Jc.of_round`), such as the shape of `this`: all paths through the round knew it once, and a version without it would ask again in every round. The second one is for paths that have lost it. Each function has 32 such versions in all (`EXTRA_VERSIONS`): one with 60 branches in
 loops three deep took more than twice the time to compile without that limit, and was 10 to 15 % faster once it was compiled. `BODE_JIT=extras:N` sets another one.
 
 **Loops entered from the interpreter** (`jit_begin_loop`). The interpreter keeps all numbers as doubles. Variables that a loop assigns and that are integers when its machine code is made for it are
@@ -2578,9 +2579,17 @@ One that machine code has just made has no object to look at while compiling: it
 `x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 
+**Sums with elements.** An element of an array is read as a double. Where one that was an integer meets an integer, it becomes one at once (`Jc.loaded_small`), unless that failed at this place before: in
+`sum = sum + list[i] | 0` each round would otherwise wait until the sum of the one before has been turned into a double and back.
+
+**Typed arrays that are as long as their buffer** take their length from there (`jit_bytes`, `jit_shared_typed`): only a call can change it, and after a call nothing is known of the elements any more.
+
 **DataView** (`jit_dataview.blood`). `getUint32` and its kin stand where the call would. The address and the length of a view are a fact like those of a typed array (`CA_BYTES`, with `DATA_VIEW`
 for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are
 calculated and one is taken. Views whose length follows the buffer, immutable buffers, BigInts that are no small ones, and half floats are the function's, and so is everything that throws.
+
+**Strings in classes** (`\p{RGI_Emoji}`, `[\q{abc|d}]` with the flag `v`; `emit_strings`). The longest string that is there wins, and one of the 2,600 emoji at most is: strings with the same beginning share it,
+and `RO_FORK` finds the next character among many by halves. It looks at one character and goes one of two ways for good, so that nothing is left to come back to.
 
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long or keeps many choices (`RxMatcher.most`), is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
@@ -2666,7 +2675,7 @@ children and threads (`last` 2).
 - `node tools/suitetest.mjs [names]` runs the test suites of npm packages, as their authors run them, first with Node and then with bode, and prints each test whose result
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
-  with both programs.
+  with both programs. `--turns N` measures: each suite runs N times with each program in alternation, and the medians of the processor time are compared, in which neither waiting nor what else the machine does counts.
 - `tests/suites/programs` holds programs of our own for the same runner: package managers, addons with binaries and from their sources, test tools, bundlers and runners of TypeScript,
   databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
   without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
