@@ -214,6 +214,8 @@ const kinds = {
       }
       fill({ name, d, sql: names('table').find((x) => x.name === name && x.d === d)?.sql ?? '' }, 1 + rnd(60));
     };
+    // (has a table with an index the name of one in temp? SQLite 3.54 then takes that one for the index: VACUUM leaves the table without, RENAME COLUMN fails if it is virtual)
+    const hidden = () => { const all = tables(); return names('index').some((x) => x.sql && x.d !== 'temp' && all.some((t) => t.d === 'temp' && new RegExp(`\\bON "?${t.name}\\b`, 'i').test(x.sql))); };
     for (let i = 4 + rnd(6); i > 0; i--) make();
     look();
     for (let i = 14 + rnd(16); i > 0; i--) {
@@ -222,11 +224,10 @@ const kinds = {
         case 0: case 1: case 2: run(`DROP TABLE ${q(t)}`); break;
         case 3: { const type = of(['view', 'index', 'trigger', 'index']), x = any(names(type).filter((x) => x.sql)); run(`DROP ${type} ${q(x)}`); break; }
         case 4: case 5: run(`ALTER TABLE ${q(t)} RENAME TO ${rnd(3) ? `t${n++ % 12}` : `"n ${n++}"`}`); break;
-        case 6: if (c.length) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
+        case 6: if (c.length && !hidden()) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
         case 7: if (c.length) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
         case 8: run(`ALTER TABLE ${q(t)} ADD COLUMN c${n++} DEFAULT ${of(['5', "'w3'", 'NULL'])}`); break;
-        // (SQLite 3.54 makes the index of a table anew on the one in temp that has the same name, if there is one, and the table is left without)
-        case 9: case 10: { const sql = `${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`, all = tables(); if (!names('index').some((x) => x.sql && x.d !== 'temp' && all.some((t) => t.d === 'temp' && new RegExp(`\\bON "?${t.name}\\b`, 'i').test(x.sql)))) run(sql); break; }
+        case 9: case 10: { const sql = `${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`; if (!hidden()) run(sql); break; }
         case 11: if (!tx) { run('BEGIN'); tx = true; } else { run(of(['COMMIT', 'ROLLBACK'])); tx = false; } break;
         case 12: run(`SAVEPOINT x; DROP TABLE ${q(t)}; ${rnd(2) ? 'CREATE TABLE sx(a UNIQUE); ' : ''}ROLLBACK TO x; RELEASE x`); break;
         case 13: run(of(['REINDEX', 'ANALYZE', 'PRAGMA incremental_vacuum', 'PRAGMA o.incremental_vacuum'])); break;
