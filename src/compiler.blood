@@ -150,6 +150,8 @@ pub struct Compiler {
     drops: bool = false
     /// The value `x` in `r += x`, or `r + x` in `r = r + x`, that `sums_up` said yes to.
     onto: u32 = 4294967295
+    /// That is what the function gives (SUM_GIVEN).
+    gives: bool = false
     /// Pool id -> VM atom.
     atoms: Vec<u32>
     protos: Vec<FuncProto>
@@ -1217,7 +1219,9 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     if f.is_generator { c.emit_gen_start() }
     if f.expr_body != NONE {
         c.stop_at_expr(f.expr_body)
+        if !f.is_async && !f.is_generator && c.gives_sum(f.expr_body) { c.onto = c.sums_up(f.expr_body); c.gives = true }
         c.compile_expr(f.expr_body)?
+        c.gives = false
         c.stop_at(c.ast.nodes[f.expr_body.to_u64()].end, true)
         let _ = c.emit(Op.Return)
     } else {
@@ -2266,17 +2270,20 @@ priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fail
 /// Whether this is `x + y`, which gives what it makes to nobody but who asks for it. (One of numbers alone is never made.)
 priv fn Compiler.is_sum(c: Compiler, e: u32) -> bool { c.node(c.unparen(e)) is .Binary { op, .. } && op == P_PLUS }
 
-/// `r += x` or `r = r + x + y`, whose value nobody wants, where `r` is a variable that no other function sees and that nothing in `x` and `y` reads: gives that `x` or
-/// `r + x + y`. Then the text in `r` may grow where it is, if machine code made it and nobody else has it (SUM_STAYS). NONE for anything else.
+/// `r += x` or `r = r + x + y`, whose value nobody wants, where `r` is a variable that no other function sees and that nothing in `x` and `y` reads, or one that others see,
+/// but `x` is so simple that no code runs before the sum is made: gives that `x` or `r + x + y`. Then the text in `r` may grow where it is, if machine code made it and nobody else has it (SUM_STAYS). NONE for anything else.
 priv fn Compiler.sums_up(c: Compiler, e: u32) -> u32 {
     let .Assign { op, target, value } = c.node(c.unparen(e)) else { return NONE }
     if op != P_PLUS_ASSIGN && op != P_ASSIGN || c.any_dyn { return NONE }
     let .Ident(id) = c.node(c.unparen(target)) else { return NONE }
     let name = c.atom(id)
-    if op == P_PLUS_ASSIGN { return if c.is_own(name) && !c.has_name(value, name) { value } else { NONE } }
+    if op == P_PLUS_ASSIGN { return if (c.is_own(name) || (c.is_shared(name) && c.is_simple(value))) && !c.has_name(value, name) { value } else { NONE } }
     let (first, n) = c.sum_begins(value)
     // (with more than one, a part is there already when the next one throws: that must be the end of `r`)
-    if first == name && (n == 1 || c.fns[c.fns.len() - 1].tries == 0) && c.is_own(name) { value } else { NONE }
+    if first != name { return NONE }
+    if c.is_own(name) { return if n == 1 || c.fns[c.fns.len() - 1].tries == 0 { value } else { NONE } }
+    // (whoever catches it sees a shared one)
+    if n == 1 && c.is_shared(name) && c.node(value) is .Binary { r, .. } && c.is_simple(r) { value } else { NONE }
 }
 
 /// The name that a sum begins with, if it is nowhere else in it, or NONE, and how many operands follow.
@@ -2310,12 +2317,13 @@ priv fn Compiler.slot_of(c: Compiler, name: u32) -> Option<u32> { if c.resolve(n
 /// What `Op.AddPart` says for the sum with variable `e` on the left.
 priv fn Compiler.sum_of(c: Compiler, e: u32, part: u8) -> u32 {
     let .Ident(id) = c.node(e) else { return 0 }
-    part.to_u32() | (c.slot_of(c.atom(id)) ?? 0) << SUM_BITS
+    let .Some(s) = c.slot_of(c.atom(id)) else { return c.shared_part() }
+    part.to_u32() | s << SUM_BITS
 }
 
 /// The same for `r += x`, with the name of `r`.
 pub fn Compiler.emit_sum_stays(mut c: Compiler, name: u32) {
-    let s = c.slot_of(name) ?? 0
+    let .Some(s) = c.slot_of(name) else { let _ = c.emit(Op.AddPart(c.shared_part())); return }
     c.note_grown(s)
     let _ = c.emit(Op.AddPart(SUM_STAYS.to_u32() | s << SUM_BITS))
 }
@@ -2325,6 +2333,34 @@ priv fn Compiler.note_grown(mut c: Compiler, s: u32) { let f = c.fns.len() - 1; 
 /// Whether `name` is a variable here that can be assigned to, and that no other function sees.
 priv fn Compiler.is_own(c: Compiler, name: u32) -> bool {
     c.resolve(name) is .Local { kind, .. } && kind != BK_CONST && kind != BK_CLASS_INNER && kind != BK_CALLEE
+}
+
+priv fn Compiler.shared_part(c: Compiler) -> u32 { SUM_SHARED.to_u32() | if c.gives { SUM_GIVEN } else { 0 } }
+
+/// Whether expression `e` is an assignment to a variable that other functions see.
+priv fn Compiler.gives_sum(c: Compiler, e: u32) -> bool {
+    let .Assign { target, .. } = c.node(c.unparen(e)) else { return false }
+    let .Ident(id) = c.node(c.unparen(target)) else { return false }
+    c.is_shared(c.atom(id))
+}
+
+/// Whether `name` is a variable that other functions see, but no other module and no code that looks for it by its name.
+priv fn Compiler.is_shared(c: Compiler, name: u32) -> bool {
+    !c.ast.is_module && !c.evals && c.resolve(name) is .Env { kind: BK_VAR | BK_LET, .. }
+}
+
+/// Whether `e` is a constant or a variable, or a sum of such: to work that out runs no function in machine code.
+priv fn Compiler.is_simple(c: Compiler, e: u32) -> bool {
+    let at = c.unparen(e)
+    while c.node(at) is .Binary { op: P_PLUS, l, r } {
+        if !c.is_leaf(c.unparen(r)) { return false }
+        at = c.unparen(l)
+    }
+    c.is_leaf(at)
+}
+
+priv fn Compiler.is_leaf(c: Compiler, e: u32) -> bool {
+    match c.node(e) { .Str(_) | .Num { .. } => true, .Ident(id) => !(c.resolve(c.atom(id)) is .Global), _ => false }
 }
 
 /// Whether `name` is somewhere in this expression, functions in it aside.

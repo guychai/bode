@@ -312,11 +312,12 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
         })
     }
     let shares = vm.jit_shares(start, ops.view_of(), live)
+    let outs = vm.jit_outs(start, ops.view_of())
     let p = vm.protos[pi].args_in_place
     .Some(JitFun {
         proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived, is_generator: vm.protos[pi].is_generator,
         returns, vars, consts: consts && !vm.jit.roams.contains(proto), fits: if !whole { 1 } else if partly { 3 } else { 0 },
-        ways, seams: Vec.filled(n + 1, false), loops, live, reads, shares, heads: Vec.filled(n, NONE), versions: [], entries: [], onward: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
+        ways, seams: Vec.filled(n + 1, false), loops, live, reads, shares, outs, heads: Vec.filled(n, NONE), versions: [], entries: [], onward: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
     })
 }
 
@@ -328,7 +329,7 @@ priv fn Vm.jit_shares(vm: Vm, start: u64, ops: [Op], live: Vec<u64>) -> Vec<bool
         let .AddPart(p) = vm.code[start + i] else { continue }
         let s = p >> SUM_BITS
         let part = vm.jit_part_at(start + i)
-        if part < SUM_STAYS || (part >= SUM_LEAVES && read_later(live, i + 1, s)) { continue }
+        if part < SUM_STAYS || part == SUM_SHARED || (part >= SUM_LEAVES && read_later(live, i + 1, s)) { continue }
         if !grow.contains(s) { grow.push(s) }
         // the left operand: nothing between the two reads that variable
         let k = i
@@ -345,6 +346,26 @@ priv fn Vm.jit_shares(vm: Vm, start: u64, ops: [Op], live: Vec<u64>) -> Vec<bool
     shares
 }
 
+/// `JitFun.outs`. (What is added is no text that only the variable has, whichever other one it comes from.)
+priv fn Vm.jit_outs(vm: Vm, start: u64, ops: [Op]) -> Vec<u32> {
+    let outs: Vec<u32> = []
+    for i in 0..ops.len() - 1 {
+        if !(ops[i] is .Add) || vm.jit_part_at(start + i) != SUM_SHARED { continue }
+        let (.SetEnv { hops: h, slot: s } | .SetEnvChecked { hops: h, slot: s, .. }) = ops[i + 1] else { continue }
+        let k = i
+        while k > 0 { k -= 1; match ops[k] { .GetEnv { hops, slot } | .GetEnvChecked { hops, slot, .. } if hops == h && slot == s => { for m in k..i { outs.push(m.to_u32()) }; break }, _ => {} } }
+    }
+    outs
+}
+
+/// `only_looks` for the present instruction.
+pub fn Vm.jit_only_looks(vm: Vm, c: Jc) -> bool {
+    let at = c.pc.to_u64()
+    if at + 2 >= c.f.ways.len() - 1 { return false }
+    let ops: Vec<Op> = [c.op, vm.jit_op_at(c.at.start + at + 1), vm.jit_op_at(c.at.start + at + 2)]
+    only_looks(ops.view_of(), 0)
+}
+
 /// Whether local `s` may be read from instruction `at` on.
 priv fn read_later(live: Vec<u64>, at: u64, s: u32) -> bool { s >= 63 || live[at] & 1u64 << s.to_u64() != 0 }
 
@@ -352,8 +373,23 @@ priv fn read_later(live: Vec<u64>, at: u64, s: u32) -> bool { s >= 63 || live[at
 pub fn Vm.jit_sum_part(vm: Vm, c: Jc, at: u64) -> u8 {
     let .AddPart(p) = vm.code[c.at.start + at] else { return 0 }
     let part = vm.jit_part_at(c.at.start + at)
-    if part < SUM_LEAVES || !read_later(c.f.live, at + 1, p >> SUM_BITS) { return part }
+    if part == SUM_SHARED && p & SUM_GIVEN != 0 && !vm.jit_gives_nothing(c) { return 0 }
+    if part < SUM_LEAVES || part == SUM_SHARED || !read_later(c.f.live, at + 1, p >> SUM_BITS) { return part }
     if part == SUM_LEAVES_ON { SUM_GOES_ON } else { 0 }
+}
+
+/// Whether the function is a part of its caller, who drops what it gives.
+priv fn Vm.jit_gives_nothing(vm: Vm, c: Jc) -> bool {
+    if c.at.base == 0 || c.at.news || c.outer.len() == 0 { return false }
+    let up = c.outer[c.outer.len() - 1]
+    vm.jit_op_at(up.start + up.next.to_u64()) is .Pop
+}
+
+/// Whether what the instruction at `c.pc` reads is only for a sum with SUM_SHARED.
+pub fn Vm.jit_reads_sum(vm: Vm, c: Jc) -> bool {
+    if !c.f.outs.contains(c.pc) { return false }
+    for i in c.pc.to_u64() + 1..c.f.ways.len() - 1 { if vm.jit_part_at(c.at.start + i) == SUM_SHARED { return vm.jit_sum_part(c, i) == SUM_SHARED } }
+    false
 }
 
 priv fn local_is(op: Op, s: u32) -> bool { match op { .GetLocal(t) | .GetLocalChecked { slot: t, .. } => s == t, _ => false } }
@@ -1449,7 +1485,8 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
             if !there { k += 2 }
         }
     } else if c.in_loop(c.pc) {
-        // (to look at a typed array again takes four loads, each of which waits for the one before)
+        // (to look at a typed array again takes four loads, each of which waits for the one before, and a text is mostly gone through by a loop that adds to another one or calls
+        // something now and then: it is not to look for the units again each time from then on)
         for f in c.facts {
             if f.is_place() { if !c.knows_place(c.f.states[v].facts, f) { k += 4 } } else if c.lasts(f) {
                 let there = false
@@ -1469,7 +1506,7 @@ priv fn Jc.is_read_wide(c: Jc, i: u64, is_loop: bool) -> bool {
     false
 }
 
-/// Whether `facts` say where the elements of the typed array of `f` are.
+/// Whether `facts` say where the elements of the typed array or the text of `f` are.
 priv fn Jc.knows_place(c: Jc, facts: [Fact], f: Fact) -> bool {
     for g in facts { if g.is_place() && g.slot == f.slot { return true } }
     false
