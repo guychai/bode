@@ -7,6 +7,9 @@
 namespace bode
 
 pub const TEXT_MOST: u64 = 1024
+
+/// `join` of longer lists is for the native one.
+const JOINED_MOST: u64 = 32
 /// Blood takes vectors of up to so many bytes in sizes of `room_for`, and larger ones as they are.
 const ROUNDED_MOST: u64 = 4096
 /// The end of a part that goes on to the end of the string.
@@ -50,6 +53,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit.piece = 0
     vm.jit.trim = 0
     vm.jit.cases = [0; 2]
+    vm.jit.join = 0
+    vm.jit.few_text = 0
     let malloc = Native.dlsym(0, c"malloc")
     if l.packed != 0 && malloc != 0 {
         vm.forget_joins()
@@ -59,6 +64,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit.new_text = make
         vm.jit.char_text = a.here()
         jit_shared_char(mut a, make)
+        vm.jit.few_text = a.here()
+        jit_shared_few(mut a, make)
         vm.jit.slice = a.here()
         vm.jit_shared_slice(mut a, make, false)
         vm.jit.substring = a.here()
@@ -82,6 +89,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit_shared_digits(mut a, make, joins, false)
         vm.jit.fraction = a.here()
         jit_shared_fraction(mut a, make, joins, vm.jit.digits)
+        vm.jit.join = a.here()
+        vm.jit_shared_join(mut a, make)
         vm.jit.fixed = a.here()
         jit_shared_fixed(mut a, make)
         vm.jit.digits_by = a.here()
@@ -197,6 +206,23 @@ priv fn jit_shared_char(mut a: Asm, make: u64) {
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, out)
     a.store16(mem(RDI, 0), RSI)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// The same of rdx units, two to four, the first of which are the lower bits of rax.
+priv fn jit_shared_few(mut a: Asm, make: u64) {
+    let out = a.label()
+    a.push(RSI)
+    a.push(RDI)
+    a.mov(RSI, RAX)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    // (no block has less than 64 bytes)
+    a.store64(mem(RDI, 0), RSI)
     a.bind(out)
     a.pop(RDI)
     a.pop(RSI)
@@ -1953,6 +1979,151 @@ priv fn digits_with_point(mut a: Asm, make: u64, units: i32, trim: bool, out: u3
     a.mov(RCX, R9)
     copy_units(mut a)
     a.mov(RAX, RBX)
+}
+
+/// The rcx elements at rdx as one text, with the string eax between them: the number of a string in rax, -1 if the interpreter has to do it this time, and -2 if there
+/// are more than JOINED_MOST, if one is neither a text nor a number, undefined or null, or if it all gets long. Changes rax, rcx, rdx, xmm0 and xmm1.
+priv fn Vm.jit_shared_join(vm: Vm, mut a: Asm, make: u64) {
+    let l = vm.jit.layout
+    let (many, all, next, have, other, nothing) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let (refuse, fail, empty, copy, copied, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.cmp_i(RCX, JOINED_MOST.to_i32())
+    a.jcc(CC_A, many)
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    a.sub_i(RSP, (JOINED_MOST * 4).to_i32())
+    // rbx: the elements, r8: how many, r9: which one, r10: the length of all, r11: what goes between them. The strings that they are come to the stack.
+    a.mov(RBX, RDX)
+    a.mov(R8, RCX)
+    a.mov32(R11, RAX)
+    a.imm(R9, 0)
+    a.imm(R10, 0)
+    a.test(R8, R8)
+    a.jcc(CC_E, empty)
+    a.bind(next)
+    a.load64(RAX, mem_x(RBX, R9, 3, 0))
+    a.mov(RCX, RAX)
+    a.shr_i(RCX, 32)
+    a.cmp32_i(RCX, upper_half(l.text))
+    a.jcc(CC_NE, other)
+    a.mov32(RAX, RAX)
+    a.bind(have)
+    a.store32(mem_x(RSP, R9, 2, 0), RAX)
+    a.imul_i(RCX, RAX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RCX, l.s_len.to_i32()))
+    a.add(R10, RCX)
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_B, next)
+    a.jmp(all)
+    a.bind(other)
+    a.cmp32_i(RCX, upper_half(l.undef))
+    a.jcc(CC_E, nothing)
+    a.cmp32_i(RCX, upper_half(l.null))
+    a.jcc(CC_E, nothing)
+    a.cmp32_i(RCX, CELL_TAGS.cast_signed())
+    a.jcc(CC_AE, refuse)
+    a.call_to(vm.jit.fraction)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.mov32(RAX, RAX)
+    a.jmp(have)
+    a.bind(nothing)
+    a.imm(RAX, A_EMPTY.to_i64())
+    a.jmp(have)
+    a.bind(all)
+    // (one alone is itself)
+    a.load32(RAX, mem(RSP, 0))
+    a.cmp_i(R8, 1)
+    a.jcc(CC_E, out)
+    a.imul_i(RCX, R11, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.load32(RAX, mem(RCX, l.s_len.to_i32()))
+    a.lea(RCX, mem(R8, -1))
+    a.imul(RAX, RCX)
+    a.add(R10, RAX)
+    a.jcc(CC_E, empty)
+    a.cmp_i(R10, TEXT_MOST.to_i32())
+    a.jcc(CC_A, refuse)
+    // (a single character is one that is there already)
+    a.cmp_i(R10, 1)
+    a.jcc(CC_E, fail)
+    a.mov(RDX, R10)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.mov(R10, RAX)
+    a.imm(R9, 0)
+    a.jmp(copied)
+    a.bind(copy)
+    a.mov32(RDX, R11)
+    copy_string(mut a, l, vm.jit.flat)
+    a.bind(copied)
+    a.load32(RDX, mem_x(RSP, R9, 2, 0))
+    copy_string(mut a, l, vm.jit.flat)
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_B, copy)
+    a.mov(RAX, R10)
+    a.jmp(out)
+    a.bind(empty)
+    a.imm(RAX, A_EMPTY.to_i64())
+    a.jmp(out)
+    a.bind(refuse)
+    a.imm(RAX, -2)
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.bind(out)
+    a.add_i(RSP, (JOINED_MOST * 4).to_i32())
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    a.bind(many)
+    a.imm(RAX, -2)
+    a.ret()
+}
+
+/// Copies the units of string rdx to rdi, which goes on after them. Changes rax, rcx, rdx, rsi and xmm0.
+priv fn copy_string(mut a: Asm, l: JitLayout, flat: u64) {
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    text_units(mut a, l, flat, RSI, RDX)
+    a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    copy_units(mut a)
+}
+
+/// Array.prototype.join of a short list of texts and numbers. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_join(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let (i, x) = (base + 1, base + 2)
+    let o = c.object(i)
+    let made = c.fact(CA_ARRAY, c.identity(i)) is .Some(_)
+    if c.join == 0 || vm.ascii.len() == 0 || c.noted(JR_RANGE) >= 2 || c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.objs[o.to_u64()].kind is .Array { .. })) { return NONE }
+    let comma = argc == 0 || (c.slots[x].at == AT_CONST && c.slots[x].k is .Undef)
+    if !comma && c.guess(x) != TY_STR { return NONE }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) || (!comma && !c.need(x, TY_STR)) { return NONE }
+    let (p, n) = c.elements(i)
+    let at = c.object_at(i)
+    let sep = if comma { NO_REG } else { c.reg(x) }
+    let d = c.take()
+    let slow = c.other_way()
+    let never = c.side(JR_RANGE)
+    // (elements at the end that were never written are not in the list)
+    c.a.cmp32_m(n, mem(at, c.l.array_len.to_i32()))
+    c.a.jcc(CC_NE, never)
+    // (within the `toString` of an element an array can be asked for that is being joined)
+    c.a.cmp64_mi(vm_word(WORDS_JOINING), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.mov(RDX, p)
+    c.a.mov(RCX, n)
+    if comma { c.a.imm(RAX, vm.ascii[44].to_i64()) } else { c.a.mov32(RAX, sep) }
+    c.a.call_to(c.join)
+    c.a.cmp32_i(RAX, -2)
+    c.a.jcc(CC_E, never)
+    c.take_text(d, slow)
+    c.pops(argc + 2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
 }
 
 /// x.toFixed(cl) for the bits of `x` in rax and 1 to 15 digits: a string in rax, or -1, also for numbers from 2^52 on and very small ones. Changes rax, rcx, rdx, xmm0
