@@ -1,0 +1,103 @@
+/// What is kept about machine code, table by table, for `BODE_HEAP=parts`: how much memory each takes, and how much of it is needed no more. Only for work on bode.
+namespace bode
+
+/// Bytes that are used, room behind them, how many entries, and of the bytes those that nothing asks for any more.
+priv struct Table { name: str, bytes: u64 = 0, room: u64 = 0, count: u64 = 0, done: u64 = 0 }
+priv fn Table.add<T>(mut t: Table, v: Vec<T>, done: bool) {
+    let size = std.mem.size_of<T>()
+    t.bytes += v.len() * size
+    t.room += (v.cap() - v.len()) * size
+    t.count += v.len()
+    if done { t.done += v.cap() * size }
+}
+priv fn table(name: str) -> Table { Table { name: name.clone() } }
+priv fn Table.line(t: Table) -> str { "heap: jit: ${t.bytes >> 10} KB, room ${t.room >> 10}, done ${t.done >> 10}, ${t.count} ${t.name}\n" }
+
+pub fn Vm.jit_census(vm: Vm) -> str {
+    let out: Vec<Table> = []
+    // exits: `done` are those that were taken, and so are unpacked
+    let j = vm.jit
+    for (name, bytes, room, n) in [
+        ("exits: places", j.exits.places.len() * 4, (j.exits.places.cap() - j.exits.places.len()) * 4, j.exits.places.len()),
+        ("exits: packed", j.exits.packed.len(), j.exits.packed.cap() - j.exits.packed.len(), j.exits.packed.len()),
+        ("exits: groups", j.exits.starts.len() * 4, (j.exits.starts.cap() - j.exits.starts.len()) * 4, j.exits.starts.len()),
+        ("exits: taken", j.exits.ready.len() * std.mem.size_of<JitExit>(), (j.exits.ready.cap() - j.exits.ready.len()) * std.mem.size_of<JitExit>(), j.exits.ready.len()),
+        ("exits: links", j.links.len() * 8, (j.links.cap() - j.links.len()) * 8, j.links.len()),
+        ("exits: constants", j.saved_k.len() * 16, (j.saved_k.cap() - j.saved_k.len()) * 16, j.saved_k.len()),
+        ("ways: places", j.ways.places.len() * 4, (j.ways.places.cap() - j.ways.places.len()) * 4, j.ways.places.len()),
+        ("ways: packed", j.ways.packed.len(), j.ways.packed.cap() - j.ways.packed.len(), j.ways.packed.len()),
+        ("ways: constants", j.ways.ks.len() * 16, (j.ways.ks.cap() - j.ways.ks.len()) * 16, j.ways.ks.len()),
+    ] { out.push(Table { name: name.clone(), bytes, room, count: n }) }
+    // by kind: how many, how many bytes, how many taken
+    let kinds: [(u64, u64, u64, u64); 8] = [(0, 0, 0, 0); 8]
+    let saves: Vec<Saved> = []
+    let (linked, made, made_bytes, old_ways, old_way_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let to: u64 = 0
+    for id in 0..vm.jit.exits.count() {
+        let from = to
+        let (e, _, s) = vm.jit.exits.unpack_to(id, mut saves, mut to)
+        let k = e.kind.to_u64()
+        let taken = vm.jit.exits.places[id] != NONE
+        let was = kinds[k]
+        kinds[k] = (was.0 + 1, was.1 + to - from, was.2 + (if taken { 1 } else { 0 }), was.3 + (if s.label != 0 { 1 } else { 0 }))
+        if vm.jit.links[id] != 0 { linked += 1 }
+        if e.kind == JX_WAY {
+            let w = s.from.to_u64()
+            let n = (if w + 1 < vm.jit.ways.places.len() { vm.jit.ways.places[w + 1].to_u64() } else { vm.jit.ways.packed.len() }) - vm.jit.ways.places[w].to_u64()
+            if taken { made += 1; made_bytes += n } else if !vm.jit_is_current(e.owner) { old_ways += 1; old_way_bytes += n }
+        }
+    }
+    let text = ""
+    for k in 0..8 { if kinds[k].0 != 0 { text = "${text}heap: jit: exits of kind $k: ${kinds[k].0}, ${kinds[k].1 >> 10} KB, taken ${kinds[k].2}, with code to come ${kinds[k].3}\n" } }
+    text = "${text}heap: jit: $linked exits lead on; ways made $made with ${made_bytes >> 10} KB, not made in outdated functions $old_ways with ${old_way_bytes >> 10} KB\n"
+    let (sites, tries, builds) = (table("frames: sites"), table("frames: handlers"), table("frames: themselves"))
+    builds.add(vm.jit.builds, false)
+    builds.add(vm.jit.tails, false)
+    for b in vm.jit.builds { let done = b.address != 0; sites.add(b.build.sites, done); tries.add(b.build.tries, done) }
+    for t in vm.jit.tails { tries.add(t.tries, t.address != 0) }
+    // functions: `done` are those that were made anew, or begun again
+    let funs = table("functions: themselves")
+    funs.add(vm.jit.funs, false)
+    let (ways, seams, loops, live, reads, heads, notes) = (table("functions: ways"), table("functions: seams"), table("functions: loops"), table("functions: live"), table("functions: reads"), table("functions: heads"), table("functions: notes"))
+    let (versions, packed, ks, entries, onward, bodies) = (table("functions: versions"), table("functions: packed"), table("functions: constants"), table("functions: entries"), table("functions: onward"), table("parts: themselves"))
+    let (marks, part_versions, part_packed, part_ks) = (table("parts: marks"), table("parts: versions"), table("parts: packed"), table("parts: constants"))
+    let (old, idle, last) = (0u64, 0u64, vm.jit.numbered)
+    let by_age: [(u64, u64); 9] = [(0, 0); 9]
+    for i in 0..vm.jit.funs.len() {
+        let f = vm.jit.funs[i]
+        let done = !vm.jit_is_current(i.to_u32())
+        if done { old += 1 }
+        ways.add(f.ways, done)
+        seams.add(f.seams, done)
+        loops.add(f.loops, done)
+        live.add(f.live, done)
+        reads.add(f.reads, done)
+        heads.add(f.heads, done)
+        notes.add(f.notes, done)
+        versions.add(f.versions, done)
+        packed.add(f.packed, done)
+        ks.add(f.ks, done)
+        entries.add(f.entries, done)
+        onward.add(f.onward, done)
+        bodies.add(f.bodies, done)
+        let here: u64 = f.heads.len() * 20 + f.versions.cap() * std.mem.size_of<Version>() + f.packed.cap() + f.ks.cap() * 16 + f.bodies.cap() * std.mem.size_of<Body>()
+        for b in f.bodies {
+            marks.add(b.marks, done)
+            part_versions.add(b.versions, done)
+            part_packed.add(b.packed, done)
+            part_ks.add(b.ks, done)
+            here += b.marks.cap() + b.versions.cap() * std.mem.size_of<Version>() + b.packed.cap() + b.ks.cap() * 16
+        }
+        // how many eighths of all pieces were made since this function had one
+        let age = if last == 0 { 0u64 } else { (last - f.last).to_u64() * 8 / last.to_u64() }
+        by_age[age] = (by_age[age].0 + 1, by_age[age].1 + here)
+    }
+    for t in out { text = "$text${t.line()}" }
+    for t in [builds, sites, tries, funs, ways, seams, loops, live, reads, heads, notes, versions, packed, ks, entries, onward, bodies, marks, part_versions, part_packed, part_ks] { text = "$text${t.line()}" }
+    text = "${text}heap: jit: ${vm.jit.funs.len()} functions, $old of them outdated; $last pieces; by the eighth of the pieces since the last one:"
+    for (n, b) in by_age { text = "$text $n/${b >> 10}" }
+    "$text\n"
+}
+
+/// Whether what is kept of function `fun` is what its calls go to.
+priv fn Vm.jit_is_current(vm: Vm, fun: u32) -> bool { (vm.jit.fun_of.lookup(vm.jit.funs[fun.to_u64()].proto) ?? NONE) == fun }
