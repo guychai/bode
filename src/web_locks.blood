@@ -1,0 +1,203 @@
+/// The locks of `navigator.locks` for all threads. Each thread asks for itself and gives the lock on when it is done or ends, so nobody has to wait for a busy main thread.
+///
+/// The process has one list of requests, held ones among them, under one mutex. An engine has a box for what others have to tell it, a lock granted
+/// later or one that was stolen, and an eventfd that wakes its loop for that.
+///
+///     lockOpen(): makes the box of this engine and gives its eventfd, or a negated errno
+///     lockAsk(id, name, whether shared, 0, 1 for only if it is free or 2 to steal it): true if the lock is held now, undefined if it has to wait, false if it is not to wait
+///     lockEnd(id): the lock was given back, or is no longer wanted
+///     lockList(): id and whether it is held for each request of this engine, one after the other
+///     lockTake(whether the eventfd is to be read): twice the id of a request, and one more if its lock was stolen and not granted; or undefined
+namespace bode
+
+/// The list: a mutex, the first request, and where the address of the next new one goes.
+priv const LO_FIRST: u64 = 64
+priv const LO_END: u64 = 72
+const LO_SIZE: u64 = 80
+
+/// A request: the next one, its name and the length of that, whether it is shared, whether the lock is held, the box of its engine, its id there.
+/// Of those with one name the held ones come first.
+priv const RQ_NEXT: u64 = 0
+priv const RQ_NAME: u64 = 8
+priv const RQ_NAME_LEN: u64 = 16
+priv const RQ_SHARED: u64 = 24
+priv const RQ_HELD: u64 = 32
+priv const RQ_BOX: u64 = 40
+priv const RQ_ID: u64 = 48
+priv const RQ_SIZE: u64 = 56
+
+/// A box: the first and the last note, whether the engine was woken for them, and the eventfd and one more. A note: the next one, and what lockTake() gives.
+priv const BX_FIRST: u64 = 0
+priv const BX_LAST: u64 = 8
+priv const BX_TOLD: u64 = 16
+priv const BX_EVENT: u64 = 24
+priv const BX_SIZE: u64 = 32
+
+priv fn request_name(e: u64) -> Vec<u8> needs { Native, std.Unsafe } { bytes_at(peek64(e + RQ_NAME), peek64(e + RQ_NAME_LEN)) }
+priv fn is_for(e: u64, name: Vec<u8>) -> bool needs { Native, std.Unsafe } { peek64(e + RQ_NAME_LEN) == name.len() && request_name(e) == name }
+
+/// Takes the request out of the list whose address is at `link`.
+priv fn request_drop(h: u64, link: u64) needs { Native, std.Unsafe } {
+    let e = peek64(link)
+    poke64(link, peek64(e + RQ_NEXT))
+    if peek64(h + LO_END) == e + RQ_NEXT { poke64(h + LO_END, link) }
+    Native.free(peek64(e + RQ_NAME))
+    Native.free(e)
+}
+/// Leaves a note for the engine of a request, and wakes it if that is not the one at work here, which looks by itself.
+priv fn tell_owner(e: u64, stolen: bool, me: u64) needs { Native, Libc, std.Unsafe } {
+    let box = peek64(e + RQ_BOX)
+    let note = Native.calloc(2, 8)
+    poke64(note + 8, peek64(e + RQ_ID) * 2 + (if stolen { 1 } else { 0 }))
+    if peek64(box + BX_LAST) == 0 { poke64(box + BX_FIRST, note) } else { poke64(peek64(box + BX_LAST), note) }
+    poke64(box + BX_LAST, note)
+    if box != me && peek64(box + BX_TOLD) == 0 { poke64(box + BX_TOLD, 1); wake_loop(peek64(box + BX_EVENT)) }
+}
+/// Gives the lock of that name to those who have waited longest, as many as can have it.
+priv fn grant_locks(h: u64, name: Vec<u8>, me: u64) needs { Native, Libc, std.Unsafe } {
+    let shared = false
+    let e = peek64(h + LO_FIRST)
+    while e != 0 {
+        if is_for(e, name) {
+            let alone = peek64(e + RQ_SHARED) == 0
+            if peek64(e + RQ_HELD) == 0 {
+                if alone && shared { return }
+                poke64(e + RQ_HELD, 1)
+                tell_owner(e, false, me)
+            }
+            if alone { return }
+            shared = true
+        }
+        e = peek64(e + RQ_NEXT)
+    }
+}
+
+priv fn Vm.lock_open(mut vm: Vm) -> i64 needs { Io } {
+    let event = errno_of(try Libc.event_fd(0, 0x80800))
+    if event < 0 { return event }
+    vm.fd_opened(event)
+    vm.locks_begin()
+    vm.node.lock_box = Native.calloc(1, BX_SIZE)
+    poke64(vm.node.lock_box + BX_EVENT, (event + 1).to_u64())
+    event
+}
+
+priv fn Vm.lock_ask(mut vm: Vm, id: u64, name: Vec<u8>, shared: bool, how: i64) -> Value needs { Io } {
+    let h = vm.locks_list()
+    let box = vm.node.lock_box
+    let _ = Native.mutex_lock(h)
+    if peek64(h + LO_END) == 0 { poke64(h + LO_END, h + LO_FIRST) }
+    let free = true
+    let link = h + LO_FIRST
+    while peek64(link) != 0 && free {
+        let e = peek64(link)
+        if is_for(e, name) {
+            if how == 2 { if peek64(e + RQ_HELD) != 0 { tell_owner(e, true, box); request_drop(h, link); continue } }
+            // nobody overtakes one who waits
+            else if !shared || peek64(e + RQ_SHARED) == 0 || peek64(e + RQ_HELD) == 0 { free = false }
+        }
+        link = e + RQ_NEXT
+    }
+    if !free && how == 1 { let _ = Native.mutex_unlock(h); return .Bool(false) }
+    let e = Native.calloc(1, RQ_SIZE)
+    let text = Native.malloc(name.len() + 1)
+    if name.len() > 0 { let _ = Native.copy_in(text, name.view_of(), name.len()) }
+    poke64(e + RQ_NAME, text)
+    poke64(e + RQ_NAME_LEN, name.len())
+    poke64(e + RQ_SHARED, if shared { 1 } else { 0 })
+    poke64(e + RQ_HELD, if free { 1 } else { 0 })
+    poke64(e + RQ_BOX, box)
+    poke64(e + RQ_ID, id)
+    // (one that is stolen goes before those who wait)
+    let at = if how == 2 { h + LO_FIRST } else { peek64(h + LO_END) }
+    poke64(e + RQ_NEXT, peek64(at))
+    poke64(at, e)
+    if at == peek64(h + LO_END) { poke64(h + LO_END, e + RQ_NEXT) }
+    let _ = Native.mutex_unlock(h)
+    if free { .Bool(true) } else { .Undef }
+}
+
+priv fn Vm.lock_end(mut vm: Vm, id: u64) needs { Io } {
+    let h = vm.locks_list()
+    let box = vm.node.lock_box
+    let _ = Native.mutex_lock(h)
+    let link = h + LO_FIRST
+    while peek64(link) != 0 {
+        let e = peek64(link)
+        if peek64(e + RQ_BOX) == box && peek64(e + RQ_ID) == id {
+            let name = request_name(e)
+            request_drop(h, link)
+            grant_locks(h, name, box)
+            break
+        }
+        link = e + RQ_NEXT
+    }
+    let _ = Native.mutex_unlock(h)
+}
+
+priv fn Vm.lock_list(mut vm: Vm) -> Value needs { Io } {
+    let out: Vec<Value> = []
+    let h = vm.locks_list()
+    let _ = Native.mutex_lock(h)
+    let e = peek64(h + LO_FIRST)
+    while e != 0 {
+        if peek64(e + RQ_BOX) == vm.node.lock_box { out.push(.Num(peek64(e + RQ_ID).to_f64())); out.push(.Bool(peek64(e + RQ_HELD) != 0)) }
+        e = peek64(e + RQ_NEXT)
+    }
+    let _ = Native.mutex_unlock(h)
+    .Obj(vm.new_array(out))
+}
+
+priv fn Vm.lock_take(mut vm: Vm, woken: bool) -> Value needs { Io } {
+    let box = vm.node.lock_box
+    if box == 0 { return .Undef }
+    if woken {
+        let count: Vec<u8> = Vec.filled(8, 0u8)
+        let _ = sys_read((peek64(box + BX_EVENT) - 1).to_i32(), mut count, -1)
+    }
+    let h = vm.locks_list()
+    let _ = Native.mutex_lock(h)
+    if woken { poke64(box + BX_TOLD, 0) }
+    let note = peek64(box + BX_FIRST)
+    if note != 0 {
+        poke64(box + BX_FIRST, peek64(note))
+        if peek64(note) == 0 { poke64(box + BX_LAST, 0) }
+    }
+    let _ = Native.mutex_unlock(h)
+    if note == 0 { return .Undef }
+    let what = peek64(note + 8)
+    Native.free(note)
+    .Num(what.to_f64())
+}
+
+/// The engine ends: others get its locks.
+pub fn Vm.locks_end(mut vm: Vm) needs { Io } {
+    let box = vm.node.lock_box
+    if box == 0 { return }
+    vm.node.lock_box = 0
+    let h = vm.locks_list()
+    let _ = Native.mutex_lock(h)
+    let names: Vec<Vec<u8>> = []
+    let link = h + LO_FIRST
+    while peek64(link) != 0 {
+        let e = peek64(link)
+        if peek64(e + RQ_BOX) == box { names.push(request_name(e)); request_drop(h, link) } else { link = e + RQ_NEXT }
+    }
+    for name in names { grant_locks(h, name, box) }
+    let _ = Native.mutex_unlock(h)
+    let note = peek64(box + BX_FIRST)
+    while note != 0 { let next = peek64(note); Native.free(note); note = next }
+    Native.free(box)
+}
+
+pub fn Vm.sys_locks(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    let a0 = vm.arg(base, argc, 0)
+    let id = if a0 is .Num(n) { n.to_u64() } else { 0 }
+    match k {
+        570 => vm.num(vm.lock_open()),
+        571 => vm.lock_ask(id, vm.bytes_arg(vm.arg(base, argc, 1)), vm.to_boolean(vm.arg(base, argc, 2)), vm.int_arg(base, argc, 3)),
+        572 => { vm.lock_end(id); .Undef },
+        573 => vm.lock_list(),
+        _ => vm.lock_take(vm.to_boolean(a0)),
+    }
+}
