@@ -73,6 +73,8 @@ pub fn Wal.open(path: str, readonly: bool, private: bool) -> Wal needs { Sys } f
     let ro = readonly
     let fd = if readonly { -1 } else { os_open("$path-wal", O_RDWR | O_CREAT | O_NOFOLLOW) }
     if fd < 0 { fd = os_open("$path-wal", O_RDONLY); ro = true }
+    // whoever only reads needs none if there is none; one that is there but cannot be opened may hold transactions
+    if fd < 0 && !(readonly && os_missing("$path-wal")) { fail plain_err(CANTOPEN) }
     let w = Wal { fd, private, readonly: ro, unsure: if ro { "" } else { "$path-wal" } }
     if !private {
         w.shm = os_open("$path-shm", O_RDWR | O_CREAT | O_NOFOLLOW)
@@ -274,7 +276,7 @@ fn Wal.recover_locked(mut w: Wal) needs { Sys } fails { SqlErr } {
     let size = if w.fd >= 0 { os_size(w.fd) } else { 0 }
     if size > 32 {
         let head: Vec<u8> = Vec.zeroed_u8(32)
-        let _ = os_read(w.fd, mut head, 0)
+        if os_read(w.fd, mut head, 0) < 0 { fail plain_err(IOERR | (1 << 8)) }
         let magic = be32(head, 0)
         let psize = be32(head, 8).to_u64()
         if (magic & 0xFFFFFFFE) == WAL_MAGIC && psize >= 512 && psize <= 65536 && (psize & (psize - 1)) == 0 {
@@ -296,12 +298,16 @@ fn Wal.recover_locked(mut w: Wal) needs { Sys } fails { SqlErr } {
                 let build: Vec<u64> = []
                 let real = std.mem.replace(mut w.blocks, [])
                 let was_private = w.private
+                // what cannot be read now is not the end of the log: transactions would be gone, and then overwritten
+                let unread = false
                 let shm = w.shm
                 w.private = true
                 let r = try {
                     while at + psize + 24 <= size {
                         frame += 1
-                        if os_read(w.fd, mut buf, at) < (psize + 24).to_i64() { break }
+                        let got = os_read(w.fd, mut buf, at)
+                        if got < 0 { unread = true }
+                        if got < (psize + 24).to_i64() { break }
                         at += psize + 24
                         if le32(buf.view_of(), 8) != w.hdr[H_SALT] || le32(buf.view_of(), 12) != w.hdr[H_SALT + 1] { break }
                         let no = be32(buf, 0)
@@ -319,6 +325,7 @@ fn Wal.recover_locked(mut w: Wal) needs { Sys } fails { SqlErr } {
                 build = std.mem.replace(mut w.blocks, real)
                 w.private = was_private
                 w.shm = shm
+                if unread { for a in build { Os.free(a) }; w.hdr = [0; 12]; fail plain_err(IOERR | (1 << 8)) }
                 let moved: Result<(), SqlErr> = try {
                     for k in 0..build.len() {
                         let to = w.block(k)?
@@ -460,6 +467,7 @@ pub fn Wal.append(mut w: Wal, mut pages: Vec<Page>, side: Side, list: Vec<(u32, 
     }
     let frame = w.hdr[H_FRAMES]
     let ok = true
+    let code = IOERR | (4 << 8)
     if frame == 0 {
         let head: Vec<u8> = []
         if w.round == 0 && w.hdr[H_SALT] == 0 && w.hdr[H_SALT + 1] == 0 { let r = random_u64(); w.hdr[H_SALT] = (r & 0xFFFFFFFF).to_u32(); w.hdr[H_SALT + 1] = (r >> 32).to_u32() }
@@ -475,8 +483,8 @@ pub fn Wal.append(mut w: Wal, mut pages: Vec<Page>, side: Side, list: Vec<(u32, 
         w.hdr[H_SUM] = x
         w.hdr[H_SUM + 1] = y
         w.hdr[H_SIZE] = 0
-        ok = os_write(w.fd, head.view_of(), 0)
-        if ok { ok = w.sync(full) }
+        let r = os_put(w.fd, head.view_of(), 0)
+        if r != 0 { ok = false; code = r } else { ok = w.sync(full) }
     }
     let big = (w.hdr[H_SIZE] & 0xFF00) != 0
     let x = w.hdr[H_SUM]
@@ -488,7 +496,7 @@ pub fn Wal.append(mut w: Wal, mut pages: Vec<Page>, side: Side, list: Vec<(u32, 
     for k in 0..n {
         if !ok { break }
         let (no, slot) = list[k]
-        if slot == ELSEWHERE && !side.read(side.at(no), mut buf) { ok = false; break }
+        if slot == ELSEWHERE && !side.read(side.at(no), mut buf) { ok = false; code = IOERR | (1 << 8); break }
         let data = if slot == ELSEWHERE { buf.view_of() } else { pages[slot.to_u64()].data.view_of() }
         out.clear()
         out.push_u32_be(no)
@@ -502,11 +510,12 @@ pub fn Wal.append(mut w: Wal, mut pages: Vec<Page>, side: Side, list: Vec<(u32, 
         out.push_u32_be(x)
         out.push_u32_be(y)
         out.push_bytes(data)
-        ok = os_write(w.fd, out.view_of(), at)
+        let r = os_put(w.fd, out.view_of(), at)
+        if r != 0 { ok = false; code = r }
         at += psize + 24
     }
     if ok && sync { ok = w.sync(full) }
-    if !ok { fail plain_err(FULL) }
+    if !ok { fail plain_err(code) }
     for k in 0..n { frame += 1; w.add(frame, list[k].0)? }
     w.hdr[H_SUM] = x
     w.hdr[H_SUM + 1] = y
