@@ -375,16 +375,20 @@ const STAYS = [
   // more than Number.MAX_SAFE_INTEGER is a RangeError for `take` and `drop` since 2025 (test262: Iterator/prototype/drop/limit-rangeerror.js), which V8 does not have yet
   (a, b, text) => /2 \*\* 53/.test(text) && b.includes('RangeError:9007199254740992 must be positive') && !a.includes('RangeError:9007199254740992'),
   // in a `with`, V8 looks for the variable that is assigned to only when it has the value; the standard does so before and then once more
-  // (test262: language/statements/with/set-mutable-binding-idref-with-proxy-env.js). So a proxy there is asked more often, and in another order
+  // (test262: language/statements/with/set-mutable-binding-idref-with-proxy-env.js). For `a++` and `a += 1` V8 looks for it twice, the standard once.
+  // So a proxy there, and what `Symbol.unscopables` names, are asked in another order and number
   (a, b, text) => {
-    if (!text.includes('has(t, k)')) return false;
-    const other = (line) => entries(line).filter((e) => !/^has=/.test(e)).join(' '), asked = (line) => entries(line).filter((e) => /^has=/.test(e)), more = asked(b);
-    return other(a) === other(b) && asked(a).every((e) => { const k = more.indexOf(e); if (k >= 0) more.splice(k, 1); return k >= 0; });
+    if (!/has\(t, k\)|unscopables/.test(text)) return false;
+    const other = (line) => entries(line).filter((e) => !/^(has|unscopable)=/.test(e)).join(' ');
+    return other(a) === other(b);
   },
   // a variable that is read or assigned too early: where its name passes a `with` or what a sloppy `eval` has declared, V8 says that it is not defined, though it is
   (a, b, text) => /with \(|eval\(/.test(text) && a !== b && a === b.replaceAll(/Cannot access '([^']+)' before initialization/g, '$1 is not defined'),
-  // `yield*` of something that cannot be iterated, in what a call gets in an async generator: V8 says of the function that is called that it is none
-  (a, b, text) => /async function\*|async \*/.test(text) && /\(.*yield\*/.test(text) && a.includes('TypeError:') && a.replaceAll(/TypeError:[^\s=]+ is not a function/g, '') === b.replaceAll(/TypeError:[^\s=]+ is not a function/g, ''),
+  // `yield*` of something that cannot be iterated, in what a call gets: V8 says of the function that is called that it cannot be iterated, or is no function
+  (a, b, text) => {
+    const but = (line) => line.replaceAll(/TypeError:[^=]+? is not (a function|iterable( \(cannot read property Symbol\(Symbol\.iterator\)\))?)/g, '');
+    return /\(.*yield\*/.test(text) && a.includes('TypeError:') && a !== but(a) && but(a) === but(b);
+  },
 ];
 const same = (a, b, text) => a === b || STAYS.some((f) => f(a, b, text));
 
