@@ -8,7 +8,7 @@
 namespace bode
 
 /// A scope of a function: from `start` to before `end` in its code. Its variables are
-/// `scope_vars[first..first + count]` of the function.
+/// `vars[first..first + count]` of the function's notes.
 @derive(Copy, bind.Pack)
 pub struct DebugScope { start: u32, end: u32, kind: u8, has_env: bool, first: u32, count: u32 }
 
@@ -19,6 +19,80 @@ pub const DS_WITH: u8 = 3
 pub const DS_EVAL: u8 = 4
 pub const DS_MODULE: u8 = 5
 pub const DS_CLOSURE: u8 = 6
+
+/// What a debugger has to know of a function: places to stop at, by pairs of pc and position; the scopes, inner before outer; and the variables of these. Hardly anybody ever
+/// asks, but all functions of programs have it, so it is kept as bytes: the variables first, whose names a collection looks for.
+pub struct Notes { stops: Vec<u32> = [], scopes: Vec<DebugScope> = [], vars: Vec<Binding> = [] }
+
+pub fn pack_notes(n: Notes) -> Vec<u8> {
+    if n.stops.len() == 0 && n.scopes.len() == 0 && n.vars.len() == 0 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(3 + n.vars.len() * 6 + n.stops.len() * 2 + n.scopes.len() * 8)
+    put_num(mut out, n.vars.len().to_u32())
+    for v in n.vars {
+        put_num(mut out, v.name)
+        put_num(mut out, v.kind.to_u32() * 2 + (if v.is_env { 1 } else { 0 }))
+        put_num(mut out, v.slot)
+    }
+    put_num(mut out, n.stops.len().to_u32() / 2)
+    let (at, pos): (u32, u32) = (0, 0)
+    for i in 0..n.stops.len() / 2 {
+        put_diff(mut out, n.stops[i * 2], at)
+        put_diff(mut out, n.stops[i * 2 + 1], pos)
+        at = n.stops[i * 2]
+        pos = n.stops[i * 2 + 1]
+    }
+    put_num(mut out, n.scopes.len().to_u32())
+    for s in n.scopes {
+        put_num(mut out, s.start)
+        put_diff(mut out, s.end, s.start)
+        put_num(mut out, s.kind.to_u32() * 2 + (if s.has_env { 1 } else { 0 }))
+        put_num(mut out, s.first)
+        put_num(mut out, s.count)
+    }
+    // (there are tens of thousands of these: each takes what it needs, and no more)
+    let exact: Vec<u8> = Vec.with_capacity(out.len())
+    exact.append_copy(out)
+    exact
+}
+
+pub fn read_notes(b: Vec<u8>) -> Notes {
+    let n = Notes {}
+    if b.len() == 0 { return n }
+    let at: u64 = 0
+    for _ in 0..read_num(b, mut at) {
+        let name = read_num(b, mut at)
+        let k = read_num(b, mut at)
+        n.vars.push(Binding { name, kind: (k / 2).to_u8(), is_env: k & 1 != 0, slot: read_num(b, mut at) })
+    }
+    let (pc, pos): (u32, u32) = (0, 0)
+    for _ in 0..read_num(b, mut at) {
+        pc = read_diff(b, mut at, pc)
+        pos = read_diff(b, mut at, pos)
+        n.stops.push(pc)
+        n.stops.push(pos)
+    }
+    for _ in 0..read_num(b, mut at) {
+        let start = read_num(b, mut at)
+        let end = read_diff(b, mut at, start)
+        let k = read_num(b, mut at)
+        let first = read_num(b, mut at)
+        n.scopes.push(DebugScope { start, end, kind: (k / 2).to_u8(), has_env: k & 1 != 0, first, count: read_num(b, mut at) })
+    }
+    n
+}
+
+pub fn Vm.notes_of(vm: Vm, proto: u32) -> Notes { read_notes(vm.protos[proto.to_u64()].notes) }
+
+/// Marks the names of the variables in notes `b`.
+pub fn Vm.mark_noted(mut vm: Vm, p: u64) {
+    if vm.protos[p].notes.len() == 0 { return }
+    let at: u64 = 0
+    for _ in 0..read_num(vm.protos[p].notes, mut at) {
+        vm.mark_name(read_num(vm.protos[p].notes, mut at))
+        let _ = read_num(vm.protos[p].notes, mut at)
+        let _ = read_num(vm.protos[p].notes, mut at)
+    }
+}
 
 /// What to do next. PAUSE stops at the next statement of the program, wherever it is.
 pub const STEP_NONE: u8 = 0
@@ -79,6 +153,10 @@ pub struct DebugState {
     slow: bool = false
     /// Instructions under traps, by place in `vm.code`, and which of them are breakpoints.
     traps: Map<u32, Op> = Map.new()
+    /// The places to stop at of the function asked about last, and the collection after which that was: it may be another one after the next.
+    stops: Vec<u32> = []
+    read: u32 = 4294967295
+    read_at: u64 = 0
     breaks: Set<u32> = Set.new()
     /// So many frames, from the outermost, have the traps that a step waits for.
     armed: u64 = 0
@@ -361,8 +439,13 @@ pub fn Vm.resume_step(mut vm: Vm) {
 }
 
 /// The kind of place that `pc` of a function is, and the position of its statement.
-pub fn Vm.stop_kind(vm: Vm, proto: u32, pc: u32) -> (u8, u32) {
-    let stops = vm.protos[proto.to_u64()].stops.view_of()
+pub fn Vm.stop_kind(mut vm: Vm, proto: u32, pc: u32) -> (u8, u32) {
+    // (a paused program, or one that goes on in steps, asks about one function many times)
+    if vm.dbg.read != proto || vm.dbg.read_at != vm.heap.rounds { vm.dbg.stops = vm.notes_of(proto).stops; vm.dbg.read = proto; vm.dbg.read_at = vm.heap.rounds }
+    vm.stop_among(vm.dbg.stops, proto, pc)
+}
+/// The same with the places to stop at of the function.
+pub fn Vm.stop_among(vm: Vm, stops: Vec<u32>, proto: u32, pc: u32) -> (u8, u32) {
     let lo: u64 = 0
     let hi = stops.len() / 2
     while lo < hi {
@@ -635,7 +718,7 @@ pub fn Vm.announce_scripts(mut vm: Vm) needs { Io } fails { Throw } {
 /// The scopes of `proto` that are open at `pc`, inner before outer.
 pub fn Vm.open_scopes(vm: Vm, proto: u32, pc: u32) -> Vec<DebugScope> {
     let out: Vec<DebugScope> = []
-    for s in vm.protos[proto.to_u64()].scopes { if pc == NONE && s.kind == DS_MODULE || s.start <= pc && pc < s.end { out.push(s) } }
+    for s in vm.notes_of(proto).scopes { if pc == NONE && s.kind == DS_MODULE || s.start <= pc && pc < s.end { out.push(s) } }
     out
 }
 
@@ -646,8 +729,9 @@ priv fn Vm.describe_scope(mut vm: Vm, proto: u32, s: DebugScope, locals: u32, en
     let p = proto.to_u64()
     let names: Vec<Value> = []
     let kinds: Vec<Value> = []
+    let vars = vm.notes_of(proto).vars
     for i in s.first..s.first + s.count {
-        let b = vm.protos[p].scope_vars[i.to_u64()]
+        let b = vars[i.to_u64()]
         // registers of a function around this one are gone
         let seen = !outer || b.is_env
         names.push(if !seen || b.name >= priv_binding(0) { Value.Undef } else { .Str(b.name) })
@@ -726,7 +810,7 @@ pub fn Vm.function_scopes(mut vm: Vm, fo: u32) -> Value needs { Units } {
 
 /// Where variable `i` of scope `r` is: an environment and a slot, or NONE and a place on the stack.
 priv fn Vm.var_place(vm: Vm, r: ScopeRef, i: u32) -> (u32, u32) {
-    let b = vm.protos[r.proto.to_u64()].scope_vars[(r.first + i).to_u64()]
+    let b = vm.notes_of(r.proto).vars[(r.first + i).to_u64()]
     if b.kind == BK_IMPORT { let c = vm.mods.cells[b.slot.to_u64()]; return (c.env, c.slot) }
     if b.is_env { (r.env, b.slot) } else { (NONE, r.locals + b.slot) }
 }
