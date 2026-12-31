@@ -427,3 +427,22 @@ writable or destroyed. What it brings, µs of processor time, the least of 10 ro
 
 3 % of `hello`, perhaps 6 % of `json`, and nothing that could be told from the noise for the others. The rest is flat: four ticks take 260 instructions each, writing the text of an answer 1,300, and telling the
 listeners 1,300. `proxy` reads and writes two heads for each request and has the most left.
+
+# After the work on templates
+
+Processor time of a request in microseconds, before, after and Node, in turns on one machine of GitHub, two times (`node tools/bench/apps.mjs pages notes stock shop`):
+
+| | before | after | Node |
+|---|---|---|---|
+| React's pages | 340, 370 | 280, 299 | 174, 172 |
+| Koa with Pug | 51.5, 53.6 | 44.4, 44.8 | 24.6, 26.5 |
+| Express with EJS | 124, 129 | 108, 113 | 90, 97 |
+| Hono with SQLite | 81.6, 81.5 | 80.8, 78.2 | 49.3, 46.9 |
+
+What it was: names inside of `with` went to the interpreter (83 % of a page by EJS), React's functions with more than a hundred locals cleared them one by one (9 to 12 %), sums began with an empty text by a
+call (12 % of the joins of Pug), names of headers were made in lower case and looked up anew each time, and each response made of a text was asked whether it is form data by an exception (a fifth of what
+`new Response(text)` and all around it took in Hono, without its server for Node). "Templates" in ARCHITECTURE.md says how it is now.
+
+What remains is spread out. A page by React is 4 million instructions with two exits; no place in it has 1 % for itself. A request to Koa without the network is 80,000, of which a setter that is called by a
+computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) takes 4 %, as the interpreter does it, `Object.create` 2 % and the memory of
+closures and lists 5 %. In Pug, a third is appending 2,000 short texts to the page.
