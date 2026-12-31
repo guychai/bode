@@ -1,0 +1,54 @@
+# Machine code on arm64: the plan
+
+What bode does on arm64 without a JIT is in `ARCHITECTURE.md`, "Processors". This page is about the JIT: what of it depends on x86-64, what the second back end does about that, and what comes
+after it. The figures of the trial are at the end.
+
+## Where the seam is
+
+The JIT has 35,000 lines in `src/jit_*.blood`. Two layers could be made anew for another processor:
+
+1. **Behind `Asm`** (`src/jit_asm.blood`): the 170 methods that write an instruction each. The generators think in 16 registers, two operands, flags and a stack that calls push to, and each method makes
+   of that what the processor has.
+2. **Above it**: a layer of small operations without flags, with three operands and any number of registers, which all generators would have to be rewritten for.
+
+The trial takes the first. Everything above stays one source, so a repair or a new idea for one processor is there for the other, and x86-64 code stays the same byte for byte. What it costs is
+instructions that a generator for arm64 alone would not write: a move before an operation with two operands, an address computed apart, a comparison with 0 that x86-64 has for free. Where measuring
+shows such a cost, `Asm` gets a method that says more (`imul_checked` is one: only who asks for the overflow pays for it), and a generator uses it on both.
+
+Only `src/jit_asm_arm64.blood` knows arm64. `Asm`'s methods go there where `ARM64` is set, and as that is a constant, neither binary has anything of the other.
+
+## What depends on x86-64
+
+| | There | Here |
+|---|---|---|
+| **Registers** | 16, two of which are the stack and what C's frames use | each has one of the 31 (`ARM_G`), such that the first arguments of C are in x0 to x5 and those that C keeps are among x19 to x28. x9 to x17 are for what takes several instructions; x18 is left alone, as the platform may use it |
+| **The result of C** | rax, where the generators want it | x0, which is rdi here: `call_c` and `leave_c` move it |
+| **Doubles** | 16, none kept by C | v0 to v7 and v16 to v23, none kept either; v30 and v31 for steps between |
+| **The stack** | rsp, 8 bytes at a time | the real one must be a multiple of 16 at each access. So rsp is x28, in a room of 16 KB that `enter_c` makes above the real one. C called from machine code has the real stack, below that room; a signal, too |
+| **Calls** | push where they return to | the caller puts that on the stack itself, and calls with `bl`, so that the processor still guesses returns right |
+| **Two operands** | `d = d op s` | the same, with `d` named twice. Three operands are for later |
+| **Flags** | nearly all instructions set them, all with the same meaning | only comparisons and `adds`, `subs`, `ands` do, and the carry of a subtraction is the opposite. `Asm.flags` knows what they are of, translates each condition by that, and compares a result with 0 only when somebody asks |
+| **Flags from afar** | true after a label, a call and a move | nobody knows what they are of there; `flags_of` says it in 17 places. Where that is forgotten the piece is not used, and `BODE_JIT=check` ends the program |
+| **Conditions of doubles** | `ucomisd`: "equal" and "below" are true for NaN | `fcmp`: other bits; two conditions become two jumps, or one once NaN is out |
+| **Addresses** | base + index × 1, 2, 4 or 8 + 32 bits | base + 12 bits × size, or base + index × 1 or size. The rest is computed in x16 and x17 |
+| **Constants** | 32 bits in most instructions, 64 in a move | 12 bits to add, repeating patterns for `and`, `or`, `xor`; others take one to four instructions |
+| **Division** | remainder with it; traps for 0 | no remainder (`msub`), no trap; the generators avoid both cases already |
+| **Overflow of a product** | the flag | `smulh` and a comparison: `imul_checked` |
+| **Double to integer** | the least integer for NaN and what does not fit | the largest one, and 0 for NaN: three instructions more make the same of it |
+| **NaN** | the sign bit is set in one that comes of a calculation | it is not; cells take both |
+| **Bits by number** | `bt`, `bts`, `btr`, `bsf` | shifts and `rbit`, `clz` |
+| **Vectors** | SSE2: eight units or 16 bytes compared, one bit for each | the same with NEON; the bits take six instructions. Later: searches that ask only whether there is one (`shrn`) |
+| **Jumps** | 32 bits of distance | 128 MB for plain ones and calls, which is more than there is memory for code; 1 MB for conditions, enough inside a piece. A condition to somewhere else jumps over a plain jump |
+| **Changing a jump later** | its distance | only plain jumps are changed: for others the one at their label (`Asm.sites`) |
+| **New code** | is seen by the processor | `dc cvau` by the address it was written at, `ic ivau` by that where it is run, barriers, `isb`: the end of `writer`, and `flush` where there is no second mapping |
+| **Two mappings** | shared memory mapped twice | the same. A kernel with 39 bits of addresses may refuse the place for the second one; then there is one mapping, as `BODE_JIT=twinless` has it |
+| **Pages** | 4 KB | by the kernel, `page_size()` |
+| **Order of memory** | all writes in order | machine code belongs to one engine and reads nothing of others but flags that need no order; `Atomics` are functions in Blood |
+
+WebAssembly's machine code and that of cryptography write opcodes of x86-64 themselves (`Asm.rr`, `rm`, `vex`). They stay off (`HAS_X64`).
+
+## How it is tested
+
+- `node tools/asmtest.mjs` runs 940 pieces of code, each method with many operands, on 60 sets of registers and memory, and compares registers, flags and memory with what x86-64 made of the same.
+- `tools/smoketest.mjs`, also with `BODE_JIT=check`; `tools/jitfuzz.mjs` with all its kinds; test262 and Node's tests; `packagetest`.
+- That x86-64 is as before: the bytes of machine code are compared (`BODE_JIT=map`), and the binary's speed.
