@@ -57,3 +57,5 @@ for (const locale of ['en', 'de', 'ja']) for (const value of [zoned, zoned.toPla
   console.log(value.toLocaleString(locale, { timeZone: value === zoned ? undefined : 'UTC' }));
   if (value !== zoned && locale !== 'ja') console.log(value.toLocaleString(locale, { timeZone: 'UTC', ...(value.day === undefined && value.hour !== undefined ? {} : { dateStyle: 'long' }) }));
 }
+// (its long pattern is longer than what ICU looks at)
+console.log(new Intl.DateTimeFormat('tok', { dateStyle: 'long', calendar: 'iso8601' }).format(Temporal.PlainYearMonth.from('2011-02')));

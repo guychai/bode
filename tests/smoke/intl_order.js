@@ -30,3 +30,5 @@ for (const zone of ['Europe/Berlin', 'America/New_York', 'Australia/Sydney', 'Eu
   process.env.TZ = zone;
   for (const time of [-1e13, -2e12, -1.3e12, -9e11, -1e9, -1, 0, 1e9, 2147483647000, 2147483647001, 3e12, 3.015e12, 8.64e15, -8.64e15, Date.UTC(1900, 6, 1), Date.UTC(2100, 1, 28)]) console.log(zone, new Date(time).toString());
 }
+// the first letters decide, although the marks behind them make them the same: Swedish has ę beside ä
+console.log(new Intl.Collator('sv').compare('\u0118\u0328\u030c', '\u011a\u0328\u0328'), new Intl.Collator('sv').compare('Ę', 'Z'));
