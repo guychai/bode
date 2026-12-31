@@ -416,7 +416,8 @@ const BETWEEN = {
       }
       if (how === 'stream') parentPort.on('message', async ([from, to]) => { const r = from.getReader(), w = to.getWriter(); for (let i = 0; i < 5; i++) w.write((await r.read()).value); process.exit(0); });
       if (how === 'finalizers') {
-        const r = new FinalizationRegistry((x) => { parentPort.postMessage(new Array(100).fill(x)); r.register({}, x); });
+        // (not without end: where collections are frequent, the thread would live on and on)
+        let again = 3000; const r = new FinalizationRegistry((x) => { parentPort.postMessage(new Array(100).fill(x)); if (again-- > 0) r.register({}, x); });
         for (let i = 0; i < 1000; i++) r.register({ i }, i); const weak = new WeakRef([1]); setImmediate(() => weak.deref());
         process.on('exit', () => { globalThis.gc?.(); for (let i = 0; i < 1000; i++) r.register([i], i); globalThis.gc?.(); });
       }
