@@ -126,6 +126,23 @@ for (let turn = 0; turn < 2; turn++) {
   assert.strictEqual(at(/-/g, new String('p-q')), 'p<->q');
   warm();
 }
+// as many matches as there is room for at once, and some more
+for (const by of [/a/g, /(a)/g, /(a)|(b)/g, /(b)?(a)(c)?/g, 'a']) for (const n of [1, 15, 16, 20, 21, 22, 30, 31, 32, 33, 62, 63, 64, 65, 127, 128, 255, 256, 257]) {
+  const s = '.a'.repeat(n), f = (...l) => l.slice(0, -1).join();
+  assert.strictEqual(run(() => s.replaceAll(by, f), 12), slow(s, by, f, true));
+}
+// `lastIndex` that is no number is asked for its value by a pattern that is not global, each time
+{
+  const odd = /-/, put = (by) => 'a-b'.replace(by, () => '+');
+  run(() => put(odd));
+  let asked = 0;
+  odd.lastIndex = { valueOf() { asked++; return 0; } };
+  assert.strictEqual(run(() => put(odd), 30), 'a+b');
+  assert.strictEqual(asked, 30);
+  odd.lastIndex = 7;
+  assert.strictEqual(run(() => put(odd), 30), 'a+b');
+  assert.strictEqual(odd.lastIndex, 7);
+}
 // much of it, with collections in between
 {
   const long = 'The <b>quick</b> & "brown" fox jumps, and '.repeat(300);
