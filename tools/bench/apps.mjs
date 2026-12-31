@@ -170,13 +170,13 @@ async function profiles(name) {
 /** Samples of each binary in turns, while 16 users ask as fast as they get answers. */
 async function sampled(name) {
   const dir = fs.mkdtempSync(path.join(DIR, '.layers-')), program = path.join(dir, 'sample'), got = bins.map(() => []);
-  if (spawnSync('cc', ['-O2', '-o', program, path.join(ROOT, 'tools/bench/sample.c')], { stdio: 'inherit' }).status !== 0) process.exit(1);
+  if (spawnSync('cc', ['-O2', '-o', program, path.join(ROOT, process.env.STEPS ? 'tools/bench/sim/steps.c' : 'tools/bench/sample.c')], { stdio: 'inherit' }).status !== 0) process.exit(1);
   for (let r = 0; r < o.rounds; r++) for (const b of r % 2 ? [...bins.keys()].reverse() : bins.keys()) {
     const at = path.join(dir, 'samples'), exe = files.get(bins[b]).split(',')[0], log = fs.openSync(`${at}.log`, 'w');
-    const s = await start(bins[b], name, path.basename(exe).startsWith('node') ? ['--perf-basic-prof'] : [], { command: [program, String(Math.ceil(o.seconds * 1800)), at], log });
+    const s = await start(bins[b], name, path.basename(exe).startsWith('node') ? ['--perf-basic-prof'] : [], { command: [program, process.env.STEPS ?? String(Math.ceil(o.seconds * 1800)), at], log });
     await enter(s, 16);
     // machine code for all that is hot: that takes longer than for `rush`
-    await rush(s, Math.max(6, o.seconds));
+    await rush(s, Math.max(process.env.STEPS ? 12 : 6, o.seconds));
     s.child.kill('SIGUSR1');
     const from = now();
     let n = 0, ended = false;
@@ -187,10 +187,18 @@ async function sampled(name) {
     const us = (now() - from) * 1000 / n;
     await leave(s);
     fs.closeSync(log);
-    got[b].push(layers(at, exe, us));
+    if (process.env.STEPS) {
+      fs.mkdirSync(path.join(ROOT, 'out'), { recursive: true });
+      const to = path.join(ROOT, 'out', `b${b}`); fs.writeFileSync(`${to}.count`, String(n));
+      for (const e of ['', '.log', '.maps', '.code']) if (fs.existsSync(at + e)) fs.copyFileSync(at + e, `${to}.steps${e}`);
+      console.log(`${bins[b]}: ${fs.statSync(at).size / 8} places, ${n} requests`);
+      const x = spawnSync(process.execPath, ['--max-old-space-size=6000', path.join(ROOT, 'tools/bench/sim/replay.mjs'), `${to}.steps`, String(n)], { encoding: 'utf8' }); console.log(x.stdout + x.stderr.slice(-1500));
+      spawnSync('sh', ['-c', `zstd -q -3 --rm ${to}.steps ${to}.steps.log`]);
+    } else got[b].push(layers(at, exe, us));
     for (const f of fs.readdirSync(dir)) if (f.startsWith('samples')) fs.rmSync(path.join(dir, f));
   }
   fs.rmSync(dir, { recursive: true });
+  if (process.env.STEPS) return;
   const value = (b, what, key, column) => middle(got[b].map((t) => t[what].get(key)?.[column] ?? 0));
   const print = (what, columns, rows) => {
     // (small packages together would hide which they are: what costs next to nothing is left out)
