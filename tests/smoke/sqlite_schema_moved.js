@@ -1,0 +1,32 @@
+// A connection that knows the schema finds what another one has created, changed or dropped since.
+const { DatabaseSync } = require('node:sqlite')
+const fs = require('fs'), os = require('os'), path = require('path')
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-'))
+const say = (f) => { try { const r = f(); console.log(r === undefined ? 'ok' : JSON.stringify(r)) } catch (e) { console.log(e.message) } }
+for (const mode of ['WAL', 'DELETE']) {
+  const file = path.join(dir, mode)
+  const a = new DatabaseSync(file), b = new DatabaseSync(file)
+  a.exec(`PRAGMA journal_mode=${mode}; CREATE TABLE o(a, b); INSERT INTO o VALUES(1, 2)`)
+  say(() => b.prepare('SELECT * FROM o').all())
+  a.exec('CREATE TABLE t(a, b); INSERT INTO t VALUES(3, 4)')
+  say(() => b.exec('INSERT INTO t VALUES(5, 6)'))
+  say(() => b.prepare('SELECT * FROM t').all())
+  a.exec('ALTER TABLE o ADD COLUMN c DEFAULT 7')
+  say(() => b.prepare('SELECT c FROM o').all())
+  a.exec('CREATE INDEX i ON t(a)')
+  say(() => b.prepare('SELECT b FROM t INDEXED BY i WHERE a = 3').all())
+  a.exec('DROP TABLE t')
+  say(() => b.prepare('SELECT * FROM t').all())
+  say(() => b.exec('CREATE TABLE t(z)'))
+  say(() => a.exec('DROP TABLE t'))
+  // a transaction goes on seeing what was there when it began
+  b.exec('BEGIN')
+  say(() => b.prepare('SELECT count(*) n FROM o').get())
+  if (mode === 'WAL') a.exec('CREATE TABLE later(x)')
+  say(() => b.prepare('SELECT * FROM later').all())
+  b.exec('COMMIT')
+  if (mode === 'WAL') say(() => b.prepare('SELECT * FROM later').all())
+  a.close()
+  b.close()
+}
+fs.rmSync(dir, { recursive: true })
