@@ -1335,6 +1335,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **`UPDATE` leaves alone what it does not touch**: only the indexes whose columns change are opened, and columns that no index, check, trigger or `RETURNING` reads go from the old
   record to the new one as bytes (`Gen.unread`, `ChangedRecord`). Whatever is new and reads the registers of the new row must be named in `Gen.unread` or be one of its conditions.
 - **`count(*)` over a range of an index** counts the entries within a page in one step (`Bt.count_run`; `link` marks such loops in `p5` of `IdxGT` and `IdxGE`).
+- **After a `DROP` the numbers stay** that the planner knew of the other tables and indexes (`Db.again(true)`, `keep_numbers`), as in SQLite, which does not read the schema again there. All else that
+  reads it again takes them from `sqlite_stat1`.
 - While a program runs, its place is in a local variable (`npc` in `Conn.run`): what sets or reads `v.pc` elsewhere needs it handed over, as `Program` and the virtual tables do.
 - **`ORDER BY` with `LIMIT`** keeps only the rows that can still be among the first (`SorterRoom`), and computes the columns of a row only if it is kept.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
