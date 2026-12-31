@@ -88,7 +88,7 @@ function damage(r) {
   return `let last, hold = 0; const f = (i, n, b) => { if (i === ${i} && n === ${n}) { ${change} } if (i === ${i} && hold) { hold = 0; return Buffer.concat([b, last]); } return b; };`;
 }
 /** What stays different, and why. */
-function known(a, b, source) {
+function stays(source, a, b) {
   const code = (side, t) => new RegExp(`${side} \\w+,\\d+,\\w+,(\\w*)`).exec(t)?.[1] ?? '', both = (t) => [code('client', t), code('server', t)];
   const octets = (t) => t.replace(/ERR_SSL_(FIRST_OCTET_INVALID|LAST_OCTET_INVALID|SLEN_RECOVERY_FAILED|INVALID_PADDING|DATA_TOO_LARGE_FOR_MODULUS|BAD_SIGNATURE)/g, 'RSA');
   if (octets(a) === octets(b)) return 'what is wrong first in a damaged RSA signature is up to chance';
@@ -103,7 +103,7 @@ function known(a, b, source) {
   return undefined;
 }
 await compare({
-  name: 'tlsfuzz', head: HEAD, known, again: 2,
+  name: 'tlsfuzz', head: HEAD, stays, again: 2,
   sources: (seed, cases) => {
     const r = new Random(seed);
     return Array.from({ length: cases }, () => {
