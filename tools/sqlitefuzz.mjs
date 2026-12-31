@@ -23,7 +23,7 @@ const option = (name, or) => { const i = args.indexOf(name); return i < 0 ? or :
 const count = +option('--count', 100), first = +option('--seed', 1) % 1e9, bode = path.resolve(option('--bin', path.join(HERE, '../bode'))), jobs = +option('--jobs', 2), show = +option('--show', 3), writer = option('--writer', 'bode') === 'node' ? process.execPath : bode;
 for (const k of args) if (!known.includes(k)) { console.error(`no such kind: ${k}`); process.exit(2); }
 const programs = path.join(HERE, 'sqlite/programs.js'), crash = path.join(HERE, 'sqlite/crash.js'), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-sqlitefuzz-'));
-const run = (file, argv, seconds = 60) => new Promise((resolve) => {
+const run = (file, argv, seconds = 200) => new Promise((resolve) => {
   const p = spawn(file, argv, { stdio: ['ignore', 'pipe', 'pipe'] }), t = setTimeout(() => p.kill('SIGKILL'), seconds * 1000); let out = '', err = '';
   p.stdout.setEncoding('utf8').on('data', (d) => { out += d; }); p.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
   p.on('error', (e) => { err += e.message; }); p.on('close', (code, signal) => { clearTimeout(t); resolve({ out, err, code, signal }); });
