@@ -2,7 +2,7 @@
 ///
 ///     zlibNew(mode, windowBits, level, memLevel, strategy, dictionary, rejectGarbage): id
 ///     zlibNewBrotli(mode, quality, windowBits, dictionary): id
-///     zlibNewZstd(10, parameters, pledgedSize, dictionary), zlibNewZstd(11, windowLog, none, dictionary): id; for the
+///     zlibNewZstd(10, parameters, pledgedSize, dictionary), zlibNewZstd(11, windowLog, none, dictionary, rejectGarbage): id; for the
 ///         parameters see ZstdCompress in internal/zlib_handle.js
 ///     zlibWrite(id, flush, in, inOffset, inLength, out, outOffset, outLength):
 ///         [output left, input left], followed by [message, code, errno] after a failure; undefined where a range is outside its view
@@ -43,6 +43,17 @@ pub struct ZstdPack {
     fault: Option<ZFault> = .None
 }
 
+priv const NOT_YET: u64 = 0xFFFFFFFFFFFFFFFF
+/// Of a compressed block as much as tells whether it is long enough: its first bytes, and those behind its literals, where the sequences begin.
+priv struct ZBlock {
+    size: u64 = 0
+    at: u64 = 0
+    head: Vec<u8> = []
+    /// where the literals end, once that is known
+    end: u64 = NOT_YET
+    tail: Vec<u8> = []
+}
+
 pub struct ZstdUnpack {
     d: std.compress.zstd.Decoder
     src: Vec<u8> = []
@@ -63,6 +74,15 @@ pub struct ZstdUnpack {
     out: Vec<u8> = []
     /// how much of `out` was handed over
     gone: u64 = 0
+    block: ZBlock = ZBlock {}
+    /// where in `src` the frame begins, if that is in the bytes of this call
+    began: u64 = NOT_YET
+    /// what it says it holds, or NOT_YET, and the largest block that it may have
+    holds: u64 = NOT_YET
+    most: u64 = 0
+    /// whether there is a tree for the literals of blocks that bring none: from a block before, or a dictionary
+    tree: bool = false
+    dictionary: bool = false
 }
 
 pub enum ZEngine { Closed, Pack(ZPack), Inflate(Inflater), BrPack(BrEncoder), BrUnpack(BrDecoder), ZsPack(ZstdPack), ZsUnpack(ZstdUnpack) }
@@ -193,12 +213,14 @@ priv fn ZstdUnpack.walk(mut z: ZstdUnpack) -> u64 {
     while n < b.len() {
         if z.skip > 0 {
             let k = std.num.min(z.skip, b.len() - n)
+            if z.block.at < z.block.size { z.block.see(b[n..n + k]) }
             n += k
             z.skip -= k
             if z.skip > 0 { return n }
             if z.stage == 5 { z.ended = true; z.stage = 0 }
             return n
         }
+        if z.stage == 0 && z.head.len() == 0 { z.began = z.at + n }
         z.head.push(b[n])
         n += 1
         let h = z.head.len()
@@ -212,6 +234,8 @@ priv fn ZstdUnpack.walk(mut z: ZstdUnpack) -> u64 {
             },
             // frame header descriptor: the length of the rest
             1 => {
+                z.tree = z.dictionary
+                z.block = ZBlock {}
                 let d = z.head[0].to_u64()
                 let single = (d >> 5) & 1
                 let size = [single, 2u64, 4u64, 8u64][d >> 6]
@@ -224,6 +248,8 @@ priv fn ZstdUnpack.walk(mut z: ZstdUnpack) -> u64 {
             2 => if h == 3 {
                 let v = z.head[0].to_u64() | (z.head[1].to_u64() << 8) | (z.head[2].to_u64() << 16)
                 z.skip = if ((v >> 1) & 3) == 1 { 1 } else { v >> 3 }
+                if z.block.size > 0 && (z.block.head[0] & 3) == 2 { z.tree = true }
+                z.block = ZBlock { size: if ((v >> 1) & 3) == 2 { v >> 3 } else { 0 } }
                 z.head.clear()
                 if (v & 1) != 0 {
                     if z.checksum { z.skip += 4 }
@@ -243,6 +269,64 @@ priv fn ZstdUnpack.walk(mut z: ZstdUnpack) -> u64 {
     n
 }
 
+/// The next bytes of the block.
+priv fn ZBlock.see(mut k: ZBlock, bytes: [u8]) {
+    let (from, to) = (k.at, std.num.min(k.at + bytes.len(), k.size))
+    for i in from..std.num.min(to, 5) { k.head.push(bytes[i - from]) }
+    if k.end == NOT_YET && k.head.len() == std.num.min(k.size, 5) { k.end = literals_end(k.head.view_of()) }
+    // (the sequences begin behind the first byte at the earliest, and may do so in what was seen before)
+    if k.end != NOT_YET {
+        for i in k.end + k.tail.len()..std.num.min(k.end + 3, to) { k.tail.push(if i < from { k.head[i] } else { bytes[i - from] }) }
+    }
+    k.at = to
+}
+
+/// Where the literals of a compressed block end, by its first bytes.
+priv fn literals_end(b: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..b.len() { v |= b[i].to_u64() << (8 * i) }
+    let form = (v >> 2) & 3
+    match v & 3 {
+        // as they are, or one byte that is repeated
+        0 => if form == 1 { 2 + ((v & 0xFFFF) >> 4) } else if form == 3 { 3 + ((v & 0xFFFFFF) >> 4) } else { 1 + ((v & 0xFF) >> 3) },
+        1 => if form == 1 { 3 } else if form == 3 { 4 } else { 2 },
+        _ => if form == 2 { 4 + ((v >> 18) & 0x3FFF) } else if form == 3 { 5 + ((v >> 22) & 0x3FFFF) } else { 3 + ((v >> 14) & 0x3FF) },
+    }
+}
+
+/// Whether a block ends before its sequences are described. The reference has an error of its own for that, and another one for what else is missing.
+priv fn ZBlock.short(k: ZBlock) -> bool {
+    if k.at < k.size || k.size < 2 || (k.head[0] & 3) > 1 && k.size < 5 || k.end > k.size { return false }
+    let left = k.size - k.end
+    if left == 0 { return true }
+    let used: u64 = if k.tail[0] == 255 { 3 } else if k.tail[0] > 127 { 2 } else { 1 }
+    if left < used { return true }
+    // without sequences nothing follows
+    if k.tail[0] == 0 || k.tail[0] == 128 && k.tail[1] == 0 { return false }
+    left == used
+}
+
+/// How long the header of a frame is behind the magic number, by its first byte.
+priv fn header_size(d: u64) -> u64 { let single = (d >> 5) & 1; 2 - single + [0u64, 1u64, 2u64, 4u64][d & 3] + [single, 2u64, 4u64, 8u64][d >> 6] }
+
+/// Whether the block is larger than the frame allows, and the frame is there as a whole, with room for what it says it holds. The reference takes such a frame in one
+/// go, and tells this in another way there.
+priv fn ZstdUnpack.too_large(z: ZstdUnpack, room: u64) -> bool {
+    if z.began == NOT_YET || z.block.size == 0 { return false }
+    if z.block.size <= z.most || z.holds > room { return false }
+    let b = z.src.view_of()[z.began..z.src.len()]
+    if b.len() < 5 { return false }
+    let d = b[4].to_u64()
+    let at = 4 + header_size(d)
+    loop {
+        if at + 3 > b.len() { return false }
+        let v = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16)
+        at += 3 + (if ((v >> 1) & 3) == 1 { 1 } else { v >> 3 })
+        if (v & 1) != 0 { break }
+    }
+    at + (if (d & 4) != 0 { 4 } else { 0 }) <= b.len()
+}
+
 /// The rest of a frame's header, behind the magic number, which is judged when all of it is there: whether it is. The decoder has one error for all
 /// that is wrong with it.
 priv fn ZstdUnpack.sees_header(mut z: ZstdUnpack) -> bool fails { std.compress.zstd.Error } {
@@ -250,9 +334,15 @@ priv fn ZstdUnpack.sees_header(mut z: ZstdUnpack) -> bool fails { std.compress.z
     if b.len() == 0 { return false }
     let d = b[0].to_u64()
     let single = (d >> 5) & 1
-    if b.len() < 2 - single + [0u64, 1u64, 2u64, 4u64][d & 3] + [single, 2u64, 4u64, 8u64][d >> 6] { return false }
+    let size = header_size(d)
+    if b.len() < size { return false }
     if (d & 8) != 0 { z.odd = true; fail .Corrupt }
     if single == 0 && b[1] > 0xA8 { fail .WindowTooLarge } // more than 2 GB, the most that anybody can allow
+    let wide = [single, 2u64, 4u64, 8u64][d >> 6]
+    z.holds = if wide == 0 { NOT_YET } else if wide == 2 { 256 } else { 0 }
+    if wide > 0 { for i in 0..std.num.min(wide, 7) { z.holds += b[size - wide + i].to_u64() << (8 * i) } }
+    let base = 1u64 << (10 + (b[1].to_u64() >> 3))
+    z.most = std.num.min(if single == 1 { z.holds } else { base + base / 8 * (b[1].to_u64() & 7) }, 131072)
     true
 }
 
@@ -286,6 +376,16 @@ priv fn zstd_fault(e: std.compress.zstd.Error) -> ZFault {
     ZFault { msg, code, errno }
 }
 
+/// What the reference says of what is wrong: it tells more than the decoder does. `room` is what is left for output.
+priv fn ZstdUnpack.fault_of(z: ZstdUnpack, e: std.compress.zstd.Error, room: u64) -> ZFault {
+    let fits = z.block.size > 1 && z.block.size <= z.most && z.block.at == z.block.size
+    if z.odd { ZFault { msg: "Unsupported frame parameter", code: "ZSTD_error_frameParameter_unsupported", errno: 14 } }
+    else if !(e is .Corrupt | .Truncated) { zstd_fault(e) }
+    else if fits && !z.tree && (z.block.head[0] & 3) == 3 { ZFault { msg: "Dictionary is corrupted", code: "ZSTD_error_dictionary_corrupted", errno: 30 } }
+    else if fits && e is .Truncated && z.block.short() || z.too_large(room) { ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } }
+    else { zstd_fault(e) }
+}
+
 /// Decodes until about `want` bytes wait: .More, .Full or .End.
 priv fn ZstdUnpack.run(mut z: ZstdUnpack, want: u64) -> ZStatus fails { std.compress.zstd.Error } {
     loop {
@@ -299,6 +399,13 @@ priv fn ZstdUnpack.run(mut z: ZstdUnpack, want: u64) -> ZStatus fails { std.comp
         // less than one answer is left to be moved
         z.out.drop_front(z.gone)
         z.gone = 0
+        // behind a frame, all is over with the first byte that cannot belong to another one; those before it count as read
+        if z.stage == 0 && z.head.len() > 0 && z.frames > 0 {
+            let seen = z.head.clone()
+            let to = std.num.min(z.src.len(), z.at + 4 - seen.len())
+            seen.push_bytes(z.src.view_of()[z.at..to])
+            if !starts_frame(seen.view_of()) { z.junk = true; z.ended = true; return .End }
+        }
         if z.stage == 1 && !z.sees_header()? { return .More }
         let n = std.num.min(z.src.len() - z.at, z.walk())
         let piece: Vec<u8> = z.src.slice(z.at, z.at + n)
@@ -435,21 +542,26 @@ priv fn ZStream.step(mut s: ZStream, input: [u8], flush: i64, room: u64) -> (Vec
             src.push_bytes(input)
             z.src = src
             z.at = 0
+            z.began = NOT_YET
             let st = ZStatus.More
             loop {
                 let r = try z.run(room - out.len())
-                if r is .Err(e) { fault = .Some(if z.odd { ZFault { msg: "Unsupported frame parameter", code: "ZSTD_error_frameParameter_unsupported", errno: 14 } } else { zstd_fault(e) }); break }
+                if r is .Err(e) { fault = .Some(z.fault_of(e, room - out.len())); break }
                 if r is .Ok(v) { st = v }
                 z.gone += hand_over(z.out.view_of()[z.gone..z.out.len()], mut out, room)
                 if z.gone == z.out.len() { z.out.clear(); z.gone = 0 }
                 if st == .More || out.len() >= room || st == .End && z.out.len() == 0 { break }
             }
-            // a lone piece of a magic number after a frame is junk too
+            // a lone piece of a magic number after a frame is junk too, but counts as read
             if flush == 2 && st == .More && z.frames > 0 && z.stage == 0 && z.head.len() > 0 && z.skip == 0 {
                 st = .End
-                z.at -= std.num.min(z.head.len(), z.at)
+                if s.reject { fault = .Some(ZFault { msg: "Trailing junk found after the end of the compressed stream", code: "ERR_TRAILING_JUNK_AFTER_STREAM_END", errno: 1 }) }
                 z.junk = true
                 z.ended = true
+            }
+            // and if junk is an error, it is one of the write in which it follows: what that has unpacked is lost
+            if s.reject && fault is .None && st == .End && z.junk && out.len() < room {
+                fault = .Some(ZFault { msg: "Trailing junk found after the end of the compressed stream", code: "ERR_TRAILING_JUNK_AFTER_STREAM_END", errno: 1 })
             }
             // wrong bytes are told from the first one, not once a whole magic number is there
             if fault is .None && z.frames == 0 && z.stage == 0 && z.skip == 0 && z.head.len() > 0 && !starts_frame(z.head.view_of()) { fault = .Some(zstd_fault(.BadMagic)) }
@@ -556,6 +668,7 @@ pub fn Vm.sys_zlib(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             } else {
                 if !bode.zstd.dictionary_fits(s.dict.view_of()) { return vm.num(-1) }
                 s.wbits = i1.to_u64()
+                s.reject = vm.to_boolean(vm.arg(base, argc, 4))
                 s.engine = .ZsUnpack(zstd_unpack(s.wbits, s.dict.view_of()))
             }
             vm.new_zstream(s)
@@ -629,7 +742,7 @@ priv fn zstd_unpack(window: u64, dict: [u8]) -> ZstdUnpack {
     let o = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1u64 << (if window > 0 { window } else { 27 }), reject_large_window: true }
     if dict.len() > 0 {
         let d = try std.compress.zstd.Dict.parse(dict)
-        if d is .Ok(x) { return ZstdUnpack { d: std.compress.zstd.Decoder.with_dict(o, x) } }
+        if d is .Ok(x) { return ZstdUnpack { d: std.compress.zstd.Decoder.with_dict(o, x), dictionary: true } }
     }
     ZstdUnpack { d: std.compress.zstd.Decoder.with_options(o) }
 }
