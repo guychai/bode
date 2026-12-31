@@ -111,6 +111,7 @@ node tools/numfuzz.mjs                                    # numbers, currencies,
 node tools/bigintfuzz.mjs                                 # random BigInts of all sizes, likewise
 node tools/sqlitefuzz.mjs --count 100                     # random programs of node:sqlite with next to no memory, and databases whose writer is killed, loses power or goes on after errors of the disk, which both programs then open; needs strace; after changes of src/sql/
 node tools/zlibfuzz.mjs                                   # what deflate and gzip give with all settings, likewise; after changes of src/node_deflate.blood or src/node_zlib.blood
+node tools/packfuzz.mjs                                   # does what bode packs with Brotli, Zstandard, gzip and deflate come out again as it went in, unpacked by Node, and the other way round; after changes there
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/exittest.mjs                                   # what leaves machine code each time and never gets better code, which only takes time and fails no other test; what stays so is in tests/exits/stays.txt with the reason; after changes of the JIT
