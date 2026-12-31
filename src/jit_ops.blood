@@ -4218,6 +4218,22 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.cmp8_mi(mem(f, l.o_kind.to_i32()), l.k_closure.to_u8())
     c.a.jcc(CC_NE, slow)
     c.a.bind(known)
+    c.list_for_call(d, n, slow)
+    c.pins = 0
+    c.flush(c.pc)
+    if from != base {
+        c.move_down(base, from)
+        c.move_down(base + 1, from + 1)
+    }
+    c.spread_at_home(from + 2, base + 2)
+    c.pops(c.slots.len() - base)
+    c.op = .Call(MANY_ARGS)
+    c.call_many(base, c.call)
+}
+
+/// Leaves for `slow` unless the object at address `d` is an array whose elements can be arguments. Changes rax and `n`.
+pub fn Jc.list_for_call(mut c: Jc, d: u8, n: u8, slow: u32) {
+    let l = c.l
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
     c.a.jcc(CC_NE, slow)
     c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
@@ -4237,19 +4253,18 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.jcc(CC_E, slow)
     c.a.jmp(look)
     c.a.bind(whole)
-    c.pins = 0
-    c.flush(c.pc)
+}
+
+/// The elements of the array whose number is in the home of slot `list` go to the homes from slot `to` on. rcx is how many they are then. Changes rax, rbx, rdx and r8.
+pub fn Jc.spread_at_home(mut c: Jc, list: u64, to: u64) {
+    let l = c.l
     // rax: the elements, rcx: how many, rbx: how many of them were copied, rdx: where to
-    c.a.load32(RAX, c.home(from + 2).plus(8))
+    c.a.load32(RAX, c.home(list).plus(8))
     c.a.times(RAX, RAX, l.obj_size.to_i32())
     c.a.add(RAX, R13)
     c.a.load64(RCX, mem(RAX, l.o_elems.to_i32() + 8))
     c.a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
-    if from != base {
-        c.move_down(base, from)
-        c.move_down(base + 1, from + 1)
-    }
-    c.a.lea(RDX, c.home(base + 2))
+    c.a.lea(RDX, c.home(to))
     c.a.imm(RBX, 0)
     let copy = c.a.label()
     let copied = c.a.label()
@@ -4262,8 +4277,12 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.add_i(RBX, 1)
     c.a.jmp(copy)
     c.a.bind(copied)
-    c.pops(c.slots.len() - base)
-    c.op = .Call(MANY_ARGS)
+}
+
+/// Calls the function in the home of slot `base` with the ecx arguments that lie there, by the shared code `by`.
+pub fn Jc.call_many(mut c: Jc, base: u64, by: u64) -> u32 {
+    let l = c.l
+    let news = makes_new(c.op)
     let exit = c.new_exit(JX_STEP, 0)
     let k = c.exits.len() - 1
     let on = c.a.label()
@@ -4273,11 +4292,12 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.imm(RAX, exit.to_i64() | ((base + 1).to_i64() << 32))
     c.a.add(RBX, RAX)
     c.a.lea(RDX, c.home(base))
-    c.a.call_to(c.call)
+    c.a.call_to(by)
     c.a.bind(on)
+    if news { c.made_at(c.home(base)) }
     c.resumes[k].0 = on
     c.exits[k].depth = base.to_u32()
-    c.push(Slot { ty: TY_SOME })
+    c.push(Slot { ty: if news { TY_OBJ } else { TY_SOME } })
     c.pc + 1
 }
 
@@ -4643,23 +4663,49 @@ priv fn Vm.jit_tag_of(mut vm: Vm, mut c: Jc, base: u64) -> u32 needs { Units } {
     let t = c.guess(i)
     if t == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() }
     let o = if t == TY_OBJ { c.object(i) } else { NONE }
+    // (one that was made here has no example yet)
+    if t == TY_OBJ && o == NONE && c.noted(JR_COLD) < 2 { return c.unknown() }
     // (what a number, a text or a boolean would find)
     let p = if t == TY_OBJ { o } else if is_num(t) { vm.intr[I_NUMBER_PROTO] } else if t == TY_STR { vm.intr[I_STRING_PROTO] } else if t == TY_BOOL { vm.intr[I_BOOLEAN_PROTO] } else { NONE }
     let nothing = t == TY_UNDEF || t == TY_NULL
     let bare = o != NONE && vm.prop_count(o.to_u64()) == 0 && vm.proto_at(o.to_u64()) is .Obj(_)
+    // the answer where a prototype has a tag, and the kind of typed array that it is for
+    let (tagged, of) = (NONE, NONE)
     if !nothing {
         if p == NONE || vm.objs[p.to_u64()].kind is .Proxy { .. } { return NONE }
         if t == TY_OBJ && !bare && vm.shape_of(o) <= DICT_SHAPE { return NONE }
-        if !(vm.locate_key(p, .Sym(SYM_TO_STRING_TAG)) is .Some((_, at)) && at == IC_ABSENT) { return NONE }
+        let .Some((h, at)) = vm.locate_key(p, .Sym(SYM_TO_STRING_TAG)) else { return NONE }
+        if at != IC_ABSENT {
+            // (an own one is for the interpreter)
+            if h == NONE { return NONE }
+            let i = (at & ~IC_ACCESSOR).to_u64()
+            if at & IC_ACCESSOR == 0 {
+                let .Str(s) = vm.prop_value(h.to_u64(), i) else { return NONE }
+                if vm.str_len(s) > TAG_MOST || !vm.jit_pin(h, at) { return NONE }
+                tagged = vm.tag_answer(s)
+            } else {
+                let Kind.TypedArray { kind, .. } = vm.objs[p.to_u64()].kind else { return NONE }
+                if vm.builtin_id(vm.prop_getter(h.to_u64(), i)) != N_TYPED + 24 || !vm.jit_pin(h, i.to_u32()) { return NONE }
+                of = kind.to_u32()
+                tagged = vm.intern_str("[object ${ta_name(kind)}]")
+            }
+        }
     }
     if !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) || !c.need_native(base + 1, N_OBJECT + 4) || !c.need(i, if is_num(t) { TY_NUM } else { t }) { return NONE }
-    let name = match t { TY_UNDEF => A_IS_UNDEFINED, TY_NULL => A_IS_NULL, TY_BOOL => A_IS_BOOLEAN, TY_STR => A_IS_STRING, TY_OBJ => vm.tag_name(o), _ => A_IS_NUMBER }
+    let name = if tagged != NONE { tagged } else { match t { TY_UNDEF => A_IS_UNDEFINED, TY_NULL => A_IS_NULL, TY_BOOL => A_IS_BOOLEAN, TY_STR => A_IS_STRING, TY_OBJ => vm.tag_name(o), _ => A_IS_NUMBER } }
     if !nothing { if t != TY_OBJ { vm.watch_for(p, .Sym(SYM_TO_STRING_TAG), false) }; c.need_epoch() }
     if t == TY_OBJ {
         let l = c.l
         let d = c.object_at(i)
         if bare { vm.jit_need_bare(mut c, d, vm.proto_at(o.to_u64()).obj_id()) } else { vm.jit_need_look(mut c, i, d, vm.shape_of(o)) }
-        if name == A_IS_ARRAY { c.need_kind(i, d, l.k_array, CA_ARRAY) } else {
+        if tagged != NONE {
+            // what it is does not matter then, but for a proxy, and where the getter asks for it
+            let out = c.side(JR_SHAPE)
+            if of != NONE { c.typed_or(d, of.to_u8(), out) } else {
+                c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
+                c.a.jcc(CC_E, out)
+            }
+        } else if name == A_IS_ARRAY { c.need_kind(i, d, l.k_array, CA_ARRAY) } else {
             let out = c.side(JR_SHAPE)
             for k in [l.k_array, l.k_proxy] {
                 c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), k.to_u8())
@@ -4712,7 +4758,14 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         return if (id == RESOLVE || id == RESOLVED) && argc <= 1 { c.jit_resolve(base, argc) } else { NONE }
     }
     if id == N_ARRAY + 1 && argc == 1 && c.noted(JR_TYPE) > 0 && c.noted(JR_SHAPE) < 3 && c.slots[base + 2].ty <= TY_SOME { return c.is_any_array(base, id) }
-    if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return if id == N_FUNCTION_CALL && argc > 0 { vm.jit_call_loose(mut c, base, argc) } else { NONE } }
+    let tags = id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && vm.builtin_id(.Obj(c.object(base + 1))) == N_OBJECT + 4
+    // (a function that looks at tags is small and a part of many others, and each copy of it counts here)
+    let most: u32 = if tags { 6 } else { 3 }
+    if c.noted(JR_SHAPE) >= most || c.noted(JR_TYPE) >= 3 {
+        if id != N_FUNCTION_CALL || argc == 0 { return NONE }
+        let r = vm.jit_call_loose(mut c, base, argc)
+        return if r != NONE || c.failed { r } else { vm.jit_call_native(mut c, base, argc, id) }
+    }
     let x = base + 2
     let all = argc + 2
     if id == N_GENERATOR { return vm.jit_gen_next(mut c, base, argc, id) }
@@ -4871,7 +4924,10 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if (id == N_BIGINT + 1 || id == N_BIGINT + 2) && argc == 2 { return vm.jit_big_cut(mut c, base, id) }
     if id == N_BOOLEAN && argc == 1 { return c.to_boolean(base, id) }
     if ((id > N_NUMBER && id < N_NUMBER + 5) || id == N_GLOBAL + 5) && argc == 1 { return c.what_number(base, id) }
-    if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && vm.builtin_id(.Obj(c.object(base + 1))) == N_OBJECT + 4 { return vm.jit_tag_of(mut c, base) }
+    if tags {
+        let r = vm.jit_tag_of(mut c, base)
+        if r != NONE || c.failed { return r }
+    }
     if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && c.object(x) != NONE {
         let r = vm.jit_ask_typed(mut c, base)
         if r != NONE { return r }
