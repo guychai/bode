@@ -34,6 +34,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
 | `shape.blood` | Object shapes with their tables of keys, and inline caches |
+| `epochs.blood` | The numbers by which caches and machine code learn that something has changed, one for each group of realms |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
@@ -434,9 +435,14 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   The collection that such a block brings on finds it in use, mostly, and the next one is far away. It looks only at what the program can reach, as `gc()` does, since the stack still has numbers of what was in use.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
   are used only after the next collection.
-- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
+- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until all groups of realms that watched it have a new epoch, so what caches and
   machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
   large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
+- **What one realm changes is nothing to the others** (`epochs.blood`). `vm.epoch` is the number of the realm at work, and `switch_realm` exchanges it like the global object. Realms are in
+  eight groups, the program's own alone in the first; no two groups ever have the same number, so whatever is noted with a number was noted by code of that group. `Obj.watched` has a bit for each
+  group whose code asked, and a change of the object is a new number for those only. So who watches an object must do so while the realm of its code is at work, and who
+  answers from something noted earlier must have found the present number there. Test runners make a context for each file, and these change built-ins of theirs all the time (`Function.prototype.toString`,
+  polyfills): with one number for all, each of them outdated the machine code of the runner. `tests/smoke/contexts_change.js`, `worldfuzz --realms` and `jitfuzz --contexts` are about this.
 - **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do, and what looks for `Symbol.hasInstance`, a tag or a `then` that is not there: then a property whose name nobody
   asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
   all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that

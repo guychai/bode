@@ -2,7 +2,7 @@
 // Differential fuzzing of what machine code believes: functions that got hot, and in which the world changes in the middle of an expression. Each program must print
 // the same with machine code in several ways, without it, and in Node.
 //
-//   node tools/worldfuzz.mjs [--seed N] [--count N] [--cases N] [--jobs N] [--bin PATH] [--node PATH] [--keep DIR] [--gc MODE] [--jit WORDS] [--only TEXT] [--self] [--show]
+//   node tools/worldfuzz.mjs [--seed N] [--count N] [--cases N] [--jobs N] [--bin PATH] [--node PATH] [--keep DIR] [--gc MODE] [--jit WORDS] [--only TEXT] [--realms] [--self] [--show]
 //
 // A program has many cases. Each has a small world of its own (objects of a class and of a derived one, arrays, buffers that can shrink, maps, texts, functions) and one
 // function of a few expressions over it. In each of these a hook may stand where a number is asked for: a valueOf, a getter, a call, a trap. After some calls the hook does
@@ -10,6 +10,7 @@
 // called on a few times then. What is changed for all is put back after the case.
 // Of 100 programs one or two differ from Node where V8 is not true to the standard: then all ways of bode say the same. --self leaves these out: it takes bode without
 // machine code instead of Node to compare with.
+// --realms has several contexts work with each other's objects while their built-ins change; after any change of what outdates machine code (src/epochs.blood).
 // --only takes just the cases whose text contains TEXT. --show prints the program of --seed.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -76,7 +77,11 @@ const zone = process.env.TZ;
 const back = () => { if (process.env.TZ !== zone) { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; } for (let i = undo.length - 1; i >= 0; i--) { const o = undo[i][0], k = undo[i][1], d = undo[i][2]; try { if (d) define(o, k, d); else if (k === protoOf) setProto(o, undo[i][3]); else drop(o, k); } catch { /* what a deed made for good stays */ } } undo = []; };
 const reproto = (o, p) => { define(undo, undo.length, { value: [o, protoOf, undefined, protoOf(o)] }); setProto(o, p); };
 const ArrayStep = protoOf([][Symbol.iterator]()), MapStep = protoOf(new Map()[Symbol.iterator]()), SetStep = protoOf(new Set()[Symbol.iterator]()), TextStep = protoOf(''[Symbol.iterator]()), Typed = protoOf(Uint8Array.prototype), GenStep = protoOf((function* () {}).prototype);
-const makeFar = () => vm.runInNewContext('({ list: [7, 8, 9], obj: { x: 70, y: 71 }, map: new Map([["x", 1]]), fn: (v) => [v], re: /b/g, Array, bytes: new Int32Array(8) })');
+const makeFar = () => vm.runInNewContext('({ list: [7, 8, 9], obj: { x: 70, y: 71 }, map: new Map([["x", 1]]), fn: (v) => [v], re: /b/g, Array, bytes: new Int32Array(8), ' +
+  'Object, String, Map, Function, global: globalThis, Kin: class Kin { constructor(v) { this.x = v; } up(v) { return this.x + v; } get got() { return this.x; } }, run: (t) => (0, eval)(t), sees: (o) => [o.x, o.got, o.nothing], ups: (o, v) => o.up(v), all: (l) => { let t = ""; for (const v of l) t += v + ","; return t; }, ' +
+  'at: (l, i) => l[i], maps: (l, v) => l.map((e) => [e, v]).length, names: (o) => { let t = ""; for (const k in o) t += k; return t; }, puts: (o, v) => { o.nothing = v; return o.nothing; }, floors: (v) => Math.floor(v), says: (o) => \`\${o}\`, has: (o) => "nothing" in o, calls: (f, v) => f.call(null, v) })');
+// (a context that stays while others come and go)
+const older = makeFar();
 let far = null;
 let fuse = 0, deed = null, now = null;
 let hits = 0;
@@ -130,6 +135,8 @@ function world(k) {
   w.em.on('two', (v) => { w.seen = [v]; });
   w.bigs = [2n ** 90n + 1n, -(2n ** 130n), 7n, 2n ** 64n - 1n];
   w.far = far;
+  if (far) { w.kin = new far.Kin(4); w.mix = Object.setPrototypeOf({ x: 6 }, far.obj); }
+  w.older = older;
   w.f.fill(2.5);
   w.dv.setInt32(4, 77);
   w.bound = w.sum.bind(w.q, 1);
@@ -137,7 +144,7 @@ function world(k) {
 }
 const out = (t) => write(1, t + '\\n');
 const only = (n, f, turns, at, wait, deeds) => {
-  if (has(S(f) + deeds, 'far')) far = makeFar();
+  if (has(S(f) + deeds, 'far') || has(S(f), 'kin') || has(S(f) + deeds, 'mix')) far = makeFar();
   const w = now = world(n % 3);
   hits = 0;
   let hash = 0, tail = '', again = 0;
@@ -278,6 +285,31 @@ DEEDS.idioms = [
   "vm.runInThisContext('var none = 5')", "define(globalThis, 'none', { get() { hits++; return 'gn'; }, configurable: true })", 'delete globalThis.none', "swap(globalThis, 'eval', { value: () => 'ev' })", "swap(globalThis, 'Function', { value: () => () => 'fu' })", "(0, eval)('var none = \"evaled\"')", 'w.str = 5', "w.key = 'y'",
 ];
 const PARTS = Object.keys(FORMS);
+// With --realms: code of several contexts that works with each other's objects, while any of them, or a new one, changes its built-ins. (Not among the others, so that their seeds stay.)
+const SEERS = ['sees($)', 'ups($, H)', 'names($)', 'puts($, V)', 'says($)', 'has($)'], LISTERS = ['all($)', 'at($, I)', 'maps($, H)', 'has($)', 'says($)'], CONTEXTS = ['far', 'far', 'older'];
+const PLACES = ['far', 'far', 'older', 'here'], NEW_ONES = ['Array.prototype.foo = 1; Object.prototype.bar = 2', 'Function.prototype.toString = () => 1; Array.toString = 5', 'Object.prototype.nothing = 5; Object.prototype.up = () => 9', 'Array.prototype.map = 5; Array.prototype[Symbol.iterator] = null',
+  'Promise.prototype.then = null; Math = null', 'String.prototype.slice = () => 5; [1, 2].map(String); delete Array.prototype.map', 'Object.setPrototypeOf(Array.prototype, { x: 1 }); class A { up() {} } for (let i = 0; i < 90; i++) new A().up()'];
+if (args.includes('--realms')) {
+  FORMS.realms = [
+    ...CONTEXTS.flatMap((c) => [...['O', 'kin', 'mix', 'far.obj', 'older.obj', 'q'].flatMap((o) => SEERS.map((f) => `${c}.${f.replace('$', o)}`)), ...['A', 'far.list', 'older.list'].flatMap((l) => LISTERS.map((f) => `${c}.${f.replace('$', l)}`)), `${c}.floors(H)`, `${c}.calls(fn, H)`]),
+    ...['kin', 'mix', 'far.obj', 'older.obj', 'O'].flatMap((o) => [`${o}.x`, `${o}.nothing`, `${o}.got`, `${o}.up(H)`, `[${o}.nothing, H, ${o}.nothing]`, `(${o}.nothing = V, ${o}.nothing)`, `('nothing' in ${o})`, `\`\${${o}}\``, `(() => { let t = ''; for (const k in ${o}) t += k; return t; })()`, `({ ...${o} }).nothing`]),
+    ...['far.list', 'older.list'].flatMap((l) => [`${l}.map((v) => [v, H])`, `[...${l}, H]`, `${l}[H + 5]`, `${l}.concat(a)`, `${l}.join('-')`, `(() => { let t = ''; for (const v of ${l}) t += v + H; return t; })()`, `${l}.nothing`]),
+    'far.fn.call(q, H)', 'older.fn.call(q, H)', 'new far.Kin(V).up(H)', 'new older.Kin(V).got', 'far.map.get(key)', 'far.global.Math.floor(H)', 'older.global.Math.floor(H)',
+  ];
+  const OF = ['Object.prototype', 'Object.prototype', 'Array.prototype', 'Kin.prototype', 'Function.prototype', 'String.prototype'];
+  const WHAT = ["'nothing', { value: 'n' }", "'nothing', { get() { return 'g'; } }", "'nothing', { set(v) {} }", "'nothing', { value: 1, enumerable: true }", "'x', { value: 'px' }", "'up', { value: () => 'pu' }", "'got', { value: 'pg' }", "'map', { value: () => [1] }", "Symbol.iterator, { value: function* () { yield 'step'; } }", "'toString', { value: () => 'ts' }",
+    "'call', { value: () => 'call' }", "'join', { value: () => 'joined' }", "6, { value: 'six' }", "'concat', { value: () => 'co' }", "Symbol.toPrimitive, { value: () => 'prim' }"];
+  DEEDS.realms = [
+    ...PLACES.flatMap((c) => OF.flatMap((o) => WHAT.map((d) => c === 'here' ? `swap(${o.startsWith('Kin') ? 'far.' : ''}${o}, ${d})` : `swap(${c}.${o}, ${d})`))),
+    // (by code of that context, with the functions of it; the older one stays, and gets no more than swap can take back)
+    ...OF.flatMap((o) => WHAT.map((d) => `far.Kin.define = 1; far.run('(K) => { const Kin = K; Object.defineProperty(${o}, ${d.replaceAll("'", '"').replace(/ }$/, ', configurable: true }')}); }')(far.Kin)`)),
+    ...NEW_ONES.flatMap((t) => [`vm.runInNewContext(${JSON.stringify(t)})`, `vm.runInNewContext(${JSON.stringify(t)}); swap(older.Object.prototype, 'nothing', { value: 'both' })`, `{ const c = makeFar(); c.run(${JSON.stringify(t)}); w.far = c; }`]),
+    'setProto(w.mix, older.obj)', 'setProto(w.mix, w.o)', 'setProto(w.kin, older.Kin.prototype)', 'setProto(far.obj, w.o)', 'setProto(w.o, far.obj)', 'setProto(far.Kin.prototype, older.Kin.prototype)', 'setProto(far.obj, new older.Kin(3))', 'reproto(older.Kin.prototype, far.obj)', 'reproto(older.Array.prototype, far.Object.prototype)',
+    "swap(far.global, 'Math', { value: { floor: () => 'fm' } })", "swap(older.global, 'Math', { value: { floor: () => 'om' } })", "swap(older.global.Math, 'floor', { value: () => 'of' })", "far.run('Math.floor = () => 5')", 'delete far.Array.prototype.map', "delete far.Kin.prototype.up", "delete far.Kin.prototype.up; far.Object.prototype.up = () => 'late'",
+    "w.far = null; far = null; globalThis.gc?.(); for (let i = 0; i < 9; i++) far = makeFar(); w.far = far", "far.Object.prototype.nothing = 1; delete far.Object.prototype.nothing", "for (let i = 0; i < 5; i++) { older.Object.prototype.nothing = i; w.o.nothing; delete older.Object.prototype.nothing; }",
+  ];
+  PARTS.splice(0, PARTS.length, 'realms', 'realms', 'realms', 'realms', 'objects', 'arrays');
+}
 
 class Case {
   constructor(r) {
@@ -301,7 +333,7 @@ class Case {
     // (Node's Buffer is written with these getters, ours is not)
     if (/\bb\b|Buffer/.test(body)) this.deeds = this.deeds.map((d) => (/^swap\(Typed, '(length|byte|buffer)/.test(d) ? 'w.t.fill(-1)' : d));
   }
-  names(body) { return ['Base', 'Kid', 'o', 'o2', 'q', 'few', 'a', 'd', 'l', 'objs', 'e', 't', 'u', 'f', 'b', 'dv', 'm', 's', 'str', 'key', 're', 'fn', 'sum', 'given', 'inc', 'read', 'gen', 'bound', 'big', 'list', 'mine', 'own', 'more', 'row', 'when', 'nums', 'texts', 'em', 'bigs', 'far', 'h', 'p'].filter((n) => new RegExp(`\\b${n}\\b`).test(body)).join(', '); }
+  names(body) { return ['Base', 'Kid', 'o', 'o2', 'q', 'few', 'a', 'd', 'l', 'objs', 'e', 't', 'u', 'f', 'b', 'dv', 'm', 's', 'str', 'key', 're', 'fn', 'sum', 'given', 'inc', 'read', 'gen', 'bound', 'big', 'list', 'mine', 'own', 'more', 'row', 'when', 'nums', 'texts', 'em', 'bigs', 'far', 'h', 'p', 'kin', 'mix', 'older'].filter((n) => new RegExp(`\\b${n}\\b`).test(body)).join(', '); }
   fill(form) {
     const r = this.r, hook = () => r.of(HOOKS);
     const O = r.chance(0.85) ? 'O' : 'o2', A = r.of(['a', 'a', 'a', 'd', 'l', 'objs', 'e']), T = r.of(['t', 't', 't', 'u', 'f', 'b']), I = r.of(['i % 4', '0', '1', '2', 'i % 3', '1', H(r)]);
