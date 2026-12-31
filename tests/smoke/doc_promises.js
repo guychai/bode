@@ -9,7 +9,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const util = require('util');
-const { DatabaseSync } = require('node:sqlite');
+const { BlockList } = require('net');
+const { backup, DatabaseSync } = require('node:sqlite');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-promises-'));
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
@@ -44,7 +45,24 @@ db.exec('create temp table t(a)');
 console.log(db.serialize('temp').length);
 console.log(said(() => db.createTagStore('1')));
 
+const list = new BlockList();
+for (const address of ['1.1.1.1', '2.2.2.2', '1.1.1.1']) list.addAddress(address);
+list.addAddresses(['3.3.3.3', '1.1.1.1']);
+console.log(list.rules);
+for (const code of ['new (require("worker_threads").Worker)("0", { eval: true })', 'net.createServer().listen(0)', 'process.stdout.write("")']) {
+  const { status, stderr } = spawnSync(process.execPath, ['--process-timeout=1s', '-e', `setInterval(() => {}, 1e4); ${code}`], { encoding: 'utf8' });
+  console.log(code, status, stderr.split('\n').filter((l) => l.startsWith('    ')).map((l) => l.replace(/\d+/g, 'N')));
+}
+{ // an error of a worker is a copy, to whose stack nothing is added
+  const { status, stderr } = spawnSync(process.execPath, ['-e', 'new (require("worker_threads").Worker)("null.x", { eval: true })'], { encoding: 'utf8' });
+  console.log(status, /TypeError: Cannot read/.test(stderr), stderr.includes('Emitted'));
+}
+
 (async () => {
+  // a copy of an empty database leaves the file of the database as it was
+  const empty = path.join(dir, 'empty.db'), source = new DatabaseSync(empty);
+  console.log(await backup(source, path.join(dir, 'copy.db')), fs.statSync(empty).size, fs.statSync(path.join(dir, 'copy.db')).size);
+  source.close();
   // the limits of a database do not keep it
   const refs = [];
   for (let i = 0; i < 50; i++) { const one = new DatabaseSync(':memory:'); one.limits.column; refs.push(new WeakRef(one)); }

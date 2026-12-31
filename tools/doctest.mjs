@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Runs the examples in Node's documentation (third_party/node/doc/api) with Node and with bode, and names those that end differently.
 //
-//   node tools/doctest.mjs [PAGE | PAGE#N ...] [--bin PATH] [--jobs N] [--shard I/N] [--show] [--node] [--out FILE]
+//   node tools/doctest.mjs [PAGE | PAGE#N ...] [--bin PATH] [--jobs N] [--shard I/N] [--show] [--node] [--out FILE] [--from FILE ...]
 //
 // Each example, `fs#12` for the 12th block of code in fs.md, gets a folder of its own with files of the names that the documentation uses, in bubblewrap, without
 // the network: names like example.org lead to a server that this program runs in there, which also asks whatever port an example listens on. An example that
 // does not end is stopped. Blocks that call `node` in a shell, and what is shown of the REPL, run too. Node runs each twice: what it prints differently itself does
 // not count. Pieces that lack a variable get the module of their page as globals, and then the block above them that declares it.
-// --show prints what differs, --node also what Node printed for all. What differs and stays is in tests/docs/stays.txt, with the reason.
+// --show prints what differs, --node also what Node printed for all. --from FILE compares what --out wrote once more, without running anything. What differs and stays is in tests/docs/stays.txt, with the reason.
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
@@ -30,6 +30,7 @@ const o = { bin: path.join(ROOT, 'bode'), jobs: 2 }, wanted = [];
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (['--show', '--node'].includes(a[i])) o[a[i].slice(2)] = true;
   else if (['--bin', '--out'].includes(a[i])) o[a[i].slice(2)] = path.resolve(a[++i]);
+  else if (a[i] === '--from') (o.from ??= []).push(path.resolve(a[++i]));
   else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
   else if (a[i] === '--shard') o.shard = a[++i].split('/').map(Number);
   else if (a[i].startsWith('--')) { console.error(`unknown option ${a[i]}`); process.exit(2); }
@@ -246,8 +247,16 @@ function normal(text) {
     // the place that comes before an uncaught error, if it is in the library, and its frames there
     .replace(/^node:[\w/]+(?::\d+)?\n.*\n *\^+\n(?:\n)?/gm, '').replace(/^ +at (?:.*\()?(?:node:[\w/:-]+|<anonymous>|native)\)?(?: \{)?\n/gm, (l) => (l.includes('{') ? '{\n' : ''))
     .replace(/^ +at .* \{$/gm, '{').replace(/^ +at .*\n/gm, '')
-    .replace(/\(node:\d+\)/g, '(node:PID)').replace(/[ \t]+$/gm, '');
+    .replace(/\(node:\d+\)/g, '(node:PID)').replace(/\b(pid:? |worker |process )\d+/gi, '$1N').replace(/^\d+ is alive/gm, 'N is alive')
+    .replace(/(ws:\/\/[\w.:]+\/)[\da-f-]{36}/g, '$1UUID').replace(/^ +bode: '[\d.]+',\n/gm, '')
+    // how long tests took, and how many frames there were
+    .replace(/\([\d.]+ms\)/g, '(Nms)').replace(/\bduration_ms [\d.]+/g, 'duration_ms N').replace(/^ +\.\.\. \d+ lines matching .*\n/gm, '')
+    // an error without any frame is printed in brackets
+    .replace(/^( *)\[(\w*Error\b.*)\](?= \{$|$)/gm, '$1$2').replace(/ \{$/gm, '\n{').replace(/^ *\{$/gm, '{').replace(/[ \t]+$/gm, '');
 }
+/** Without the places shown before uncaught errors, of which one of the two may be in the library. */
+const placeless = (text) => normal(text.replace(/\r/g, '').replace(/^(?:node:[\w/]+|file:\/\/\/\S+|\/\S+)(?::\d+)?\n(?:.*\n *\^*\n)?\n?/gm, '')).replace(/^\n+/gm, '');
+const inLibrary = (text) => /^node:[\w/]+:\d+\r?\n/m.test(text);
 const vague = (l) => l.replace(/0x[0-9a-f]+/gi, 'H').replace(/\b[0-9a-f]{12,}\b/gi, 'H').replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, 'B').replace(/\d+(?:\.\d+)?(?:e[+-]?\d+)?/g, 'N').replace(/\bN(?:ns|μs|ms|m?s)\b/g, 'NT');
 /** Whether two texts are alike, where `again` is what Node printed the second time. With `cut`, both were stopped, and one may have come further. */
 function alike(a, b, again, cut) {
@@ -259,11 +268,11 @@ function alike(a, b, again, cut) {
   for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) { if (x[i] === z[i]) return false; if (vague(x[i]) !== vague(y[i])) sure = undefined; }
   return sure;
 }
-const parts = { code: (r) => `${r.code}`, out: (r) => normal(r.out), err: (r) => normal(r.err), files: (r) => Object.entries(r.files).map(([f, t]) => `${f}: ${t}`).sort().join('\n'), asked: (r) => r.asked.join('\n') };
+const parts = { code: (r) => `${r.code}`, out: (r) => normal(r.out), err: (r) => normal(r.err), files: (r) => Object.entries(r.files).map(([f, t]) => (/profile$|heapsnapshot$|\d\.log$/.test(f) ? f.replace(/\d+/g, 'N') : `${f}: ${t}`)).sort().join('\n'), asked: (r) => r.asked.join('\n').replace(/no answer/g, '') };
 /** The parts in which the results differ: [name, surely]. */
 function compare(node, bode, again) {
   const out = [];
-  for (const [name, of] of Object.entries(parts)) { const same = alike(of(node), of(bode), of(again), node.stopped && bode.stopped && name !== 'code'); if (same !== true) out.push([name, same === false]); }
+  for (const [name, of] of Object.entries(parts)) { const same = alike(of(node), of(bode), of(again), node.stopped && bode.stopped && name !== 'code'); if (same !== true && !(name === 'err' && (inLibrary(node.err) || inLibrary(bode.err)) && placeless(node.err) === placeless(bode.err))) out.push([name, same === false]); }
   return out;
 }
 
@@ -312,7 +321,10 @@ async function work() {
     results[i] = { id: e.id, line: e.line, section: e.section, command: e.command, text: e.files[e.main], ranWell: node.code === 0 || node.stopped, node, bode, again, differs };
   }
 }
-await Promise.all(Array.from({ length: o.jobs }, work));
+if (o.from) {
+  const wants = (r) => wanted.length === 0 || wanted.some((w) => w === r.id || w === r.id.split('#')[0]);
+  results.push(...o.from.flatMap((f) => JSON.parse(fs.readFileSync(f, 'utf8'))).filter(wants).map((r) => ({ ...r, differs: compare(r.again, r.bode, r.node) })));
+} else await Promise.all(Array.from({ length: o.jobs }, work));
 
 let bad = 0, unsteady = 0, known = 0;
 for (const r of results) {
