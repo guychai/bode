@@ -340,42 +340,6 @@ function zones(L) {
   return { gmt, table };
 }
 
-// Sorting. The root order is a list of characters; a line break begins a new letter, a tab one that differs by its accent, and others differ by case or width.
-const isolated = /^[\p{L}\p{N}\p{P}\p{S}\p{Zs}]$/u, ideograph = /^[\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]$/;
-const collator = (L, sensitivity) => new Intl.Collator(L, { sensitivity });
-/** Characters that sort as more than one do. */
-const expansions = { "ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ĳ": "ij", "Ĳ": "IJ", "þ": "th", "Þ": "TH" };
-function rootOrder() {
-  const root = "en", variant = collator(root, "variant"), accent = collator(root, "accent"), base = collator(root, "base"), all = [];
-  for (let c = 0x20; c < 0x10000; c++) {
-    const s = String.fromCharCode(c);
-    if (!isolated.test(s) || ideograph.test(s) || (s.normalize("NFD") !== s && (/\p{sc=Latin}|\p{sc=Greek}|\p{sc=Hira}|\p{sc=Kana}/u.test(s) || base.compare(s, s.normalize("NFD")[0]) === 0)) || s.normalize("NFKD").length > 1 || s in expansions || (c >= 0xd800 && c < 0xf900) || variant.compare(s, "") === 0) continue;
-    all.push(s);
-  }
-  all.sort((a, b) => variant.compare(a, b) || (a < b ? -1 : 1));
-  let out = "", last;
-  for (const s of all) { out += last === undefined || base.compare(last, s) !== 0 ? `\n${s}` : accent.compare(last, s) !== 0 ? `\t${s}` : s; last = s; }
-  return out;
-}
-const accented = Array.from({ length: 0x250 - 0xc0 }, (_, i) => String.fromCharCode(0xc0 + i)).concat(["ạ", "ơ", "ư"]).filter((c) => /\p{Ll}/u.test(c) && !(c in expansions) && c !== "þ");
-const pairs = ["ch", "cs", "dz", "dzs", "gy", "ll", "ly", "ny", "sz", "ty", "zs", "dž", "lj", "nj", "aa", "æ", "œ", "ä", "ö", "ü"], lone = "abcdefghijklmnopqrstuvwxyz";
-/** Letters that a language counts as letters of their own: "z<å<ä" says that å follows z. */
-function sorting(L) {
-  const mine = collator(L, "base"), variant = collator(L, "variant"), root = collator("en", "base"), own = [...new Set([...accented, ...pairs])].filter((s) => {
-    const near = [...lone].filter((c) => mine.compare(c, s) <= 0).at(-1), was = [...lone].filter((c) => root.compare(c, s) <= 0).at(-1);
-    return near !== was || (mine.compare(near, s) !== 0 && root.compare(was, s) === 0) || (pairs.includes(s) && s.length > 1 && mine.compare(near, s) < 0 && mine.compare(`${s[0]}ω`, s) < 0);
-  });
-  const list = [...lone, ...own].sort((a, b) => mine.compare(a, b) || (lone.includes(a) ? -1 : lone.includes(b) ? 1 : variant.compare(a, b)));
-  let out = "", last;
-  for (const [i, s] of list.entries()) {
-    if (own.includes(s)) out += (out === "" || lone.includes(list[i - 1]) ? `${out && " "}${list[i - 1]}` : "") + (mine.compare(list[i - 1], s) === 0 ? "=" : "<") + s;
-    last = s;
-  }
-  return out;
-}
-/** Ideographs in the order of a locale. */
-const ideographs = (L) => { const c = collator(L, "variant"); return Array.from({ length: 0x9fa6 - 0x4e00 }, (_, i) => String.fromCharCode(0x4e00 + i)).sort(c.compare).join(""); };
-
 // The rules for plurals are those of lib/internal/intl/plurals.js; each locale says which it has.
 const plurals = {};
 { const m = { exports: plurals }; new Function("module", "exports", readFileSync(new URL("../lib/internal/intl/plurals.js", import.meta.url), "utf8"))(m, plurals); Object.assign(plurals, m.exports); }
@@ -389,10 +353,8 @@ function pluralRule(L, type) {
 
 function dataOf(L) {
   const n = names(L), found = samples(L), numbering = new Intl.NumberFormat(L).resolvedOptions().numberingSystem;
-  // the letters of other ways to sort, but for those of ideographs and what is the same everywhere
-  const ways = Object.fromEntries(new Intl.Locale(L).getCollations().filter((c) => !["emoji", "eor", "phonebk", "pinyin", "stroke", "zhuyin", "unihan", "searchjl"].includes(c)).map((c) => [c, sorting(`${L}-u-co-${c}`)]));
   return { language: L === "pt-PT" ? L : L.split("-")[0], numberingSystem: numbering, names: n, dates: dates(L, n), numbers: numbers(L, found), display: display(L, found), lists: lists(L), relative: relative(L, found), zones: zones(L),
-    plurals: [categories(L, "cardinal"), categories(L, "ordinal"), pluralRule(L, "cardinal"), pluralRule(L, "ordinal")], sorting: sorting(L), ...(Object.keys(ways).length > 0 && { ways }) };
+    plurals: [categories(L, "cardinal"), categories(L, "ordinal"), pluralRule(L, "cardinal"), pluralRule(L, "ordinal")] };
 }
 /** Lists such as "de:German|fr:French". */
 const isList = (text) => typeof text === "string" && text.split("|").every((p) => /^[\w-]+:/.test(p));
@@ -709,9 +671,6 @@ const module = (name, value) => writeFileSync(`${out}../${name}.js`, `'use stric
 if (wanted.length === 0 || wanted.includes("tags")) module("tags", tags(all)); // likewise
 if (wanted.length === 0 || wanted.includes("likely")) module("likely", likely()); // takes some minutes
 if (wanted.length === 0 || wanted.includes("shared")) {
-  module("order_root", { order: rootOrder(), expansions });
-  // Japanese: the characters of JIS X 0208 in its order; the others follow by code point
-  for (const [name, L] of [["pinyin", "zh"], ["stroke", "zh-TW"], ["zhuyin", "zh-u-co-zhuyin"], ["unihan", "zh-u-co-unihan"], ["japanese", "ja"]]) { const order = ideographs(L); module(`order_${name}`, name === "japanese" ? order.slice(0, 6400) : order); }
   const digits = Object.fromEntries(Intl.supportedValuesOf("currency").map((currency) => [currency, new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits]).filter(([, d]) => d !== 2));
   module("shared", { locales: Object.entries(all).map(([l, tags]) => [l, ...tags.map((t) => t.slice(l.length + 1))].join(" ")).join("|"), currencies: CURRENCIES.join(" "), units: UNITS, currencyDigits: digits });
 }
