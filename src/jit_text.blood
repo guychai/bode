@@ -12,10 +12,11 @@ const ROUNDED_MOST: u64 = 4096
 /// The end of a part that goes on to the end of the string.
 pub const TEXT_END: i64 = 0x7FFFFFFF
 
-/// Joins of up to so many units are remembered until the next collection, and the texts of integers. Programs make the same keys over and over: `'k' + i`,
+/// Joins of up to so many units are remembered until the next collection, and the texts of numbers. Programs make the same keys over and over: `'k' + i`,
 /// `x + ',' + y`. Then there is one string for them, which also remembers its name (NAMED_FROM).
 const REMEMBERED_MOST: u64 = 32
-/// Places in each of the two tables in `vm.jit.joins`, first that of the integers. A place has what was joined, or the integer, and the string. The last one wins.
+/// Places in each of the two tables in `vm.jit.joins`, first that of the numbers. A place has what was joined, or the integer, or the bits of a number with a
+/// fraction, which no integer of 53 bits has, and the string. The last one wins.
 const JOINS: u64 = 512
 const NO_JOIN: u64 = 0x7FFFFFFFFFFFFFFF
 
@@ -67,6 +68,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit.concat = vm.jit.concat_ways[0]
         vm.jit.digits = a.here()
         vm.jit_shared_digits(mut a, make, joins, false)
+        vm.jit.fraction = a.here()
+        jit_shared_fraction(mut a, make, joins, vm.jit.digits)
         vm.jit.digits_by = a.here()
         vm.jit_shared_digits(mut a, make, joins, true)
     }
@@ -1378,6 +1381,249 @@ priv fn Vm.jit_shared_digits(vm: Vm, mut a: Asm, make: u64, table: u64, any: boo
     a.ret()
 }
 
+/// Eight decimal digits: the number below 10^8 in register `x` becomes a byte for each, the first one lowest. Changes `s` and `u`.
+priv fn eight_digits(mut a: Asm, x: u8, s: u8, u: u8) {
+    // two halves of four digits, then of two, then of one, all at once: x / 10^n by a multiplication and a shift that is exact for so few digits
+    a.imul_i(s, x, 109951163)
+    a.shr_i(s, 40)
+    a.imul_i(u, s, 10000)
+    a.sub(x, u)
+    a.shl_i(x, 32)
+    a.or64(x, s)
+    for (by, right, mask, tens, left) in [(10486, 20u8, 0x0000007F0000007Fi64, 100, 16u8), (103, 10, 0x000F000F000F000F, 10, 8)] {
+        a.imul_i(s, x, by)
+        a.shr_i(s, right)
+        a.imm(u, mask)
+        a.and64(s, u)
+        a.imul_i(u, s, tens)
+        a.sub(x, u)
+        a.shl_i(x, left)
+        a.or64(x, s)
+    }
+}
+
+/// The upper half of rax << cl times r9, with its last bit set if there is anything below that one. Changes rax and rdx.
+priv fn upper_product(mut a: Asm, to: u8) {
+    a.shl_c(RAX)
+    a.multiply64u(R9)
+    a.cmp_i(RAX, 1)
+    a.setcc(CC_A, RAX)
+    a.or64(RDX, RAX)
+    a.mov(to, RDX)
+}
+
+/// The text of the number in rax, the bits of a double, as `jit_shared_digits` gives that of an integer. -1 also for those that are not written as digits with a point
+/// among them: below 10^-6, from 2^53 on, NaN. Changes rax, rcx, rdx, xmm0 and xmm1. The way is that of `shortest` (decimal.blood), where the powers of ten are exact here
+/// and have at most 64 bits.
+priv fn jit_shared_fraction(mut a: Asm, make: u64, table: u64, whole: u64) {
+    let (slow, part, new) = (a.label(), a.label(), a.label())
+    a.from_bits(0, RAX)
+    a.to_int(RCX, 0)
+    a.from_int(1, RCX)
+    a.fcmp(0, 1)
+    a.jcc(CC_P, slow)
+    a.jcc(CC_NE, part)
+    a.imm(RAX, 1 << 53)
+    a.add(RAX, RCX)
+    a.shr_i(RAX, 54)
+    a.jcc(CC_NE, slow)
+    a.mov(RAX, RCX)
+    a.jmp_to(whole)
+    a.bind(slow)
+    a.imm(RAX, -1)
+    a.ret()
+    a.bind(part)
+    a.lea(RDX, mem_x(RAX, RAX, 0, 0))
+    a.imm(RCX, (std.f64.to_bits(0.000001) * 2).cast_signed())
+    a.cmp(RDX, RCX)
+    a.jcc(CC_B, slow)
+    a.imm(RCX, (std.f64.to_bits(9007199254740992.0) * 2).cast_signed())
+    a.cmp(RDX, RCX)
+    a.jcc(CC_AE, slow)
+    join_place(mut a, table, RAX)
+    a.cmp_m(RAX, mem(RCX, 0))
+    a.jcc(CC_NE, new)
+    a.load32(RAX, mem(RCX, 8))
+    a.ret()
+    a.bind(new)
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    // 24 digits as units, with room before them for a sign
+    let (room, units) = (72, 16)
+    a.sub_i(RSP, room)
+    a.mov(R8, RAX)
+    // rbx * 2^rcx is the number, and r10 whether it is a power of two
+    a.mov(RBX, RAX)
+    a.shl_i(RBX, 12)
+    a.shr_i(RBX, 12)
+    a.imm(RDX, 1 << 52)
+    a.test(RBX, RBX)
+    a.setcc(CC_E, R10)
+    a.or64(RBX, RDX)
+    a.mov(RCX, RAX)
+    a.shr_i(RCX, 52)
+    a.and_i(RCX, 0x7FF)
+    a.sub_i(RCX, 1075)
+    // rsi: the power of ten, which is negative; rcx: how far everything is shifted
+    a.imul_i(RSI, RCX, 1262611)
+    a.imul_i(RDX, R10, 524031)
+    a.sub(RSI, RDX)
+    a.sar_i(RSI, 22)
+    a.mov(R11, RSI)
+    a.neg(R11)
+    a.imul_i(RDX, R11, 1741647)
+    a.sar_i(RDX, 19)
+    a.lea(RCX, mem_x(RCX, RDX, 0, 1))
+    a.imm(R9, Native.words_of(POWERS, 0, 0, 0).cast_signed() - POWERS_FROM * 16)
+    a.shl_i(R11, 4)
+    a.load64(R9, mem_x(R9, R11, 0, 0))
+    a.shl_i(RBX, 2)
+    // the products: r11 for the smallest number that means this one, rdi for itself, r9 for the largest
+    a.lea(RAX, mem_x(RBX, R10, 0, -2))
+    upper_product(mut a, R11)
+    a.mov(RAX, RBX)
+    upper_product(mut a, RDI)
+    a.lea(RAX, mem(RBX, 2))
+    upper_product(mut a, R9)
+    // an odd one does not get the numbers just between it and the next
+    a.mov(R10, R8)
+    a.and_i(R10, 1)
+    a.add(R11, R10)
+    a.sub(R9, R10)
+    // one digit less, if just one such number is near enough
+    let (longer, middle, digits) = (a.label(), a.label(), a.label())
+    a.mov(RBX, RDI)
+    a.shr_i(RBX, 2)
+    a.mov(RAX, RBX)
+    a.imm(RCX, 0xCCCCCCCCCCCCCCCDu64.cast_signed())
+    a.multiply64u(RCX)
+    a.shr_i(RDX, 3)
+    a.lea(RCX, mem_x(RDX, RDX, 2, 0))
+    a.shl_i(RCX, 3)
+    a.cmp(R11, RCX)
+    a.setcc(CC_BE, RAX)
+    a.add_i(RCX, 40)
+    a.cmp(RCX, R9)
+    a.setcc(CC_BE, RCX)
+    a.cmp(RAX, RCX)
+    a.jcc(CC_E, longer)
+    a.lea(RBX, mem_x(RDX, RCX, 0, 0))
+    a.add_i(RSI, 1)
+    a.jmp(digits)
+    a.bind(longer)
+    a.mov(RCX, RDI)
+    a.and_i(RCX, -4)
+    a.cmp(R11, RCX)
+    a.setcc(CC_BE, RAX)
+    a.add_i(RCX, 4)
+    a.cmp(RCX, R9)
+    a.setcc(CC_BE, RCX)
+    a.cmp(RAX, RCX)
+    a.jcc(CC_E, middle)
+    a.add(RBX, RCX)
+    a.jmp(digits)
+    a.bind(middle)
+    // the nearer one, or the even one
+    a.and_i(RDI, 3)
+    a.mov(RAX, RBX)
+    a.and_i(RAX, 1)
+    a.add(RAX, RDI)
+    a.cmp_i(RAX, 2)
+    a.setcc(CC_A, RAX)
+    a.add(RBX, RAX)
+    a.bind(digits)
+    // rbx * 10^rsi: rdx gets the first digit of 17, r10 the next eight, and rbx the last
+    a.mov(RAX, RBX)
+    a.imm(RCX, 0xABCC77118461CEFDu64.cast_signed())
+    a.multiply64u(RCX)
+    a.shr_i(RDX, 26)
+    a.mov(R10, RDX)
+    a.imul_i(RDX, RDX, 100000000)
+    a.sub(RBX, RDX)
+    a.mov(RAX, R10)
+    a.multiply64u(RCX)
+    a.shr_i(RDX, 26)
+    a.imul_i(RAX, RDX, 100000000)
+    a.sub(R10, RAX)
+    a.shl_i(RDX, 56)
+    eight_digits(mut a, R10, RAX, RCX)
+    eight_digits(mut a, RBX, RAX, RCX)
+    a.fzero(1)
+    a.imm(R11, 0x3030303030303030)
+    for (r, at) in [(RDX, 0), (R10, 16), (RBX, 32)] {
+        a.mov(RAX, r)
+        a.or64(RAX, R11)
+        a.from_bits(0, RAX)
+        a.vec(UNPACK_BYTES, 0, 1)
+        a.store128(mem(RSP, units + at), 0)
+    }
+    // rdx: the place of the last digit that is not 0
+    let last = a.label()
+    a.imm(R11, 16)
+    a.highest_bit64(RCX, RBX)
+    a.jcc(CC_NE, last)
+    a.imm(R11, 8)
+    a.highest_bit64(RCX, R10)
+    a.jcc(CC_NE, last)
+    a.imm(R11, 0)
+    a.imm(RCX, 56)
+    a.bind(last)
+    a.shr_i(RCX, 3)
+    a.lea(RDX, mem_x(R11, RCX, 0, 0))
+    // r10: the first place behind the point; rbx: the first digit, of which one is before the point at least
+    a.lea(R10, mem(RSI, 24))
+    a.lea(RCX, mem(R10, -1))
+    a.imm(RBX, 7)
+    a.cmp(RCX, RBX)
+    a.cmov(CC_L, RBX, RCX)
+    let (zeros, first, down, point, signed) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.bind(zeros)
+    a.cmp(RBX, RCX)
+    a.jcc(CC_GE, first)
+    a.cmp16_mi(mem_x(RSP, RBX, 1, units), 48)
+    a.jcc(CC_NE, first)
+    a.add_i(RBX, 1)
+    a.jmp(zeros)
+    a.bind(first)
+    // those before the point go one place down
+    a.lea(RSI, mem_x(RSP, RBX, 1, units - 2))
+    a.sub(RDX, RBX)
+    a.add_i(RDX, 2)
+    a.bind(down)
+    a.cmp(RBX, R10)
+    a.jcc(CC_GE, point)
+    a.load16(RAX, mem_x(RSP, RBX, 1, units))
+    a.store16(mem_x(RSP, RBX, 1, units - 2), RAX)
+    a.add_i(RBX, 1)
+    a.jmp(down)
+    a.bind(point)
+    a.imm(RAX, 46)
+    a.store16(mem_x(RSP, R10, 1, units - 2), RAX)
+    a.test(R8, R8)
+    a.jcc(CC_NS, signed)
+    a.sub_i(RSI, 2)
+    a.imm(RAX, 45)
+    a.store16(mem(RSI, 0), RAX)
+    a.add_i(RDX, 1)
+    a.bind(signed)
+    a.mov(R9, RDX)
+    let out = a.label()
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(RBX, RAX)
+    a.mov(RCX, R9)
+    copy_units(mut a)
+    a.mov(RAX, RBX)
+    join_place(mut a, table, R8)
+    a.store64(mem(RCX, 0), R8)
+    a.store64(mem(RCX, 8), RAX)
+    a.bind(out)
+    a.add_i(RSP, room)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
 /// Sets the flags as if the strings eax and edx were two integers in their order. Changes only rax, rcx and rdx.
 priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
@@ -1621,26 +1867,45 @@ priv fn Jc.has_digits(c: Jc, i: u64) -> bool {
     t == TY_INT || (t == TY_NUM && c.noted(JR_RANGE) == 0)
 }
 
-/// `a + b` where one is a string and the other a string or an integer; NONE if they are not.
+/// Whether slot `i` is a number whose text machine code can make: an integer, or one with a fraction as long as few were too large or too small for that.
+priv fn Jc.has_text(c: Jc, i: u64) -> bool { c.has_digits(i) || (c.fraction != 0 && (c.guess(i) == TY_INT || c.guess(i) == TY_NUM) && c.noted(JR_SLOW) < 3) }
+
+/// Makes sure that it is one, and gives the register it is in: one for integers, or one for doubles.
+priv fn Jc.need_text(mut c: Jc, i: u64) -> Option<(u8, bool)> {
+    if c.has_digits(i) { return if c.need_int(i) { .Some((c.reg(i), true)) } else { .None } }
+    if c.slots[i].ty == TY_INT { return .Some((c.reg(i), true)) }
+    if !c.need(i, TY_NUM) { return .None }
+    .Some((c.xmm(i), false))
+}
+
+/// The text of the number in `r`, as `need_text` gave it: eax, or -1.
+priv fn Jc.make_text(mut c: Jc, r: u8, whole: bool) {
+    if whole { c.a.mov(RAX, r) } else { c.a.fbits(RAX, r) }
+    c.a.call_to(if whole { c.digits } else { c.fraction })
+}
+
+/// `a + b` where one is a string and the other a string or a number; NONE if they are not.
 pub fn Jc.add_texts(mut c: Jc) -> u32 {
     let b = c.top()
     let a = b - 1
     let (ta, tb) = (c.guess(a), c.guess(b))
     if c.concat == 0 || c.noted(JR_TYPE) >= 3 || (ta != TY_STR && tb != TY_STR) { return NONE }
-    for i in [a, b] { if c.guess(i) != TY_STR && !c.has_digits(i) { return NONE } }
-    for i in [a, b] { if !(if c.guess(i) == TY_STR { c.need(i, TY_STR) } else { c.need_int(i) }) { return NONE } }
-    let x = c.reg(a)
-    let y = c.reg(b)
+    for i in [a, b] { if c.guess(i) != TY_STR && !c.has_text(i) { return NONE } }
+    let (first, second) = (c.guess(a) != TY_STR, c.guess(b) != TY_STR)
+    let number = (NO_REG, true)
+    for (i, is) in [(a, first), (b, second)] {
+        if !is { if !c.need(i, TY_STR) { return NONE } } else if c.need_text(i) is .Some(r) { number = r } else { return NONE }
+    }
+    let x = if first { NO_REG } else { c.reg(a) }
+    let y = if second { NO_REG } else { c.reg(b) }
     let d = c.take()
     let slow = c.other_way()
-    let number = if c.slots[a].ty != TY_STR { x } else if c.slots[b].ty != TY_STR { y } else { NO_REG }
-    if number != NO_REG {
-        c.a.mov(RAX, number)
-        c.a.call_to(c.digits)
+    if first || second {
+        c.make_text(number[0], number[1])
         c.take_text(d, slow)
     }
-    c.a.mov32(RAX, if number == x { d } else { x })
-    c.a.mov32(RDX, if number == y && number != x { d } else { y })
+    c.a.mov32(RAX, if first { d } else { x })
+    c.a.mov32(RDX, if second { d } else { y })
     c.a.call_to(c.concat_ways[c.part.to_u64()])
     c.take_text(d, slow)
     c.pops(2)
@@ -1648,16 +1913,15 @@ pub fn Jc.add_texts(mut c: Jc) -> u32 {
     c.pc + 1
 }
 
-/// The value on top becomes a text, if it was one or an integer when this was compiled. False if not, with nothing done but checks.
+/// The value on top becomes a text, if it was one or a number when this was compiled. False if not, with nothing done but checks.
 priv fn Jc.makes_text(mut c: Jc) -> bool {
     let i = c.top()
     if c.guess(i) == TY_STR && c.noted(JR_TYPE) < 3 { return c.need(i, TY_STR) }
-    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !c.has_digits(i) || !c.need_int(i) { return false }
-    let r = c.reg(i)
+    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !c.has_text(i) { return false }
+    let .Some((r, whole)) = c.need_text(i) else { return false }
     let d = c.take()
     let slow = c.other_way()
-    c.a.mov(RAX, r)
-    c.a.call_to(c.digits)
+    c.make_text(r, whole)
     c.take_text(d, slow)
     c.pop()
     c.push_reg(TY_STR, d)
@@ -1915,19 +2179,21 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     c.pc + 1
 }
 
-/// `String(x)` of a string or an integer, or `x.toString()` and `x.toString(16)` of an integer.
+/// `String(x)` of a string or a number, or `x.toString()` of a number and `x.toString(16)` of an integer.
 pub fn Jc.as_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let method = id == N_NUMBER + 10
     let by: i32 = if !method || argc == 0 { 10 } else if c.slots[base + 2].at == AT_CONST && c.slots[base + 2].k is .Num(n) && n >= 2.0 && n <= 36.0 && std.f64.trunc(n) == n { n.to_i32() } else { return NONE }
     let x = if method { base + 1 } else { base + 2 }
-    if c.concat != 0 && c.noted(JR_TYPE) < 3 && c.has_digits(x) {
-        if !c.need_native(base, id) || !c.need_int(x) { return NONE }
-        let r = c.reg(x)
+    if c.concat != 0 && c.noted(JR_TYPE) < 3 && if by == 10 { c.has_text(x) } else { c.has_digits(x) } {
+        if !c.need_native(base, id) { return NONE }
+        let .Some((r, whole)) = c.need_text(x) else { return NONE }
         let d = c.take()
         let slow = c.other_way()
-        c.a.mov(RAX, r)
-        if by != 10 { c.a.imm(RDX, by.to_i64()) }
-        c.a.call_to(if by == 10 { c.digits } else { c.digits_by })
+        if by == 10 { c.make_text(r, whole) } else {
+            c.a.mov(RAX, r)
+            c.a.imm(RDX, by.to_i64())
+            c.a.call_to(c.digits_by)
+        }
         c.take_text(d, slow)
         c.pops(argc + 2)
         c.push_reg(TY_STR, d)
