@@ -176,7 +176,9 @@ const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').
 /** The command for a suite's entry, and how its results are read. */
 function commandOf(kind, args, tree) {
   const bin = (tool) => {
-    const { bin: b, name } = JSON.parse(fs.readFileSync(path.join(tree, 'node_modules', tool, 'package.json'), 'utf8'));
+    const file = path.join(tree, 'node_modules', tool, 'package.json');
+    if (!fs.existsSync(file)) throw new Error(`the package does not bring ${tool} with it`);
+    const { bin: b, name } = JSON.parse(fs.readFileSync(file, 'utf8'));
     return path.join('node_modules', tool, typeof b === 'string' ? b : b[name]);
   };
   switch (kind) {
@@ -259,7 +261,10 @@ let same = 0;
 await Promise.all(Array.from({ length: o.jobs }, async () => {
   for (let name; (name = queue.shift()) !== undefined;) {
     let place;
-    try { place = await prepare(name); } catch (e) { console.log(`NOT PREPARED ${name}: ${e.message}`); process.exitCode = 1; continue; }
+    try {
+      place = await prepare(name);
+      for (const [kind, ...args] of SUITES[name].run) commandOf(kind, args, place.tree);
+    } catch (e) { console.log(`NOT PREPARED ${name}: ${e.message}`); process.exitCode = 1; continue; }
     if (o.prepare) { console.log(`prepared ${name}`); continue; }
     const before = path.join(place.at, 'node.json');
     let node = o.reuse && fs.existsSync(before) ? JSON.parse(fs.readFileSync(before, 'utf8')) : await results(name, NODE, 'node', place);
@@ -274,11 +279,15 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
       if (unlike.length === 0) break;
       if (o.show) for (const [id, x, y] of unlike.slice(0, 20)) console.log(`  ${name}, Node's own runs: ${x} | ${y}  ${id}${[old, node].map((r) => r.tests.find((t) => t[0] === id && t[1] === 'fail')?.[2]).filter(Boolean).map((e) => `\n${e.replace(/^/gm, '      ')}`).join('')}`);
     }
-    const count = (r, s) => r.tests.filter((t) => t[1] === s || (s === 'pass' && t[1].startsWith('printed'))).length;
+    // (some runners only say how many passed, which is then the name of a test)
+    const count = (r, s) => r.tests.filter((t) => t[1] === s || (s === 'pass' && t[1].startsWith('printed'))).reduce((n, t) => n + Number(/^(\d+) passed/.exec(t[0])?.[1] ?? 1), 0);
     // (nothing that passes with Node: then the entry in the list is wrong, and says nothing about bode)
     const empty = count(node, 'pass') === 0 && !node.tests.some((t) => t[1] === 'exit 0' && /: (plain|program) /.test(t[0]));
     if (found.length === 0 && !empty) same++; else process.exitCode = 1;
-    console.log(`${empty ? 'NOTHING RUN' : found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: with Node ${count(node, 'pass')} pass, ${count(node, 'fail')} fail, ${node.seconds.toFixed(0)} s; with bode ${count(bode, 'pass')}, ${count(bode, 'fail')}, ${bode.seconds.toFixed(0)} s`);
+    // (without tests that have names: only commands, of which how they end is compared)
+    const ends = (r) => r.tests.map((t) => t[1]).join(', '), only = !empty && node.tests.every((t) => /^\[\d+: /.test(t[0]));
+    if (only) console.log(`${found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: only how it ends is compared: with Node ${ends(node)}, ${node.seconds.toFixed(0)} s; with bode ${ends(bode)}, ${bode.seconds.toFixed(0)} s`);
+    else console.log(`${empty ? 'NOTHING RUN' : found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: with Node ${count(node, 'pass')} pass, ${count(node, 'fail')} fail, ${node.seconds.toFixed(0)} s; with bode ${count(bode, 'pass')}, ${count(bode, 'fail')}, ${bode.seconds.toFixed(0)} s`);
     // (then all there is to go by is what the commands printed)
     if (o.printed) for (const [id, state, error] of node.tests) if (state.startsWith('printed')) console.log(`  == ${id}\n${error.replace(/^/gm, '  ').slice(0, 3000)}`);
     if (empty && o.show) for (const [who, r] of [['Node', node], ['bode', bode]]) for (const [id, state, error] of r.tests) console.log(`  with ${who}, ${state}  ${id}\n${(error ?? '').replace(/^/gm, '      ')}`);

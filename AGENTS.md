@@ -53,7 +53,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `tests/` | Baselines of both test suites, and smoke tests |
 
 Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/zone_names.blood`, `src/zone_data.blood`,
-`src/temporal_calendar_tables.blood`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
+`src/temporal_calendar_tables.blood`, `src/words.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
 
@@ -141,6 +141,18 @@ node tools/costfuzz.mjs --shard 1/6                       # functions that get t
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
   `systemd-run --user --scope -q -p MemoryMax=4G -- <command>` on Linux.
 - Split long runs with `--shard I/N` and `--out`, then `--merge`.
+
+## A new version of Node
+
+A change of its own, with all test suites. What belongs to the version, in this order:
+
+1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one).
+2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, after it `gen_intl`, and `gen_words`
+   (all in `tools/`; the head of each says how to run it). What has not changed there comes out the same.
+3. Root certificates: `NSS` and its sum in `tools/gen_roots.mjs`, which says where to find them. It leaves out what has expired on the day that it runs, where Node's list has what was valid when that was made:
+   made again later, it can have fewer. The smoke test `tls_roots` tells.
+4. The files that hold what Node prints (`tests/smoke/*.txt`), made anew only where the new Node prints something else, and `tests/surface/stays.txt`. Then the suites; what fails is the work.
+5. `NOTICE`, where it names versions of data.
 
 ## Traps
 
