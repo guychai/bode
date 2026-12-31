@@ -11,8 +11,8 @@
 /// An instruction that reads or writes a named property remembers in `vm.ics` the shape it saw last
 /// and where the property was. A property found on a prototype, or on none, also depends on the
 /// objects passed on the way: these are marked `watched`, and a change of the properties, flags or
-/// prototype of a watched object advances `vm.epoch`, which outdates all such entries. So does a
-/// collection that frees one, because object ids are used again.
+/// prototype of a watched object advances `vm.epoch`, which outdates all such entries (epochs.blood). So does a
+/// collection that frees many, because object ids are used again.
 ///
 /// Whoever changes properties, `proto` or `extensible` must go through `push_prop`, `remove_prop`,
 /// `put`, `set_flags` or `change_proto`. Storing the value of a property (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
@@ -396,7 +396,7 @@ priv fn Vm.new_shape(mut vm: Vm) -> u32 {
 
 /// Where shape `s` is in `Shapes.info`.
 @inline
-priv fn place(s: u32) -> u64 { (s & ~DICT_BIT).to_u64() }
+pub fn place(s: u32) -> u64 { (s & ~DICT_BIT).to_u64() }
 
 /// A number that stands for nothing yet; `dict` for that of a dictionary.
 priv fn Vm.shape_number(mut vm: Vm, dict: bool) -> u32 {
@@ -564,7 +564,7 @@ pub fn Vm.shape_flags_change(mut vm: Vm, o: u32, i: u64, flags: u8) {
     let s = vm.objs[oi].shape
     let f = vm.shapes.info[place(s)]
     let n = f.count.to_u64()
-    if !f.own && !vm.objs[oi].watched && n - i <= REPLAY_MOST {
+    if !f.own && vm.objs[oi].watched == 0 && n - i <= REPLAY_MOST {
         // the shape before the property, and the way from there
         let to = s
         for _ in i..n { to = vm.shapes.info[place(to)].from }
@@ -592,7 +592,7 @@ pub fn Vm.shape_fixed(mut vm: Vm, o: u32, frozen: bool) -> bool {
     let f = vm.shapes.info[place(was)]
     let move_to = if frozen { MOVE_FROZEN } else { MOVE_SEALED }
     let e = (was.to_u64() * 37 + move_to.to_u64()) % RECENT_MOVES
-    let shares = !f.own && !vm.objs[oi].watched
+    let shares = !f.own && vm.objs[oi].watched == 0
     if shares && vm.shapes.moves[e].from == was && vm.shapes.moves[e].proto == move_to { vm.objs[oi].shape = vm.shapes.moves[e].to; return true }
     let t = f.table.to_u64()
     for i in 0..n { if vm.shapes.tables[t].flags[i] & ~(F_DEFAULT | F_ACCESSOR) != 0 { return false } }
@@ -797,18 +797,12 @@ pub fn Vm.shape_without(mut vm: Vm, o: u32, i: u64) -> bool {
 
 /// To be called when properties, flags or the prototype of `o` changed: caches may have come by it on their way.
 @inline
-pub fn Vm.was_changed(mut vm: Vm, o: u32) { if vm.objs[o.to_u64()].watched { vm.outdate(o) } }
-
-pub fn Vm.outdate(mut vm: Vm, o: u32) {
-    vm.epoch = vm.epoch.wrapping_add(1)
-    vm.jit.changes += 1
-    if vm.jit.log { vm.jit.changed.push(o) }
-}
+pub fn Vm.was_changed(mut vm: Vm, o: u32) { if vm.objs[o.to_u64()].watched != 0 { vm.outdate(o) } }
 
 /// The same when `o` only got property `key`, with these flags, behind the others.
 @inline
 pub fn Vm.was_given(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
-    if !vm.objs[o.to_u64()].watched { return }
+    if vm.objs[o.to_u64()].watched == 0 { return }
     // (what is below can be given a property all the same if this is an ordinary one)
     let matters = if flags & F_STORE == F_WRITABLE { ASKED_READ } else { ASKED_READ | ASKED_ADD }
     if vm.objs[o.to_u64()].known == KNOWN_ALL || vm.asked_for(key) & matters != 0 || vm.just_moved(o, NEAR + 1) { vm.outdate(o) }
@@ -817,7 +811,7 @@ pub fn Vm.was_given(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
 /// The same when `o` only lost property `key`, which had these flags, and all others are where they were.
 @inline
 pub fn Vm.was_robbed(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
-    if !vm.objs[o.to_u64()].watched { return }
+    if vm.objs[o.to_u64()].watched == 0 { return }
     let asked = vm.asked_for(key)
     if vm.objs[o.to_u64()].known != KNOWN_NAMES || flags & F_PINNED != 0 || vm.just_moved(o, NEAR) { vm.outdate(o); return }
     if asked & ASKED_READ != 0 { vm.outdate(o); vm.note_robbed(key); return }
@@ -835,7 +829,8 @@ priv fn Vm.open_above(mut vm: Vm, o: u32, key: PropKey) -> bool {
     loop {
         let .Obj(next) = vm.proto_at(cur.to_u64()) else { return true }
         if !(vm.objs[next.to_u64()].kind is .Ordinary) { return false }
-        vm.watch_for(next, key, true)
+        vm.watch_names(next, vm.objs[o.to_u64()].watched)
+        vm.note_asked(key, ASKED_ADD)
         let i = vm.find_prop(next, key)
         if i != NONE { return vm.prop_flags(next.to_u64(), i.to_u64()) & F_STORE == F_WRITABLE }
         cur = next
@@ -1118,7 +1113,8 @@ priv fn Vm.trim_dicts(mut vm: Vm) {
 }
 
 /// Lets go of the shapes that no object has any more, and that none of these came from, when there are very many. Their numbers are used again.
-pub fn Vm.trim_shapes(mut vm: Vm) {
+/// Machine code stays, and with it those that it knows.
+pub fn Vm.trim_shapes(mut vm: Vm) needs { Io } {
     vm.count_tabled()
     vm.shapes.says_nothing = NO_SHAPE
     vm.shapes.keyed = KEYED_MISSES
@@ -1127,28 +1123,28 @@ pub fn Vm.trim_shapes(mut vm: Vm) {
         vm.shapes.trim_dicts = std.num.max(DICTS_TABLED, vm.shapes.tabled * 2)
     }
     let used = vm.shapes.last.to_u64() - vm.shapes.free.len()
-    if used < vm.shapes.trim_at && vm.shapes.tabled < vm.shapes.trim_tabled && vm.shapes.realms_gone < DEAD_REALMS { return }
+    if used < vm.shapes.trim_at && vm.shapes.tabled < vm.shapes.trim_tabled && vm.shapes.realms_gone < DEAD_REALMS && !vm.tidy.shapes { return }
     vm.shapes.realms_gone = 0
     let live: Vec<bool> = Vec.filled(vm.shapes.info.len(), false)
     live[0] = true
     live[1] = true
     for i in 0..vm.objs.len() {
         if !vm.is_marked(i) || vm.objs[i].kind is .Free { continue }
-        let s = place(vm.objs[i].shape)
-        while !live[s] { live[s] = true; s = place(vm.shapes.info[s].from) }
+        vm.keep_shape(mut live, place(vm.objs[i].shape))
         // (a list of names for loops keeps a shape first, see key_lists.blood)
         if vm.objs[i].kind is .ForInIter { if vm.objs[i].elems[0].get() is .Num(_) { vm.store_elem(i, 0, .Num(-1.0)) } }
     }
+    let held = vm.jit_keep_shapes(mut live)
     let tables: Vec<bool> = Vec.filled(vm.shapes.tables.len(), false)
     vm.shapes.free.clear()
-    let count: u64 = 0
+    let (count, waits) = (0u64, 0u64)
     for s in 2..live.len() {
         if live[s] {
             count += 1
             if vm.shapes.info[s].table != NONE { tables[vm.shapes.info[s].table.to_u64()] = true }
         } else {
             vm.shapes.info[s] = ShapeInfo { table: NONE, count: 0, from: NO_SHAPE }
-            vm.shapes.free.push(s.to_u32())
+            if s < held.len() && held[s] { waits += 1 } else { vm.shapes.free.push(s.to_u32()) }
         }
     }
     vm.shapes.free_tables.clear()
@@ -1164,7 +1160,7 @@ pub fn Vm.trim_shapes(mut vm: Vm) {
     vm.shapes.recent_steps = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
     vm.shapes.moves = Vec.filled(RECENT_MOVES, NO_MOVE)
     vm.shapes.alike = Vec.filled(KNOWN_KINDS, KnownShape { from: 0, to: 0 })
-    vm.shapes.trim_at = std.num.max(200000, count * 2)
+    vm.shapes.trim_at = std.num.max(200000, (count + waits) * 2)
     vm.shapes.trim_tabled = std.num.max(MAX_TABLED, vm.shapes.tabled * 2)
     // whoever keeps a number for long keeps that of the turn with it, see `lasting_shape`
     vm.shapes.turn += 1
@@ -1173,7 +1169,13 @@ pub fn Vm.trim_shapes(mut vm: Vm) {
     vm.json_forget()
     for i in 0..vm.ics.len() { vm.ics[i] = EMPTY_IC }
     vm.jit_forget_promises()
-    vm.jit_outdate()
+}
+
+/// Shape `s` is in use, and so are those that it came from.
+@inline
+pub fn Vm.keep_shape(vm: Vm, mut live: Vec<bool>, s: u64) {
+    let i = s
+    while !live[i] { live[i] = true; i = place(vm.shapes.info[i].from) }
 }
 
 /// A new cache for the instruction at `at` in `vm.code`.

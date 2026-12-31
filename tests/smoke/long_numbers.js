@@ -9,6 +9,12 @@ function number(size, kind) {
   if (kind > 0) for (let i = 0; i < size; i += 8) { const x = crypto.randomInt(kind === 1 ? 2 : 4); if (x < 2) b.fill(x === 0 ? 0 : 255, i, i + 8); }
   return b;
 }
+{
+  // Keys of others that tell nothing: 0, 1 and p - 1 are refused as such.
+  const p = number(64, 0), dh = (p[0] |= 0x80, p[63] |= 1, crypto.createDiffieHellman(p, 2));
+  dh.setPrivateKey(bytes(12345n, 8));
+  for (const [key, message] of [[0n, /too small/], [1n, /too small/], [big(p) - 1n, /too large/]]) assert.throws(() => dh.computeSecret(bytes(key, 64)), { code: 'ERR_CRYPTO_INVALID_KEYLEN', message });
+}
 for (const words of [8, 11, 12, 16, 17, 24, 32, 40, 48, 64]) for (let kind = 0; kind < 3; kind++) {
   const size = 8 * words, p = number(size, kind);
   p[0] |= 0x80;
@@ -16,7 +22,8 @@ for (const words of [8, 11, 12, 16, 17, 24, 32, 40, 48, 64]) for (let kind = 0; 
   const n = big(p);
   for (const x of [number(size, 2), bytes(n - 2n, size), number(size, 1)]) {
     const base = big(x) % n, e = number(words > 32 ? 8 : 24, kind);
-    if (base < 2n) continue;
+    // (nor n - 1, which is refused as a key that is too large before anything is computed: see above)
+    if (base < 2n || base === n - 1n) continue;
     e[0] |= 1;
     const dh = crypto.createDiffieHellman(p, 2);
     dh.setPrivateKey(e);

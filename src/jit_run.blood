@@ -316,7 +316,7 @@ pub struct JitState {
     backs: Map<u32, WentBack> = Map.new()
     /// How often a watched object changed, for the log.
     changes: u32 = 0
-    changed: Vec<u32> = []
+    changed: Vec<Outdated> = []
     /// Where such exits leave, and where they come back.
     lazy: u64 = 0
     back: u64 = 0
@@ -338,12 +338,24 @@ pub struct JitState {
     eager: bool = false
     funs: Vec<JitFun> = []
     fun_of: Map<u32, u32> = Map.new()
+    /// Those of `funs` that are of other realms than the program's own.
+    foreign: Vec<u32> = []
     /// Functions that were made in more than one outermost scope.
     roams: Set<u32> = Set.new()
     /// Functions that spread generators into arrays.
     spreads: Set<u32> = Set.new()
-    /// Functions whose numbers are in machine code of others, which compares them. Whoever writes such a number adds it here.
-    known: Set<u32> = Set.new()
+    /// Functions whose numbers are in machine code of others, which compares them, and the script of those others, or NONE if there are several. Whoever writes such a
+    /// number tells it by `jit_note_known`.
+    known: Map<u32, u32> = Map.new()
+    /// Of those, the ones that are gone: no other function gets their numbers as long as there is that code.
+    withheld: Set<u32> = Set.new()
+    /// Shapes that the code has, and that versions and ways expect of objects: `Jc.knows`.
+    shapes: Set<u32> = Set.new()
+    /// By shape: whether something in the code looks like it, up to `looked`.
+    coded: Vec<bool> = []
+    looked: u64 = 0
+    /// Bytes of code of functions that are gone.
+    dead: u64 = 0
     /// By function: where machine code of a realm goes that calls it, whether there is such code, and the realm (`Vm.jit_door`).
     doors: Map<u32, (u64, bool, u32)> = Map.new()
     /// Room for doors of functions that have no code yet: from here up to there.
@@ -537,6 +549,8 @@ pub struct JitState {
     thenless: u64 = 0
     ended: u64 = 0
     outdated: bool = false
+    /// By what, for the log.
+    why: str = ""
     /// Taken exits by instruction, for the log.
     tally: Map<str, u64> = Map.new()
 }
@@ -596,15 +610,30 @@ pub fn Vm.jit_wait(mut vm: Vm) {
 
 /// The options have been read, and allow machine code or not.
 pub fn Vm.jit_decide(mut vm: Vm, may: bool) {
-    if !may { vm.jit_outdate(); vm.jit.on = false } else if vm.jit.waits { vm.jit.on = true }
+    if !may { vm.jit_outdate("it may not be used"); vm.jit.on = false } else if vm.jit.waits { vm.jit.on = true }
     vm.jit.waits = false
+}
+
+/// There is to be code for the function that `f` is about. Its number in `vm.jit.funs`.
+pub fn Vm.jit_has_fun(mut vm: Vm, move f: JitFun) -> u32 {
+    let fun = vm.jit.funs.len().to_u32()
+    vm.jit.fun_of.insert(f.proto, fun)
+    if f.realm != 0 { vm.jit.foreign.push(fun) }
+    vm.jit.funs.push(f)
+    fun
 }
 
 /// Realm `id` is gone, and its number may be given to another one: code for it, which knows its objects, must not be entered again.
 pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) needs { Io } {
-    for i in 0..vm.jit.funs.len() {
+    let k: u64 = 0
+    while k < vm.jit.foreign.len() {
+        let i = vm.jit.foreign[k].to_u64()
+        if vm.jit.funs[i].realm != id { k += 1; continue }
+        if vm.jit.foreign.try_pop() is .Some(last) && k < vm.jit.foreign.len() { vm.jit.foreign[k] = last }
         let proto = vm.jit.funs[i].proto
-        if vm.jit.funs[i].realm != id || (vm.jit.fun_of.lookup(proto) ?? NONE) != i.to_u32() { continue }
+        vm.jit_is_gone(i)
+        // (another realm may have it by now, with code of its own)
+        if (vm.jit.fun_of.lookup(proto) ?? NONE) != i.to_u32() { continue }
         vm.jit.fun_of.remove(proto)
         vm.jit_shut_door(proto)
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_ENTRY] = 0
@@ -612,12 +641,13 @@ pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) needs { Io } {
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_BEGIN] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_HEAT] = 0
     }
+    vm.jit_drops_dead()
 }
 
 /// Functions were freed, and their numbers may be given to others. Their own machine code is not entered again; if that of another function
-/// has one of the numbers in it (`known`), all is given up.
+/// has one of the numbers in it (`known`), that is withheld, unless that code is of a script that is gone as well, as most are: contexts come and go with
+/// functions that call each other. To give up all each time had programs that run many of them compile everything again every few hundred.
 pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
-    let known = false
     if dead.len() > 0 && vm.jit.inner.len() > 0 { vm.jit.inner = Map.new() }
     if dead.len() > 0 && vm.jit.went.len() > 0 { vm.jit.went = Set.new() }
     if dead.len() > 0 && vm.jit.looks.len() > 0 { vm.jit.looks = Map.new() }
@@ -625,15 +655,79 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
     for p in dead {
         let t = p.to_u64() * JT_WORDS
         if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
-        let _ = vm.jit.fun_of.remove(p)
+        if vm.jit.fun_of.remove(p) is .Some(fun) { vm.jit_is_gone(fun.to_u64()) }
         vm.jit_shut_door(p)
         let _ = vm.jit.doors.remove(p)
         let _ = vm.jit.grown.remove(p)
         let _ = vm.jit.regrown.remove(p)
         let _ = vm.jit.mended.remove(p)
-        if vm.jit.known.len() > 0 && vm.jit.known.contains(p) { known = true }
+        if vm.jit.known.len() == 0 { continue }
+        let .Some(by) = vm.jit.known.remove(p) else { continue }
+        if by == NONE || !vm.scripts[by.to_u64()].dead { let _ = vm.jit.withheld.insert(p) }
     }
-    if known { vm.jit_outdate() }
+    if vm.jit.withheld.len() > WITHHELD_MOST { vm.jit_outdate("functions that are gone") }
+    vm.jit_drops_dead()
+}
+const WITHHELD_MOST: u64 = 2000
+/// So many bytes of code that nobody can enter again are worth it to drop all, when they are most of it.
+const DEAD_MOST: u64 = 0x100000
+
+/// Drops all machine code if most of it is dead.
+priv fn Vm.jit_drops_dead(mut vm: Vm) {
+    if vm.jit.dead > DEAD_MOST && vm.jit.dead > vm.jit.used / 2 { vm.jit_outdate("most of it is of functions that are gone") }
+}
+
+/// Function `fun` of `vm.jit.funs`, or its realm, was freed.
+priv fn Vm.jit_is_gone(mut vm: Vm, fun: u64) { vm.jit.dead += vm.jit.funs[fun].bytes; vm.jit.funs[fun].bytes = 0 }
+
+/// Unused shapes are about to be let go. Tells `live` of those that machine code knows (`Jc.knows`), unless they begin with a prototype that is gone or are of a single
+/// object that is: no object will ever have one of these again. True in the answer is every shape whose number may not go to another one: those, and whatever looks
+/// like one in the code, at any byte, in case that somebody forgot to tell. (Shapes that were only found there do not stay themselves: most are no shapes at all, and each
+/// kept a chain of others, so that new ones got higher numbers, of which again some were found.) The tables that code looks shapes up in are emptied.
+pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) -> Vec<bool> needs { Io } {
+    if vm.jit.room == 0 { return [] }
+    let gone: Vec<bool> = Vec.filled(live.len(), false)
+    for (key, to) in vm.shapes.roots.entries() {
+        let p = key & 0xFFFFFFFF
+        if p != NONE.to_u64() && (!vm.is_marked(p) || vm.objs[p].kind is .Free) { gone[place(to)] = true }
+    }
+    // (code is only added, and the numbers that it had last time still stand for the same: only what is new is looked through)
+    let seen = std.mem.replace(mut vm.jit.coded, [])
+    if vm.jit.looked > vm.jit.used { vm.jit.looked = vm.jit.used }
+    if seen.len() < live.len() { seen.append_copy(Vec.filled(live.len() - seen.len(), false)) }
+    let (at, end) = (vm.jit.room + vm.jit.looked, vm.jit.room + vm.jit.used)
+    while at + 4 <= end {
+        let s = peek32(at).to_u64()
+        if s < live.len() { seen[s] = true }
+        at += 1
+    }
+    // (the first ones may be written as one byte)
+    for s in 2..std.num.min(live.len(), 128) { seen[s] = true }
+    for x in vm.jit.shapes.items_view() {
+        let s = place(x)
+        if s >= live.len() { continue }
+        seen[s] = true
+        if live[s] || vm.shapes.info[s].own { continue }
+        let r = s
+        loop {
+            let f = place(vm.shapes.info[r].from)
+            // (the first of a chain came from itself, one that was let go from nothing)
+            if live[r] || gone[r] || f == r { break }
+            r = f
+        }
+        if !gone[r] { vm.keep_shape(mut live, s) }
+    }
+    vm.jit.coded = seen.clone()
+    vm.jit.looked = vm.jit.used
+    if vm.jit.places.len() > 0 { vm.jit_clear_places() }
+    seen
+}
+
+/// Machine code `c` compares the number of function `proto`.
+pub fn Vm.jit_note_known(mut vm: Vm, c: Jc, proto: u32) {
+    let by = vm.protos[c.f.proto.to_u64()].script
+    if vm.jit.known.lookup(proto) is .Some(had) && had != by { by = NONE }
+    let _ = vm.jit.known.insert(proto, by)
 }
 
 /// While `held`, everything is left to the interpreter: a debugger looks at each instruction there, and puts traps over some.
@@ -642,7 +736,7 @@ pub fn Vm.jit_hold(mut vm: Vm, held: bool) {
     vm.jit.held = held
     if held {
         vm.jit.was_on = vm.jit.on
-        vm.jit_outdate()
+        vm.jit_outdate("a debugger")
         vm.jit.on = false
     } else { vm.jit.on = vm.jit.was_on }
 }
@@ -650,7 +744,7 @@ pub fn Vm.jit_hold(mut vm: Vm, held: bool) {
 /// A CPU profile takes samples when functions are called and where loops go back. While there is one, machine code counts both
 /// and pauses now and then.
 pub fn Vm.jit_profile(mut vm: Vm, on: bool) {
-    if on && !vm.jit.counted { vm.jit.counted = true; vm.jit_outdate() }
+    if on && !vm.jit.counted { vm.jit.counted = true; vm.jit_outdate("a profile") }
 }
 
 /// Finds the layout of the engine's data and makes the memory for code. Without either there is no JIT.
@@ -753,6 +847,12 @@ priv fn Vm.jit_map_twin(mut vm: Vm, fd: i32) needs { Io } {
     if Libc.mmap_at(room, size, 0, 0x4032, -1, 0) != room { vm.jit.room = 0; vm.jit.size = 0 }
 }
 
+/// The code from `used` on was for once, and its memory is used again.
+pub fn Vm.jit_take_back(mut vm: Vm, used: u64) {
+    vm.jit.used = used
+    vm.jit.looked = std.num.min(vm.jit.looked, used)
+}
+
 /// Writes over code at `at`, with a `writer` only.
 pub fn Vm.jit_overwrite(mut vm: Vm, at: u64, mut code: Vec<u8>) needs { Io } {
     // (what lies behind may be anybody's, and before `floor` is `writer` itself)
@@ -838,8 +938,9 @@ pub fn Vm.jit_space(vm: Vm) -> u64 { vm.jit.size - vm.jit.used }
 /// Forgets all machine code, because what it relies on is no longer so. Whoever has an address of it in hand finds out by
 /// `turn`.
 @inline(never)
-pub fn Vm.jit_outdate(mut vm: Vm) {
+pub fn Vm.jit_outdate(mut vm: Vm, why: str) {
     if vm.jit.room == 0 { return }
+    if !vm.jit.outdated { vm.jit.why = why.clone() }
     vm.jit.outdated = true
     vm.jit.full = false
     vm.jit.turn += 1
@@ -862,9 +963,12 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.tails.clear()
     vm.jit.ways.clear()
     vm.jit.funs.clear()
+    vm.jit.foreign.clear()
     vm.jit.unpacked = NONE
     vm.jit.fun_of = Map.new()
-    vm.jit.known.clear()
+    vm.jit.known = Map.new()
+    vm.jit.shapes = Set.new()
+    vm.jit.dead = 0
     vm.jit.anew.clear()
     vm.jit.doors = Map.new()
     vm.jit.next_door = 0
@@ -896,18 +1000,21 @@ priv fn Vm.jit_shrink(mut vm: Vm) needs { Io } {
 }
 
 priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
-    if vm.jit.log { vm.write_err("jit: drops ${vm.jit.used} bytes of code\n") }
+    if vm.jit.log { vm.write_err("jit: drops ${vm.jit.used} bytes of code: ${if vm.jit.outdated { vm.jit.why } else { "they are too many" }}\n") }
     if !vm.jit.outdated {
         vm.jit_shrink()
     }
-    vm.jit_outdate()
+    vm.jit_outdate("")
     vm.jit.outdated = false
     // (not above: frames may still be in the code then, which has these numbers)
     vm.bigints.baked.clear()
     vm.bigints.baked_wide.clear()
     vm.jit.used = vm.jit.floor
+    vm.jit.coded = []
+    vm.jit.looked = 0
     vm.jit.names = []
     vm.jit.brands = Set.new()
+    vm.jit.withheld = Set.new()
     vm.forget_called()
     vm.jit_shared_code()
 }
@@ -2003,7 +2110,7 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { I
     if vm.heap_full || !vm.jit_may() { return 0 }
     if vm.deadline > 0.0 && !vm.jit.counted {
         vm.jit.counted = true
-        vm.jit_outdate()
+        vm.jit_outdate("a time limit")
         return 0
     }
     let own = vm.frames[fi].proto.to_u64() * JT_WORDS
@@ -2464,9 +2571,10 @@ pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
     for x in all { total += x.0 }
     vm.write_err("jit: ${vm.jit.funs.len()} functions, ${vm.jit.used} bytes, $total exits, epoch ${vm.epoch}, ${vm.jit.changes} changes, ${vm.shapes.last} shapes\n")
     vm.jit_report_notes()
-    for o in vm.jit.changed {
-        let what = match vm.objs[o.to_u64()].kind { .Closure { proto, .. } => "function ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}", .Ordinary => "object", .Env { .. } => "scope", .Native { .. } => "native function", _ => "other object" }
-        vm.write_err("jit: $what $o changed, with ${vm.prop_count(o.to_u64())} properties\n")
+    for c in vm.jit.changed {
+        let names = ""
+        for a in c.names { if a != NONE { names = "$names ${vm.str_to_utf8(a)}" } }
+        vm.write_err("jit: ${c.what} ${if c.proto != NONE { vm.str_to_utf8(vm.protos[c.proto.to_u64()].name) } else { "" }} ${c.o} changed, with ${c.count} properties:$names, for realms ${c.groups}\n")
     }
     for i in 0..std.num.min(all.len(), 4000) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
     // exits that were made and those that were taken
