@@ -658,7 +658,8 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 4294967295 on are then strings on their way through `PropKey`, so they are slower.
 
 A **growable SharedArrayBuffer** may be made longer by any thread. Its length is beside the mutex of the block, and each engine has the length that it saw
-last; `see_growth` looks again, without touching bytes behind the old end. Numbers and offsets that a program gives are converted
+last; `see_growth` looks again, without touching bytes behind the old end. While there is such a buffer, that is done before each instruction of `exec_op` and each native function, and machine code leaves
+views that are as long as their buffer to the interpreter (`WORDS_GROWING`): a loop that waits for the other thread may do nothing but look at the length. Numbers and offsets that a program gives are converted
 first, and the length asked for afterwards, as a conversion can shrink, detach or grow what it is for.
 
 An **immutable ArrayBuffer** (`--js-immutable-arraybuffer`, off as in Node; `--harmony` and `--js-staging` turn it on, too) has the class
