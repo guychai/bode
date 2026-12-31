@@ -15,15 +15,15 @@ pub const TEXT_END: i64 = 0x7FFFFFFF
 /// Joins of up to so many units are remembered until the next collection, and the texts of numbers. Programs make the same keys over and over: `'k' + i`,
 /// `x + ',' + y`. Then there is one string for them, which also remembers its name (NAMED_FROM).
 const REMEMBERED_MOST: u64 = 32
-/// Places in each of the two tables in `vm.jit.joins`, first that of the numbers. A place has what was joined, or the integer, or the bits of a number with a
+/// Places in each of the three tables in `vm.jit.joins`, first that of the numbers and last that of texts in another case (`Vm.jit_shared_case`). A place has what was joined, or the integer, or the bits of a number with a
 /// fraction, which no integer of 53 bits has, and the string. The last one wins.
 const JOINS: u64 = 512
 const NO_JOIN: u64 = 0x7FFFFFFFFFFFFFFF
 
 /// Empties the tables: a collection may free the strings. Their memory stays where it is, as machine code knows the address.
 pub fn Vm.forget_joins(mut vm: Vm) {
-    if vm.jit.joins.len() == 0 { vm.jit.joins = Vec.filled(JOINS * 4, NO_JOIN); return }
-    for i in 0..JOINS * 2 { vm.jit.joins[i * 2] = NO_JOIN }
+    if vm.jit.joins.len() == 0 { vm.jit.joins = Vec.filled(JOINS * 6, NO_JOIN); return }
+    for i in 0..JOINS * 3 { vm.jit.joins[i * 2] = NO_JOIN }
 }
 
 /// Where `join_place` finds what is known of `key`.
@@ -66,9 +66,9 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit.trim = a.here()
         vm.jit_shared_trim(mut a, vm.jit.slice)
         vm.jit.cases[0] = a.here()
-        vm.jit_shared_case(mut a, make, false)
+        vm.jit_shared_case(mut a, make, joins + JOINS * 32, false)
         vm.jit.cases[1] = a.here()
-        vm.jit_shared_case(mut a, make, true)
+        vm.jit_shared_case(mut a, make, joins + JOINS * 32, true)
         vm.jit.concat_ways = vm.jit_shared_concat(mut a, make, joins + JOINS * 16)
         vm.jit.concat = vm.jit.concat_ways[0]
         for (k, slice) in [(0u64, vm.jit.slice), (1, vm.jit.substring)] {
@@ -821,9 +821,12 @@ priv fn Vm.jit_shared_trim(vm: Vm, mut a: Asm, slice: u64) {
 
 /// String eax with its letters in lower or upper case: its number in rax, which is the same one if nothing changes, or -1; also for text that is not ASCII.
 /// Changes only rax, rcx and rdx.
-priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
+///
+/// The names of headers are written with capitals and looked up without, over and over: the table at `table` has what came of a short text, until the next collection.
+/// So there is one string for it, which remembers its name (NAMED_FROM) as well.
+priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, table: u64, upper: bool) {
     let l = vm.jit.layout
-    let saved = [RBX, RSI, RDI, R8, R9]
+    let saved = [RBX, RSI, RDI, R8, R9, R10]
     for r in saved { a.push(r) }
     let out = a.label()
     let fail = a.label()
@@ -835,6 +838,24 @@ priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
     a.load32(R9, mem(RBX, l.s_len.to_i32()))
     a.cmp_i(R9, TEXT_MOST.to_i32())
     a.jcc(CC_A, fail)
+    // r10: what it is noted under, or 0
+    let (long, new) = (a.label(), a.label())
+    a.imm(R10, 0)
+    a.cmp_i(R9, REMEMBERED_MOST.to_i32())
+    a.jcc(CC_A, long)
+    a.mov(R10, R8)
+    a.shl_i(R10, 32)
+    // (no string has such a number: these are the two directions)
+    let way: i64 = if upper { 0xFFFFFFFD } else { 0xFFFFFFFE }
+    a.imm(RCX, way)
+    a.add(R10, RCX)
+    join_place(mut a, table, R10)
+    a.cmp_m(R10, mem(RCX, 0))
+    a.jcc(CC_NE, new)
+    a.load32(RAX, mem(RCX, 8))
+    a.jmp(out)
+    a.bind(new)
+    a.bind(long)
     text_units(mut a, l, vm.jit.flat, RSI, RBX)
     // rdi: whether there is a letter to change
     a.imm(RDI, 0)
@@ -874,6 +895,11 @@ priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
     a.jmp(next)
     a.bind(same)
     a.mov(RAX, R8)
+    a.test(R10, R10)
+    a.jcc(CC_E, out)
+    join_place(mut a, table, R10)
+    a.store64(mem(RCX, 0), R10)
+    a.store64(mem(RCX, 8), RAX)
     a.jmp(out)
     a.bind(fail)
     a.imm(RAX, -1)
@@ -1331,10 +1357,24 @@ priv fn jit_append_few(mut a: Asm, l: JitLayout, more: bool) {
 /// Of `jit_shared_concat`: gives the string if the table has it, and goes on behind this if not. Changes nothing else but rcx.
 priv fn Vm.jit_known_join(vm: Vm, mut a: Asm, table: u64) {
     let l = vm.jit.layout
-    // whoever has just been here with these two; what begins with a longer text was not noted
-    let new = a.label()
+    // nothing before or behind the other one: sums begin so, and what is put into a text may be empty
+    let (new, only, both) = (a.label(), a.label(), a.label())
     a.mov32(RAX, RAX)
     a.mov32(RDX, RDX)
+    a.imul_i(RCX, RAX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RCX, l.s_len.to_i32()), 0)
+    a.jcc(CC_E, only)
+    a.imul_i(RCX, RDX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RCX, l.s_len.to_i32()), 0)
+    a.jcc(CC_NE, both)
+    a.ret()
+    a.bind(only)
+    a.mov(RAX, RDX)
+    a.ret()
+    a.bind(both)
+    // whoever has just been here with these two; what begins with a longer text was not noted
     a.imul_i(RCX, RAX, l.str_size.to_i32())
     a.add_m(RCX, mem(R15, l.v_strs))
     a.cmp32_mi(mem(RCX, l.s_len.to_i32()), REMEMBERED_MOST.to_i32())
@@ -2729,6 +2769,8 @@ priv fn Jc.make_text(mut c: Jc, r: u8, whole: bool) {
     c.a.call_to(if whole { c.digits } else { c.fraction })
 }
 
+priv fn Jc.is_empty_text(c: Jc, i: u64) -> bool { c.slots[i].at == AT_CONST && (c.slots[i].k is .Str(s) && s == A_EMPTY) }
+
 /// `a + b` where one is a string and the other a string, a number or a word like `true`; NONE if they are not.
 pub fn Jc.add_texts(mut c: Jc) -> u32 {
     let b = c.top()
@@ -2748,6 +2790,16 @@ pub fn Jc.add_texts(mut c: Jc) -> u32 {
     let x = if first { NO_REG } else { c.reg(a) }
     let y = if second { NO_REG } else { c.reg(b) }
     let d = c.take()
+    // `'' + x` makes a text of anything
+    let (none, all) = (c.is_empty_text(a), c.is_empty_text(b))
+    if !first && !second && (none || all) {
+        c.a.mov32(d, if none { y } else { x })
+        // (that one may belong to others too, so nothing may be put behind it; but for a sum that was here before, which knows)
+        if c.part & SUM_GOES_ON != 0 && (none || c.part & SUM_OURS == 0) { c.a.store32_i(last_join(), -1) }
+        c.pops(2)
+        c.push_reg(TY_STR, d)
+        return c.pc + 1
+    }
     let slow = c.other_way()
     if first || second {
         let (r, whole) = number

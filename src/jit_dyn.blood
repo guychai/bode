@@ -7,20 +7,21 @@ pub fn Vm.jit_dyn_probe(mut vm: Vm, mut c: Jc, hops: u32, name: u32) -> u32 need
     let i = c.top()
     // a nearer one has it
     if c.slots[i].ty == TY_OBJ { return c.pc + 1 }
-    if c.slots[i].ty != TY_UNDEF || c.noted(JR_SHAPE) >= 4 { return c.step() }
+    if !c.makes_undef(i) { return c.step() }
+    c.pop()
+    c.push_k(.Undef)
     let e = c.at.env
     let made = c.at.scopes.len().to_u32()
     if hops < made { e = NONE }
     for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
-    if e == NONE { return c.unknown() }
-    let key = vm.key_of_atom(name)
-    if vm.prop_count(e.to_u64()) != 2 || !(vm.env_get(e, 1) is .Bool(true)) || !(key is .Atom(_)) || vm.is_kept(c.f.proto, key) { return c.step() }
-    let .Obj(o) = vm.env_get(e, 0) else { return c.step() }
+    if e == NONE || c.noted(JR_SHAPE) >= 2 || c.has_many() || name == A_LENGTH { return vm.jit_probe(mut c, hops, name) }
+    if vm.prop_count(e.to_u64()) != 2 || !(vm.env_get(e, 1) is .Bool(true)) || !(vm.key_of_atom(name) is .Atom(_)) { return vm.jit_probe(mut c, hops, name) }
+    let .Obj(o) = vm.env_get(e, 0) else { return vm.jit_probe(mut c, hops, name) }
     let shape = vm.shape_of(o)
-    if !(vm.objs[o.to_u64()].kind is .Ordinary) || shape <= DICT_SHAPE { return c.step() }
-    let .Some((_, at)) = vm.locate(o, name) else { return c.step() }
+    if !(vm.objs[o.to_u64()].kind is .Ordinary) || shape <= DICT_SHAPE { return vm.jit_probe(mut c, hops, name) }
+    let .Some((_, at)) = vm.locate(o, name) else { return vm.jit_probe(mut c, hops, name) }
     let has = at != IC_ABSENT
-    if has && !(vm.locate_key(o, .Sym(SYM_UNSCOPABLES)) is .Some((_, u)) && u == IC_ABSENT) { return c.step() }
+    if has && !(vm.locate_key(o, .Sym(SYM_UNSCOPABLES)) is .Some((_, u)) && u == IC_ABSENT) { return vm.jit_probe(mut c, hops, name) }
     let l = c.l
     let r = c.scope(hops)
     let from = c.value_at(r, 0)
@@ -50,26 +51,91 @@ pub fn Vm.jit_dyn_probe(mut vm: Vm, mut c: Jc, hops: u32, name: u32) -> u32 need
 /// DynGet and DynCallee: the value of `name` in the object on top, for a call with that under it, and on to `to`; or if undefined is there, that goes and what comes next reads the name.
 pub fn Vm.jit_dyn_get(mut vm: Vm, mut c: Jc, name: u32, to: u32, callee: bool) -> u32 needs { Units } {
     let i = c.top()
-    let t = c.guess(i)
-    if t == TY_UNKNOWN { return c.unknown() }
-    if t == TY_UNDEF { if !c.need(i, TY_UNDEF) { return c.step() }; c.pop(); return c.pc + 1 }
+    if c.makes_undef(i) { c.pop(); return c.pc + 1 }
+    let n: u64 = if callee { 2 } else { 1 }
     let o = c.object(i)
-    if t != TY_OBJ || o == NONE || name == A_LENGTH || c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 4 { return c.step() }
     // (what has a getter, or lost the name since: the interpreter asks for it again)
-    if !(vm.objs[o.to_u64()].kind is .Ordinary) || vm.shape_of(o) <= DICT_SHAPE || c.has_many() { return c.step() }
-    if c.fact(CA_SHAPE, c.identity(i)) is .Some(f) { if f.v != vm.shape_of(o) { return c.step() } } else { return c.step() }
-    let .Some((_, at)) = vm.locate(o, name) else { return c.step() }
-    if at == IC_ABSENT || at & IC_ACCESSOR != 0 { return c.step() }
+    if c.slots[i].ty != TY_OBJ || o == NONE || c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 4 { return c.step_found(to, n) }
+    if !(vm.objs[o.to_u64()].kind is .Ordinary) || vm.shape_of(o) <= DICT_SHAPE || c.has_many() { return c.step_found(to, n) }
+    if !(c.fact(CA_SHAPE, c.identity(i)) is .Some(f) && f.v == vm.shape_of(o)) { return c.step_found(to, n) }
+    let .Some((_, at)) = vm.locate(o, name) else { return c.step_found(to, n) }
+    if at == IC_ABSENT || at & IC_ACCESSOR != 0 { return c.step_found(to, n) }
     let next = vm.jit_get_prop(mut c, name, callee)
     if next != c.pc + 1 { return next }
     if callee { c.rotate(2) }
     to
 }
 
-/// DynSet, where no object has the name: the value stays, and what comes next stores it. The interpreter does it for an object.
-pub fn Jc.dyn_set(mut c: Jc) -> u32 {
-    let i = c.top() - 1
-    if c.guess(i) != TY_UNDEF || !c.need(i, TY_UNDEF) { return c.step() }
-    c.drop_under(1)
-    c.pc + 1
+/// Whether slot `i` certainly has undefined.
+priv fn Jc.is_undef(c: Jc, i: u64) -> bool { c.slots[i].ty == TY_UNDEF }
+
+/// The same after a look, if that is likely: a piece of code that begins between a look and a read finds undefined on the stack.
+pub fn Jc.makes_undef(mut c: Jc, i: u64) -> bool { c.is_undef(i) || (c.guess(i) == TY_UNDEF && c.noted(JR_TYPE) == 0 && c.need(i, TY_UNDEF)) }
+
+/// The same where objects of several shapes come by, or a dictionary: whether the object of the scope `hops` up has the name. The table of places tells that, and where the value is, so what reads it
+/// (`DynGet`, which comes next) is done here too. Where the object does not have it, undefined stays on the stack, and the code goes on to look elsewhere.
+/// Proxies, getters, and objects that say what is not to be seen (`Symbol.unscopables`) are for the interpreter.
+priv fn Vm.jit_probe(mut vm: Vm, mut c: Jc, hops: u32, name: u32) -> u32 needs { Units } {
+    let at = c.at.start + c.pc.to_u64() + 1
+    let ahead = vm.jit_op_at(at)
+    while ahead is .DynProbe { .. } { at += 1; ahead = vm.jit_op_at(at) }
+    let (target, calls) = match ahead { .DynGet { target, .. } => (target, false), .DynCallee { target, .. } => (target, true), _ => (NONE, false) }
+    // what it has now, if the scope is there already
+    let e = c.at.env
+    let made = c.at.scopes.len().to_u32()
+    if hops < made { e = NONE }
+    for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
+    let seen = Value.Empty
+    if e != NONE && vm.prop_count(e.to_u64()) > 0 { seen = vm.env_get(e, 0) }
+    let sample = if seen is .Obj(o) { vm.jit_sample(o, .Atom(name)) } else { Value.Empty }
+    let left = c.noted(JR_SHAPE)
+    if target == NONE && left > 0 { return c.step() }
+    let hits = target != NONE && (!(sample is .Empty) || left > 0)
+    let l = c.l
+    let r = c.scope(hops)
+    let from = c.value_at(r, 0)
+    let is_with = c.value_at(r, 1)
+    let p = c.take()
+    let d = if calls { c.take() } else { p }
+    let slow = c.other_way()
+    c.fills()
+    let out = if hits { NONE } else { c.side(JR_SHAPE) }
+    c.cell_is(from, TY_OBJ)
+    c.a.jcc(CC_NE, slow)
+    // (and not that of variables which `eval` made)
+    c.cell_is(is_with, TY_BOOL)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(is_with, 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RAX, from)
+    c.a.times(RCX, RAX, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.imm(RCX, name.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    if !hits { c.a.jcc(CC_NE, out); return c.pc + 1 }
+    let absent = c.a.label()
+    c.way(absent, c.pc + 1, 0)
+    c.a.jcc(CC_E, absent)
+    c.a.mov(p, RAX)
+    c.a.load32(RAX, from)
+    c.a.imm(RCX, vm.jit_place_name(.Sym(SYM_UNSCOPABLES)).to_i64())
+    c.a.call_to(c.get_any)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    c.a.jcc(CC_NE, slow)
+    if calls { c.a.load32(d, from) }
+    c.pop()
+    c.push_cell(TY_SOME, p, 0, sample)
+    if name == A_LENGTH { let t = c.top(); c.box_up(t) }
+    if calls {
+        c.push_reg(TY_OBJ, d)
+        let t = c.top()
+        c.slots[t].hint = seen
+    }
+    target
 }
