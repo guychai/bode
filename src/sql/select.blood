@@ -20,6 +20,8 @@ pub struct Dest {
     first: i32 = 0
     cur2: i32 = 0
     order: u32 = 0
+    /// Rows are computed whole, also those that a LIMIT then leaves out.
+    whole: bool = false
 }
 
 @derive(Copy)
@@ -227,6 +229,7 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
     let n = g.a.len(s.cols).to_i32()
     if !sort.on && !distinct && s.offset_reg != 0 { g.op(.IfPos, s.offset_reg.cast_signed(), cont, 1) }
     let regs: i32 = 0
+    let later = false
     if dest.kind == .Mem && !sort.on { regs = dest.reg }
     else if dest.first == 0 || sort.on || dest.n != n { regs = g.regs(n + (if sort.on { sort.n_key } else { 0 })); if sort.on { regs += sort.n_key } }
     else { regs = dest.first }
@@ -234,9 +237,9 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
     if from >= 0 { for i in 0..n { g.op(.Column, from, i, regs + i) } }
     else if dest.kind != .Exists {
         sort.omit = sort.on && !distinct && dest.kind != .Eph && dest.kind != .Table
-        let at = regs
-        for i in 0..n { if g.sorted_col(sort, i) < 0 { g.expr(g.a.item(s.cols, i.to_u64()).e, at)?; at += 1 } }
-        if sort.omit { n = at - regs }
+        // with a LIMIT the rest of the row is needed only when the keys say that it stays
+        later = sort.omit && s.limit_reg != 0 && dest.kind != .Mem && !dest.whole
+        if !later { n = g.row_values(s.cols, sort, regs, n)? }
     }
     if distinct {
         g.only_new(mode, dist_cur, regs, n, s.cols, cont)
@@ -249,7 +252,8 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
             let r = regs - sort.n_key + i
             if !sort.omit && it.pos > 0 && g.a.op(it.e) != .Collate && it.pos.to_i32() <= n && dest.kind != .Exists { g.op(.SCopy, regs + it.pos.to_i32() - 1, r, 0) } else { g.expr(it.e, r)? }
         }
-        if s.limit_reg != 0 { g.code[sort.open.to_u64()].p3 = if s.offset_reg != 0 { s.offset_reg.cast_signed() + 1 } else { s.limit_reg.cast_signed() } }
+        let left = if s.offset_reg != 0 { s.offset_reg.cast_signed() + 1 } else { s.limit_reg.cast_signed() }
+        g.code[sort.open.to_u64()].p3 = left
         if sort.given > 0 {
             // other values of the terms that the loops settle: all rows before come first
             let prev = g.regs(sort.given)
@@ -262,18 +266,28 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
             g.op(.Jump, a + 1, same, a + 1)
             g.op(.Gosub, sort.ret, sort.out, 0)
             g.op(.ResetSorter, sort.cur, 0, 0)
-            if s.limit_reg != 0 { g.op(.IfNot, s.limit_reg.cast_signed(), brk, 0) }
+            if left != 0 { g.op(.IfNot, left, brk, 0) }
             g.at(first)
             g.op(.Integer, 1, sort.seen, 0)
             g.op(.Copy, regs - sort.n_key, prev, sort.given - 1)
             g.at(same)
         }
+        let out = g.label()
+        if left != 0 { g.op(.SorterRoom, sort.cur, out, regs - sort.n_key) }
+        if later { n = g.row_values(s.cols, sort, regs, n)? }
         g.op(.SorterInsert, sort.cur, regs - sort.n_key, sort.n_key + n)
+        g.at(out)
         return
     }
     g.emit(mut dest, regs, n, brk)?
     if s.limit_reg != 0 { g.op(.DecrJumpZero, s.limit_reg.cast_signed(), brk, 0) }
     ()
+}
+/// The columns of a row but those that the sorter has as keys, into registers from `at`. Gives how many these are.
+fn Gen.row_values(mut g: Gen, cols: u32, sort: Sort, at: i32, n: i32) -> i32 needs { Sys } fails { SqlErr } {
+    let k: i32 = 0
+    for i in 0..n { if g.sorted_col(sort, i) < 0 { g.expr(g.a.item(cols, i.to_u64()).e, at + k)?; k += 1 } }
+    k
 }
 /// Leaves for `cont` with a row that was there before. `cur`: the tree of those, or for WD_ORDERED the register that is 0 before the first.
 pub fn Gen.only_new(mut g: Gen, mode: u8, cur: i32, regs: i32, n: i32, list: u32, cont: i32) {
@@ -369,7 +383,7 @@ fn Gen.sort_tail(mut g: Gen, sel: u32, sort: Sort, n: i32, mut dest: Dest) needs
         for i in 0..n { let k = g.sorted_col(sort, i); if k >= 0 { g.op(.Column, sort.cur, k, regs + i) } else { g.op(.Column, sort.cur, at, regs + i); at += 1 } }
     }
     g.emit(mut dest, regs, n, brk)?
-    if s.limit_reg != 0 { g.op(.DecrJumpZero, s.limit_reg.cast_signed(), brk, 0) }
+    // (it has no more rows than LIMIT lets through)
     g.at(cont)
     g.op(.SorterNext, sort.cur, top, 0)
     g.at(brk)
