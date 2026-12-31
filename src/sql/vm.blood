@@ -70,6 +70,8 @@ pub struct Vdbe {
     sets: Vec<RowSet> = []
     vars: Vec<Val> = []
     running: bool = false
+    /// The schema it was compiled for is gone, see Conn.expire().
+    expired: bool = false
     /// The row that was given out: first register and how many.
     row_at: u64 = 0
     row_n: u64 = 0
@@ -120,6 +122,8 @@ fn Conn.save_others(mut c: Conn, bt: u64, root: u32) needs { Sys } fails { SqlEr
     }
 }
 fn Conn.keep_others(mut c: Conn) needs { Sys } fails { SqlErr } { for d in 0..c.dbs.len() { c.save_others(c.dbs[d].bt, 0)? } }
+/// All other statements are compiled anew at their next start. One that is at work goes on with what it has open, and ends with an error when it wants to open more.
+pub fn Conn.expire(mut c: Conn) { c.gen += 1; for s in 0..c.stmts.len() { if c.stmts[s].running { c.stmts[s].expired = true } } }
 /// Before a rollback: if it takes back changes of the schema, other statements cannot go on.
 fn Conn.lose_others(mut c: Conn) needs { Sys } fails { SqlErr } {
     let schema = false
@@ -455,6 +459,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let i = c.dbs[d].bt
                 c.bts[i].set_meta(o.p2.to_u64(), o.p3.cast_unsigned())?
                 if o.p2 == 1 { c.dbs[d].cookie = o.p3.cast_unsigned(); c.dbs[d].changed = true } else if o.p2 == 2 { c.dbs[d].format = o.p3.cast_unsigned() }
+                if d == 1 { c.expire() }
                 if d == 1 || o.p2 == 1 { c.gen += 1; v.prog.gen = c.gen }
             },
             .OpenRead | .OpenWrite | .ReopenIdx => {
@@ -462,6 +467,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let d = o.p3.to_u64()
                 let root = if (o.p5 & 0x10) != 0 { v.r[b + o.p2.to_u64()].to_int().to_u32() } else { o.p2.cast_unsigned() }
                 if o.op == .ReopenIdx && v.cur[i].kind == CK_TREE && v.cur[i].c.root == root && !v.cur[i].eph { v.cur[i].stale(); continue }
+                if v.expired { fail plain_err(ABORT_ROLLBACK) }
                 c.close_cursor(mut v, i)
                 let u = VCur { kind: CK_TREE, bt: c.dbs[d].bt }
                 u.c.root = root
@@ -780,7 +786,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .DecrJumpZero => { let k = b + o.p1.to_u64(); let x = v.r[k].to_int(); if x > std.i64.MIN { x -= 1 }; v.r[k] = .Int(x); if x == 0 { v.pc = o.p2.to_u64() } },
             .AggStep | .AggInverse => { if !c.agg_step(mut v, o)? { v.pc = pc; return ST_HOST } },
             .AggValue | .AggFinal => { if !c.agg_final(mut v, o)? { v.pc = pc; return ST_HOST } },
-            .Expire => { if o.p2 == 0 { c.gen += 1; v.prog.gen = c.gen } },
+            .Expire => { if o.p2 == 0 { c.expire(); v.prog.gen = c.gen } },
             .Pagecount => { let i = c.dbs[o.p1.to_u64()].bt; v.r[b + o.p2.to_u64()] = .Int(c.bts[i].n_pages.to_i64()) },
             .MaxPgcnt => {
                 let i = c.dbs[o.p1.to_u64()].bt
@@ -947,6 +953,7 @@ pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
     v.answer = .None
     v.prag = .None
     v.running = true
+    v.expired = false
     c.active += 1
     if !v.prog.readonly { c.writers += 1 }
     v.stat[5] += 1
@@ -1086,7 +1093,7 @@ fn Conn.savepoint(mut c: Conn, mut v: Vdbe, op: i32, name: str) needs { Sys } fa
         let depth = c.base(i) + k
         if op == 1 { c.bts[i].release(depth) } else { c.bts[i].back_to(depth); if c.dbs[d].changed { c.dbs[d].loaded = false; changed = true } }
     }
-    if changed { c.gen += 1 }
+    if changed { c.expire() }
     if op == 1 { c.saves.truncate(k) } else { c.fk_deferred = c.saves[k].fk; c.fk_imm = c.saves[k].fk_imm; c.saves.truncate(k + 1) }
 }
 
