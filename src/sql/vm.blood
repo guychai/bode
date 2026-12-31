@@ -233,19 +233,40 @@ fn VCur.find_col(mut u: VCur, k: u64) -> bool {
 /// Puts column `k` of the row of a cursor into register `to`: written there at once, since a value that is handed on goes through
 /// the memory twice. `other`: the constant for records that end before.
 fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64, to: u64, other: u64) needs { Sys } fails { SqlErr } {
+    if v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0 {
+        // of a record in a register: read there
+        let x: Option<Val> = if v.r[v.cur[i].reg] is .Blob(d) { col_of(d.view_of(), k, v.cur[i].c.info.enc)? } else { .None }
+        v.r[to] = match move x { .Some(y) => y, .None => if other != 0 { v.prog.vals[other].clone() } else { .Null } }
+        return
+    }
     if v.cur[i].kind == CK_ROWS {
         let p = v.cur[i].pos
         v.r[to] = if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { .Null } else { v.cur[i].rows[p][k].clone() }
         return
     }
-    if v.cur[i].null_row && !(v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0) { v.r[to] = .Null; return }
-    if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { v.r[to] = .Null; return } }
+    if v.cur[i].null_row { v.r[to] = .Null; return }
+    if !v.cur[i].fresh { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { v.r[to] = .Null; return } }
     if !v.cur[i].find_col(k) { v.r[to] = if other != 0 { v.prog.vals[other].clone() } else { .Null }; return }
     let t = v.cur[i].types[k]
     let at = v.cur[i].offs[k]
     let n = serial_len(t)
     if t > 0 && t < 10 && t != 7 && at + n <= v.cur[i].row.len() { v.r[to] = .Int(decode_int(v.cur[i].row.view_of(), t, at)); return }
     v.r[to] = decode(v.cur[i].row.view_of(), t, at, v.cur[i].c.info.enc)
+}
+/// Column `k` of a record, or none if it ends before.
+fn col_of(rec: [u8], k: u64, enc: u8) -> Option<Val> fails { SqlErr } {
+    if rec.len() == 0 { return .None }
+    let (head, at) = varint(rec, 0)
+    if head > rec.len() || head > 98307 { fail corrupt() }
+    let body = head
+    for _ in 0..k { if at >= head { return .None }; let (t, next) = varint(rec, at); at = next; body += serial_len(t) }
+    if at >= head { return .None }
+    let (t, _) = varint(rec, at)
+    .Some(decode(rec, t, body, enc))
+}
+/// The memory of the text or blob in a register, to be written anew.
+fn Val.take_bytes(mut v: Val) -> Vec<u8> {
+    match std.mem.replace(mut v, .Null) { .Blob(b) | .Text(b) => { b.clear(); b }, _ => [] }
 }
 /// The rowid at the end of an index entry.
 fn Conn.index_rowid(mut c: Conn, mut v: Vdbe, i: u64) -> i64 needs { Sys } fails { SqlErr } {
@@ -497,10 +518,11 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let f = b + o.p1.to_u64()
                 let a = o.p4.to_u64()
                 if a != 0 { for i in 0..std.num.min(n, v.prog.affs[a].len()) { let x = v.prog.affs[a][i]; if x > AFF_BLOB { apply_affinity(mut v.r[f + i], x) } } }
-                let out: Vec<u8> = []
+                let to = b + o.p3.to_u64()
+                let out = if to < f || to >= f + n { v.r[to].take_bytes() } else { [] }
                 push_record(mut out, v.r[f..f + n], v.prog.affs[a].view_of(), v.prog.enc, true)
                 if out.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
-                v.r[b + o.p3.to_u64()] = .Blob(move out)
+                v.r[to] = .Blob(move out)
             },
             .Count => {
                 let i = v.cbase + o.p1.to_u64()
@@ -694,8 +716,13 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .RowData => {
                 let i = v.cbase + o.p1.to_u64()
                 if v.cur[i].kind == CK_ROWS { v.r[b + o.p2.to_u64()] = .Null; continue }
-                if !v.cur[i].fresh { c.load_row(mut v, i)? }
-                v.r[b + o.p2.to_u64()] = .Blob(v.cur[i].row.clone())
+                let out = v.r[b + o.p2.to_u64()].take_bytes()
+                if v.cur[i].kind == CK_TREE && !v.cur[i].fresh && !v.cur[i].deferred && v.cur[i].c.state == CU_VALID { let bt = v.cur[i].bt; c.bts[bt].data(mut v.cur[i].c, mut out)? }
+                else {
+                    if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                    out.push_bytes(v.cur[i].row.view_of())
+                }
+                v.r[b + o.p2.to_u64()] = .Blob(move out)
             },
             .Rowid => {
                 let i = v.cbase + o.p1.to_u64()
