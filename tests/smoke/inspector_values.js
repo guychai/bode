@@ -26,5 +26,5 @@ const short = (v) => v && [v.type, v.subtype, v.className, v.value ?? v.unserial
   console.log('rejected', place(await post('Runtime.evaluate', { expression: 'Promise.reject(new Error("r"))', awaitPromise: true })));
   await post('Runtime.enable');
   console.log('rejected', place(await post('Runtime.evaluate', { expression: 'Promise.reject(new Error("r"))', awaitPromise: true })));
-  for (const expression of ['{ a: 1 }', '({ a: 1 })', 'throw { a: 1 }', '1 +']) { const r = await post('Runtime.evaluate', { expression, replMode: true }); console.log(expression, 'in the console:', short(r.result), r.result.preview ? 'preview' : '', place(r)); }
+  for (const expression of ['{ a: 1 }', '({ a: 1 })', 'throw { a: 1 }', '1 +', 'Promise.resolve(1)']) { const r = await post('Runtime.evaluate', { expression, replMode: true, awaitPromise: expression.startsWith('Promise') }); console.log(expression, 'in the console:', short(r.result), r.result.preview ? 'preview' : '', place(r)); }
 })();

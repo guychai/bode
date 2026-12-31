@@ -1,4 +1,3 @@
-// Flags: --experimental-network-inspection
 'use strict';
 // The domains that are Node's own: workers that wait for a client, events of programs, what waits at a disconnect, and the description of the protocol.
 const http = require('http'), inspector = require('inspector'), { Worker } = require('worker_threads');
@@ -55,4 +54,8 @@ async function description() {
 }
 
 process.stderr.write = () => true;
-workers().then(events).then(disconnected).then(description);
+if (process.argv[2] === 'events') events();
+else {
+  const other = (flags) => process.stdout.write(require('child_process').spawnSync(process.execPath, [...flags, __filename, 'events'], { encoding: 'utf8' }).stdout);
+  workers().then(() => { other(['--experimental-network-inspection']); console.log('without the option'); other([]); }).then(disconnected).then(description);
+}
