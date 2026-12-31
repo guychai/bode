@@ -30,6 +30,11 @@ fs.writeFileSync(at('script'), 'echo "$0 $1"; exit 3', { mode: 0o755 });
 const script = spawnSync(at('script'), ['ö']);
 assert.deepStrictEqual([script.status, script.stdout.toString()], [3, `${at('script')} ö\n`]);
 assert.strictEqual(spawnSync('/nowhere').error.code, 'ENOENT');
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(at('db'));
+db.exec('CREATE TABLE t (a); INSERT INTO t VALUES (1)');
+assert.strictEqual(db.location(), fs.realpathSync(at('db')));
+db.close();
 process.chdir('/');
 fs.rmSync(dir, { recursive: true });
 
