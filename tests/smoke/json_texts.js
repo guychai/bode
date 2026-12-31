@@ -43,3 +43,7 @@ assert.strictEqual(JSON.stringify({ a: 1.25, b: [true, null], c: 'x\n', d: { e: 
 assert.strictEqual(JSON.stringify({ a: { toJSON() { return { x: ['y', 0.25] }; } }, b: [{ c: 'd"' }] }), '{"a":{"x":["y",0.25]},"b":[{"c":"d\\""}]}');
 const long = 'long '.repeat(30000);
 assert.strictEqual(JSON.stringify([long, 1]), `["${long}",1]`);
+// The token in an error is one unit of the text, also when that is half of a pair.
+for (const [text, want] of [['\ud83d  [', "Unexpected token '\ud83d', \"\ud83d  [\" is not valid JSON"], ['[1,\ud83d\ude00]', "Unexpected token '\ud83d', \"[1,\ud83d\ude00]\" is not valid JSON"],
+  [`${' '.repeat(20)}\udc00x`, "Unexpected token '\udc00', ...\"          \udc00x\" is not valid JSON"], [`\ud83d\ude00${'1'.repeat(8)}x${' '.repeat(20)}`, `Unexpected token '\ud83d', "\ud83d\ude0011111111"... is not valid JSON`]])
+  assert.throws(() => JSON.parse(text), { name: 'SyntaxError', message: want });
