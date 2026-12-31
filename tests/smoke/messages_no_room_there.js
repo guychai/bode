@@ -3,9 +3,12 @@
 const assert = require('node:assert'), { MessageChannel, Worker } = require('node:worker_threads'), { spawnSync } = require('node:child_process'), fs = require('node:fs');
 const MB = 1 << 20, big = new Uint8Array(200 * MB);
 require('node:v8').setFlagsFromString('--expose-gc'); const gc = require('node:vm').runInNewContext('gc');
+// Machine code gets its memory when something is hot, and the first child may need some: neither is to be counted.
+const same = (x) => x;
+for (let i = 0; i < 3e5; i++) same(i);
 function limit(more) {
   gc();
-  spawnSync('true'); // the first child makes room for machine code, which is not to be counted
+  spawnSync('true');
   const now = Number(/^VmSize:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'latin1'))[1]) * 1024;
   assert.strictEqual(spawnSync('prlimit', ['--pid', `${process.pid}`, `--as=${more === Infinity ? 'unlimited' : now + more}:unlimited`]).status, 0);
 }
