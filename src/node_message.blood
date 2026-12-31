@@ -36,31 +36,21 @@ struct MessageWriter {
     is_host: Value
     /// The system has no room for more.
     full: bool = false
-    /// What was allocated since the system was asked last.
-    unasked: u64 = 0
+    /// See `take_spare`.
+    left: u64 = NOT_ASKED
 }
 
-/// So much stays free, and so much may be allocated without asking.
-const SPARE: u64 = 1 << 24
-
-/// Whether a text of `n` characters may be made one piece, which takes memory that stays taken.
-fn MessageWriter.joins(mut w: MessageWriter, n: u64) -> bool needs { Io } {
-    w.unasked += n * 2
-    if w.unasked < SPARE / 2 { return true }
-    if !can_allocate(w.unasked + SPARE) { w.full = true; return false }
-    w.unasked = 0
-    true
-}
-
-/// Whether there is room for `n` more bytes. An allocation that fails would end the process, so the system is asked first when it is a large one.
+/// Whether there is room for `n` more bytes; if not the message is given up (see `can_spare`).
 fn MessageWriter.room(mut w: MessageWriter, n: u64) -> bool needs { Io } {
     let had = w.out.len()
     if had + n <= w.out.cap() { return true }
     if w.full { return false }
-    if std.num.max(had + n, w.out.cap() * 2) < 1u64 << 24 { return true }
+    // (small ones grow as they are written, to twice the size)
+    let next = std.num.max(had + n, w.out.cap() * 2)
+    if next < 1u64 << 24 { w.full = !take_spare(mut w.left, next); return !w.full }
     let least = had + std.num.max(n, 1u64 << 20)
-    // what is left has to do for all that is small
-    let most = if can_allocate(std.num.max(least, had * 2) + SPARE) { std.u64.MAX } else if can_allocate(least + SPARE) { least } else { 0u64 }
+    // (what is left has to do for all that is small)
+    let most = if can_spare(std.num.max(least, had * 2)) { std.u64.MAX } else if can_spare(least) { least } else { 0u64 }
     if most == 0 || !grow_bytes(mut w.out, least, most) { w.full = true; return false }
     w.out.truncate(had)
     true
@@ -101,15 +91,18 @@ fn MessageWriter.seen(w: MessageWriter, o: u32) -> u32 {
 }
 
 /// Gives the next number to an object.
-fn MessageWriter.note(mut w: MessageWriter, o: u32) {
+fn MessageWriter.note(mut w: MessageWriter, o: u32) needs { Io } {
     let n = w.from.len()
+    // (the list and the table grow together, to twice the size)
+    if n == w.from.cap() && !take_spare(mut w.left, n * 48) { w.full = true; return }
     if n == 16 { for i in 0..16 { w.ids.insert(w.from[i], i.to_u32()) } }
     if n >= 16 { w.ids.insert(o, n.to_u32()) }
     w.from.push(o)
 }
 
 fn Vm.write_text(vm: Vm, mut w: MessageWriter, s: u32) needs { Io } {
-    if !w.joins(vm.str_len(s)) { return }
+    // (what is put together stays so)
+    if vm.is_link(s) && !take_spare(mut w.left, vm.str_len(s) * 2) { w.full = true; return }
     let u = vm.chars(s)
     if !w.room(u.len() * 2 + 16) { return }
     let all: u16 = 0
@@ -181,6 +174,7 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
         if of != NONE && !vm.write_value(mut w, .Obj(of), depth + 1)? { return false }
     }
     w.note(o)
+    if w.full { return false }
     let proto = vm.proto_at(i)
     match vm.objs[i].kind {
         .Ordinary => {
@@ -317,6 +311,16 @@ struct MessageReader {
     /// Buffers that came on their own.
     loose: Vec<Value>
     ok: bool = true
+    /// The system has no room for what is in the message.
+    full: bool = false
+    /// See `take_spare`.
+    left: u64 = NOT_ASKED
+}
+
+/// Whether there is room for `n` bytes; if not reading ends.
+fn MessageReader.room(mut r: MessageReader, n: u64) -> bool needs { Io } {
+    if !take_spare(mut r.left, n) { r.ok = false; r.full = true }
+    r.ok
 }
 
 /// Before the bytes of an ArrayBuffer that nobody can change.
@@ -349,7 +353,7 @@ fn Vm.next_word(vm: Vm, mut r: MessageReader) -> u64 {
 }
 
 /// The units of text whose tag was read.
-fn Vm.next_text(vm: Vm, mut r: MessageReader, tag: u8) -> Vec<u16> {
+fn Vm.next_text(vm: Vm, mut r: MessageReader, tag: u8) -> Vec<u16> needs { Io } {
     let n = vm.next_varint(mut r)
     if !r.ok || r.at + n > r.end || tag != 0x22 && (tag != 0x63 || n & 1 != 0) { r.ok = false; return [] }
     let from = r.at
@@ -357,6 +361,7 @@ fn Vm.next_text(vm: Vm, mut r: MessageReader, tag: u8) -> Vec<u16> {
     let b = vm.bufs.data[r.slot.to_u64()][from..from + n]
     let wide = tag == 0x63
     let count = if wide { n / 2 } else { n }
+    if !r.room(count * 2) { return [] }
     let out: Vec<u16> = Vec.with_capacity(count)
     if wide { for i in 0..count { out.push(b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8)) } }
     else { for c in b { out.push(c.to_u16()) } }
@@ -465,7 +470,9 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
         },
         0x41 => {
             let n = vm.next_varint(mut r)
-            if n > r.end - r.at || !can_allocate(n * 16) { r.ok = false; return .Undef }
+            if n > r.end - r.at { r.ok = false }
+            // (they are put together first and moved then)
+            if !r.ok || !r.room(n * 32) { return .Undef }
             let a = vm.new_array([])
             r.objects.push(.Obj(a))
             let elems: Vec<Value> = Vec.with_capacity(n)
@@ -510,8 +517,7 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
         0x42 | IMMUTABLE_TAG => {
             let n = vm.next_varint(mut r)
             if !r.ok || r.at + n > r.end { r.ok = false; return .Undef }
-            // (the library finds the same, and says so)
-            if !can_allocate(n + (1u64 << 20)) { r.ok = false; return .Undef }
+            if !r.room(n) { return .Undef }
             let bytes = vm.bufs.data[r.slot.to_u64()].slice(r.at, r.at + n)
             r.at += n
             let b: Value = if tag == IMMUTABLE_TAG { .Obj(vm.new_immutable(move bytes)) } else { vm.buffer_from(move bytes) }
@@ -600,8 +606,11 @@ pub fn Vm.sys_message(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             if vm.arg(base, argc, 3) is .Obj(l) { for i in 0..vm.array_len(l).to_u64() { loose.push(vm.dense_get(l, i)) } }
             let r = MessageReader { at: off + from + 2, end: off + len, slot, source, hosts: !(proto is .Undef), buffer_proto: proto, loose }
             let v = vm.read_value(mut r, 0)
+            if r.full { fail vm.throw_error(I_ERROR_PROTO, "Unable to deserialize cloned data.") }
             if r.ok { v } else { a0 }
         },
+        // hasRoom(bytes): whether there is memory for so many and some to spare
+        232 => .Bool(can_spare(vm.int_arg(base, argc, 0).to_u64())),
         _ => .Undef,
     }
 }

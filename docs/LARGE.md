@@ -246,6 +246,13 @@ What the main thread's time goes to, and what a helper could take from it at mos
   that is translated, the memory that is written to) and many small steps.
 - **Freeing in large serve**: 5 to 6 %, of which the sweep of texts and `free` of libc are the largest parts with 1 to 2 % each. What looked like twice as much were `read` and `write`, taken for
   what an old address on the stack said.
+- **Waking the pool's threads**, 4 % of the main thread in large serve: each job wakes one, since the threads sleep again before the next job comes. Calling only the first and having each call the
+  next while there is work saved the main thread 10 to 30 % for most groups of small jobs (`stat`, `randomBytes`), but nothing in large serve, and a server that sends files got 1 to 8 % slower on
+  six machines out of six, also where both were built without a profile. Dropped; why it is slower was not found out.
+- **The way to a native function**: `reverse` of an array with one element takes 36 ns, Node 10. Counted with a debugger, one round of such a loop is 644 instructions: 110 are the loop and the call around
+  it, 80 leave machine code and come back, 181 are `jit_through` (which function, may it be called here, its entry in `vm.natives`, realm, result, handles, the collector, whether the code to go back
+  to still stands), 61 find the function by its number, and 207 are `reverse`. A call without leaving machine code could save 150 to 200 (an estimate). But `jit_through` and `call_native` are at
+  most 0.5 % of the main thread in each of the 16 programs measured (serve and loading babel 0.5, large babel 0.4, css, prettier and tsc 0.3), so half of it would bring 0.25 %.
 - **Marking**: less than 3 % of tsc, see "One thread marks" in ARCHITECTURE.md. **Parsing ahead**: see there too; it cost more CPU time than it saved by the clock.
 
 ## What is left
