@@ -13,14 +13,16 @@
 // Kinds that need `strace` (tools/sqlite/crash.js). Afterwards both programs open the files, in turns: all has to be whole and as after the last commit:
 //   kill         the writer is killed exactly at its Nth write, sync, truncation or removal of a file
 //   power        what was not synced before a random moment is there or not, in pieces of 512 bytes, as after a loss of power. The writes are taken from a run of the writer
-// `--writer node` lets Node write in these two: it must do so without a fault, or the test is wrong.
+//   fail         some calls in a row, or one, end with an error (no room, a bad disk), and the writer goes on: each transaction is there or not, for it and for others
+// `--writer node` lets Node write in these three: it must do so without a fault, or the test is wrong.
+// What goes wrong in Node alone by known faults of SQLite, or damages Node's own file while that of bode stays whole, is counted in the last line and is no failure.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'alters', 'kill', 'power'];
+const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'alters', 'kill', 'power', 'fail'];
 const option = (name, or) => { const i = args.indexOf(name); return i < 0 ? or : args.splice(i, 2)[1]; };
 const count = +option('--count', 100), first = +option('--seed', 1) % 1e9, bode = path.resolve(option('--bin', path.join(HERE, '../bode'))), jobs = +option('--jobs', 2), show = +option('--show', 3), writer = option('--writer', 'bode') === 'node' ? process.execPath : bode;
 for (const k of args) if (!known.includes(k)) { console.error(`no such kind: ${k}`); process.exit(2); }
@@ -30,8 +32,16 @@ const run = (file, argv, seconds = 200) => new Promise((resolve) => {
   p.stdout.setEncoding('utf8').on('data', (d) => { out += d; }); p.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
   p.on('error', (e) => { err += e.message; }); p.on('close', (code, signal) => { clearTimeout(t); resolve({ out, err, code, signal }); });
 });
-let bad = 0;
+let bad = 0, faults = 0; const own = [];
 const report = (text) => { if (++bad <= show) console.log(text); };
+
+/** A fault of SQLite 3.54: VACUUM makes the indexes of the new file again and finds a table of TEMP that has the name of the one that is meant. If that has no such columns, or the same values twice, VACUUM fails, else the index is lost. Is this that, and bode right? */
+const tempFault = (want, got) => /^HIDDEN .*VACUUM( o)? -> ((virtual tables may not be indexed|no such column: .+|UNIQUE constraint failed: .+), as before|ok, without the indexes)$/.test(want) && got === want.replace(/ -> .*/, ' -> ok, as before');
+
+/** Whether a line says that a file is damaged. */
+const damaged = (l) => /^DAMAGED |^PRAGMA integrity_check -> .*(\*\*\* in database|missing from index|wrong # of entries|non-unique|malformed)/.test(l);
+/** Has Node damaged its own file, where the two differ first, while that of bode is whole to the end? Then the fault is Node's, and there is nothing to compare from there on. */
+const nodeDamage = (want, got, at) => (damaged(want[at] ?? '') || (/malformed"$/.test(want[at]) && damaged(want.slice(at + 1).find((l) => /^DAMAGED |^PRAGMA integrity_check /.test(l)) ?? ''))) && !got.some(damaged);
 
 /** Ten seeds at a time, each kind with both programs. */
 async function compare(kind, seeds, dir) {
@@ -41,10 +51,16 @@ async function compare(kind, seeds, dir) {
     const [x, y] = await Promise.all([0, 1].map(async (i) => { const d = path.join(dir, `${i}`, 'files'), r = await run(process.execPath, [programs, 'files', d]); fs.rmSync(d, { recursive: true, force: true }); return (r.out + r.err).trimEnd().split('\n'); })), at = x.findIndex((l, i) => l !== y[i]);
     if (at >= 0 || x.length !== y.length) report(`alters, what Node reads in a file:\n  written by Node: ${x[at]}\n  written by bode: ${y[at]}`);
   }
+  if (kind === 'schemas') {
+    const d = path.join(dir, '1', 'files');
+    if (fs.existsSync(d)) for (const l of (await run(process.execPath, [programs, 'files', d]).then((r) => (r.out + r.err).trimEnd().split('\n')))) if (!/^\d+\.db ok /.test(l)) report(`schemas, what Node reads in a file that bode has made with VACUUM: ${l}`);
+    for (const i of [0, 1]) fs.rmSync(path.join(dir, `${i}`, 'files'), { recursive: true, force: true });
+  }
   const parts = (r) => r.out.split('== ').slice(1).map((t) => t.trimEnd().split('\n')), n = parts(a), o = parts(b);
   n.forEach((want, i) => {
-    const got = o[i] ?? [], at = want.findIndex((l, j) => l !== got[j]);
-    if (at < 0 && got.length === want.length) return;
+    const got = o[i] ?? [], at = want.findIndex((l, j) => { if (l === got[j]) return false; if (!tempFault(l, got[j])) return true; faults++; return false; });
+    if (at < 0 && got.length === want.length) { const l = got.find(damaged); if (l) report(`${kind}, seed ${seeds[i]}: both programs damaged their file: ${l}`); return; }
+    if (b.code === 0 && got.length && nodeDamage(want, got, at)) { own.push(`${kind} ${seeds[i]}`); return; }
     report(`${kind}, seed ${seeds[i]}, step ${at}:\n  ${want.slice(Math.max(1, at - 4), at).join('\n  ')}\n  Node: ${want[at]}\n  bode: ${got[at] ?? (b.err.slice(-800) || b.signal || 'nothing')}`);
   });
 }
@@ -115,11 +131,28 @@ async function power(seed, dir) {
   }
 }
 
+const CALLS = { 'pwrite64': 500, 'fsync,fdatasync': 50, 'ftruncate': 10, 'unlink': 8, 'openat': 25, 'pread64': 120, [CHANGES]: 500 };
+let failed = 0;
+// (with a journal in memory Node loses the database too if putting back fails as well, and does not keep two files together: there it is always one error, and one file)
+async function fail(seed, dir) {
+  let x = seed * 48271 % 2147483647 || 1; const rnd = (n) => (x = x * 48271 % 2147483647) % n; rnd(2);
+  const mode = [...MODES, 'MEMORY'][seed % 5], calls = Object.keys(CALLS)[rnd(7)], nth = 1 + rnd(CALLS[calls]), error = calls.startsWith('pwrite64') && rnd(2) ? 'ENOSPC' : 'EIO'; fs.mkdirSync(dir, { recursive: true });
+  await run(process.execPath, [crash, 'new', dir, mode, seed]);
+  // now and then also in the temporary files, which have no name
+  const only = calls === 'pwrite64' && rnd(3) === 0 ? [] : ['a.db', 'a.db-journal', 'a.db-wal', 'b.db', 'b.db-journal'].flatMap((f) => ['-P', path.join(dir, f)]), when = `${nth}..${nth + (seed % 5 === 4 ? 0 : [0, 0, 2, 5][rnd(4)])}`;
+  const r = await run('strace', ['-f', '-qq', '-o', '/dev/null', ...only, '-e', `trace=${calls}`, '-e', `inject=${calls}:error=${error}:when=${when}`, writer, crash, 'go-on', dir, mode, seed]);
+  let said; try { said = JSON.parse(r.out); } catch { said = { bad: [r.err.slice(-600) || r.signal], log: [] }; }
+  if (said.errors) failed++;
+  if (!said.bad.length) { const l = await run(process.execPath, [crash, 'look', dir, '0']), both = !/WAL|MEMORY/.test(mode) && (seed >> 2) % 2 === 0; if (JSON.parse(l.out).slice(0, both ? 2 : 1).some((f) => f.whole !== 'ok' || !said.may.includes(f.n))) said.bad.push(`Node finds ${l.out.trim()}, may be ${said.may}`); }
+  if (said.bad.length) report(`fail, seed ${seed}, ${mode}, ${error} for ${calls} ${when}: ${said.bad[0]}\n  ${said.log.join('\n  ')}`);
+}
+
 const work = [];
 for (const kind of args.length ? args : known) {
-  if (kind === 'kill' || kind === 'power') { const n = Math.ceil(count / (kind === 'kill' ? 1 : 10)); for (let i = 0; i < n; i++) work.push((dir) => ({ kill, power })[kind](first + i, path.join(dir, kind))); }
+  if (['kill', 'power', 'fail'].includes(kind)) { const n = Math.ceil(count / (kind === 'power' ? 10 : 1)); for (let i = 0; i < n; i++) work.push((dir) => ({ kill, power, fail })[kind](first + i, path.join(dir, kind))); }
   else for (let i = 0; i < count; i += 10) work.push((dir) => compare(kind, Array.from({ length: Math.min(10, count - i) }, (_, j) => first + i + j), path.join(dir, kind)));
 }
 try { await Promise.all(Array.from({ length: jobs }, async (_, i) => { while (work.length) await work.shift()(path.join(tmp, `${i}`)); })); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
-console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'} (--seed ${first})`);
+if (failed) console.log(`fail: an error reached ${failed} programs`);
+console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'}${faults ? `, ${faults} times VACUUM went wrong in Node by a fault of SQLite with TEMP tables` : ''}${own.length ? `, ${own.length} times Node damaged its own file (${own.join(', ')})` : ''} (--seed ${first})`);
 process.exitCode = bad ? 1 : 0;
