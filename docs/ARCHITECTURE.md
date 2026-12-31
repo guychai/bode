@@ -1188,6 +1188,7 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
+  In Japanese, ICU contradicts itself where two texts share a voicing mark and a voiced iteration mark (ヾ, ゞ) follows it in one of them; bode gives the order that ICU gives to both taken apart, and the tool counts these.
 - **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
 - **Usual numbers** go a short way: `formatSimple` in `number.js` writes those without an exponent for the kinds where only digits, groups and what stands around them count; what stands around is
