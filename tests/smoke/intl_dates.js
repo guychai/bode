@@ -1,0 +1,46 @@
+'use strict';
+// How languages write dates and times: the patterns for what is asked for, styles, hours, calendars and ranges, as Node has them.
+const day = 1709219045678, all = { timeZone: 'UTC' };
+const show = (locale, options, ...times) => {
+  const f = new Intl.DateTimeFormat(locale, { ...all, ...options });
+  console.log(`${locale} ${JSON.stringify(options)}: ${times.length > 1 ? f.formatRange(...times) : f.format(times[0] ?? day)}`);
+};
+const styles = ['full', 'long', 'medium', 'short'];
+for (const locale of ['en', 'en-GB', 'de', 'fr', 'es', 'ja', 'zh-Hant', 'ko', 'ar-EG', 'fa', 'he', 'hi', 'ru', 'th', 'lv', 'sr', 'pa-Arab', 'ckb', 'ku-IQ', 'am', 'yue-Hans']) {
+  for (const style of styles) show(locale, { dateStyle: style, timeStyle: style });
+  show(locale, { month: '2-digit', day: '2-digit' });
+  show(locale, { year: 'numeric', month: 'long', weekday: 'short' });
+  show(locale, { hour: 'numeric', minute: '2-digit', dayPeriod: 'long' });
+  show(locale, { era: 'short', year: '2-digit', month: 'narrow' });
+  show(locale, { minute: 'numeric', second: 'numeric', fractionalSecondDigits: 2 });
+  show(locale, { day: 'numeric', hour: '2-digit', timeZoneName: 'longOffset' });
+}
+for (const hours of [{}, { hour12: true }, { hour12: false }, { hourCycle: 'h11' }, { hourCycle: 'h24' }]) for (const locale of ['en', 'de', 'ja-JP', 'el', 'en-u-hc-h23', 'fr-u-hc-h12']) {
+  for (const time of [day, 0]) show(locale, { hour: 'numeric', minute: 'numeric', ...hours }, time);
+  show(locale, { timeStyle: 'medium', ...hours });
+  console.log(new Intl.DateTimeFormat(locale, { hour: 'numeric', ...hours }).resolvedOptions().locale, new Intl.DateTimeFormat(locale, { hour: 'numeric', ...hours }).resolvedOptions().hourCycle);
+}
+for (const calendar of ['buddhist', 'chinese', 'coptic', 'dangi', 'ethioaa', 'ethiopic', 'hebrew', 'indian', 'islamic-civil', 'islamic-tbla', 'islamic-umalqura', 'iso8601', 'japanese', 'persian', 'roc']) for (const locale of ['en', 'de', 'ja', 'he', 'ar', 'haw']) {
+  show(locale, { calendar, dateStyle: 'long' });
+  show(locale, { calendar, dateStyle: 'short' });
+  show(locale, { calendar, year: 'numeric', month: 'short', era: 'short' }, -3e12);
+  show(locale, { calendar, year: 'numeric', month: 'long' }, day, day + 1e10);
+}
+for (const locale of ['en', 'de', 'ja', 'zh', 'es', 'bg', 'tok']) for (const [options, ...lengths] of [
+  [{}, 0, 1e6, 1e8, 1e10, 1e11], [{ dateStyle: 'long' }, 1e8, 1e10, 1e11], [{ dateStyle: 'medium', timeStyle: 'short' }, 1e3, 1e6, 2e7, 1e10], [{ hour: 'numeric', minute: 'numeric' }, 1e6, 3e7, 1e8],
+  [{ hour: 'numeric', timeZoneName: 'shortOffset' }, 1e7, 1e10], [{ month: 'short', day: 'numeric' }, 1e8, 1e10, 1e11], [{ year: 'numeric' }, 1e8, 1e11], [{ weekday: 'long' }, 1e8, 1e10], [{ hour: '2-digit', hour12: false, second: '2-digit' }, 1e4, 1e7],
+]) for (const length of lengths) show(locale, options, day, day + length);
+const parts = (locale, options, a, b) => console.log(locale, new Intl.DateTimeFormat(locale, { ...all, ...options }).formatRangeToParts(a, b).map((p) => `${p.type}=${p.value}(${p.source[0]})`).join(' '));
+parts('en', { dateStyle: 'medium' }, day, day + 1e10);
+parts('en', { dateStyle: 'medium' }, day, day);
+parts('de', { hour: 'numeric', minute: 'numeric', day: 'numeric', month: 'long' }, day, day + 1e7);
+parts('ja-u-ca-japanese', { dateStyle: 'full' }, 1.55e12, 1.56e12);
+
+// numbers in letters, first years, and years before the first one
+for (const time of [-6.2e13, -5e13, -1e13, 1e12, 1.72e12, 7.3e12]) for (const locale of ['he-u-ca-hebrew', 'ja-u-ca-japanese', 'zh-Hant-HK-u-ca-chinese', 'fa', 'ar-SA-u-ca-islamic-umalqura', 'en-u-ca-roc', 'en-u-ca-iso8601']) if (!/chinese/.test(locale) || time === 1e12) show(locale, { dateStyle: 'long' }, time);
+
+const zoned = Temporal.ZonedDateTime.from('2024-02-29T15:04:05.678+01:00[Europe/Berlin]');
+for (const locale of ['en', 'de', 'ja']) for (const value of [zoned, zoned.toPlainDateTime(), zoned.toPlainDate(), zoned.toPlainTime(), zoned.toInstant()]) {
+  console.log(value.toLocaleString(locale, { timeZone: value === zoned ? undefined : 'UTC' }));
+  if (value !== zoned) console.log(value.toLocaleString(locale, { timeZone: 'UTC', ...(value.day === undefined && value.hour !== undefined ? {} : { dateStyle: 'long' }) }));
+}
