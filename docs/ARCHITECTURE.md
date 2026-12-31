@@ -792,6 +792,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   - Parts of 64 KB and more are lists of bytes of their own in the queue: what was moved, or serialized for this message only, changes hands without a copy, other bytes are copied once, by the sender.
   - Without memory for a message its sender gets a `DataCloneError`, and nothing of it has been detached or sent. If only the receiver lacks it, `messageerror` comes instead of the message. Sizes
     are asked for before they are allocated (`can_allocate`, from 16 MB on), as an allocation that fails ends the process; smaller ones still do that.
+    Texts and messages go further (`can_spare`): they ask from 64 KB on and leave 16 MB for all that does not ask. What goes on taking memory in pieces, as when texts are put
+    together for a message or for JSON, counts them and asks once for 8 MB (`take_spare`), since asking takes 4 µs. `postMessage`, `structuredClone`, `v8.serialize`,
+    `v8.deserialize`, `JSON.stringify` and `buffer.toString()` (from 1 MB on) then throw, where Node ends. Objects, arrays, and texts joined elsewhere still end the process.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
   - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
