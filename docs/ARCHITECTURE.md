@@ -209,7 +209,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
 - **Captured variables** live in an environment, all others in registers. `names.blood` finds out which are captured: a name counts only for
   the functions around one that does not bind it itself, or minified code, which has the same few names everywhere, would have
   environments everywhere, and a new one in each round of a loop. The parser notes for each name in how many functions and classes the deepest variable
-  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`names_below`, `is_once`).
+  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`know_depths`, `is_once`).
+  There is one table of that for the whole program: a list for each function would cost functions times names, which bundles have thousands of.
 - **Parsing** is a large part of every program that loads much, so a token costs a few comparisons: names, spaces and comments are read in one go, and keywords are the first
   names of the pool, so that they are told by number. A node takes 24 bytes (`ast.blood`).
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
@@ -562,6 +563,8 @@ nothing else could run in between, nobody can tell whether that happened, so the
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
 - `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
+- The state of a DisposableStack is held by classes that all realms share (`I_STACK_HOLDERS`, made in the first), so that the methods of one context work with the stacks of another, as with all
+  other objects that have an inner state.
 - A context made with `microtaskMode: 'afterEvaluate'` has a queue of its own (`Realm.own_jobs`), drained after each of its scripts. A job goes where its function belongs to, bound functions
   and proxies followed to the end (`realm_behind`); without a function for the outcome to that of the other handler, else to the realm at work, which is therefore set before each job (`drain_jobs`).
   `WORDS_APART` says that there is such a realm; without one nothing of this is asked. `tests/smoke/contexts_own_jobs.js` compares with Node.
@@ -599,6 +602,8 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
 - `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
 - `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
+- `var a = delete a` in a sloppy `eval`: the value goes where `a` was found before the right side ran, and makes the variable anew there. V8 looks for the name again and assigns to one outside.
+  `tools/scopefuzz.mjs`, which compares hot functions with `eval`, `with` and `arguments`, leaves that out.
 
 **Strict parts of sloppy functions.** All of a class is strict, also what it extends and the computed keys of its members, which belong to the code of the function around it. There the compiler (`FnState.head`)
 puts `Op.Strictly` before each instruction that asks whether its function is strict; the interpreter does both as one. Ordinary code has none of that.
@@ -805,6 +810,9 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
   has all of them and there is nothing unusual about them, and gives the strings of the message before where the bytes are the same: a
   client sends the same names, and mostly the same values, each time. For anything else it does nothing, and the scanner begins at the same
   place. `sys.headText` likewise writes the head of an answer whose headers are plain texts and integers.
+- **Heads that come again.** A client on an open connection sends the same headers each time, and only the first line differs. The last eight sets of headers are kept as bytes
+  with what was made of them (`KeptHead`): one comparison of memory replaces reading them. The array of headers is still a new one for each message, as programs may change it. Where
+  no head comes a second time, only each sixteenth is kept, so nothing is paid for it.
 - **Idle connections** keep one timer object each, which is set again and again instead of being made anew.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
@@ -1185,6 +1193,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 `Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` have
 `Intl` and `WebAssembly` of their own: `lib/internal/context_library.js` runs in the realm of the context and loads these modules there
 again when they are first needed. Tables stay those of the main realm, and so do the objects that `internal/shared_objects.js` knows.
+The other way round, `Realm.temporal_locale` is the function behind `toLocaleString` of a context's Temporal objects, so that its errors are the context's own.
 Such modules may use nothing but names of the language, as `Buffer` and the timers do not exist there; `tools/lint_lib.mjs` looks.
 
 - **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
@@ -1224,6 +1233,7 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
+  The first way is there in machine code too (`jit_shared_collate`): it goes on from where the texts differ first, and gives everything that is not plain ASCII, or is a digit that counts as a number, back to the native.
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
   In Japanese, ICU contradicts itself where two texts share a voicing mark and an iteration mark or a long mark (ゝ, ヾ, ー) follows it in one of them; bode gives the order that ICU gives to both taken apart, and the tool counts these.
 - **Segmenter:** the rules of UAX 29, for words
@@ -1308,15 +1318,22 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   A commit first waits until nobody reads any of the files. If that takes too long nothing has happened yet, and `COMMIT` can be tried again;
   if a write fails later, what was written goes back into each file, from its journal or from memory. So several attached files change together or not at all, except with a log, as in SQLite.
 - **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
-  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). One call of a native binds, runs and gives the result.
+  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). A `Vdbe` lies in a list of one, so that only a handle moves. One call of a native binds, runs and gives the result.
 - **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
-  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it.
+  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it. Entries of indexes do the same: `NoConflict` and `Found` note the key (`NEAR_KEY`),
+  and the `IdxInsert` of the same registers goes there. The free bytes of a page are counted, with the checks of its free blocks, once after it was read (`Page.free`); `new_cell` and `drop_cell` keep the number.
+- **Many rows are changed in one pass** (`Where.one_pass` 2), as in SQLite and in its order: the loop goes on from where `Insert` or `Delete` leaves its cursor, on the row or with its key. Not if the index of the loop
+  changes, nor with triggers, foreign keys or a subquery in `WHERE`: then the rowids are collected first. `DISTINCT` over an index with long runs of the same value searches for the next one (`Gen.told_by`).
 - **Registers are written in place.** A `Val` that a function gives back goes through the memory in parts and is read in one piece, which the processor waits for; so `Conn.column` gets the register and writes there.
 - **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
   a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
   database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
-- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
-  Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
+- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible, and `EXPLAIN QUERY PLAN` gives the same lines but for rare cases
+  (`tests/smoke/sqlite_plans.js`). It has no `STAT4`, and filters (`Filter`, `FilterAdd`) only before automatic indexes and sets of `IN`.
+- **A large row** is read only as far as somebody asks: `load_row` takes the beginning, `Conn.column` the rest of what it needs (`Bt.data_at`), and `length()`, `typeof()` and `IS NULL` of a
+  column do not read it at all (`COL_*` in `p5` of `Column`). So `row` may be shorter than `size`; whoever needs the whole record calls `Conn.whole_row`.
+  A record that lies in one page as a whole is not copied at all: `VCur.direct` says where in the page it begins, and `Conn.in_page` whether that still holds. Whoever reads columns asks `Conn.look` first.
+- **`ORDER BY` with `LIMIT`** keeps only the rows that can still be among the first (`SorterRoom`), and computes the columns of a row only if it is kept.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
   securely merges everything. FTS4's automerge joins whole levels. SQLite reads all of it, and the other way round.
 - **Not there**: extensions in C (`loadExtension()` fails), shared cache of databases in memory, the `memdb` VFS, and
@@ -1324,7 +1341,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
 - **Damaged files** are input like any other. A record is only read through what checks its header against the size of its cell
-  (`VCur.whole()` in `src/sql/vm.blood`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
+  (`VCur.find_col()` and `Bt.data_at()`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
   "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
   repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
   Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses. A page below a root that has no cells is damage too:
@@ -1373,6 +1390,8 @@ string builtins, promise integration). `sys` ids 300 to 339.
 - **Memories** are ordinary buffers, without the guard pages V8 reserves; `memory.grow` moves them and detaches
   the old ArrayBuffer. A shared memory gets room for its maximum, or as much as there is, when it is first
   sent to a worker, and its length lies beside it for all threads to see. `memory.buffer` compares its length with that each time.
+  A SharedArrayBuffer keeps the length that it was made with (`buffer_max`), also where machine code makes views of it (`jit_new_view`).
+- **What JavaScript may hold.** Caught exceptions (`exnref`) get neither out of tables and globals nor into them. `sys.wasmRefusal` says in V8's words why a value does not fit a type.
 - **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
   exports are live, and `wasm:js-string` and imported string constants work as in Node.
 - **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
@@ -1407,7 +1426,8 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 - **What stays with `wasm_ext`**: making objects, atomic operations other than loads, bulk operations, exceptions, memories after the first, casts to abstract types, a few vector
   instructions.
 - **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `always,small` has room for a few functions only, `BODE_JIT=log` tells what is compiled.
-  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found. `node tools/wasmdamage.mjs` does so with damaged modules of the suite.
+  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found. `node tools/wasmdamage.mjs` does so with damaged modules of the suite,
+  `node tools/wasmgcfuzz.mjs` with structs, arrays, casts and references that JavaScript holds and lets go, while the collector overwrites what it frees.
   Node runs with `--liftoff-only` there: V8's optimizing compiler joins equal calls, and its stack traces name the wrong one of them.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
@@ -1746,7 +1766,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
-  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables have little room.
 - **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
   `need` ends the program if the image is not used, `check` compares the tables, those of each thread as well, with a sum of those that were written.
@@ -1955,6 +1975,9 @@ run then, so nobody sees the order. At the first of anything else it gives up, a
 **Short ways and hooks.** Each short way for a method of the library relies on hooks that a program may change: the iterator of a prototype, `next`, `Symbol.species`, `Symbol.toPrimitive`, own properties, a
 subclass. `tests/smoke/changed_hooks.js` has a table of uses and changes all of these for each, before and after the code is warm. A new short way belongs into its table.
 
+**Keys that are worked out.** `o[k]` and `k in o` share one search (`find_key`, `look_for_key`). It gives the place of a value, or 0 with the getter that it met in `WORDS_GETTER`: `o[k]` calls that from
+machine code as `o.name` does, and `k in o` knows that there is something. 0 without a getter is for the interpreter: setters alone, proxies and exotic objects in the chain.
+
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
@@ -2078,6 +2101,9 @@ and hold an object are pinned as they are met (`jit_fix_global`), and are consta
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
+In a round of such a loop as little as possible may be asked anew. That the list is an array and the callback this closure holds until somebody assigns to the variable, so versions of the code inside a
+loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
+what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
@@ -2178,6 +2204,9 @@ another shape or key the code goes on in a piece that knows all that was known b
 
 **Computed keys in literals** (`DefineElem`). A constant name or a symbol that is mostly the same becomes a property like one that is written out (`jit_define_known`). Other names, and those behind a computed one, since
 the shape is not known from there on, go by the table of places, which the interpreter fills for them (`jit_note_place`), but not where an assignment would meet a setter: a literal defines, it does not assign.
+
+**Searches that the table does not know.** The interpreter fills the table of places, but a program that is hot no longer asks it. So a search among the few names of an ordinary object enters what it finds itself
+(`jit_shared_enter`), and `hasOwnProperty` looks there first, as who asks it mostly reads that property next. Small dictionaries without a prototype (listeners, headers) have no shape to go by; their names are compared one by one (`jit_shared_dictionary`).
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.

@@ -89,6 +89,11 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     }
     vm.jit.order = a.here()
     vm.jit_shared_order(mut a)
+    a.align()
+    let table = a.here()
+    for i in 0..128u64 { a.data(ASCII_ORDER[i]) }
+    vm.jit.collate = a.here()
+    vm.jit_shared_collate(mut a, table)
     vm.jit.number = a.here()
     vm.jit_shared_number(mut a)
     vm.jit.seek = a.here()
@@ -2093,6 +2098,163 @@ priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     a.pop(RDI)
     a.pop(RSI)
     a.ret()
+}
+
+/// `compare_ascii` for the strings eax and edx: rax is their order, or 2 if there is something else than ASCII to look at. rcx is `collate_ways` of the key. `table` is
+/// the address of `ASCII_ORDER`. Changes rcx and rdx as well, nothing else.
+priv fn Vm.jit_shared_collate(vm: Vm, mut a: Asm, table: u64) {
+    let l = vm.jit.layout
+    let saved = [RSI, RDI, R8, R9, R10, R11, RBX, RCX]
+    for r in saved { a.push(r) }
+    for r in [RAX, RDX] { a.mov32(r, r); a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
+    a.load32(R8, mem(RAX, l.s_len.to_i32()))
+    a.load32(R9, mem(RDX, l.s_len.to_i32()))
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    text_units(mut a, l, vm.jit.flat, RDI, RDX)
+    let (words, single, differ, next, letters, no, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    // where they differ first
+    a.mov(RCX, R8)
+    a.cmp(R9, R8)
+    a.cmov(CC_L, RCX, R9)
+    a.xor32(R10, R10)
+    a.bind(words)
+    a.lea(R11, mem(R10, 4))
+    a.cmp(R11, RCX)
+    a.jcc(CC_A, single)
+    a.load64(RAX, mem_x(RSI, R10, 1, 0))
+    a.cmp_m(RAX, mem_x(RDI, R10, 1, 0))
+    a.jcc(CC_NE, single)
+    a.mov(R10, R11)
+    a.jmp(words)
+    a.bind(single)
+    a.cmp(R10, RCX)
+    a.jcc(CC_AE, differ)
+    a.load16(RAX, mem_x(RSI, R10, 1, 0))
+    a.cmp16_m(RAX, mem_x(RDI, R10, 1, 0))
+    a.jcc(CC_NE, differ)
+    a.add_i(R10, 1)
+    a.jmp(single)
+    a.bind(differ)
+    let far = a.label()
+    a.imm(RAX, 0)
+    a.cmp(R8, R9)
+    a.jcc(CC_NE, far)
+    a.cmp(R10, R8)
+    a.jcc(CC_E, out)
+    a.bind(far)
+    // (what is before it may be read together with a mark)
+    let good = a.label()
+    a.test(R10, R10)
+    a.jcc(CC_E, good)
+    a.cmp16_mi(mem_x(RSI, R10, 1, -2), 0x300)
+    a.jcc(CC_AE, no)
+    a.bind(good)
+    a.imm(RCX, table.cast_signed())
+    a.xor32(RBX, RBX)
+    let round = a.label()
+    a.bind(round)
+    for (to, units, len) in [(RAX, RSI, R8), (RDX, RDI, R9)] {
+        let ended = a.label()
+        a.xor32(to, to)
+        a.cmp(R10, len)
+        a.jcc(CC_AE, ended)
+        a.load16(to, mem_x(units, R10, 1, 0))
+        a.cmp32_i(to, 128)
+        a.jcc(CC_AE, no)
+        a.load8(to, mem_x(RCX, to, 0, 0))
+        a.test(to, to)
+        a.jcc(CC_E, no)
+        a.bind(ended)
+    }
+    a.mov32(R11, RAX)
+    a.xor32(R11, RDX)
+    a.jcc(CC_NE, letters)
+    a.test(RAX, RAX)
+    a.jcc(CC_NE, next)
+    // both ended: the case decides, if it counts
+    a.mov(RAX, RBX)
+    a.cmp8_mi(mem(RSP, 0), 0)
+    a.jcc(CC_NE, out)
+    a.imm(RAX, 0)
+    a.jmp(out)
+    a.bind(letters)
+    a.and32_i(R11, 127)
+    let decides = a.label()
+    a.jcc(CC_NE, decides)
+    a.test(RBX, RBX)
+    a.jcc(CC_NE, next)
+    a.cmp(RAX, RDX)
+    a.setcc(CC_AE, RBX)
+    a.lea(RBX, mem_x(RBX, RBX, 0, -1))
+    a.bind(next)
+    a.add_i(R10, 1)
+    a.jmp(round)
+    // (a mark behind it could make another letter of it)
+    a.bind(decides)
+    a.add_i(R10, 1)
+    for (units, len) in [(RSI, R8), (RDI, R9)] {
+        let ended = a.label()
+        a.cmp(R10, len)
+        a.jcc(CC_AE, ended)
+        a.cmp16_mi(mem_x(units, R10, 1, 0), 128)
+        a.jcc(CC_AE, no)
+        a.bind(ended)
+    }
+    a.and32_i(RAX, 127)
+    a.and32_i(RDX, 127)
+    // digits that are numbers, `is_digit_rank`
+    let letters_all = a.label()
+    a.cmp8_mi(mem(RSP, 1), 0)
+    a.jcc(CC_E, letters_all)
+    for r in [RAX, RDX] {
+        a.lea(R11, mem(r, -34))
+        a.cmp32_i(R11, 10)
+        a.jcc(CC_B, no)
+    }
+    a.bind(letters_all)
+    a.cmp(RAX, RDX)
+    a.setcc(CC_AE, RAX)
+    a.lea(RAX, mem_x(RAX, RAX, 0, -1))
+    a.jmp(out)
+    a.bind(no)
+    a.imm(RAX, 2)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// What `jit_shared_collate` has to know of a key: 1 if the case counts, and 0x100 if digits are numbers.
+priv fn collate_ways(key: u64) -> i64 { (if key & COLL_STRENGTH >= COLL_VARIANT { 1i64 } else { 0i64 }) | (if key & COLL_NUMERIC != 0 { 0x100i64 } else { 0i64 }) }
+
+/// The order of the texts in slots `x` and `y` by the rules of `key`, a constant, or of the key in slot `k`: the result of a call with `pops` operands. NONE, with nothing done
+/// but checks, if it is to be called: for texts other than ASCII and for rules that need tables.
+pub fn Vm.jit_collate(mut vm: Vm, mut c: Jc, base: u64, id: u32, x: u64, y: u64, key: u64, k: u64, pops: u64) -> u32 needs { Units } {
+    if key & COLL_PLAIN == 0 || c.noted(JR_TYPE) >= 3 { return NONE }
+    if c.guess(x) != TY_STR || c.guess(y) != TY_STR { return NONE }
+    // (two that differ in other letters say that most do)
+    let v = if c.slots[x].at == AT_CONST { c.slots[x].k } else { c.slots[x].hint }
+    let w = if c.slots[y].at == AT_CONST { c.slots[y].k } else { c.slots[y].hint }
+    if v is .Str(s) && w is .Str(t) && s != t && compare_ascii(vm.chars(s), vm.chars(t), text_difference(vm.chars(s), vm.chars(t)), key | COLL_LETTERS) == 2 { return NONE }
+    if !c.need_native(base, id) || (k != NO_OPERAND && !c.need_int(k)) || !c.need(x, TY_STR) || !c.need(y, TY_STR) { return NONE }
+    let d = c.take()
+    let r = if k == NO_OPERAND { NO_REG } else { c.reg(k) }
+    let (s, t) = (c.reg(x), c.reg(y))
+    let slow = c.other_way()
+    if k == NO_OPERAND { c.a.imm(RCX, collate_ways(key)) } else {
+        // another key may come by; one that says the same is as good
+        c.a.mov32(RAX, r)
+        c.a.and32_i(RAX, (COLL_PLAIN | COLL_NUMERIC | COLL_STRENGTH).to_i32())
+        c.a.cmp32_i(RAX, (key & (COLL_PLAIN | COLL_NUMERIC | COLL_STRENGTH)).to_i32())
+        c.a.jcc(CC_NE, slow)
+        c.a.imm(RCX, collate_ways(key))
+    }
+    c.a.mov32(RAX, s)
+    c.a.mov32(RDX, t)
+    c.a.call_to(c.collate)
+    c.a.cmp_i(RAX, 2)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(d, RAX)
+    c.done_int(pops, d, 8)
 }
 
 /// So long a text of digits and a point is a number that fits in 63 bits, times a power of ten.

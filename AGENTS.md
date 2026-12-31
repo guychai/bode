@@ -100,6 +100,7 @@ node tools/promisefuzz.mjs --count 100                    # random programs of p
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
+node tools/wasmgcfuzz.mjs --count 60                      # random modules with structs, arrays, casts and references that JavaScript holds, likewise, also while the collector overwrites what it frees; after changes of the garbage-collected part of WebAssembly
 node tools/wasmdamage.mjs --count 30                      # the modules of WebAssembly's suite with bytes changed and hostile imports, likewise; after changes of the checks of modules, or of the JavaScript side
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
 node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
@@ -112,6 +113,8 @@ node tools/leaktest.mjs                                   # does 150 small thing
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/exittest.mjs                                   # what leaves machine code each time and never gets better code, which only takes time and fails no other test; what stays so is in tests/exits/stays.txt with the reason; after changes of the JIT
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
+node tools/answerfuzz.mjs --count 5 --cases 100           # servers that answer fetch and http.request with damaged, doubled, early and lying messages on kept connections, likewise; "WRONG" must never be there: a request got what was not for it; after changes of lib/internal/fetch/ or lib/_http_client.js
+node tools/wsfuzz.mjs --count 5 --cases 200               # frames of WebSocket and streams of EventSource as a hostile server sends them, likewise; after changes of lib/internal/fetch/
 node tools/h2fuzz.mjs --count 20                          # frames of HTTP/2 as a hostile peer sends them, likewise; after changes of src/h2_*.blood or lib/internal/http2/
 node tools/tlsfuzz.mjs --count 5 --cases 100              # a man in the middle who damages TLS connections, likewise; "WRONG" must never be there; after changes of lib/internal/tls/ or src/tls_record.blood
 node tools/apifuzz.mjs --count 20                         # built-in functions with hostile arguments, which detach, shrink, freeze and throw while a function works, likewise
@@ -129,6 +132,7 @@ node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a 
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+node tools/scopefuzz.mjs --count 100                      # hot functions with sloppy `eval`, `with`, `arguments` and closures whose scopes change late, likewise; after changes of scopes, names or `arguments`
 node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 
