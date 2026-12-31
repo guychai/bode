@@ -2030,6 +2030,8 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
 - *Property access where many shapes arrive*: 64 to 93 % of the looks into `vm.jit.places` come from places that met more than 8 shapes, and 99.6 to 99.9 % of them find their entry. A loop that reads one
   property of 2 to 32 shapes takes 2.0 ns a round, of one shape 1.7 (Node 0.9 to 3.9, and 0.7). All instructions of properties together are roughly 13 % of the time in eslint, babel and prettier and 6 %
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
+- *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
+  of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
 
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
