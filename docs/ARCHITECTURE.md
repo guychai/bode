@@ -1518,6 +1518,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
   The engine names functions and scripts there (`profile_label`, `profile_file`), as V8 does in profiles and nowhere else: scripts as they were loaded, whatever a comment says.
+  A sample belongs to what goes on when it comes due: to a wait of the event loop only if it does so within it, and a collection has one if it is long. None of the two
+  counts as the last one, or a program that often waits for a moment would have next to none of its own.
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
 - **`node inspect`** is `lib/internal/debugger/`, a client like any other.

@@ -19,9 +19,11 @@ pub struct Profiler {
     /// The block of memory shared with the thread that says when a sample is due, 0 if there is none.
     clock: u64 = 0
     cpu: bool = false
-    /// Nanoseconds between samples; when the last one was due; safepoints since the clock was read.
+    /// Nanoseconds between samples; when the last one was taken that was none of a wait or a collection; when the event loop began to wait; safepoints since the clock
+    /// was read.
     interval: u64 = 1000000
     last: u64 = 0
+    waits: u64 = 0
     ticks: u32 = 0
     nodes: Vec<ProfileNode> = []
     index: Map<u64, u32> = Map.new()
@@ -70,8 +72,16 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
         vm.sample_allocations()
     }
     if vm.allocs >= vm.pages.next && !vm.stop_only() {
+        let from = std.perf.now_ns()
         vm.collect(GC_AUTOMATIC)
-        if vm.prof.cpu && std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.add_sample(vm.child_node(vm.node_at_root(), PN_GC), NONE) }
+        vm.lower_threshold()
+        if vm.prof.cpu {
+            // a long one has a sample, from its begin to the next one; and what came due meanwhile, which the collector has overwritten, is there at once
+            let now = std.perf.now_ns()
+            if now - from >= vm.prof.interval / 2 { vm.add_sample_of(vm.child_node(vm.node_at_root(), PN_GC), NONE, from) }
+            if now - vm.prof.last >= vm.prof.interval { vm.gc_threshold = 0 }
+        }
+        return
     }
     vm.lower_threshold()
 }
@@ -146,13 +156,10 @@ priv fn Vm.profile_node(mut vm: Vm) -> u32 {
     at
 }
 
-priv fn Vm.add_sample(mut vm: Vm, node: u32, place: u32) { vm.add_sample_of(node, place, std.perf.now_ns()) }
-
 pub fn Vm.add_sample_of(mut vm: Vm, node: u32, place: u32, now: u64) {
     vm.prof.samples.push(node)
     vm.prof.times.push(now.to_f64())
     vm.prof.places.push(place)
-    vm.prof.last = now
 }
 
 pub fn Vm.sample_cpu(mut vm: Vm) {
@@ -178,7 +185,8 @@ pub fn Vm.sample_soon(mut vm: Vm) { if std.perf.now_ns() - vm.prof.last >= vm.pr
 
 pub fn Vm.sample_now(mut vm: Vm) {
     let (node, place) = vm.sample_place()
-    vm.add_sample(node, place)
+    vm.prof.last = std.perf.now_ns()
+    vm.add_sample_of(node, place, vm.prof.last)
 }
 
 /// What runs now: the node, and the position in the source or NONE.
@@ -193,11 +201,29 @@ pub fn Vm.sample_place(mut vm: Vm) -> (u32, u32) {
     (node, place)
 }
 
-/// The event loop is about to wait, or has waited. Addons get no more of these samples than of others.
-pub fn Vm.sample_idle(mut vm: Vm) needs { Io } {
+/// The event loop is about to wait (`begins`), or has waited. A sample belongs to what goes on when it comes due: a wait gets those that did so in it, and none that would
+/// make the next one of JavaScript seem to come too soon. (A server waits many thousand times a second.)
+pub fn Vm.sample_idle(mut vm: Vm, begins: bool) needs { Io } {
+    let asked = vm.prof.clock != 0 && vm.gc_threshold == 0
+    if asked { vm.lower_threshold() }
+    if begins {
+        if asked { if vm.prof.addons > 0 { vm.sample_signalled() } else { vm.sample_now() } }
+        vm.prof.waits = std.perf.now_ns()
+        return
+    }
+    let (from, now) = (vm.prof.waits, std.perf.now_ns())
+    let long = now - from >= vm.prof.interval
+    if !asked && !long { return }
     let root = vm.node_at_root()
     let node = vm.child_node(root, PN_IDLE)
-    if vm.prof.addons == 0 { vm.add_sample(node, NONE) } else if std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.sample_with_signal(node, NONE) }
+    if vm.prof.addons > 0 {
+        let last = vm.prof.last
+        vm.sample_with_signal(node, NONE)
+        vm.prof.last = last
+        return
+    }
+    if long { vm.add_sample_of(node, NONE, from) }
+    vm.add_sample_of(node, NONE, now)
 }
 
 // The block, in words: whether the thread is to go on, to end, or has ended; the address of `vm.gc_threshold`; ns between samples.
