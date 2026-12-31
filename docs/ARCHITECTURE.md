@@ -2512,7 +2512,7 @@ index of `Array.prototype`. The same holds for all that runs without being asked
 `lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for a single descriptor, and with more it lets the
 kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. It tells in the order in which they became
 ready, and programs depend on that: whether a socket has ended or a file was read first decides whether a stream writes into a closed connection.
-So what is watched again and again, as the event of the thread pool, stays in the list (`restFd`), as one that is added anew comes last. `watchFd` and
+So what is watched again and again, as the event of the thread pool, stays in the list (`restFd`), as one that is added anew comes last, and so does a stream that is not read from for now, until the kernel tells of it. `watchFd` and
 `unwatchFd` note what has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
 A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched; they are then told in the order in which they
 came. Messages of other processes come after streams and sockets (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
