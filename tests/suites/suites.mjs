@@ -284,7 +284,7 @@ export const SUITES = {
   chownr: { version: '3.0.0', repo: 'isaacs/chownr', commit: '8b9800ac5fe4da0b58bffc9c66dd618f0721472d', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   jackspeak: { version: '4.2.3', repo: 'isaacs/jackspeak', commit: 'a58b42f39e2fb04b28b8169005a5ddbc3302730e', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'foreground-child': { version: '4.0.3', repo: 'tapjs/foreground-child', commit: 'de12a3009f838474c389f9ff26db0f1804fd3c01', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
-  minizlib: { version: '3.1.0', repo: 'isaacs/minizlib', commit: 'ccedc7697b72cad5543aa1690a4f9d04e083b1cc', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  minizlib: { version: '3.1.0', repo: 'isaacs/minizlib', commit: 'ccedc7697b72cad5543aa1690a4f9d04e083b1cc', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   ini: { version: '7.0.0', repo: 'npm/ini', commit: '847941ced4fb8465f0ccb383fd8b15c7e5aa09fc', run: [['tap', '--reporter=tap', '--no-coverage']] },
   'path-scurry': { version: '4.1.8', repo: 'isaacs/path-scurry', commit: 'db9a5860f8635adbe9e8b307e5e0bcc57e812a97', run: UBQ, marks: UBQ_MARKS },
   sax: { version: '2.0.1', repo: 'isaacs/sax-js', commit: '9b2f313f77bcbccf653b9cc3d93d319762d5170a', prepare: [['npm', 'run', 'build']], run: UBQ, marks: UBQ_MARKS },
