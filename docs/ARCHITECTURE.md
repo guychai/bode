@@ -780,6 +780,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
   them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
   message and are not written into the frame. A message only waits (`Link.output`) while its descriptors do not fit into the socket.
+- **Broadcasts** (`src/broadcast.blood`) go straight from the sender to all threads that listen, whatever the threads between them do: workers hear each other while the main thread waits.
+  The process has one list of who listens to which name, and each engine one inbox for all of its channels, with an `eventfd` that wakes its loop only if it was not woken yet. A message is serialized once and
+  copied for each inbox; the mutex is held only while the copies are handed out. A channel gets what is sent after it was made. `receiveMessageOnPort()` looks into the inbox, too.
 - **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex. `Atomics.waitAsync` (`src/waits.blood`): the process has one list of all who
   wait so, by the number of the buffer, which stands in its memory, since each engine has it at another address. `notify` takes them from there and wakes their loops.
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
@@ -828,6 +831,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
   | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
   | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
+  | Who listens to which channel, and the inboxes (`broadcast.blood`) | One mutex for all. An engine leaves the list before its inbox is freed (`hub_end`) |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
   | Loaded addons, the tables that C calls, pins of a `BackingStore` | See the head of `napi_process.blood` and "Several engines"; pins change hands with one `xchg` |
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
