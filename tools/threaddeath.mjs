@@ -16,6 +16,26 @@ import path from 'node:path';
 const url = new URL(import.meta.url);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
+/** Says what is wrong at once and whole: what comes later may be cut off, or never come. */
+const wrong = (bad, text) => { bad.push(text); fs.writeSync(1, `  WRONG ${text}\n`); };
+
+/** What `promise` gives, or fails after `ms` of this machine's time: where more threads want to run than there are processors, that takes longer by as much. */
+async function inTime(promise, ms, what) {
+  const from = performance.now(), over = Symbol('over');
+  let share = 0, last = from;
+  for (;;) {
+    let timer;
+    const r = await Promise.race([promise, new Promise((done) => { timer = setTimeout(done, 250, over); })]);
+    clearTimeout(timer);
+    if (r !== over) return r;
+    const now = performance.now(), load = os.loadavg()[0] / os.availableParallelism();
+    // (a turn that itself came late says more than the load of the last minute; nothing counts for more than it should have lasted)
+    share += Math.min(now - last, 250) / Math.max(1, load);
+    last = now;
+    if (share > ms) throw new Error(`${what} within ${Math.round(now - from)} ms, at a load of ${load.toFixed(1)} for each processor`);
+  }
+}
+
 let state = 1;
 const chance = () => { state = Math.imul(state, 1103515245) + 12345 & 0x7fffffff; return state / 0x7fffffff; };
 const rnd = (n) => Math.floor(chance() * n);
@@ -75,15 +95,11 @@ async function endWork(names, o, folder) {
       const kind = names[rnd(names.length)];
       const worker = new Worker(WORK[kind], { eval: true, stdout: true, env: { ...process.env, FOLDER: folder } });
       worker.on('message', () => {});
-      worker.on('error', (e) => bad.push(`${kind}: ${String(e?.stack ?? e).slice(0, 300)}`));
+      worker.on('error', (e) => wrong(bad, `${kind}: ${String(e?.stack ?? e)}`));
       const gone = new Promise((done) => worker.on('exit', done));
       if (rnd(5)) await new Promise((done) => { worker.once('online', done); gone.then(done); });
       await sleep(rnd(3) ? rnd(60) : 0);
-      let timer;
-      const late = new Promise((done) => { timer = setTimeout(done, o.patience, 'late'); });
-      const code = await Promise.race([worker.terminate(), late]);
-      clearTimeout(timer);
-      if (code === 'late') { bad.push(`${kind}: did not end within ${o.patience} ms`); return; }
+      try { await inTime(worker.terminate(), o.patience, `${kind}: did not end`); } catch (e) { wrong(bad, e.message); return; }
       count++;
     }
   }));
@@ -178,12 +194,11 @@ const BETWEEN = {
   locks: {
     async main(until, start) {
       let n = 0, held = 0;
-      const late = () => { throw new Error('the lock never came'); };
       while (Date.now() < until) {
         const workers = [0, 1, 2].map(() => start({}));
         for (let i = 0; i < 6; i++) {
           await sleep(rnd(6));
-          await Promise.race([sleep(10000).then(late), locks.request('death', async () => { n++; assert.strictEqual(held++, 0); await sleep(rnd(2)); held--; })]);
+          await inTime(locks.request('death', async () => { n++; assert.strictEqual(held++, 0); await sleep(rnd(2)); held--; }), 10000, 'the lock did not come');
           if (!rnd(3)) await workers[rnd(3)].terminate();
         }
         await Promise.all(workers.map((w) => w.terminate()));
@@ -341,14 +356,14 @@ async function between(kind, o) {
     alive.add(w);
     w.setMaxListeners(0);
     w.on('exit', () => alive.delete(w));
-    w.on('error', (e) => { if (e?.message !== 'on purpose') bad.push(`${kind}: error in a worker: ${String(e?.stack ?? e).slice(0, 300)}`); });
+    w.on('error', (e) => { if (e?.message !== 'on purpose') wrong(bad, `${kind}: error in a worker: ${String(e?.stack ?? e)}`); });
     return w;
   };
-  const stuck = setTimeout(() => { console.log(`${kind}: STUCK with ${alive.size} workers`); process.exit(1); }, o.seconds * 1000 + 2 * o.patience);
   let n = 0;
-  try { n = await BETWEEN[kind].main(Date.now() + o.seconds * 1000, start); } catch (e) { bad.push(`${kind}: ${String(e.stack).slice(0, 400)}`); }
-  await Promise.all([...alive].map((w) => w.terminate()));
-  clearTimeout(stuck);
+  try {
+    n = await inTime(BETWEEN[kind].main(Date.now() + o.seconds * 1000, start), o.seconds * 1000 + 2 * o.patience, `${kind}: did not come to its end with ${alive.size} workers`);
+    await inTime(Promise.all([...alive].map((w) => w.terminate())), o.patience, `${kind}: ${alive.size} workers did not end`);
+  } catch (e) { wrong(bad, `${kind}: ${e.stack}`); }
   return [`${kind} ${n}`, bad];
 }
 
@@ -370,9 +385,10 @@ if (isMainThread) {
   fs.writeFileSync(path.join(folder, 'large'), Buffer.alloc(3e7, 'some text '));
   const count = (what) => fs.readdirSync(`/proc/self/${what}`).length;
   const work = names.length ? names.filter((n) => n in WORK) : Object.keys(WORK), pairs = names.length ? names.filter((n) => n in BETWEEN) : Object.keys(BETWEEN);
-  const tell = ([text, bad]) => { console.log(text); for (const b of bad) console.log(`  ${b}`); all.push(...bad); };
+  const tell = ([text, bad]) => { console.log(text); all.push(...bad); };
+  console.log(`seed ${o.seed}`);
   try {
-    await between('nested', { ...o, seconds: 0.1 });
+    all.push(...(await between('nested', { ...o, seconds: 0.1 }))[1]);
     const before = count('fd');
     if (work.length) tell(await endWork(work, { ...o, seconds: o.seconds * 3 }, folder));
     for (const kind of pairs) tell(await between(kind, o));
@@ -381,7 +397,7 @@ if (isMainThread) {
     if (count('fd') > before + 3) {
       const kinds = {};
       for (const f of fs.readdirSync('/proc/self/fd')) { let to = 'closed'; try { to = fs.readlinkSync(`/proc/self/fd/${f}`).replace(/\d+/g, 'N'); } catch {} kinds[to] = (kinds[to] ?? 0) + 1; }
-      tell(['', [`${count('fd') - before} descriptors are left: ${JSON.stringify(kinds)}`]]);
+      wrong(all, `${count('fd') - before} descriptors are left: ${JSON.stringify(kinds)}`);
     }
     console.log(`seed ${o.seed}: ${all.length ? `${all.length} failed` : 'all right'}, ${count('fd')} descriptors, ${count('task')} threads, ${process.memoryUsage().rss >> 20} MB`);
   } finally { fs.rmSync(folder, { recursive: true, force: true }); }
