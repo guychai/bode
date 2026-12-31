@@ -1788,6 +1788,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | File | Contents |
 |---|---|
 | `jit_asm` | The encoder: instructions as methods, labels. It knows nothing of JavaScript. Its tests compare with what GNU as makes |
+| `jit_asm_arm64` | What these methods write for arm64 (`ARM64.md`) |
 | `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
 | `jit_exits` | The exits of machine code that exists, packed |

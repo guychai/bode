@@ -1,4 +1,4 @@
-# Machine code on arm64: the plan
+# Machine code on arm64
 
 What bode does on arm64 without a JIT is in `ARCHITECTURE.md`, "Processors". This page is about the JIT: what of it depends on x86-64, what the second back end does about that, and what comes
 after it. The figures of the trial are at the end.
@@ -52,3 +52,37 @@ WebAssembly's machine code and that of cryptography write opcodes of x86-64 them
 - `node tools/asmtest.mjs` runs 1228 pieces of code, each method with many operands, on 60 sets of registers and memory, and compares registers, flags and memory with what x86-64 made of the same.
 - `tools/smoketest.mjs`, also with `BODE_JIT=check`; `tools/jitfuzz.mjs` with all its kinds; test262 and Node's tests; `packagetest`.
 - That x86-64 is as before: the bytes of machine code are compared (`BODE_JIT=map`), and the binary's speed.
+
+## The figures of the trial
+
+On GitHub's machines with arm64 (`ubuntu-24.04-arm`), 31 December 2026, with the build profile. Milliseconds:
+
+| Loop | Interpreter | bode | Node |
+|---|---|---|---|
+| integers: `s = (s * 3 + i) \| 0`, 100 million times | 12,832 | 138 | 428 |
+| doubles: `s = s * 0.999 + i / 3`, 50 million times | 5,399 | 180 | 122 |
+| a sieve in a `Uint8Array` | 6,542 | 79 | 87 |
+| 10 million small objects, and `fib(32)` | 3,827 | 165 | 78 |
+
+Programs (`tools/bench/programs.mjs`, the least of five), in seconds of the processor and by the clock:
+
+| | bode | Node |
+|---|---|---|
+| tsc | 0.95 / 0.95 | 1.22 / 0.60 |
+| tsc, large | 3.97 / 3.97 | 3.42 / 1.88 |
+| webpack | 2.58 / 2.48 | 2.53 / 1.44 |
+| eslint, large | 1.20 / 1.20 | 1.67 / 0.87 |
+| prettier, large | 1.89 / 1.89 | 1.82 / 0.97 |
+| babel, large | 0.88 / 0.88 | 1.14 / 0.63 |
+| all 16, Node against bode | | +22 % / -13 % |
+
+So it is as on x86-64: the time of the processor is level with Node, while Node compiles and collects on other threads. What is slower by the clock has to be won for both processors at once.
+
+**What it showed.** The seam behind `Asm` is enough. The generators had to say more in four things only: what the flags are of where several ways meet, where machine code begins and ends for C, which calls
+are calls of C, and which products are asked for their overflow. Flags that nobody declared do no harm: the piece is not used, and `BODE_JIT=check` names the place.
+Joining a copy with the operation behind it (`arm_from`), done in the back end alone, and conversions that need not say what does not fit (`to_int_fit`) were cheap to add; more of that kind is possible:
+
+- constants of doubles, which take up to five instructions each time, from beside the code or kept in a register over a loop;
+- `x | 0` of a double with `fjcvtzs`, where the processor has it (from ARMv8.3 on; the system says so);
+- places in `vm` beyond 32 KB, which take an instruction more, moved nearer;
+- machine code for WebAssembly, AES and SHA, which arm64 has instructions for.
