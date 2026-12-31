@@ -35,7 +35,9 @@ bode /tmp/ciphers.js > /tmp/wanted || { echo 'FAIL: hashes and ciphers without e
 bad=0
 for cpu; do
   echo "== $cpu"
-  printf '#!/bin/sh\nexec qemu-x86_64 -cpu %s /usr/local/bin/bode "$@"\n' "$cpu" > /tmp/old
+  # (machine code is mapped once here: qemu keeps what it has translated, and does not notice that code changes through another mapping of the same memory. With
+  # two of them the tests fail with every processor that it has, the newest too)
+  printf '#!/bin/sh\nBODE_JIT="${BODE_JIT:-twinless}" exec qemu-x86_64 -cpu %s /usr/local/bin/bode "$@"\n' "$cpu" > /tmp/old
   chmod +x /tmp/old
   /tmp/old -p '`bode ${process.version} starts`' 2> /tmp/said || { head -5 /tmp/said; echo "FAIL $cpu"; bad=1; continue; }
   bode /bode/tools/smoketest.mjs basic wasm_loops wasm_many half_numbers long_numbers p256 block_ciphers json_texts convert strings names_as_bytes text_indexes \
