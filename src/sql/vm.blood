@@ -230,16 +230,22 @@ fn VCur.find_col(mut u: VCur, k: u64) -> bool {
     }
     true
 }
-fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64) -> Option<Val> needs { Sys } fails { SqlErr } {
+/// Puts column `k` of the row of a cursor into register `to`: written there at once, since a value that is handed on goes through
+/// the memory twice. `other`: the constant for records that end before.
+fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64, to: u64, other: u64) needs { Sys } fails { SqlErr } {
     if v.cur[i].kind == CK_ROWS {
         let p = v.cur[i].pos
-        if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { return .Some(.Null) }
-        return .Some(v.cur[i].rows[p][k].clone())
+        v.r[to] = if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { .Null } else { v.cur[i].rows[p][k].clone() }
+        return
     }
-    if v.cur[i].null_row && !(v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0) { return .Some(.Null) }
-    if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { return .Some(.Null) } }
-    if !v.cur[i].find_col(k) { return .None }
-    .Some(decode(v.cur[i].row.view_of(), v.cur[i].types[k], v.cur[i].offs[k], v.cur[i].c.info.enc))
+    if v.cur[i].null_row && !(v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0) { v.r[to] = .Null; return }
+    if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { v.r[to] = .Null; return } }
+    if !v.cur[i].find_col(k) { v.r[to] = if other != 0 { v.prog.vals[other].clone() } else { .Null }; return }
+    let t = v.cur[i].types[k]
+    let at = v.cur[i].offs[k]
+    let n = serial_len(t)
+    if t > 0 && t < 10 && t != 7 && at + n <= v.cur[i].row.len() { v.r[to] = .Int(decode_int(v.cur[i].row.view_of(), t, at)); return }
+    v.r[to] = decode(v.cur[i].row.view_of(), t, at, v.cur[i].c.info.enc)
 }
 /// The rowid at the end of an index entry.
 fn Conn.index_rowid(mut c: Conn, mut v: Vdbe, i: u64) -> i64 needs { Sys } fails { SqlErr } {
@@ -286,6 +292,11 @@ fn arith(op: Op, a: Val, b: Val) -> Val {
     let s = y.to_real()
     let z = match op { .Add => r + s, .Subtract => r - s, .Multiply => r * s, _ => { if s == 0.0 { return .Null }; r / s } }
     if std.f64.is_nan(z) { .Null } else { .Real(z) }
+}
+/// Whether a sum or difference is an integer.
+@inline
+fn fits(op: Op, p: i64, q: i64) -> bool {
+    if op == .Add { let s = p.wrapping_add(q); ((p ^ s) & (q ^ s)) >= 0 } else { let s = p.wrapping_sub(q); ((p ^ q) & (p ^ s)) >= 0 }
 }
 pub fn mul_ok(a: i64, b: i64) -> bool {
     if a == 0 || b == 0 { return true }
@@ -384,7 +395,13 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 }
                 v.r[b + o.p3.to_u64()] = move z
             },
-            .Add | .Subtract | .Multiply | .Divide | .Remainder => { let z = arith(o.op, v.r[b + o.p2.to_u64()], v.r[b + o.p1.to_u64()]); v.r[b + o.p3.to_u64()] = move z },
+            .Add | .Subtract | .Multiply | .Divide | .Remainder => {
+                let x = b + o.p2.to_u64()
+                let y = b + o.p1.to_u64()
+                if (o.op == .Add || o.op == .Subtract) && v.r[x] is .Int(p) && v.r[y] is .Int(q) && fits(o.op, p, q) {
+                    v.r[b + o.p3.to_u64()] = .Int(if o.op == .Add { p.wrapping_add(q) } else { p.wrapping_sub(q) })
+                } else { let z = arith(o.op, v.r[x], v.r[y]); v.r[b + o.p3.to_u64()] = move z }
+            },
             .BitAnd | .BitOr | .ShiftLeft | .ShiftRight => { let z = bit_op(o.op, v.r[b + o.p2.to_u64()], v.r[b + o.p1.to_u64()]); v.r[b + o.p3.to_u64()] = move z },
             .AddImm => { let z = v.r[b + o.p1.to_u64()].to_int(); if !(v.r[b + o.p1.to_u64()] is .Null) || o.p2 != 0 { v.r[b + o.p1.to_u64()] = .Int(z.wrapping_add(o.p2.to_i64())) } else { v.r[b + o.p1.to_u64()] = .Int(0) } },
             .MustBeInt => {
@@ -471,8 +488,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .IfNotOpen => { if v.cur[v.cbase + o.p1.to_u64()].kind == CK_NONE { v.pc = o.p2.to_u64() } },
             .Column => {
                 let i = v.cbase + o.p1.to_u64()
-                let x = c.column(mut v, i, o.p2.to_u64())?
-                v.r[b + o.p3.to_u64()] = match move x { .Some(q) => move q, .None => if o.p4 != 0 { v.prog.vals[o.p4.to_u64()].clone() } else { .Null } }
+                c.column(mut v, i, o.p2.to_u64(), b + o.p3.to_u64(), o.p4.to_u64())?
             },
             .TypeCheck => c.type_check(mut v, o)?,
             .Affinity => { for i in 0..o.p2.to_u64() { let a = v.prog.affs[o.p4.to_u64()][i]; if a > AFF_BLOB { apply_affinity(mut v.r[b + o.p1.to_u64() + i], a) } } },
@@ -1013,11 +1029,16 @@ pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
     v.stat[5] += 1
 }
 
+/// Takes a statement out of the list while it runs. An empty one stands there meanwhile; those are kept, since making and
+/// freeing one takes as long as a small instruction or two.
+fn Conn.take_out(mut c: Conn, s: u64) -> Vdbe { let empty = c.empties.pop() ?? Vdbe {}; std.mem.replace(mut c.stmts[s], move empty) }
+fn Conn.put_back(mut c: Conn, s: u64, move v: Vdbe) { let empty = std.mem.replace(mut c.stmts[s], move v); if c.empties.len() < 4 { c.empties.push(move empty) } }
+
 /// Runs statement `s` until its next row. After an error or the end it can be run again.
 pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
-    let v = std.mem.replace(mut c.stmts[s], Vdbe {})
+    let v = c.take_out(s)
     if !v.running {
-        if v.born != c.expired { c.stmts[s] = move v; fail plain_err(SCHEMA) }
+        if v.born != c.expired { c.put_back(s, move v); fail plain_err(SCHEMA) }
         if c.active == 0 { c.interrupted = false }
         c.start(mut v)
     }
@@ -1030,16 +1051,16 @@ pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
         .Ok(x) => { out = x; if x == ST_DONE { let h = try c.halt(mut v, .None); if move h is .Err(e) { bad = .Some(e) } } },
         .Err(e) => { let h = try c.halt(mut v, .Some(e)); if move h is .Err(e2) { bad = .Some(e2) } },
     }
-    c.stmts[s] = move v
+    c.put_back(s, move v)
     if move bad is .Some(e) { fail e }
     out
 }
 /// Ends a statement that has not come to its end. What it did is kept, unless that fails.
 pub fn Conn.reset(mut c: Conn, s: u64) needs { Sys } fails { SqlErr } {
     if !c.stmts[s].running { return }
-    let v = std.mem.replace(mut c.stmts[s], Vdbe {})
+    let v = c.take_out(s)
     let r = try c.halt(mut v, .None)
-    c.stmts[s] = move v
+    c.put_back(s, move v)
     r?
 }
 pub fn Conn.finalize(mut c: Conn, s: u64) needs { Sys } { let _ = try c.reset(s); c.stmts[s] = Vdbe {}; c.free_stmts.push(s) }
