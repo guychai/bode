@@ -16,6 +16,7 @@ fn Gen.analyze(mut g: Gen, e: u32, ag: u64, curs: Vec<i32>, nc: i32, inside: boo
                 for k in 0..g.aggs[ag].cols.len() {
                     if g.aggs[ag].cols[k].tab == -2 && g.aggs[ag].cols[k].col == i.to_i32() {
                         g.a.ex[id] = Expr { op: .AggCol, n: (ag.to_i64() << 32) | k.to_i64(), tab: -2, col: i.to_i32(), flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join, l: g.aggs[ag].cols[k].e }
+                        g.aggs[ag].cols[k].outer = true
                         return
                     }
                 }
@@ -32,6 +33,7 @@ fn Gen.analyze(mut g: Gen, e: u32, ag: u64, curs: Vec<i32>, nc: i32, inside: boo
                 g.aggs[ag].cols.push(AggCol { tab: x.tab, col: x.col, of: x.of, e: own })
                 k = g.aggs[ag].cols.len().to_i64() - 1
             }
+            if !inside { g.aggs[ag].cols[k.to_u64()].outer = true }
             g.a.ex[id].op = .AggCol
             g.a.ex[id].n = (ag.to_i64() << 32) | k
             return
@@ -73,6 +75,7 @@ fn Gen.analyze(mut g: Gen, e: u32, ag: u64, curs: Vec<i32>, nc: i32, inside: boo
     }
     if x.sel != 0 { g.analyze_select(x.sel, ag, curs, nc, inside) }
 }
+fn Agg.has_outer(a: Agg) -> bool { for c in a.cols { if c.outer { return true } }; false }
 /// Compares with a term of GROUP BY that was analyzed already.
 fn Gen.agg_same(g: Gen, ag: u64, t: u32, e: u32) -> bool { for (k, o) in g.group_copy { if k == t { return g.a.differ(o, e, -1) == 0 } }; false }
 
@@ -126,9 +129,8 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
         if (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1 && g.a.e(f.e).filter == 0 && g.a.e(f.e).win == 0 {
             let a = g.a.item(g.a.e(f.e).list, 0).e
             let copy = g.agg_plain(g.a.copy_expr(a))
-            minmax = g.a.list_of([Item { e: copy, sort: if f.call.f == .Max { 1 } else { 2 } }])
-            // max: NULLs last anyway; min: skip them
-            if f.call.f == .Min { g.a.lists[minmax.to_u64()].items[0].sort = 0 }
+            // for min, NULLs come after the values
+            minmax = g.a.list_of([Item { e: copy, sort: if f.call.f == .Max { 1 } else if g.can_be_null(copy) { 2 } else { 0 } }])
             mm_flag = if f.call.f == .Min { W_MIN } else { W_MAX }
         }
     }
@@ -173,7 +175,7 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
             // a register says that a row was seen, for the columns outside of aggregates
             let seen: i32 = 0
             for f in g.aggs[ag].fns { if (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1 { seen = -1 } }
-            if g.aggs[ag].cols.len() > 0 && seen == 0 { let used = false; for f in g.aggs[ag].fns { used = true }; seen = g.reg(); g.op(.Integer, 0, seen, 0) } else { seen = 0 }
+            if g.aggs[ag].has_outer() && seen == 0 { let used = false; for f in g.aggs[ag].fns { used = true }; seen = g.reg(); g.op(.Integer, 0, seen, 0) } else { seen = 0 }
             g.reset_acc(ag)
             let unlike = g.lone_distinct(ag, 0)
             let w = g.where_begin(s.src, s.where_, minmax, unlike, mm_flag | (if unlike != 0 { W_WANT_DISTINCT } else { 0 }), 0)?
@@ -227,6 +229,7 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
     let unlike = g.lone_distinct(ag, group)
     let w = g.where_begin(s.src, s.where_, group, unlike, W_GROUP | (if by_group { W_SORT_ORDER } else { 0 }) | (if unlike != 0 { W_WANT_DISTINCT } else { 0 }), 0)?
     let sorted = w.ordered >= g.a.len(group)
+    if sorted && !w.sorted { by_group = false }
     // a sorter for the groups keeps no other order
     if unlike != 0 && (sorted || w.distinct == WD_UNIQUE) { g.distinct_comes(ag, w.distinct) }
     let top: i32 = 0
@@ -245,7 +248,7 @@ fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur:
         }
         g.op(.SorterInsert, sorter, r, m)
         g.where_end(mut w)?
-        let _ = g.plan("USE TEMP B-TREE FOR GROUP BY")
+        let _ = g.plan(if sort.of_distinct { "USE TEMP B-TREE FOR DISTINCT" } else { "USE TEMP B-TREE FOR GROUP BY" })
         g.op(.SorterSort, sorter, done, 0)
         g.aggs[ag].use_sorter = true
         g.aggs[ag].pseudo = sorter
@@ -442,7 +445,7 @@ fn Gen.accumulate(mut g: Gen, ag: u64, seen: i32) needs { Sys } fails { SqlErr }
         let e = g.a.e(f.e)
         let next: i32 = 0
         let mm = (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1
-        if e.filter != 0 { if mm && hit == 0 && g.aggs[ag].cols.len() > 0 { hit = g.reg(); if seen > 0 { g.op(.Not, seen, hit, 0) } else { g.op(.Integer, 1, hit, 0) } }; next = g.label(); g.if_false(e.filter, next, true)? }
+        if e.filter != 0 { if mm && hit == 0 && g.aggs[ag].has_outer() { hit = g.reg(); if seen > 0 { g.op(.Not, seen, hit, 0) } else { g.op(.Integer, 1, hit, 0) } }; next = g.label(); g.if_false(e.filter, next, true)? }
         let n = g.a.len(e.list).to_i32()
         let r: i32 = 0
         let order_n: i32 = 0
@@ -455,7 +458,7 @@ fn Gen.accumulate(mut g: Gen, ag: u64, seen: i32) needs { Sys } fails { SqlErr }
         } else if n > 0 { r = g.temp_range(n); g.exprs(e.list, r, false)? }
         if f.distinct >= 0 {
             if next == 0 { next = g.label() }
-            g.only_new(f.mode, f.distinct, f.seen, r + order_n, 1, e.list, next)
+            g.only_new(f.mode, if f.mode == WD_ORDERED { f.seen } else { f.distinct }, r + order_n, 1, e.list, next)
         }
         if f.order_cur >= 0 { g.op(.SorterInsert, f.order_cur, r, order_n + n); g.free_range(r, order_n + n) }
         else {
@@ -465,7 +468,7 @@ fn Gen.accumulate(mut g: Gen, ag: u64, seen: i32) needs { Sys } fails { SqlErr }
             c.coll = if coll < 0 { 0 } else { coll.to_u8() }
             c.enc = g.enc()
             g.p.calls.push(move c)
-            if mm && g.aggs[ag].cols.len() > 0 {
+            if mm && g.aggs[ag].has_outer() {
                 if hit == 0 { hit = g.reg() }
                 // set to 1 if this row is the smallest or largest so far
                 g.op5(.AggStep, hit, r, f.reg, (g.p.calls.len() - 1).to_i32(), n.to_u16())
@@ -479,6 +482,7 @@ fn Gen.accumulate(mut g: Gen, ag: u64, seen: i32) needs { Sys } fails { SqlErr }
     let skip: i32 = 0
     if flag > 0 { if hit != 0 { skip = g.op(.IfNot, hit, 0, 0) } else { skip = g.op(.If, seen, 0, 0) } }
     for i in 0..g.aggs[ag].cols.len() {
+        if !g.aggs[ag].cols[i].outer { continue }
         let r = g.aggs[ag].cols[i].reg
         if g.aggs[ag].use_sorter { g.op(.Column, g.aggs[ag].pseudo, g.aggs[ag].cols[i].sort_col, r); let o = g.aggs[ag].cols[i].of; if o.some() && g.aggs[ag].cols[i].col >= 0 && g.col_aff(o, g.aggs[ag].cols[i].col) == AFF_REAL { g.op(.RealAffinity, r, 0, 0) } }
         else { g.expr(g.aggs[ag].cols[i].e, r)? }
