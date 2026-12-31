@@ -1,7 +1,10 @@
-// Flags: --experimental-vfs
 'use strict';
 // Archives that somebody made to do harm, or that are damaged: names that lead out, links, wrong sizes, sums and counts, members that share bytes, extra fields. What
 // zlib's ZIP classes and a file system made of such an archive make of them. Node prints the same.
+if (!process.execArgv.includes('--experimental-vfs')) {
+  const { status } = require('node:child_process').spawnSync(process.execPath, ['--experimental-vfs', '--no-warnings', __filename, ...process.argv.slice(2)], { stdio: 'inherit' });
+  process.exit(status);
+}
 const zlib = require('zlib'), fs = require('fs'), vfs = require('node:vfs'), path = require('path'), os = require('os');
 process.env.TZ = 'UTC'; // the dates in archives are local ones
 process.removeAllListeners('warning');
