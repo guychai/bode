@@ -2120,6 +2120,14 @@ shape says nothing about its prototypes. And a pin on a getter is one on that ge
 those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact product by a power of ten there (`jit_shared_fixed`), as long as it has 17 digits at most. The other way, `Number(text)`, `+text`, `parseFloat` and `parseInt` read digits with a point in machine code, up to 19 characters (`jit_shared_number`,
 which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
 
+**Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
+`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Where the object has no such name, undefined stays a constant on the stack, so the
+instructions for the other ways to the variable are no more than these ways. Proxies, getters, objects that hide names and the variables of `eval` are for the interpreter, and so is an assignment to a
+name that the object has. Such templates begin their sums with an empty text and put empty ones in between: `'' + x` and `x + ''` of a text are that text (`jit_known_join`), which counts as one that
+others have, so nothing is appended to it in place. The lower or upper case of up to 32 units is remembered like joins until the next collection (`jit_shared_case`): names of headers are written with
+capitals and looked up without, and the one string for that also remembers its name. And the locals of a function begin as undefined 32 bytes at a time (`clear_slots`), as functions that a tool put
+together of many have a hundred of them and more: React's server spent 9 % of a page on that.
+
 **Names of the library.** `Math`, `Map` or `Array` are found on the global object, which cannot be reshaped for them: names of programs come and go there. Those of its properties that are not enumerable
 and hold an object are pinned as they are met (`jit_fix_global`), and are constants from then on; whoever replaces or removes a pinned property of an object that no code watches advances `vm.epoch`
 (`Vm.outdate`), as does a script that declares a `let` of such a name. The methods on them that the library keeps are pinned already, and `prototype` of a built-in class never changes, so `Math.floor` or
