@@ -1052,7 +1052,9 @@ Node's tests find out whether there is cryptography.
     authenticated mode.
 - **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
   KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
-  overwritten; `--secure-heap` does nothing.
+  overwritten. With `--secure-heap` the private keys of Diffie-Hellman and ECDH are elsewhere (`node_secure.blood`): in locked memory between two
+  pages that nobody can touch, left out of core dumps and zeroed when the collector frees a key. What does not fit is refused. Arithmetic still works on copies, and
+  keys of other kinds stay where they were.
 - **Curves with a cofactor**: a point is read when it is on the curve, as in Node, but nothing is computed with it
   before the order of the base point has taken it to infinity. The addition formula for prime fields needs that,
   and a private key must not meet a point of small order.
@@ -1527,6 +1529,12 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 - **Previews in the REPL** (`lib/internal/repl/preview.js`) use the same evaluation without side effects.
 
 To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
+- **Names declared again**: `Runtime.evaluate` with `replMode` lets `let`, `const` and `class` replace what an earlier such evaluation declared (`Vm.redeclares`,
+  `compile_eval.blood`). Functions ask for these names each time then, and machine code takes none of them for a constant.
+- **What heap snapshots show of things outside of the heap** (`lib/internal/natives.js`): modules register a prototype and a function that describes an object of it, with
+  the names that Node gives such nodes, the sizes and the edges: streams of zlib, threads, ports, scripts, realms. A snapshot asks only for objects that are alive. Objects that are
+  C++ in Node but JavaScript here have no such node: they are shown as what they are.
+
 Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
 `Runtime.getHeapUsage` are its own as well; code cannot be changed while it runs (`Debugger.setScriptSource`) and frames
 cannot be restarted. With `replMode`, `let`, `const` and `class` cannot be declared again. `/json/protocol` names commands,
@@ -1718,7 +1726,7 @@ until it is unregistered; `unrefCallback` lets go of the JavaScript function onl
 by a FinalizationRegistry.
 
 Different from Node: `getFunction()` never throws ERR_RX_MEMORY_NOT_SUPPORTED, as it needs no executable memory. The hints
-for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`) are
+for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`; `%CollectGarbage`, `%HaveSameMap` and `%DebugPrint` do what they say) are
 accepted and do nothing.
 
 ## Single executable applications

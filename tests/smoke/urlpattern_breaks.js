@@ -1,0 +1,3 @@
+// Line breaks and spaces in the protocol of a pattern.
+const t=(f)=>{try{const p=f();return JSON.stringify([p.protocol,p.hostname,p.pathname,p.port,p.search])}catch(e){return e.code+' '+e.message}};
+for (const s of ["h\nttp://a/","ht\ttp://a/","http://a\n/","http://a/\nb","http://a/b\n","\nhttp://a/","http\n://a/","http:/\n/a/","h\rttp://a/","http://a:8\n0/","http://a/?x\ny","http://a/#x\ny", "https\n:", "data\n:foo", " http://a/", "http://a/ ","htt{p}\n://a/"]) console.log(JSON.stringify(s), t(()=>new URLPattern(s)), t(()=>new URLPattern({protocol:s.slice(0,4)})), t(()=>new URLPattern({pathname:s})), t(()=>new URLPattern({hostname:s.slice(7)})), t(()=>new URLPattern({port:'8\n0'})));
