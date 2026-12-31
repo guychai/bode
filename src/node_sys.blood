@@ -42,7 +42,8 @@ pub shareable extern service Libc {
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn pread(fd: i32, mut buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pread"
     fn pwrite(fd: i32, buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pwrite"
-    fn getdents(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
+    /// getdents64(), which glibc has since 2.30
+    fn getdents(number: i64, fd: i64, mut buf: [u8]) -> i64 fails { std.os.Errno } = "syscall"
     // paths as bytes that end in 0: a CStr costs a guarded page each, and these are called very often
     fn statx_at(dir: i32, @ptr path: [u8], flags: i32, mask: u32, mut out: StatxBuf) -> i32 fails { std.os.Errno } = "statx"
     fn readlink_at(@ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink"
@@ -108,7 +109,8 @@ pub shareable extern service Libc {
     fn clock_getres(id: i32, mut t: TimePair) -> i32 fails { std.os.Errno } = "clock_getres"
     fn socketpair(domain: i32, kind: i32, protocol: i32, mut fds: FdPair) -> i32 fails { std.os.Errno } = "socketpair"
     fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
-    fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+    /// glibc has it since 2.36.
+    fn pidfd_open(number: i64, pid: i64, flags: u64) -> i64 fails { std.os.Errno } = "syscall"
     fn waitpid(pid: i32, mut status: IntBox, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
     fn signal(sig: i32, handler: u64) -> u64 = "signal"
     fn sigprocmask(how: i32, set: SigSet, old: u64) -> i32 fails { std.os.Errno } = "sigprocmask"
@@ -133,7 +135,6 @@ pub shareable extern service Libc {
     fn actions_init(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_init"
     fn actions_destroy(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
     fn actions_dup2(mut a: SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
-    fn actions_chdir(mut a: SpawnActions, path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np"
     fn attrs_init(mut a: SpawnAttrs) -> i32 = "posix_spawnattr_init"
     fn attrs_destroy(mut a: SpawnAttrs) -> i32 = "posix_spawnattr_destroy"
     fn attrs_flags(mut a: SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags"
@@ -350,7 +351,7 @@ pub fn sys_fd(op: u8, fd: i32, a: i64, b: i64) -> i64 needs { Libc } {
 
 /// Raw getdents64 records.
 pub fn sys_getdents(fd: i32, mut buf: [u8]) -> i64 needs { Libc } {
-    match try Libc.getdents(fd, mut buf) { .Ok(v) => v, .Err(e) => neg(e) }
+    match try Libc.getdents(217, fd.to_i64(), mut buf) { .Ok(v) => v, .Err(e) => neg(e) }
 }
 
 /// Writes the current directory into `buf`, NUL-terminated; false when it is gone or too long.
@@ -399,7 +400,7 @@ pub fn sys_execve(file: Vec<u8>, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i64 n
 }
 
 /// Starts a process: its pid, or a negated errno.
-pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
+pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc, Native, std.Unsafe } {
     provide { std.mem.Arena } {
         let .Ok(file) = try std.ffi.CStr.from_bytes(r.file.view_of()) else { return -22 }
         let argv: Vec<u64> = []
@@ -435,7 +436,9 @@ pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
             sources.push(fd)
             let _ = Libc.actions_dup2(mut actions, fd, i.to_i32())
         }
-        if r.cwd.len() > 0 { let _ = Libc.actions_chdir(mut actions, cwd) }
+        // glibc has it since 2.29; without it the program is started like one of another user
+        let to_folder = if r.cwd.len() > 0 { Native.dlsym(0, c"posix_spawn_file_actions_addchdir_np") } else { 0 }
+        if to_folder != 0 { let _ = Native.spawn_folder(to_folder, mut actions, cwd) }
 
         // The child starts with no blocked signals and default handling of all of them.
         let attrs = SpawnAttrs { w: [0; 48] }
@@ -453,7 +456,7 @@ pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
         let words: Vec<u64> = [shell.as_ptr(), file.as_ptr()]
         for i in 1..argv.len() { words.push(argv[i]) }
         if argv.len() < 2 { words.push(0) }
-        if fail_with == 0 && (r.uid is .Some(_) || r.gid is .Some(_)) {
+        if fail_with == 0 && (r.uid is .Some(_) || r.gid is .Some(_) || r.cwd.len() > 0 && to_folder == 0) {
             let started = spawn_as(r, sources, file, shell, cwd, argv, words, envp)
             if started < 0 { fail_with = started } else { pid.v = started.to_i32() }
         } else if fail_with == 0 {
@@ -472,7 +475,7 @@ pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
 priv const F_DUPFD_CLOEXEC: i32 = 1030
 priv const ENOEXEC: i32 = 8
 
-/// The same for another user or group, which posix_spawn() has nothing for: a copy of this process gives up its rights and becomes the program. Other threads may have held any lock when
+/// The same for what posix_spawn() has nothing for, another user or group, or a folder in old systems: a copy of this process gives up its rights and becomes the program. Other threads may have held any lock when
 /// the copy was made, so it takes no memory and does nothing but ask the system; what fails there comes back over a socket, which closes by itself once the program runs.
 priv fn spawn_as(r: SpawnRequest, sources: Vec<i32>, file: std.ffi.CStr, shell: std.ffi.CStr, cwd: std.ffi.CStr, argv: Vec<u64>, words: Vec<u64>, envp: Vec<u64>) -> i64 needs { Libc } {
     let (ours, theirs) = sys_socketpair()
@@ -531,7 +534,7 @@ pub fn sys_waitpid(pid: i32, nohang: bool) -> (i64, i32) needs { Libc } {
     (r, st.v)
 }
 
-pub fn sys_pidfd(pid: i32) -> i64 needs { Libc } { errno_of(try Libc.pidfd_open(pid, 0)) }
+pub fn sys_pidfd(pid: i32) -> i64 needs { Libc } { errno_of64(try Libc.pidfd_open(434, pid.to_i64(), 0)) }
 
 /// A connected pair of local stream sockets, both closed on exec: (fd, fd) or a negated errno.
 pub fn sys_socketpair() -> (i64, i64) needs { Libc } {

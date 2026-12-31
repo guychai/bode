@@ -154,6 +154,14 @@ the benchmarks. Each of them counts the same, however long it runs. Otherwise th
 Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
 Compare speeds only between builds made the same way.
 
+**Old systems.** The binary starts wherever Node's does, with glibc 2.28 and newer, whatever it was built with. A linker takes the newest version of each
+C function that it finds, so a build on a new system asks for that system's: `fmod` of 2.38, `pthread_create` of 2.34. `tools/glibc.sh` therefore gives it libraries
+that have nothing but names, those of `tools/glibc/symbols.txt` in their oldest version, and a start of our own (`start.s`), as that of new systems needs glibc 2.34: it runs the
+initialisers itself, and has `fstat`, `lstat`, `atexit` and `pthread_atfork`, which old systems have only in a part that is linked in. The functions behind the names are still the system's, so nothing is
+slower, and a function that is not in the list is an error of the linker. What glibc has only since 2.29 is asked of the kernel (`getdents64`, `pidfd_open`), or looked
+for while bode runs: without `posix_spawn_file_actions_addchdir_np` a child that starts in a folder is made with `fork`. `tools/oldtest.sh` starts the binary in containers of old
+systems, with the smoke tests and the addons, and looks at the versions that it asks for. The processor has to know AVX2 (`x86-64-v3`), which Node does not ask for.
+
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
@@ -210,6 +218,15 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
   parser agrees that they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With
   `BODE_DEV_LIB` all is parsed. An error in a library function therefore only shows when it is called.
+  Tried, and not worth it: keeping the trees until functions are no longer compiled from them (to parse functions again costs 15 to 50 ms in large programs, the trees 5 % more memory
+  and as much time); a parser that only skips functions (V8's reads 100 to 180 MB/s, at most 1.6 times as much as ours, which builds the whole tree); looking up the names of a
+  file sixteen at a time, so that the processor fetches them together (0.1 %).
+- **Loading files** costs more in the loader's own JavaScript than in the system: `node_paths.blood` normalizes paths and turns them into file URLs, and what is there is asked once while
+  the outermost `require` runs (`known` in `cjs/loader.js`), as in Node. All system calls of loading jsdom's 1100 files take 2 % of its time.
+  Tried, and dropped: a thread that finds and parses files before the program comes to them (the parser notes what a text asks for, the thread takes that in the order of loading and stays 2 MB of
+  source ahead). Programs of many files started 5 to 15 % sooner by the clock, but took 9 to 20 % more processor time (jsdom, css and misc of tests/packages) and up to 16 % more memory. On two
+  halves of one core it was 37 % more processor time and nothing gained. Finding the files a second time is only a part of that; the rest is the work of two threads on one memory. With 512 KB
+  ahead memory grew by 2 to 5 %, but css gained nothing any more.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
   Buffers in one system call). Each does the usual case and otherwise says that it did not: the
@@ -1706,6 +1723,9 @@ share a register (`part_held`), as they may differ on another path. Every store 
 property has to go through `store_prop` or `store_heap`, which see to it. A store to one property number says nothing about the others, as two objects never share a place, so
 only what is known of the same number ends.
 Variables of scopes have the same two facts, `CA_VAR_NUM` and `CA_VAR_DBL` (`store_var`): one scope may be known by several names, so a store ends what is known of all variables with that number.
+A small function that is made part of its caller names its scopes from there, by levels of calls (`Jc.scope_id`). If its closure was made in a scope of the caller (`CA_FROM`: just made there, or
+compared before the call, `jit_find_scope`), both use the caller's name, so `const add = (x) => { sum += x; }` in a loop keeps `sum` in a register over all rounds. That look is only made in loops, and
+only for functions that read or write such variables (`JitFun.vars`). A sum of 32 bits that goes into a variable is compared there, once, so that the next round finds an integer of 32 bits.
 
 **Objects in properties** (`CA_HAS`). `this._writableState` is read again in each function that a chunk goes through. That property number `v` of an object is the object with
 identity `is` stays known like an integer does, and what is known of that object (its shape, its integers) holds for the property without another look. Where paths meet, such names are lost last.
