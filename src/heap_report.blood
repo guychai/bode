@@ -1,8 +1,9 @@
-/// What the memory of a program went to, for work on bode: with BODE_HEAP=parts it is told on stderr at the end, in MB. `room` is what the
-/// lists have beyond their ends.
+/// What the memory of a program went to, for work on bode: with BODE_HEAP=parts it is told on stderr at the end, in MB, with BODE_HEAP=peak also at
+/// each collection that finds a twentieth more memory in use than all before it, so that the last of these is the time of the peak. `room` is what the lists have beyond their ends, `dead` what
+/// belongs to objects and texts that nobody refers to any more.
 namespace bode
 
-priv struct Part { name: str, count: u64, bytes: u64, room: u64 }
+priv struct Part { name: str, count: u64, bytes: u64, room: u64, dead: u64 = 0 }
 
 priv fn part_from<T>(name: str, v: Vec<T>) -> Part {
     let size = std.mem.size_of<T>()
@@ -16,26 +17,83 @@ priv fn Part.add<T>(mut p: Part, v: Vec<T>) {
     p.room += (v.cap() - v.len()) * size
 }
 
+/// Adds what belongs to an object or text, alive or dead.
+priv fn Part.add_of<T>(mut p: Part, v: Vec<T>, alive: bool) {
+    p.add(v)
+    if !alive { p.dead += v.cap() * std.mem.size_of<T>() }
+}
+
 priv fn empty_part(name: str) -> Part { Part { name: name.clone(), count: 0, bytes: 0, room: 0 } }
 
 pub fn Vm.report_heap(mut vm: Vm) needs { Io } {
     let what = std.sys.Env.var("BODE_HEAP") ?? ""
-    if what == "parts" || what == "census" { vm.report_parts() }
-    if what == "census" { vm.census(); vm.full_gc(); vm.report_parts(); vm.census() }
+    if what == "parts" || what == "peak" || what == "census" { vm.report_parts("at the end", false) }
+    if what == "census" { vm.census(); vm.full_gc(); vm.report_parts("after a collection", false); vm.census() }
 }
 
-priv fn Vm.report_parts(vm: Vm) needs { Io } {
+/// A collection has marked what lives, and freed nothing yet.
+@inline(never)
+pub fn Vm.report_peak(mut vm: Vm) needs { Io } {
+    let n = vm.own_memory()
+    if n < vm.heap.peak + vm.heap.peak / 20 { return }
+    vm.heap.peak = n
+    vm.report_parts("at collection ${vm.heap.rounds}", true)
+}
+
+/// The number of KB behind `name` in a text of /proc.
+priv fn kb_of(text: str, name: str) -> u64 {
+    let n: u64 = 0
+    for l in text.split("\n") {
+        if !l.starts_with(name) { continue }
+        n = 0
+        for b in std.bytes.of_str(l) { if b >= 48 && b <= 57 { n = n * 10 + (b - 48).to_u64() } }
+        return n
+    }
+    n
+}
+
+/// KB that count for the limit of a container: what is no file, and machine code once, though it is mapped twice.
+priv fn Vm.own_memory(vm: Vm) -> u64 needs { Io } {
+    let (_, text) = vm.read_whole(b"/proc/self/smaps_rollup")
+    let t = std.bytes.to_str(text.view_of()) ?? ""
+    kb_of(t, "Pss_Anon:") + kb_of(t, "Pss_Shmem:")
+}
+
+/// What the system says: all, and each mapping of more than 1 MB.
+priv fn Vm.mappings(vm: Vm) -> str needs { Io } {
+    let (_, rollup) = vm.read_whole(b"/proc/self/smaps_rollup")
+    let t = std.bytes.to_str(rollup.view_of()) ?? ""
+    let out = "heap: system: RSS ${kb_of(t, "Rss:") >> 10} MB, own ${(kb_of(t, "Pss_Anon:") + kb_of(t, "Pss_Shmem:")) >> 10}, of that shared memory ${kb_of(t, "Pss_Shmem:") >> 10}, in large pages ${kb_of(t, "AnonHugePages:") >> 10}\n"
+    let (_, all) = vm.read_whole(b"/proc/self/smaps")
+    let head = ""
+    for l in (std.bytes.to_str(all.view_of()) ?? "").split("\n") {
+        // (a mapping begins with its addresses, and what is said about it with a capital)
+        if !l.starts_with("Pss:") {
+            let b = std.bytes.of_str(l)
+            if b.len() > 0 && (b[0] < 65 || b[0] > 90) { head = l.clone() }
+            continue
+        }
+        let n = kb_of(l, "Pss:")
+        if n >= 1024 { out = "${out}heap:   ${n >> 10} MB of $head\n" }
+    }
+    out
+}
+
+priv fn Vm.report_parts(vm: Vm, when: str, marked: bool) needs { Io } {
+    write_stderr("heap: --- $when\n${vm.mappings()}")
     let out: Vec<Part> = [part_from("objects", vm.objs), part_from("strings", vm.strs), part_from("instructions", vm.code), part_from("functions", vm.protos),
         part_from("inline caches", vm.ics), part_from("shapes", vm.shapes.info), part_from("buffers of texts", vm.str_bufs)]
     let free = empty_part("  of them free")
     let (arrays, props, scopes, others) = (empty_part("elements of arrays"), empty_part("properties from the fourth on"), empty_part("variables of scopes"), empty_part("lists of other objects"))
     for i in 0..vm.objs.len() {
+        let alive = if marked { vm.is_marked(i) } else { vm.in_use(i) }
+        if !alive { out[0].dead += std.mem.size_of<Obj>() }
         match vm.objs[i].kind {
             .Free => { free.count += 1; free.bytes += std.mem.size_of<Obj>() },
-            .Array { .. } => arrays.add(vm.objs[i].elems),
-            .Ordinary => props.add(vm.objs[i].elems),
-            .Env { .. } => scopes.add(vm.objs[i].elems),
-            _ => others.add(vm.objs[i].elems),
+            .Array { .. } => arrays.add_of(vm.objs[i].elems, alive),
+            .Ordinary => props.add_of(vm.objs[i].elems, alive),
+            .Env { .. } => scopes.add_of(vm.objs[i].elems, alive),
+            _ => others.add_of(vm.objs[i].elems, alive),
         }
     }
     out.push(free)
@@ -44,7 +102,12 @@ priv fn Vm.report_parts(vm: Vm) needs { Io } {
     out.push(scopes)
     out.push(others)
     let (names, own, long, shared) = (empty_part("texts of names"), empty_part("texts to 100 characters"), empty_part("longer texts"), empty_part("shared texts"))
-    for s in vm.strs { if s.atom { names.add(s.own) } else if s.own.len() <= 100 { own.add(s.own) } else { long.add(s.own) } }
+    for i in 0..vm.strs.len() {
+        let s = vm.strs[i]
+        let alive = !s.free && (!marked || s.atom || vm.text_marked(i.to_u32()))
+        if !alive { out[1].dead += std.mem.size_of<JsStr>() }
+        if s.atom { names.add(s.own) } else if s.own.len() <= 100 { own.add_of(s.own, alive) } else { long.add_of(s.own, alive) }
+    }
     for b in vm.str_bufs { shared.add(b.units) }
     out.push(names)
     out.push(own)
@@ -54,29 +117,30 @@ priv fn Vm.report_parts(vm: Vm) needs { Io } {
     for t in vm.shapes.tables { tables.add(t.keys); tables.add(t.flags); tables.add(t.index) }
     out.push(tables)
     let (places, stops) = (empty_part("places of instructions"), empty_part("notes for a debugger"))
-    for p in vm.protos { places.add(p.pos); stops.add(p.stops); stops.add(p.scopes); stops.add(p.scope_vars) }
+    for p in vm.protos { places.add(p.pos); stops.add(p.notes) }
     out.push(places)
     out.push(stops)
     let src = empty_part("sources")
     for s in vm.scripts { src.add(s.src); src.add(s.lines) }
     out.push(src)
-    let (trees, waiting) = (empty_part("syntax trees, ${std.mem.size_of<Node>()} bytes a node"), empty_part("names and scopes of functions that wait"))
+    let (trees, waiting) = (empty_part("syntax trees, ${std.mem.size_of<Node>()} bytes a node"), empty_part("scopes of functions that wait"))
+    let (pools, finds, scratch, lists) = (empty_part("names of scripts, as texts and atoms"), empty_part("tables that find names"), empty_part("marks beside names"), empty_part("names that functions use"))
     for u in vm.library {
         for c in u.compiler {
             trees.add(c.ast.nodes)
             trees.add(c.ast.lists)
             trees.add(c.ast.funcs)
             trees.add(c.ast.classes)
-            waiting.add(c.atoms)
-            waiting.add(c.ast.pool.text)
-            waiting.add(c.ast.pool.ends)
-            waiting.add(c.ast.pool.hashes)
-            waiting.add(c.ast.pool.keys)
-            waiting.add(c.ast.pool.index.slots)
-            waiting.add(c.names.stamps)
-            waiting.add(c.names.bound)
-            waiting.add(c.names.fns)
-            for n in c.names.fns { waiting.add(n.inner); waiting.add(n.free) }
+            pools.add(c.atoms)
+            pools.add(c.ast.pool.text)
+            pools.add(c.ast.pool.ends)
+            finds.add(c.ast.pool.hashes)
+            finds.add(c.ast.pool.keys)
+            finds.add(c.ast.pool.index.slots)
+            scratch.add(c.names.stamps)
+            scratch.add(c.names.bound)
+            lists.add(c.names.fns)
+            for n in c.names.fns { lists.add(n.inner); lists.add(n.free) }
             waiting.add(c.deferred.fns)
             waiting.add(c.deferred.places)
             for p in c.deferred.places { waiting.add(p.scopes); waiting.add(p.fns) }
@@ -85,6 +149,10 @@ priv fn Vm.report_parts(vm: Vm) needs { Io } {
     }
     out.push(trees)
     out.push(waiting)
+    out.push(pools)
+    out.push(finds)
+    out.push(scratch)
+    out.push(lists)
     let jit = part_from("exits of machine code", vm.jit.exits.packed)
     jit.add(vm.jit.exits.places)
     jit.add(vm.jit.exits.ready)
@@ -118,10 +186,18 @@ priv fn Vm.report_parts(vm: Vm) needs { Io } {
     let total = empty_part("all")
     let text = ""
     for p in out {
-        if p.name != "  of them free" { total.bytes += p.bytes; total.room += p.room }
+        if p.name != "  of them free" { total.bytes += p.bytes; total.room += p.room; total.dead += p.dead }
         if p.bytes + p.room >= 100000 { text = "$text${line_of(p)}" }
     }
     write_stderr("$text${line_of(total)}")
+    // what malloc has from the system, and what of it is in use
+    let says = Native.dlsym(0, c"malloc_stats")
+    if says != 0 { let _ = Native.call0(says) }
+    if marked { return }
+    let trim = Native.dlsym(0, c"malloc_trim")
+    let had = vm.own_memory()
+    if trim != 0 { let _ = Native.call1(trim, 0) }
+    write_stderr("heap: malloc gives back ${(had - std.num.min(had, vm.own_memory())) >> 10} MB when asked\n")
 }
 
 priv fn add_fun(mut funs: Part, f: JitFun) {
@@ -136,6 +212,6 @@ priv fn add_fun(mut funs: Part, f: JitFun) {
     funs.add(f.ks)
 }
 
-priv fn line_of(p: Part) -> str { "heap: ${mb(p.bytes)} MB, room ${mb(p.room)}, ${p.count} ${p.name}\n" }
+priv fn line_of(p: Part) -> str { "heap: ${mb(p.bytes)} MB, room ${mb(p.room)}, dead ${mb(p.dead)}, ${p.count} ${p.name}\n" }
 
 priv fn mb(bytes: u64) -> str { "${bytes / 1000000}.${(bytes / 100000) % 10}" }
