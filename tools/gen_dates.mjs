@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Writes lib/internal/intl/dates/*.js: how the languages write dates and times, from the data of ICU in the Node.js that runs this script (see NOTICE for
-// its license). A file has what ICU's bundles of one language say themselves, by their names; which bundle continues which is in root.js.
+// its license). A file has what ICU's bundles of one language say themselves, by their names; which bundle continues which is in parents.js, which this writes, too.
 // Usage: node tools/gen_dates.mjs
 import { deflateRawSync } from "node:zlib";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -69,13 +69,6 @@ for (const line of shared.exports.locales.split("|")) {
 // Those whose bundle is of another place.
 const all = shared.exports.locales.split("|").flatMap((line) => { const [language, ...rest] = line.split(" "); return [language, ...rest.map((t) => `${language}-${t}`)]; });
 const regenerated = all.filter((tag) => { const name = tag.replaceAll("-", "_"), other = parents[name]; return !bundles.includes(name) || (other?.[0] === "=" && other.slice(1).split("_")[0] !== name.split("_")[0]); });
-// Signs before a fraction and before numbers below zero that go with other digits than the Latin ones.
-const decimals = {}, minus = {};
-for (const name of bundles) for (const [digits, { symbols }] of Object.entries(read(name).NumberElements ?? {})) {
-  if (digits === "latn") continue;
-  if (symbols?.decimal !== undefined) decimals[`${name}/${digits}`] = symbols.decimal;
-  if (symbols?.minusSign !== undefined) minus[`${name}/${digits}`] = symbols.minusSign;
-}
 // The regions where the first week of a year has at least four days.
 const fourDays = Object.entries(read("supplementalData").weekData).filter(([, days]) => days[1] === 4).map(([region]) => region).join(" ");
 // The days on which the eras of Japan before Meiji begin. Until 1582 they are in the Julian calendar.
@@ -122,6 +115,7 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out);
 for (const [language, [usual, others]] of groups) {
   const packed = (all) => (isEmpty(all) ? {} : pack(all)), value = { usual: language === "root" || language === "en" ? usual : packed(usual), others: packed(others) };
-  if (language === "root") Object.assign(value, { parents: Object.fromEntries(Object.entries(byParent).map(([p, names]) => [p, names.join(" ")])), periods: dayPeriods(), regenerated: regenerated.join(" "), fourDays, decimals, minus, eraStarts });
+  if (language === "root") Object.assign(value, { periods: dayPeriods(), regenerated: regenerated.join(" "), fourDays, eraStarts });
   writeFileSync(`${out}${language}.js`, `'use strict';\n// Written by tools/gen_dates.mjs from ICU ${process.versions.icu}. Do not edit.\nmodule.exports = ${escaped(value)};\n`);
 }
+writeFileSync(`${intl}parents.js`, `'use strict';\n// Written by tools/gen_dates.mjs from ICU ${process.versions.icu}. Do not edit. The bundles that a bundle stands behind ("=": which are only another name of it), where that is not what is left without the last part of their names.\nmodule.exports = ${escaped(Object.fromEntries(Object.entries(byParent).map(([p, names]) => [p, names.join(" ")])))};\n`);

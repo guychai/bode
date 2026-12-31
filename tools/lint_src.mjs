@@ -13,7 +13,7 @@ const RULES = [
 ];
 
 // `vm.jit.words` is shared by all of the JIT, and each file names its places in it. These take more than one.
-const WORDS = { THIS: 2, UNDEF: 2, CHARS: 128, LENGTH: 2, KEY: 2, VALUE: 2, ARROW: 2, REACTION: 6, THENLESS: 32, GROW: 64, SCOPES: 26, VIEW: 3, BESIDE: 16, RAW: 96, WIDE: 7 };
+const WORDS = { THIS: 2, UNDEF: 2, CHARS: 128, LENGTH: 2, KEY: 2, VALUE: 2, ARROW: 2, REACTION: 6, THENLESS: 32, GROW: 64, SCOPES: 26, VIEW: 3, BESIDE: 16, RAW: 96, WIDE: 7, DAY: 20 };
 
 /** The fields of a struct of the engine, as [name, type]. */
 function fieldsOf(text, name) {
@@ -49,6 +49,20 @@ function lintTables(texts) {
   return problems;
 }
 
+/** Numbers of the functions of `sys` that two have, or that call_native() takes for the stubs of V8's functions. */
+function lintNumbers(texts) {
+  const problems = [], taken = new Map(), all = [...texts.values()].join('\n');
+  const number = (name) => +(new RegExp(`const ${name}: u32 = (\\d+)`).exec(all)?.[1] ?? NaN);
+  const base = number('N_NODE'), first = number('N_V8_TRAP') - base, last = number('N_V8_CALL') - base;
+  if (!(first <= last)) return ['the numbers of the stubs of V8 are not found'];
+  for (const [, name, id] of (texts.get('node_bind.blood') ?? '').matchAll(/\("(\w+)", (\d+)\)/g)) {
+    if (+id >= first && +id <= last) problems.push(`src/node_bind.blood: sys.${name} has the number ${id}, which belongs to the stubs of V8's functions`);
+    if (taken.has(id)) problems.push(`src/node_bind.blood: sys.${name} has the number of sys.${taken.get(id)}`);
+    taken.set(id, name);
+  }
+  return problems;
+}
+
 /** What is wrong, a line for each. */
 export function lintSource(dir = src) {
   const problems = [], words = [], texts = new Map();
@@ -66,7 +80,7 @@ export function lintSource(dir = src) {
       }
     });
   }
-  return [...problems, ...lintTables(texts)];
+  return [...problems, ...lintNumbers(texts), ...lintTables(texts)];
 }
 
 /** Ends the program if there is something. */

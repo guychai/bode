@@ -97,6 +97,62 @@ pub fn Vm.local_offset_ms(mut vm: Vm, t: f64) -> f64 needs { Io } {
 
 pub fn Vm.local_time(mut vm: Vm, t: f64) -> f64 needs { Io } { t + vm.local_offset_ms(t) }
 
+/// What there is of a day at WORDS_DAY: the times (numbers) from which and up to which it is, and of its midnight; year, month, date, day of the week and the minutes of
+/// getTimezoneOffset (integers); DAY_KEY, for which zone that is; and the number of the day that was asked for last without being it. Where clocks are set, it is only the
+/// part of the day before or after.
+pub const DAY_WORDS: u64 = 10
+pub const DAY_KEY: u64 = 8
+
+/// Puts the day of `t`, which is no NaN, into the words at `at`.
+priv fn Vm.day_words(mut vm: Vm, t: f64, off: f64, at: u64, key: u64, f: DateFields) {
+    let utc = at != WORDS_DAY
+    let midnight = std.f64.floor((t + off) / MS_PER_DAY) * MS_PER_DAY - off
+    let (from, to) = (midnight, midnight + MS_PER_DAY)
+    if !utc {
+        let (low, high) = vm.here_span()
+        from = std.num.max(from, low.to_f64() * 1000.0)
+        to = std.num.min(to, high.to_f64() * 1000.0)
+    }
+    let minutes = std.f64.trunc((0.0 - off) / 60000.0).to_i64()
+    let all: [u64; 9] = [std.f64.to_bits(from), std.f64.to_bits(to), std.f64.to_bits(midnight), f.year.to_i64().cast_unsigned(), f.month.to_u64(), f.date.to_u64(), f.wday.to_u64(), minutes.cast_unsigned(), key]
+    for i in 0..9u64 { vm.jit.words[at + i] = all[i] }
+}
+
+/// For a getter of dates that is native function `N_DATE + k`: which word of the day has it, or 0 for the time of day, and what that is divided by, first
+/// all of it and then what is to be left out. None for other functions.
+pub fn day_part(k: u32) -> Option<(u64, i64, i64)> {
+    match k {
+        21 => .Some((7, 0, 0)),
+        30 | 31 => .Some((3, 0, 0)), 32 | 33 => .Some((4, 0, 0)), 34 | 35 => .Some((5, 0, 0)), 36 | 37 => .Some((6, 0, 0)),
+        38 | 39 => .Some((0, 3600000, 0)), 40 | 41 => .Some((0, 60000, 3600000)), 42 | 43 => .Some((0, 1000, 60000)), 44 | 45 => .Some((0, 1, 1000)),
+        _ => .None,
+    }
+}
+
+priv fn Vm.part_of_day(mut vm: Vm, t: f64, utc: bool, k: u32) -> Value needs { Io } {
+    let .Some((word, unit, more)) = day_part(k) else { return .Undef }
+    if std.f64.is_nan(t) { return .Num(std.f64.NAN) }
+    let at = WORDS_DAY + (if utc { DAY_WORDS } else { 0 })
+    let key = if utc { 1 } else { vm.zone_key() }
+    if vm.jit.words[at + DAY_KEY] != key || t < std.f64.from_bits(vm.jit.words[at]) || t >= std.f64.from_bits(vm.jit.words[at + 1]) {
+        let off = if utc { 0.0 } else { vm.local_offset_ms(t) }
+        let day = std.f64.floor((t + off) / MS_PER_DAY)
+        let f = date_fields(t + off)
+        // (many dates may each be asked for one thing: a day is worth its words when it is asked for again)
+        if vm.jit.words[at + DAY_KEY + 1] != std.f64.to_bits(day) {
+            vm.jit.words[at + DAY_KEY + 1] = std.f64.to_bits(day)
+            return .Num(match k {
+                21 => std.f64.trunc((0.0 - off) / 60000.0) + 0.0,
+                30 | 31 => f.year, 32 | 33 => f.month, 34 | 35 => f.date, 36 | 37 => f.wday, 38 | 39 => f.hour, 40 | 41 => f.min, 42 | 43 => f.sec, _ => f.ms,
+            })
+        }
+        vm.day_words(t, off, at, key, f)
+    }
+    if word > 0 { return .Num(vm.jit.words[at + word].cast_signed().to_f64()) }
+    let ms = (t - std.f64.from_bits(vm.jit.words[at + 2])).to_i64()
+    .Num((if more == 0 { ms / unit } else { ms % more / unit }).to_f64())
+}
+
 /// UTC(t) for a local time value, or NaN for one so far outside that no zone brings it back: the calendar cannot count such days. Where clocks are set, the offset from before counts: for the first of two times, and for a time that is left out.
 pub fn Vm.utc_of_local(mut vm: Vm, t: f64) -> f64 needs { Io } {
     if !std.f64.is_finite(t) || std.f64.abs(t) > 8.64e15f64 + MS_PER_DAY * 2.0 { return std.f64.NAN }
@@ -200,7 +256,7 @@ pub fn Vm.date_string(mut vm: Vm, t: f64, which: u8) -> Value needs { Io } fails
         push_ascii(mut u, " (")
         let title = vm.here_name(t)
         let name = vm.zones.title(title)
-        let asked: Value = if vm.node.zone_name is .Obj(_) && (vm.node.zone_name_always || name.len() == 0) { let hook = vm.node.zone_name; vm.call(hook, .Undef, [.Num(title.to_f64()), .Num(off / 1000.0)])? } else { .Undef }
+        let asked: Value = if vm.node.zone_name is .Obj(_) && (vm.node.zone_name_always || name.len() == 0) { let hook = vm.node.zone_name; vm.call(hook, .Undef, [.Bool(vm.here_season(t) & 1 == 1), .Num(off / 1000.0)])? } else { .Undef }
         if asked is .Str(s) { vm.append_str(mut u, s) } else if name.len() > 0 { push_ascii(mut u, name) } else { push_zone_offset(mut u, off) }
         u.push(41)
     }
@@ -487,10 +543,9 @@ pub fn Vm.native_date(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
         },
         19 | 20 => .Num(vm.this_time_value(this)?),
         21 => {
+            // (whole minutes, and never -0)
             let t = vm.this_time_value(this)?
-            if std.f64.is_nan(t) { return .Num(std.f64.NAN) }
-            // whole minutes, and never -0
-            .Num(std.f64.trunc((0.0 - vm.local_offset_ms(t)) / 60000.0) + 0.0)
+            vm.part_of_day(t, false, k)
         },
         22 => {
             let .Obj(o) = this else { fail vm.throw_receiver("Date.prototype [ @@toPrimitive ]", this) }
@@ -529,15 +584,7 @@ pub fn Vm.native_date(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
         _ => {
             if k >= 30 && k < 46 {
                 let t = vm.this_time_value(this)?
-                if std.f64.is_nan(t) { return .Num(std.f64.NAN) }
-                let utc = (k - 30) % 2 == 1
-                let lt = if utc { t } else { vm.local_time(t) }
-                let fl = date_fields(lt)
-                let r = match (k - 30) / 2 {
-                    0 => fl.year, 1 => fl.month, 2 => fl.date, 3 => fl.wday,
-                    4 => fl.hour, 5 => fl.min, 6 => fl.sec, _ => fl.ms,
-                }
-                return .Num(r)
+                return vm.part_of_day(t, (k - 30) % 2 == 1, k)
             }
             if k >= 50 && k < 64 {
                 return .Num(vm.date_setter(k - 50, f, this, base, argc)?)

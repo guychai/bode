@@ -219,7 +219,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
-  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
+  those of their shape (proxies, typed arrays), and those whose prototypes show something, get a list of their own each time. Indexes are in the lists as numbers, sorted, before all names, and an
+  array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
@@ -691,8 +692,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **What logs show**: programs log sockets, contexts and handles whole. Keys and secrets are therefore in private fields, to which
   no getter of the object leads (`SecureContext`, `TLSWrap`, ECDH and DH), and a handle leads back to its socket by the symbol
   `kOwner` only, or `JSON.stringify(socket)` would go round in circles.
-- **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
-  answers travel over the control channels of workers, and a thread that ends loses its locks.
+- **Web Locks** (`internal/locks.js`, `src/web_locks.blood`): the process has one list of who holds and who wants which lock, under a mutex. Each thread asks for itself; whoever gives a lock
+  back, or ends, hands it on and wakes the loop of the next one, so nobody waits for the main thread.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
   `--experimental-stream-iter`): iterables of batches of chunks. `from.js` makes any input such an
   iterable, `pull.js` runs transforms and `pipeTo`, `push.js` has the queue with its back-pressure
@@ -872,8 +873,10 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
-- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
-  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments, the place of the stack, and the descriptors it opened.
+- **Variables of the environment** (`src/thread_env.blood`). Each engine has a block of them with a mutex; that of the main thread stands for those of the C library, which a thread must
+  never read past the mutex (`Vm.env_var`). With `env: SHARE_ENV` a worker uses the block of its parent, so a change is seen at once, whatever the other thread is doing. `process.env` works on
+  a copy in JavaScript and, only while it is shared, compares the number of changes before each use.
 - **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
   time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
   such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.
@@ -911,7 +914,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | Block of the process, idle threads, their next engine, pools (`thread.blood`, `pool.blood`) | Under its mutex |
   | The library's image | Read-only, and mapped before the first thread starts |
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
-  | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | TZ | Changed under the mutex of the main thread's variables; all read the address of a new text that is never freed |
+  | Variables of the environment (`thread_env.blood`) | The mutex of each block; the last engine that has it frees it |
+  | Who holds and who wants which lock (`web_locks.blood`) | One mutex for all, as for channels (`locks_end`) |
   | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
   | Who listens to which channel, and the inboxes (`broadcast.blood`) | One mutex for all. An engine leaves the list before its inbox is freed (`hub_end`) |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
@@ -919,8 +924,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
   | The event counter in `mirror` and `ids`, the word of `terminate()` | Shared memory with one writer, or `Atomics` |
 
-  Of the C library's functions that work on the whole process: `setenv`, `unsetenv`, `tzset`, `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. A worker never calls
-  `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
+  Of the C library's functions that work on the whole process: `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. `setenv`, `unsetenv`, `tzset` and `getenv`
+  need the mutex of the main thread's variables (`Vm.env_bytes`, `Vm.env_change`). A worker calls nothing else that reads them (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
   without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
 
   What is made for all at first use (the block and the libraries of addons) is made with the lock held from the look to the end. ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
@@ -1119,6 +1124,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     `node_inflate.blood` is the way back: an entry of its tables has all that a code stands for (a literal, or a length or distance with its
     extra bits), and codes come from a word of 64 bits that is filled up. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
+  - `gzipSync(data)` and the like, without options and with up to 1 MB, make no stream: `sys.zlibOnce` does all in one call, with
+    the tables of the last one (`vm.node.deflater`), whose window is cleared first: bytes behind the end of the input would change what is
+    found. It gives undefined wherever something is odd or wrong, as damaged input, a length that is not the true one, a lowered `kMaxLength`
+    or a hook that watches streams, and then a stream does it and throws what Node throws.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
     same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
@@ -1176,14 +1185,20 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   (`node tools/gen_intl.mjs tags`). The classes do not have the same locales: `resolveLocale` and `supportedLocalesOf` are
   told which class asks.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
-  Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
+  How a language writes them is decided as in ICU, by ICU's own data, which `tools/gen_numbers.mjs` takes out of Node's binary: `numbers/<language>.js` has signs, patterns, short
+  forms and currencies for the language and its regions, each only with what differs from what it inherits (`parents.js`; `chains.js` goes along these). `numerals.js` looks up what
+  a number needs, `number.js` does what ICU's `number_*.cpp` and V8 do: rounding, patterns, affixes, spaces and what the two ends of a range share. Names of units and currencies are in `locales/`.
+  `rules.js` has the rules for plurals and their ranges as ICU has them; `plurals.js` makes functions of them, when a language is first asked for.
+  `tools/numfuzz.mjs` compares numbers, plural forms and relative times with Node, in all locales. Left out there, as Node gives garbage: doubles of more than 14 digits with a `roundingIncrement`, which it cuts before it rounds, exponents in digits of two code units (Adlam, Chakma), which it takes apart, ranges in
+  Persian, Arabic or Marathi with Latin digits asked for as an option, whose digits it writes as if they had not been, and names of currencies in patterns that a region has for its currency.
 - **Dates:** which fields a program asks for, and how a language writes them, is decided as in ICU, by ICU's own patterns. `tools/gen_dates.mjs` takes them from the data
   in Node's binary: `dates/<language>.js` has them for the language and its regions, each only with what differs from what it inherits (`usual` for the Gregorian calendar,
   the default one and the names of fields, `others` for the rest, unpacked when first asked for); `dates/root.js` also has who inherits from whom, the periods of the day and the
   first days of the Japanese eras. `patterns.js` does what ICU's DateTimePatternGenerator and DateIntervalFormat do: the nearest of the known skeletons, its fields made longer or
   shorter, missing ones added, dates and times joined; for ranges the pattern for the largest field that differs, or both dates in full. `datetime.js` does what V8 adds:
   skeletons out of options, hour cycles, styles, the kinds of Temporal and which part of a range comes from which end.
-  `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
+  `zones.js` finds the names of zones as ICU's TimeZoneNames and TimeZoneGenericNames do, in ICU's own data, which `tools/gen_zone_names.mjs` takes out of Node's binary: `zones/<language>.js` has the
+  names and cities, `places.js` the country of each zone and which names it had in common with others at which times. Zones themselves are those of Temporal. So that `Date` agrees,
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
   most); names, patterns and eras of the calendars come from `dates/`, too.
@@ -1201,6 +1216,10 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
 - **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
+- **Usual numbers** go a short way: `usual` in `number.js` writes numbers below 10^15 as texts, without parts, if a program asks for no other rounding or signs than the usual: plain ones, money, percentages,
+  units and compact ones. What stands around the digits is taken from the long way. Whole numbers find their plural form in a list that each language fills when it is first asked
+  (`selectWhole`), and those from 2,000 on share it with smaller ones where only their last three digits count. `toLocaleString` keeps the settings of each locale if it gets no options. `numbers_of_languages` and `short_ways_of_intl` hold both ways against each other, and against Node.
+  `PluralRules` takes BigInts and decimals as texts exactly, as the standard and test262 have it ("STANDARD" in `number.js`); V8 refuses the ones and makes doubles of the others.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
   dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
@@ -1223,8 +1242,7 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   `total()` divides integers and rounds once.
 - **Time zones** (`temporal_zone.blood`) come with bode, as Node's come with ICU: what a container has below `/usr/share/zoneinfo`, if anything, does not
   matter. `tools/gen_zones.mjs` asks Node for the names, the changes of the clocks, what each time is called and the zones of the regions, and writes
-  `zone_names.blood` and `zone_data.blood` (its head describes the format); after it, `tools/gen_intl.mjs` has to run, as the locales have the names by
-  number. A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
+  `zone_names.blood` and `zone_data.blood` (its head describes the format). A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
   gave is kept, and equality follows the links.
 - **The zone of the environment** is one for `Date`, Intl and Temporal: `vm.here_zone()`, found again after `TZ` changed. The rules for `TZ` are ICU's, not
   those of the C library (`Zones.environment`). `Date` remembers between which two changes of the clocks it was last, and so rarely looks anything up. The C
@@ -1238,7 +1256,8 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   the same results. `Intl.DateTimeFormat` in Node.js uses ICU's own astronomy for Chinese and Korean dates, which gives
   other days than its Temporal for some dates, mostly far away; here both use Temporal's, as test262 wants.
 - **Strings:** V8 takes text after the brackets of a month and day or a year and month (`0127[UTC]x`), and refuses times
-  with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
+  with an offset that begin like a month (`0809+05`). It takes any last character in the name of a zone, where only the zone of the text is not needed (`[Asia/Calcutta ]`, `[A/]`), a digit after its `/`,
+  and refuses notes whose key or value has a single character (`[x=yy]`). A duration may have a part twice there (`P1Y2M3M`). We follow the standard. Error messages are V8's, also for the texts that only bode refuses.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
 `lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`, of which only those that changed are compiled again.
@@ -1678,6 +1697,8 @@ CPU time, one large file loads in half of the time, and what then runs for long 
   that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
 - **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
   is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is not V8's format.** `bytenode`, which ships programs as the cached data of V8 without their text, writes into the head of such data at places that it knows, and so does not work: bode's needs the text,
+  for functions that nobody had called yet and for `toString`.
 - **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
   only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
   read and write the same ones at the same time.
@@ -1895,6 +1916,19 @@ are no atom share one name, `NAME_NOWHERE`, since no object can have such a prop
 compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
 the length of a typed array, is left to its getter (`not_typed_length`).
 
+**Numbers added to plain objects** (`o[7] = v`) go through the table like names. Their place among the values is that of the moment they came; who lists the keys puts them first.
+A string that says a number has the flag `JsStr.number`, so that `o['7']` in machine code does not take it for a name.
+
+**The day of a date.** `getFullYear`, `getHours` and their kind, local and UTC, ask for the same day again and again. `Vm.day_words` keeps what there is of the last one: from when to when it is, its midnight, and its date.
+Machine code compares the time with these two and reads the rest, or divides what is left since midnight. A day on which clocks are set counts as two. A change of `TZ` empties the words; in other threads
+only the native functions use those of local time, as the main thread may change the zone at any moment.
+
+**Deep equality** of plain data (`sys.samePlain`) is one native function: primitive values, dense arrays, and ordinary objects of one shape with enumerable values under texts. No code of the program can
+run then, so nobody sees the order. At the first of anything else it gives up, and `lib/internal/comparisons.js` begins anew.
+
+**Short ways and hooks.** Each short way for a method of the library relies on hooks that a program may change: the iterator of a prototype, `next`, `Symbol.species`, `Symbol.toPrimitive`, own properties, a
+subclass. `tests/smoke/changed_hooks.js` has a table of uses and changes all of these for each, before and after the code is warm. A new short way belongs into its table.
+
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
@@ -2085,6 +2119,8 @@ bits in a floating point register; `store_cell` writes one, `unpack_value` and `
 
 **One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
 (typed arrays, `DataView`, messages, addons, `node:ffi`, WebAssembly) and through `Jc.one_nan` in machine code. A new source of doubles has to do the same: without it a program can make up references.
+So the bytes of a NaN that a program writes into a buffer and reads as something else can differ from Node's, where they depend on how the NaN was made: `undefined` as a number has a sign there, `0 / 0` in a
+constant has none, `5 % 0` has one again. The standard leaves them open; `tools/apifuzz.mjs` finds it now and then.
 
 **Values on the stack** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).

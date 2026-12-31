@@ -92,7 +92,7 @@ function child(locale, seed, count, one) {
 }
 
 const args = process.argv.slice(2);
-if (args[0] === '--child') { child(args[1], +args[2], +args[3], args[4]); process.exit(0); }
+if (args[0] === '--child') { child(args[1], +args[2], +args[3], args[4]); await new Promise((written) => process.stdout.write('', written)); process.exit(0); }
 
 const o = { count: 20000, seed: 1, bin: './bode', node: process.execPath, jobs: 2, show: 5 }, wanted = [];
 for (let i = 0; i < args.length; i++) {
