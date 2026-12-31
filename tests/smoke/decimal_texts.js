@@ -47,3 +47,9 @@ for (let n = 0; n < 18; n++) {
   console.log('fixed', n, bad, digest, f(1.005), f(-0.04), f(-0), f(2.5), f(1e21), f(NaN));
 }
 console.log(((x) => { const r = []; for (let i = 0; i < 300; i++) r.push((i % 60 === 59 ? { toFixed: () => 'own' } : i % 7 ? i / x : i).toFixed(2)); return r.join(' '); })(8));
+// integers around every power of ten, and what they are beside other texts
+{ const whole = []; for (let e = 0; e < 16; e++) for (let d = -3; d < 4; d++) whole.push(10 ** e + d, -(10 ** e) - d, 7 * 10 ** e + d);
+  for (let i = 0; i < 3000; i++) whole.push(i * 33333 % 100000007);
+  let bad = 0; const text = (x) => `${x}`, sum = (x) => x + ';', right = whole.map((x) => BigInt(x).toString());
+  for (let k = 0; k < 30; k++) for (let i = 0; i < whole.length; i++) if (text(whole[i]) !== right[i] || sum(whole[i]) !== right[i] + ';') bad++;
+  console.log(whole.length, bad); }
