@@ -1,6 +1,8 @@
 'use strict';
 // Small things that Node's documentation shows or promises, each of which was different here.
 const { spawnSync } = require('child_process');
+require('v8').setFlagsFromString('--expose-gc');
+const gc = require('vm').runInNewContext('gc');
 const crypto = require('crypto');
 const dgram = require('dgram');
 const fs = require('fs');
@@ -43,6 +45,11 @@ console.log(db.serialize('temp').length);
 console.log(said(() => db.createTagStore('1')));
 
 (async () => {
+  // the limits of a database do not keep it
+  const refs = [];
+  for (let i = 0; i < 50; i++) { const one = new DatabaseSync(':memory:'); one.limits.column; refs.push(new WeakRef(one)); }
+  for (let i = 0; i < 5; i++) { await new Promise(setImmediate); gc(); }
+  console.log(refs.filter((r) => r.deref() !== undefined).length < 25);
   // what is written in one go is written, though the promise tells of the signal
   const file = path.join(dir, 'out.txt');
   for (const write of [
