@@ -393,6 +393,25 @@ rest in the function. No single place is more than 2 ns. Machine code cannot cal
 
 So a shorter way for all of them is worth nothing to a program; what programs call most is done in machine code already. It is worth to look at what such a function does itself: the most in prettier was `repeat`.
 
+## Sorting short lists
+
+Nanoseconds for a copy and its `sort`, least of several rounds (run 52926818363, before and now with the same Blood; the profile did not know the new code):
+
+| Elements | 2 | 5 | 10 | 20 | 50 | 200 |
+|---|---|---|---|---|---|---|
+| Numbers, no function: before | 237 | 607 | 1,807 | 5,054 | 17,583 | 102,902 |
+| now | 125 | 209 | 282 | 781 | 2,115 | 13,139 |
+| Node | 100 | 209 | 461 | 920 | 4,050 | 22,897 |
+| Texts, no function: before | 147 | 270 | 403 | 686 | 3,016 | 21,962 |
+| now | 114 | 151 | 324 | 776 | 3,697 | 22,926 |
+| Node | 92 | 146 | 307 | 691 | 3,896 | 23,871 |
+
+- Without a function numbers were made to texts anew for each comparison. A whole number has a key now that is in the order of the texts (`text_key`), and other values get their text once. Up to 16 numbers or texts are
+  sorted where they are (`sort_few`).
+- With a function, lists up to 63 are one run, and need no lists of runs: 8 to 16 % less for 2 to 50 elements (run 52927984553). Longer ones take the same time when a program sorts only those; after many short ones it was
+  anything from 13 % more to 38 % less, by which code was made first.
+- `(a, b) => a.localeCompare(b)` takes 2.1 to 3 times Node's time: each comparison is a call of a built-in function (see above).
+
 ## JSON.stringify by kinds of values
 
 Nanoseconds for a call, least of four rounds in turn, bode built without a profile, on GitHub's machines (`tools/count/json_kinds.js` of the branch `wip/shares`):
