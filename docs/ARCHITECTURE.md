@@ -602,6 +602,8 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - What a class extends is looked at before the keys of its members are evaluated, not after.
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
 - `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
+- Texts for Temporal: V8 takes `6M76M` in a duration and an annotation such as `[u-]ca=x]` or one whose value ends with a hyphen, and refuses a key of one letter (`[u=gregory]`), all against the grammar of the
+  standard. `tools/damagefuzz.mjs` shows these as differences.
 - `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
 - `var arguments` or `function arguments() {}` in a sloppy `eval` among the parameters of a function: a SyntaxError, as `arguments` is there already (test262 has tests of it). V8 declares it once more.
 - `var a = delete a` in a sloppy `eval`: the value goes where `a` was found before the right side ran, and makes the variable anew there. V8 looks for the name again and assigns to one outside.
@@ -1817,6 +1819,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   property of a server. So a path is taken from its argument once (`getValidatedPath`, `guardedCall`), bytes are read with the helpers of `lib/internal/fs_utils.js` and not with Buffer's methods, and
   `resolve` of `internal/process/permission` asks the system for the folder. What the library does later with a file, such as removing that of a local socket, it keeps in a WeakMap or a private field, never in a
   property. `tests/smoke/permission_ways.js` tries the ways around.
+- **The search for a `package.json`** (`packageScope` in `lib/internal/resolve.js`) ends at the first folder that may not be read, and a package that is named and may not be read is an error, both as in Node:
+  else its `type` would decide how a program runs, and errors would tell what is in it. `tests/smoke/permission_packages.js`.
+- **A thread without `execArgv` and `env` of its own** gets the options that this process was started with (`forThreads`, put together in `lib/internal/startup.js` before the program runs), not what
+  `process.execArgv`, `NODE_OPTIONS` or the configuration file say by then.
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
