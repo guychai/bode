@@ -1,22 +1,22 @@
-// What the collector does while a program sleeps is work of the thread, and in a profile it is not a part of the sleep: BODE_GC=rest has it work in each wait.
+// The collector is in a profile also if it only works while the program sleeps, as with BODE_GC=rest after each turn: that is no part of the sleep.
 'use strict';
 const { spawnSync } = require('child_process'), { Session } = require('inspector');
 if (!process.argv[2]) {
   const { stdout, stderr } = spawnSync(process.execPath, [__filename, 'waits'], { env: { ...process.env, BODE_GC: 'rest' }, encoding: 'utf8' });
   process.stdout.write(stdout + stderr);
 } else {
-  const s = new Session(), kept = Array.from({ length: 300000 }, (_, i) => ({ i }));
+  const s = new Session(), kept = [];
   s.connect();
   s.post('Profiler.enable');
-  s.post('Profiler.setSamplingInterval', { interval: 1000 });
+  s.post('Profiler.setSamplingInterval', { interval: 200 });
   s.post('Profiler.start');
-  const from = process.threadCpuUsage(), end = Date.now() + 1500;
+  let turns = 0;
   setTimeout(function turn() {
-    if (Date.now() < end) { setTimeout(turn, 3); return; }
-    const { user, system } = process.threadCpuUsage(from), ms = (user + system) / 1000;
+    kept[turns++ % 50] = Array.from({ length: 1500 }, (_, i) => ({ i }));
+    if (turns < 300) { setTimeout(turn, 3); return; }
     s.post('Profiler.stop', (err, { profile: { nodes, samples } }) => {
-      const idle = new Set(nodes.filter((n) => n.callFrame.functionName === '(idle)').map((n) => n.id)), count = samples.filter((id) => !idle.has(id)).length;
-      console.log(kept.length, count >= ms * 0.6 ? 'about as many samples as milliseconds of work' : `${count} samples in ${ms} ms of work`);
+      const id = nodes.find((n) => n.callFrame.functionName === '(garbage collector)')?.id, count = samples.filter((x) => x === id).length;
+      console.log(count >= 40 ? 'the collector has samples' : `the collector has ${count} of ${samples.length} samples`);
     });
   }, 3);
 }
