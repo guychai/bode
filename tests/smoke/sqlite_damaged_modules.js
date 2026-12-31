@@ -26,6 +26,11 @@ each(`CREATE VIRTUAL TABLE f USING fts5(a, b); INSERT INTO f(f, rank) VALUES('pg
   'DELETE FROM f_data WHERE id = 10',
   "UPDATE f_data SET block = x'' WHERE id = 1",
   "UPDATE f_data SET block = x'0000000001' WHERE id = 10",
+  // a total of segments that is not that of the levels, a level behind the end, a merge without a level for its result
+  "UPDATE f_data SET block = x'000000000100000000' WHERE id = 10",
+  "UPDATE f_data SET block = x'000000000101000000' WHERE id = 10",
+  "UPDATE f_data SET block = x'00000000020000' WHERE id = 10",
+  "UPDATE f_data SET block = x'000000000201000101010101000000' WHERE id = 10",
   "UPDATE f_data SET block = x'ffffffff00ff' WHERE id > 10",
   'UPDATE f_data SET block = zeroblob(100) WHERE id > 10',
   "INSERT INTO f(f) VALUES('rebuild')",
