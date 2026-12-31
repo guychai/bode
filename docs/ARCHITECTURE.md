@@ -2135,6 +2135,14 @@ The interpreter honours `Frame.ret`
 as well when it does the `Return`. `jit_through` calls the native functions that machine code is left for. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
+A constructor that is the base of many classes, as mixins and schema libraries have it, meets objects with another first shape for each of them. Its class fields go by way of the table of
+places then (`jit_define_field`, `jit_enter_field`), under names of their own (`NAME_FIELD`): a field is defined and not assigned, so setters and constants of prototypes do not count, and a
+private one can only be added, as the second time is an error. Only the table is asked; what has no shared shape, a dictionary for one, is for the interpreter. `super(...args)` and
+`new f(...args)` in such a constructor stop comparing after three lengths of the list, and `jit_new_any` asks each time what the class is and copies as many elements as there are.
+
+`Object.prototype.toString.call(x)` is a constant where all that decides it can be relied on (`jit_tag_of`): the kind and class of `x`, or the tag that a prototype has. That is a text pinned as methods
+are (`jit_pin`), or the getter of typed arrays, for which the kind of the array is compared as well. Own tags and getters of programs are asked each time.
+
 Reflect.construct, which classes compiled by Babel call for `super(...)`, becomes what `super(...list)` is (`Vm.unwrap_construct`, `jit_reflect_construct`): machine code pushes the function,
 new.target and the list once more (`Jc.extra`, `Jc.under`) and takes the old operands away when nothing can begin the instruction again.
 
