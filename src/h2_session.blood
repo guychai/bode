@@ -192,6 +192,7 @@ pub struct H2Stream {
     item: bool = false
     defer: u8 = 0
     queued: bool = false
+    place: u32 = 0
     // the application's side
     dead: bool = false
     closed: bool = false
@@ -261,7 +262,8 @@ pub struct H2Session {
     reserved: u32 = 0
     seq: u64 = 0
     /// Streams with DATA that may be sent now.
-    sched: Vec<u32> = []
+    sched: Vec<Vec<u32>> = [[], [], [], [], [], [], [], []]
+    sched_count: u64 = 0
     next_id: u32 = 1
     last_sent: u32 = 0
     last_recv: u32 = 0
@@ -521,37 +523,62 @@ pub fn H2Session.remove_app(mut s: H2Session, id: u32) {
 
 // ---------------------------------------------------------------- the schedule of DATA
 
-priv fn H2Session.first_cycle(s: H2Session, urgency: u8) -> u64 {
-    let best: u64 = NO_SLOT
-    for k in s.sched {
-        let i = k.to_u64()
-        if s.streams[i].pri & 7 == urgency && s.streams[i].cycle < best { best = s.streams[i].cycle }
+// A heap for each urgency, with the next stream to send in front: thousands may wait, and a frame of a few bytes wakes them all.
+
+priv fn H2Session.goes_before(s: H2Session, a: u32, b: u32) -> bool {
+    let (i, j) = (a.to_u64(), b.to_u64())
+    let (x, y) = (s.streams[i].cycle, s.streams[j].cycle)
+    x < y || x == y && s.streams[i].seq < s.streams[j].seq
+}
+priv fn H2Session.put_at(mut s: H2Session, urgency: u64, at: u64, x: u32) {
+    s.sched[urgency][at] = x
+    s.streams[x.to_u64()].place = at.to_u32()
+}
+/// Puts stream `x`, for which the place `from` is free, where it belongs above or below that.
+priv fn H2Session.settle(mut s: H2Session, urgency: u64, from: u64, x: u32) {
+    let at = from
+    while at > 0 {
+        let up = (at - 1) / 2
+        let other = s.sched[urgency][up]
+        if !s.goes_before(x, other) { break }
+        s.put_at(urgency, at, other)
+        at = up
     }
-    if best == NO_SLOT { 0 } else { best }
+    let n = s.sched[urgency].len()
+    while at * 2 + 1 < n {
+        let down = at * 2 + 1
+        if down + 1 < n && s.goes_before(s.sched[urgency][down + 1], s.sched[urgency][down]) { down += 1 }
+        let other = s.sched[urgency][down]
+        if !s.goes_before(other, x) { break }
+        s.put_at(urgency, at, other)
+        at = down
+    }
+    s.put_at(urgency, at, x)
 }
 priv fn H2Session.schedule(mut s: H2Session, i: u64) {
-    let c = s.first_cycle(s.streams[i].pri & 7)
-    s.streams[i].cycle = c
+    let urgency = (s.streams[i].pri & 7).to_u64()
+    let at = s.sched[urgency].len()
+    s.streams[i].cycle = if at == 0 { 0 } else { s.streams[s.sched[urgency][0].to_u64()].cycle }
     if s.streams[i].pri >= 128 { s.streams[i].cycle += s.streams[i].last_len }
     s.streams[i].queued = true
-    s.sched.push(i.to_u32())
+    s.sched_count += 1
+    s.sched[urgency].push(i.to_u32())
+    s.settle(urgency, at, i.to_u32())
 }
 priv fn H2Session.unschedule(mut s: H2Session, i: u64) {
     if !s.streams[i].queued { return }
     s.streams[i].queued = false
-    for k in 0..s.sched.len() { if s.sched[k].to_u64() == i { let _ = s.sched.try_remove(k); return } }
+    s.sched_count -= 1
+    let urgency = (s.streams[i].pri & 7).to_u64()
+    let at = s.streams[i].place.to_u64()
+    let last = s.sched[urgency].len() - 1
+    let x = s.sched[urgency][last]
+    let _ = s.sched[urgency].try_remove(last)
+    if at < last { s.settle(urgency, at, x) }
 }
 priv fn H2Session.next_stream(s: H2Session) -> u64 {
-    let best = NO_SLOT
-    for k in s.sched {
-        let i = k.to_u64()
-        if best == NO_SLOT { best = i; continue }
-        let (a, b) = (s.streams[i].pri & 7, s.streams[best].pri & 7)
-        if a != b { if a < b { best = i }; continue }
-        let (x, y) = (s.streams[i].cycle, s.streams[best].cycle)
-        if x < y || x == y && s.streams[i].seq < s.streams[best].seq { best = i }
-    }
-    best
+    if s.sched_count > 0 { for heap in s.sched { if heap.len() > 0 { return heap[0].to_u64() } } }
+    NO_SLOT
 }
 priv fn H2Session.detach(mut s: H2Session, i: u64) { s.streams[i].item = false; s.streams[i].defer = 0; s.unschedule(i) }
 priv fn H2Session.resume(mut s: H2Session, i: u64, why: u8) {
@@ -579,7 +606,7 @@ pub fn H2Session.want_read(s: H2Session) -> bool {
 priv fn H2Session.may_open(s: H2Session) -> bool { s.outgoing < s.remote.streams }
 pub fn H2Session.want_write(s: H2Session) -> bool {
     if s.goaway & GO_TERM_SENT != 0 { return false }
-    s.urgent.len() > 0 || s.regular.len() > 0 || s.sched.len() > 0 && s.window_out > 0 || s.syn.len() > 0 && s.may_open()
+    s.urgent.len() > 0 || s.regular.len() > 0 || s.sched_count > 0 && s.window_out > 0 || s.syn.len() > 0 && s.may_open()
 }
 priv fn H2Session.is_closing(s: H2Session) -> bool { s.goaway & GO_TERM != 0 || !s.want_read() && !s.want_write() }
 /// Streams of the application that nobody will ever finish.
@@ -2190,7 +2217,7 @@ priv fn H2Session.send_data(mut s: H2Session, i: u64, mut out: Vec<u8>) {
     s.streams[i].sent += n
     let to = s.pad_to(n, std.num.min(room.to_u64(), n + 256))
     s.streams[i].last_len = to
-    if s.server && s.streams[i].pri >= 128 && s.sched.len() > 1 { s.streams[i].cycle += to }
+    if s.server && s.streams[i].pri >= 128 && s.sched_count > 1 { s.streams[i].cycle += to; s.settle((s.streams[i].pri & 7).to_u64(), s.streams[i].place.to_u64(), i.to_u32()) }
     if to == 0 && eof && !ends { s.detach(i); return }
     // room for the frames that follow, too: growing copies all there is
     if have > n { let more = std.num.min(have, std.num.max(room, std.num.min(s.streams[i].remote, s.window_out)).to_u64()); out.reserve(more + more / 512 + 64) }
