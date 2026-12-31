@@ -55,13 +55,40 @@ pub fn Gen.literal(g: Gen, e: u32) -> Option<Val> {
         .Blob => { let b: [u8] = g.a.strs[x.s.to_u64()]; .Some(.Blob(unhex(b))) },
         .Truth => if x.l == 0 { .Some(.Int(x.n & 1)) } else { .None },
         // the smallest integer, but not when written as a real number
-        .Neg => if g.a.e(x.l).op == .Real && g.all_digits(g.a.e(x.l).s) && neg_literal(read_number(g.a.strs[g.a.e(x.l).s.to_u64()]).value.to_real()) is .Int(i) { .Some(.Int(i)) } else { match g.literal(x.l) { .Some(v) => match v { .Int(i) => .Some(if i == std.i64.MIN { .Real(9223372036854775808.0) } else { .Int(0 - i) }), .Real(r) => .Some(.Real(-r)), .Null => .Some(.Null), _ => .None }, .None => .None } },
+        .Neg => if g.a.e(x.l).op == .Real && is_smallest(g.a.strs[g.a.e(x.l).s.to_u64()]) { .Some(.Int(std.i64.MIN)) } else { match g.literal(x.l) { .Some(v) => match v { .Int(i) => .Some(if i == std.i64.MIN { .Real(9223372036854775808.0) } else { .Int(0 - i) }), .Real(r) => .Some(.Real(-r)), .Null => .Some(.Null), _ => .None }, .None => .None } },
         .UPlus => g.literal(x.l),
         _ => .None,
     }
 }
-fn Gen.all_digits(g: Gen, s: u32) -> bool { let b: [u8] = g.a.strs[s.to_u64()]; for c in b { if c < 48 || c > 57 { return false } }; true }
-fn neg_literal(r: f64) -> Val { if r == 9223372036854775808.0 { .Int(std.i64.MIN) } else { .Real(-r) } }
+/// Do these digits, with a minus before them, give the smallest integer?
+fn is_smallest(text: str) -> bool { let b: [u8] = text; let i: u64 = 0; while i < b.len() && b[i] == '0' { i += 1 }; text[i..b.len()] == "9223372036854775808" }
+/// A constant of DEFAULT for rows that do not have the column, where SQLite computes nothing; for a TEXT a number is the text that was written.
+fn Gen.constant(g: Gen, e: u32, aff: u8) -> Option<Val> {
+    let x = g.a.e(e)
+    if x.op == .UPlus { return g.constant(x.l, aff) }
+    if x.op == .Id {
+        let word = g.a.strs[x.s.to_u64()]
+        let q: Val = if eq_name(word, "true") { .Int(1) } else if eq_name(word, "false") { .Int(0) } else { return .None }
+        apply_affinity(mut q, aff)
+        return .Some(move q)
+    }
+    let neg = x.op == .Neg
+    let inner = g.a.op(x.l)
+    if x.op == .Cast || neg && inner != .Int && inner != .Real {
+        // the minus before anything but a number makes a number of it
+        let to = if neg { aff } else { affinity(g.a.strs[x.s.to_u64()].clone()) }
+        let q = match g.constant(x.l, to) { .Some(v) => v, .None => return .None }
+        if neg {
+            cast(mut q, AFF_NUMERIC)
+            if q is .Int(i) { q = if i == std.i64.MIN { .Real(9223372036854775808.0) } else { .Int(0 - i) } } else if q is .Real(r) { q = .Real(-r) }
+        } else if g.enc() != UTF8 { cast16(mut q, to, g.enc()) } else { cast(mut q, to) }
+        apply_affinity(mut q, aff)
+        return .Some(move q)
+    }
+    let n = if neg { g.a.e(x.l) } else { x }
+    if n.op == .Real && aff == AFF_TEXT { return .Some(text_val("${if neg { "-" } else { "" }}${g.a.strs[n.s.to_u64()]}")) }
+    match g.literal(e) { .Some(v) => { let q = v; apply_affinity(mut q, aff); .Some(move q) }, .None => .None }
+}
 pub fn unhex(b: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(b.len() / 2)
     let i: u64 = 0
@@ -132,7 +159,7 @@ pub fn Gen.resolve_self(mut g: Gen, e: u32, of: TabRef, cur: i32, flags: u32) ne
     r?
     g.one_value(e, false)?
 }
-/// The constant of DEFAULT, for rows that were written before the column was added: index in the values.
+/// The constant of DEFAULT, for rows that were written before the column was added: index in the values. A REAL is as in a record: an integer where it is one.
 pub fn Gen.default_value(mut g: Gen, of: TabRef, col: i32) -> i32 {
     let c = col.to_u64()
     let d = of.db.to_u64()
@@ -141,9 +168,11 @@ pub fn Gen.default_value(mut g: Gen, of: TabRef, col: i32) -> i32 {
     let text = g.c.dbs[d].tabs[t].cols[c].dflt.clone()
     let r = try g.parse_expr(text)
     if r is .Ok(e) {
-        let x = g.a.e(e)
-        let v: Option<Val> = if x.op == .Id { if eq_name(g.a.strs[x.s.to_u64()], "true") { .Some(.Int(1)) } else if eq_name(g.a.strs[x.s.to_u64()], "false") { .Some(.Int(0)) } else { .Some(text_val(g.a.strs[x.s.to_u64()])) } } else { g.literal(e) }
-        if move v is .Some(q) { let a = g.c.dbs[d].tabs[t].cols[c].aff; apply_affinity(mut q, a); return g.val(move q) }
+        let aff = g.c.dbs[d].tabs[t].cols[c].aff
+        if aff == AFF_REAL { aff = AFF_NUMERIC }
+        if g.constant(e, aff) is .Some(q) { return g.val(q) }
+        // (a word is a text)
+        if g.a.op(e) == .Id { let q = text_val(g.a.strs[g.a.e(e).s.to_u64()]); apply_affinity(mut q, aff); return g.val(move q) }
     }
     0
 }
