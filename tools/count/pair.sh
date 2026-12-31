@@ -6,5 +6,5 @@ case $s in
   *) C='node node_modules/tap/dist/esm/run.mjs run --reporter=tap --allow-empty-coverage --disable-coverage' ;;
 esac
 for i in 1 2 3; do for b in ./base/bode ./bode; do
-  node tools/suitetest.mjs --bin $b --in $s bash -c "TIMEFORMAT='%R s, cpu %U + %S'; time ( $C ) > /tmp/o 2>&1; grep -cE '^ok|✔' /tmp/o" 2>&1 | grep -v exit | tr '\n' ' '; echo "$s $b"
+  node tools/suitetest.mjs --bin $b --in $s bash -c "TIMEFORMAT='%R s, cpu %U + %S'; time { ( $C ) > /tmp/o 2>&1; }; grep -cE '^ok|✔' /tmp/o" 2>&1 | grep -v exit | tr '\n' ' '; echo "$s $b"
 done; done
