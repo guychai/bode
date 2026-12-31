@@ -313,7 +313,10 @@ const H = (r) => r.of(HOOKS);
 const program = (seed) => {
   const r = new Random(seed), text = [HEAD];
   for (let n = 0; n < cases; n++) {
-    const c = new Case(r), line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
+    let c = new Case(r);
+    // (a script that says the name `eval` may do anything with its variables, so nothing is taken for certain about these: that is so in one of four programs)
+    while (seed % 4 && /\beval\b/.test(c.text + c.deeds)) c = new Case(r);
+    const line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
     if (!only || line.includes(only)) text.push(line);
   }
   return text.join('');

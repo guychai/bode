@@ -162,7 +162,13 @@ class Maker {
     const r = this.r, name = () => r.of(['p', 'p', 'q', 'u']), v = () => r.of(['j', 'j * 1.5', '-0', '(j + 1) | 0', 'x', 'undefined', 'null', '{ a: j, b: 1 }', '{ b: j, a: 2, z: 3 }', 'one', 'two', '"t"', 'j & 1 ? one : j']);
     const from = () => r.of(['one', 'one', 'two', 'two', 'j & 1 ? one : two', 'few[j % 4]', 'o', 'null', '{ p: j }', `{ ${name()}: ${v()}, ${name()}: ${v()} }`, 'a']);
     const part = () => r.of([() => `...${from()}`, () => `...${from()}`, () => `${name()}: ${v()}`, () => `${name()}: ${v()}`, () => `${name()}: ${v()}`, () => `[${r.of(['"p"', 'key', 'j & 1 ? "q" : "u"'])}]: ${v()}`, () => `get w() { return j; }`])();
-    const made = () => `{ ${Array.from({ length: 2 + r.int(4) }, part).join(', ')} }`, read = () => `a.${name()}`;
+    // (behind a spread or a computed name, V8 puts an accessor after the properties that follow it, and a name that comes twice where it is the second time, against the standard:
+    // accessors come last there, and names once)
+    const made = () => {
+      const l = Array.from({ length: 2 + r.int(4) }, part), at = l.findIndex((t) => t[0] === '.' || t[0] === '['), names = l.map((t) => /^\w+:/.exec(t)?.[0]);
+      if (at >= 0) { const late = l.filter((t, i) => i > at && (t[0] === 'g' || !names[i] || names.lastIndexOf(names[i]) === i)); l.splice(at + 1, l.length, ...late.sort((x, y) => (x[0] === 'g') - (y[0] === 'g'))); }
+      return `{ ${l.join(', ')} }`;
+    }, read = () => `a.${name()}`;
     const make = () => r.of([made, made, made, () => `Object.assign(${made()}, ${from()})`, () => `Object.assign(${made()}, ${from()}, ${made()})`, () => `(({ ${name()}, ...rest }) => rest)(${made()})`, () => `(({ p, q, ...rest }) => ({ p: ${v()}, ...rest, q, ...${from()} }))(${made()})`,
       () => `Object.defineProperty(${made()}, "p", { value: ${v()} })`, () => `new (class extends Made { p = ${v()}; ${r.of(['q', 'u', 'p'])} = ${v()}; constructor(...l) { super(...l); this.${name()} = ${v()}; } })(${v()})`])();
     const use = () => r.of([() => `n += Number(${read()}) || 1`, () => `n += ${read()}?.a | 0`, () => `n += ${read()}?.b | 0`, () => `t += typeof ${read()} + ${read()}`, () => `if (Object.is(${read()}, -0)) n += 7`, () => `a.${name()} = ${v()}`, () => `t += ${read()}?.z`, () => `Object.assign(a, ${from()})`, () => `delete a.${name()}`])();
