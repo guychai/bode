@@ -100,6 +100,7 @@ node tools/promisefuzz.mjs --count 100                    # random programs of p
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
+node tools/wasmgcfuzz.mjs --count 60                      # random modules with structs, arrays, casts and references that JavaScript holds, likewise, also while the collector overwrites what it frees; after changes of the garbage-collected part of WebAssembly
 node tools/wasmdamage.mjs --count 30                      # the modules of WebAssembly's suite with bytes changed and hostile imports, likewise; after changes of the checks of modules, or of the JavaScript side
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
 node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
@@ -132,6 +133,7 @@ node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a 
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+node tools/scopefuzz.mjs --count 100                      # hot functions with sloppy `eval`, `with`, `arguments` and closures whose scopes change late, likewise; after changes of scopes, names or `arguments`
 node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 

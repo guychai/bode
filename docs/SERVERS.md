@@ -1,6 +1,6 @@
 # Where the time of a request goes
 
-How things stand is in the last two sections, "What a connection costs" and "Whole applications"; before them, in the order of time, what was found and changed.
+How things stand is in the last sections, from "What a connection costs" on; before them, in the order of time, what was found and changed.
 
 Taken on 2026-12-27 at the head of `feat/speed4`, before phase 5 of the work on speed. Three servers, 16 connections that stay open, a request at a time on each: `hello` (`res.end('hello world')`), `express` (JSON in and out) and
 `proxy` (undici in front of another server). The profiles were taken on a machine that was busy with other work, and scaled to the CPU time measured when it was quiet: shares count, not the last digit.
@@ -411,3 +411,19 @@ These lie in the engine or in SQLite. What lay in the library, and is repaired (
 - **The first lookup of a name**: `require('dns')` and a name that does not exist took 7.9 ms and take 2.6 (Node 3.4). All questions of a lookup go through one socket, as in the C library, and names are looked at without patterns.
 
 `node tools/bench/apps.mjs --each NAME` has the cost of each kind of request, and `--profile 30` the functions in which the time goes, with those of Node beside them.
+
+# After the headers that come again
+
+Counted on 2026-12-31: of the 45,000 instructions that a request of `hello` takes outside of the kernel, reading its head took 7,000, and these read the same bytes as for the request before. What clients send again
+and again is kept now ("Heads that come again" in `ARCHITECTURE.md`), names are found in small dictionaries without a call to the engine, and streams tell from the bits of their state whether they are
+writable or destroyed. What it brings, µs of processor time, the least of 10 rounds (run 52947621768):
+
+| | before | now | Node | now / Node |
+|---|---|---|---|---|
+| `hello` | 9.6 | 9.3 | 7.8 | 1.19 |
+| `json` | 16.0 | 15.0 | 14.2 | 1.06 |
+| `proxy` | 44.2 | 45.1 | 32.5 | 1.39 |
+| `fetch` | 63.2 | 62.9 | 85.1 | 0.74 |
+
+3 % of `hello`, perhaps 6 % of `json`, and nothing that could be told from the noise for the others. The rest is flat: four ticks take 260 instructions each, writing the text of an answer 1,300, and telling the
+listeners 1,300. `proxy` reads and writes two heads for each request and has the most left.
