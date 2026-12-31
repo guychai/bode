@@ -10,7 +10,7 @@ const less = { 'direct.contexts': 100, 'direct.cpuProfiles': 100, 'direct.heapPr
   'direct.scripts': 2, 'napi.scripts': 2, 'napi.classes': 2, 'napi.threadSafeFunctionOfThread': 4, 'direct.collections': 2 };
 // These call back, and the next ones wait for it
 const later = new Set(['napi.asyncWork', 'napi.threadSafeFunction', 'napi.threadSafeFunctionOfThread', 'direct.works', 'direct.timers', 'direct.asyncs', 'direct.idles']);
-const kRounds = 2000, kBytes = 60; // so much for each round, in each stretch, is a leak
+const kRounds = 4000, kBytes = 60; // so much for each round, in each stretch, is a leak
 
 async function one(name, times) {
   const [file, kind] = name.split('.'), addon = require(`./build/${file}.node`), make = addon[kind], turn = () => new Promise(setImmediate);
