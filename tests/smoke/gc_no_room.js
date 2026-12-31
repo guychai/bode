@@ -28,6 +28,8 @@ if (process.argv[2] === undefined) {
   }
 } else {
   const ask = cases[process.argv[2]]();
+  // (The reserve is as large as it stays: with BODE_GC=rest there are collections while the program below runs)
+  gc(); gc();
   // from now on there is next to nothing more to be had
   const now = Number(/^VmSize:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'latin1'))[1]) * 1024;
   const r = spawnSync('prlimit', ['--pid', `${process.pid}`, `--as=${now + 1048576}:unlimited`]);

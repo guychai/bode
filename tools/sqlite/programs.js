@@ -221,12 +221,13 @@ const kinds = {
     // VACUUM in that case: what it gives and whether the database is as before, in a line that sqlitefuzz.mjs knows. The program ends with it, as the two go on with other files; Node looks at the one that is left
     const vacuum = (sql, d) => {
       const rows = (ask) => { try { return db.prepare(ask).all().map((o) => JSON.stringify(Object.values(o).map(val))).sort(); } catch (e) { return [e.message]; } };
-      const schema = () => rows(`SELECT type, tbl_name, name, sql FROM ${d}.sqlite_schema`), contents = () => JSON.stringify(tables().filter((t) => t.d === d).map((t) => [t.name, rows(`SELECT * FROM ${q(t)}`)]));
+      // (sqlite_sequence goes with VACUUM once no table needs it, in Node as well)
+      const schema = () => rows(`SELECT type, tbl_name, name, sql FROM ${d}.sqlite_schema WHERE name <> 'sqlite_sequence' OR EXISTS (SELECT 1 FROM ${d}.sqlite_schema WHERE type = 'table' AND sql LIKE '%AUTOINCREMENT%')`), contents = () => JSON.stringify(tables().filter((t) => t.d === d).map((t) => [t.name, rows(`SELECT * FROM ${q(t)}`)]));
       const was = schema(), had = contents(), temp = tables().filter((t) => t.d === 'temp').map((t) => t.name); let r = 'ok'; try { db.exec(sql); } catch (e) { r = e.message; }
       const is = schema(), lost = was.filter((l) => !is.includes(l)).map((l) => JSON.parse(l));
       const how = contents() !== had || is.some((l) => !was.includes(l)) ? 'changed' : !lost.length ? 'as before' : lost.every(([type, of]) => type === 'index' && temp.includes(of)) ? 'without the indexes' : 'changed';
       lines.push(`HIDDEN ${sql} -> ${r}, ${how}`); s.whole(db); db.close();
-      const from = d === 'o' ? other : at; if (from !== ':memory:') { fs.mkdirSync(`${dir}/files`, { recursive: true }); fs.copyFileSync(from, `${dir}/files/${seed}.db`); }
+      const from = d === 'o' ? other : at; if (from !== ':memory:') { fs.mkdirSync(`${dir}/files`, { recursive: true }); fs.copyFileSync(from, `${dir}/files/${seed}.${d}.db`); }
       s.clean();
     };
     for (let i = 4 + rnd(6); i > 0; i--) make();
@@ -293,8 +294,10 @@ const kinds = {
 /** What is in the copies that `alters` and `schemas` left in the folder of a program: said by Node. */
 function files() {
   for (const f of fs.readdirSync(dir).sort()) {
-    const db = new DatabaseSync(`${dir}/${f}`, { readOnly: true }), ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };
-    const all = ask('SELECT type, name, sql FROM sqlite_schema ORDER BY 1, 2') + ['t', 'log', 'u'].map((t) => ask(`SELECT * FROM ${t}`)).join(), whole = ask('PRAGMA integrity_check'); db.close();
+    // (under the name that it had: a view can tell it)
+    const o = f.endsWith('.o.db'), db = new DatabaseSync(o ? ':memory:' : `${dir}/${f}`, { readOnly: !o }), of = o ? 'o.' : ''; if (o) db.exec(`ATTACH '${dir}/${f}' AS o`);
+    const ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };
+    const all = ask(`SELECT type, name, sql FROM ${of}sqlite_schema ORDER BY 1, 2`) + ['t', 'log', 'u'].map((t) => ask(`SELECT * FROM ${of}${t}`)).join(), whole = ask(`PRAGMA ${of}integrity_check`); db.close();
     console.log(`${f} ${whole === '[["ok"]]' ? 'ok' : `DAMAGED ${whole.slice(0, 200)}`} ${sha(all)} ${all.slice(0, 200)}`);
   }
 }
