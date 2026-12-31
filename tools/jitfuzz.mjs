@@ -13,6 +13,7 @@
 //
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
+// With --contexts new and older contexts of node:vm change their built-ins all the while, which is nothing to the program's own code (src/epochs.blood).
 // With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, with --scopes about functions that share variables, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
@@ -28,7 +29,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--scopes', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--scopes', '--contexts', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1600 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -37,7 +38,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'),
-  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), SCOPES = args.includes('--scopes'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), SCOPES = args.includes('--scopes'), CONTEXTS = args.includes('--contexts'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -1667,9 +1668,34 @@ function meetKinds(r) {
 `;
 }
 
+/** With --contexts: every now and then, also in the middle of what the program does, a new context or an older one changes built-ins of its own, and some code of it and of the program works with objects of both. */
+function shaking(r) {
+  const change = () => r.of(['Array.prototype.foo = N', 'Object.prototype.bar = N', 'Object.prototype.bar = N; delete Object.prototype.bar', 'Function.prototype.toString = () => N; Array.toString = 5', 'Array.prototype.map = () => [N]', 'Array.prototype[Symbol.iterator] = function* () { yield N; }',
+    'Promise.prototype.then = N', 'Math.max = () => N', 'globalThis.Math = { max: () => N }', 'String.prototype.trim = () => "t" + N', 'Object.setPrototypeOf(Array.prototype, { foo: N, __proto__: Object.prototype })', 'Object.defineProperty(Object.prototype, "bar", { get: () => N, configurable: true })', 'Array.prototype[5] = N']);
+  const known = '({ list: [1, 2, 3], o: { a: 1 }, Kin: class { up() { return 1; } }, run: (t) => (0, eval)(t), sees: (o) => [o.a, o.bar, o.foo].join(), counts: (l) => { let n = 0; for (const x of l) n += +x || 1; return n + l.map((v) => v).length + Math.max(1, 2); }, trims: (t) => t.trim() })';
+  return `const elders = [], shakes = [${Array.from({ length: 12 }, () => JSON.stringify(change()))}];
+let shaken = 0, shakenSum = 0, atShake = false;
+const looks = (c, p) => { let t = ''; for (let i = 0; i < 40; i++) t = [c.o.a, c.o.bar, c.list.foo, c.list.map((v) => v + 1).length, new c.Kin().up(), c.list[5], c.sees(p), c.sees(c.o), c.counts([1, 2, 3]), c.counts(c.list), c.trims(' x ')].join(); return t; };
+function shake() {
+  if (atShake || shaken >= 70) return;
+  atShake = true;
+  const n = shaken++, what = shakes[n % 12].replaceAll('N', n % 9);
+  let t = '';
+  try {
+    if (n % ${r.of([2, 3, 5])} !== 0 || elders.length < 2) { const c = require('vm').runInNewContext(${JSON.stringify(known)}); if (n % 4) t += looks(c, keep); c.run(what); elders[n % ${r.of([2, 4, 9])}] = c; if (n % 2) t += looks(c, keep); }
+    else { const c = elders[n % elders.length]; t += looks(c, keep); ${r.of(['c.run(what);', "if (n & 1) c.run(what); else c.Kin.prototype.up = () => n;", 'Object.setPrototypeOf(c.o, elders[0].o === c.o ? null : elders[0].o); c.run(what);'])} t += looks(c, keep); }
+  } catch (e) { t += 'threw ' + (e && e.name); }
+  for (let i = 0; i < t.length; i++) shakenSum = shakenSum * 31 + t.charCodeAt(i) | 0;
+  atShake = false;
+}
+process.on('exit', () => { print('contexts ' + shakenSum); });
+`;
+}
+
 function program(seed, keepOnly) {
   const plain = [...Array(PLAIN).keys(), COPIES, GROWS, LOOSE, TIGHT], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
+  if (CONTEXTS) text = text.replace('function log(v) {', 'function log(v) { if (logs % 23 === 9) shake();').replace('  let r;\n  try { r = text(f(...a), 0); }', '  shake();\n  let r;\n  try { r = text(f(...a), 0); }') + shaking(new Random(seed ^ 0xeeeee));
   if (VIEWED && !KINDS) text += meetKinds(new Random(seed ^ 0xddddd));
   for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : k === GROWS ? GrowMaker : k === LOOSE ? LooseMaker : TightMaker)(seed, k).make();
   const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777), looses = new Random(seed ^ 0x99999), tights = new Random(seed ^ 0xbbbbb);
