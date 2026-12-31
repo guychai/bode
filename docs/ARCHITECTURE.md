@@ -24,6 +24,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
+| `decimal.blood` | Decimal digits: the shortest that mean a number, so many as are asked for, and the number that digits mean; `power_tables.blood` (made by `tools/gen_powers.mjs`) has the powers of ten for that |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | The collector: when, and what is reachable |
 | `heap.blood` | Places for objects, and what becomes of the dead |
@@ -129,6 +130,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   each part. The compiler marks such additions (`Op.AddPart`: `SUM_OURS` for one whose left operand is a sum itself, `SUM_GOES_ON` for one whose result is), and
   `WORDS_LAST_JOIN` names the string that such a join made last, if only the one who asked for it has it. A string that somebody else may get (a remembered join, an operand that is the result as
   the other one is empty) must never be noted there. `tests/smoke/join_chains.js` holds on to what goes between in all ways there are.
+- **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
+  new string with the same buffer (`tests/smoke/pieces_added.js`).
 - Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
   no such code yet (`vm.jit.flat == 0`), no links and parts are made.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
@@ -195,6 +198,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
+- **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
+  numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -1114,8 +1119,13 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   generator then starts again without them.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
-  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, without the
-  dictionaries that split Chinese, Japanese and Thai into words.
+  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
+  as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
+- **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
+  unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
+  dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
+  `tools/gen_image.mjs` adds the file to the binary as a section `.bode_words`, beside the library's image. It is mapped when a text first needs it, so other programs read
+  nothing of it. (As a literal in Blood, 2 MB took a gigabyte of memory to compile.)
 - `Date.prototype.toString` names the local zone from a table in the engine; for zones that are not in it, and if the
   environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
 
@@ -1595,7 +1605,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
-  one works the same and starts slower.
+  one works the same and starts slower. The dictionaries of words get in the same way; a binary without those takes a run of one script for a word.
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
@@ -1792,7 +1802,7 @@ ajv's compiler about a quarter faster, and its whole test suite takes half the t
 
 **Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is
 room. The shared code answers all of it for each element (`jit_shared_key`). Where a place adds elements, the code for it asks once (`jit_append_at`, the fact `CA_GROWS`), and after that only
-whether the index is the number of elements and whether there is room, until something is called.
+whether the index is the number of elements and whether there is room, until something is called. `push` of one value goes the same way (`Jc.append_counted`): the count is in a register from one `push` to the next, and `CA_GROWS` says that the array was asked already. `Jc.count` takes all registers for it before the way out is made: what the way out notes about registers must still be so when it is taken.
 
 **Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
 After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
@@ -1888,6 +1898,18 @@ every store go through `replace_prop_at`, which reshapes the prototype and so ad
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
 To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
+
+**Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
+`toExponential` ask for with one, and `nearest` the number that digits mean, also with one or two. Where 128 bits cannot tell, `scaled` and `nearest` give nothing, and all digits are worked out
+(`exact_decimal`, `parse_f64` of Blood's library): that is rare, except for what is asked for with more than 18 digits. Machine code has the same way in assembler for numbers with a fraction from
+10^-6 to 2^53 (`jit_shared_fraction`), where the powers of ten are exact: for templates, `+` with a string, `String(x)` and `x.toString()`. Those texts are remembered until the next collection like
+those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact product by a power of ten there (`jit_shared_fixed`), as long as it has 17 digits at most. The other way, `Number(text)`, `+text`, `parseFloat` and `parseInt` read digits with a point in machine code, up to 19 characters (`jit_shared_number`,
+which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
+
+**Names of the library.** `Math`, `Map` or `Array` are found on the global object, which cannot be reshaped for them: names of programs come and go there. Those of its properties that are not enumerable
+and hold an object are pinned as they are met (`jit_fix_global`), and are constants from then on; whoever replaces or removes a pinned property of an object that no code watches advances `vm.epoch`
+(`Vm.outdate`), as does a script that declares a `let` of such a name. The methods on them that the library keeps are pinned already, and `prototype` of a built-in class never changes, so `Math.floor` or
+`new Map` compare nothing at all (`jit_is_fixed`).
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
@@ -2000,7 +2022,7 @@ a part of its caller the values stay on the stack, above a slot that stands for 
 only instructions of `seen_by_none` are let through. After that nothing may leave until the object is gone. Whatever else wants the object makes the piece start over, with one there (`JitState.makes`). `BODE_JIT=makes` turns it off.
 
 **Words without a sign.** What is read from a `Uint32Array` stays an integer of 32 bits without a sign (`Slot.under` = `WIDE_BITS`) in variables that a loop assigns from such an array only (`JitLoop.read`). As a number with a sign it would not fit half of
-the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`). `x / 2 ** n` is a shift where the next instruction
+the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`). So are `Math.floor(i / 3)` and `i / 3 | 0` of an integer (`jit_quotient`). `x / 2 ** n` is a shift where the next instruction
 takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_half_quotient`), and otherwise a multiplication.
 
 **Counted and not built** (December 2026, in the programs of `tools/bench/programs.mjs`: tsc, babel, eslint, prettier, webpack). Look here before starting one of these again.
@@ -2010,6 +2032,8 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
 - *Property access where many shapes arrive*: 64 to 93 % of the looks into `vm.jit.places` come from places that met more than 8 shapes, and 99.6 to 99.9 % of them find their entry. A loop that reads one
   property of 2 to 32 shapes takes 2.0 ns a round, of one shape 1.7 (Node 0.9 to 3.9, and 0.7). All instructions of properties together are roughly 13 % of the time in eslint, babel and prettier and 6 %
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
+- *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
+  of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
 
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a

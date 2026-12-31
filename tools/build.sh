@@ -4,11 +4,18 @@
 #   tools/build.sh [OUT] [options of blood build]      ./bode
 set -e
 cd "$(dirname "$0")/.."
-out=bode
+out=bode slow=
 case "${1:-}" in '' | -*) ;; *) out=$1; shift ;; esac
 case "$out" in */*) ;; *) out=./$out ;; esac
 # built by what it does most (tools/profile.sh), unless told otherwise
-case " $* " in *' --pgo'* | *' --dev '*) ;; *) set -- --pgo "use=$PWD/tools/bode.profdata" "$@" ;; esac
+case " $* " in
+  *' --pgo'* | *' --dev '*) ;;
+  *)
+    # (the profile has the format of LLVM 19, which older ones cannot read)
+    major=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
+    if [ "${major:-0}" -ge 19 ]; then set -- --pgo "use=$PWD/tools/bode.profdata" "$@"
+    else slow="tools/build.sh: bode is built without its profile and slower for it: Clang ${major:-of an unknown version} cannot read tools/bode.profdata, Clang 19 or newer can"; echo "$slow" >&2; fi ;;
+esac
 # with the oldest names of the C library that will do, so that bode starts on old systems too (tools/glibc.sh)
 if [ "$(uname -sm)" = 'Linux x86_64' ]; then
   tools/glibc.sh target/glibc
@@ -16,3 +23,4 @@ if [ "$(uname -sm)" = 'Linux x86_64' ]; then
 fi
 blood build -o "$out" "$@" --symbols
 "$out" tools/gen_image.mjs "$out"
+[ -z "${slow:-}" ] || echo "$slow" >&2

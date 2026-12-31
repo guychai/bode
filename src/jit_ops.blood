@@ -309,7 +309,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .SetElem => vm.jit_set_elem(mut c),
         .DefineElem => vm.jit_define_elem(mut c),
         .Add | .Sub => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { c.arith() } },
-        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { r } else { c.arith() } },
+        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { return r }; r = vm.jit_quotient(mut c); if r != NONE { r } else { c.arith() } },
         .Mul | .Mod => c.arith(),
         .Exp => c.power(),
         .Shl | .Shr => { let r = vm.jit_rotated(mut c); if r != NONE { r } else { c.bits() } },
@@ -318,7 +318,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .ToNumeric if c.both_big(n - 1, n - 1) => { let slow = c.other_way(); c.compare_tag(n - 1, c.l.big.to_u8()); c.a.jcc(CC_NE, slow); next },
         .Inc | .Dec => { c.push_k(.Num(if c.op is .Inc { 1.0 } else { -1.0 })); c.op = .Add; c.inc() },
         .BitNot => { if c.const_int(n - 1) is .Some(v) { c.pop(); c.push_k(.Num((~v.to_i32()).to_f64())); return c.pc + 1 }; if !c.has_int32(n - 1) { return c.stuck(n - 1) }; let r = c.int32(n - 1); let d = c.own_int32(n - 1, r); c.a.not32(d); c.done_half(1, d, 31) },
-        .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if c.guess(n - 1) == TY_STR && c.need(n - 1, TY_STR) { let d = c.number_of(n - 1, false); c.pop(); c.push_x(d); return next }; if !is_num(c.guess(n - 1)) { return c.plain_number(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
+        .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if c.guess(n - 1) == TY_STR && c.need(n - 1, TY_STR) { let d = c.number_of(n - 1, READ_NUMBER); c.pop(); c.push_x(d); return next }; if !is_num(c.guess(n - 1)) { return c.plain_number(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
         .Neg => c.negate(),
         .TextOf(t) => vm.jit_text_of(mut c, t),
         .TextDone => c.text_done(),
@@ -675,6 +675,63 @@ priv fn Vm.jit_half_quotient(vm: Vm, mut c: Jc) -> u32 {
     } else { c.a.mov(d, r) }
     c.a.sar_i(d, n)
     c.done_half(2, d, 31)
+}
+
+/// `x / n` of an integer by a constant where the next instruction is Math.floor, or takes the lower 32 bits as above: a product. NONE, with nothing done, if it is
+/// something else. At an exit the interpreter gets the whole part, which the next instruction leaves as it is.
+priv fn Vm.jit_quotient(vm: Vm, mut c: Jc) -> u32 {
+    let b = c.top()
+    let a = b - 1
+    if c.slots[b].at != AT_CONST || c.const_int(a) is .Some(_) { return NONE }
+    let .Num(by) = c.slots[b].k else { return NONE }
+    if !(by >= 2.0 && by < 2147483648.0) || std.f64.trunc(by) != by { return NONE }
+    let k = by.to_i64()
+    let n = bits_for(k)
+    let at = c.pc.to_u64() + 1
+    if at + 2 >= c.f.ways.len() || c.f.ways[at] >= 2 { return NONE }
+    let floor = false
+    match vm.jit_op_at(c.at.start + at) {
+        .Call(1) => {
+            if a < 2 || a < c.fixed() + 2 || c.slots[a - 2].at != AT_CONST { return NONE }
+            let .Obj(f) = c.slots[a - 2].k else { return NONE }
+            if !(vm.objs[f.to_u64()].kind is .Native { id, .. } && id == N_MATH + 13) { return NONE }
+            floor = true
+        },
+        .BitNot => {},
+        .Num(_) => { if c.f.ways[at + 1] >= 2 || !(vm.jit_op_at(c.at.start + at + 1) is .BitOr | .BitAnd | .BitXor | .Shl | .Sar | .Shr) { return NONE } },
+        _ => return NONE,
+    }
+    if c.slots[a].ty != TY_INT && (c.guess(a) != TY_INT || c.noted(JR_RANGE) > 0 || c.noted(JR_TYPE) > 0) { return NONE }
+    if c.slots[a].ty == TY_INT && c.slots[a].bits + n >= 63 { return NONE }
+    if !c.need_int(a) { return c.step() }
+    if c.slots[a].bits + n >= 63 { return NONE }
+    let bits = c.slots[a].bits
+    let r = c.reg(a)
+    if k & (k - 1) == 0 {
+        if !floor { return NONE }
+        let d = c.result(a, r)
+        if d != r { c.a.mov(d, r) }
+        c.a.sar_i(d, n)
+        return c.done_int(2, d, if bits > n { bits - n } else { 1 })
+    }
+    // The upper half of a product with 2 ** 64 / k, rounded up, as in `remainder`. For a negative one that of -x - 1 is taken for the integer below, that of -x for the one
+    // nearer to 0, and turned back.
+    let positive = c.slots[a].under != 0
+    let d = c.take()
+    let s = if positive { NO_REG } else { c.take() }
+    c.a.imm(RAX, (0xFFFFFFFFFFFFFFFFu64 / k.cast_unsigned() + 1).cast_signed())
+    if positive { c.a.multiply64u(r) } else {
+        c.a.mov(s, r)
+        c.a.sar_i(s, 63)
+        c.a.mov(d, r)
+        c.a.xor64(d, s)
+        if !floor { c.a.sub(d, s) }
+        c.a.multiply64u(d)
+    }
+    c.a.mov(d, RDX)
+    if !positive { c.a.xor64(d, s); if !floor { c.a.sub(d, s) } }
+    // (n - 1 bits less, and one more for what is rounded away from 0)
+    if floor { c.done_int(2, d, if bits >= n { bits - n + 1 } else { 1 }) } else { c.done_half(2, d, 31) }
 }
 
 /// Adds, subtracts or multiplies integers whose result has at most `bits` bits.
@@ -1716,6 +1773,7 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Units
         c.need_entry(d, table, at, name, F_ACCESSOR, if getter { F_ACCESSOR } else { 0 }, out)
         c.add_fact(Fact { kind: CA_GLOBAL, slot: at, v: name, r1: NO_REG, r2: NO_REG })
     }
+    if !getter && vm.jit_fix_global(g, at) { c.need_epoch(); c.push_k(p.value); return c.pc + 1 }
     let from = vm.jit_value_of(mut c, g, at, d)
     if getter {
         c.cell_is(from, TY_OBJ)
@@ -1734,6 +1792,27 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Units
     }
     c.push_cell(TY_SOME, from.base, from.disp, p.value)
     c.pc + 1
+}
+
+/// Makes machine code rely on the value of property `at` of the global object `g` for as long as `vm.epoch` stays, if it is one of the language or the library that programs
+/// hardly change: an object behind a name that is not enumerable, as Math. False if not, or if it did change after such a promise. (The object itself is not
+/// `watched`: names of programs come and go there.)
+priv fn Vm.jit_fix_global(mut vm: Vm, g: u32, at: u32) -> bool {
+    let p = vm.prop_at(g.to_u64(), at.to_u64())
+    if p.flags & (F_ENUMERABLE | F_ACCESSOR | F_LAZY | F_LOOSE) != 0 || !(p.value is .Obj(_)) { return false }
+    if p.flags & F_PINNED != 0 { return true }
+    let had = vm.shape_of(g)
+    vm.pin_flags(g, at.to_u64(), p.flags | F_PINNED)
+    if vm.shape_of(g) != had { vm.jit.pinned.push(had) }
+    true
+}
+
+/// Whether property `at` of object `o` itself, with the name `a`, stays: a method that the library keeps (kept.blood), or the prototype of one of its classes.
+priv fn Vm.jit_is_fixed(vm: Vm, o: u32, at: u32, a: u32) -> bool {
+    let flags = vm.prop_flags(o.to_u64(), at.to_u64())
+    if flags & (F_ACCESSOR | F_LOOSE) != 0 { return false }
+    if a == A_PROTOTYPE { return flags & F_WRITABLE == 0 && vm.objs[o.to_u64()].kind is .Native { .. } }
+    flags & F_PINNED != 0
 }
 
 /// `typeof` of a name that nobody has declared: it stays unknown as long as the global object neither gets another property nor loses one.
@@ -1965,6 +2044,11 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
         if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_getter(mut c, d, if h == NONE { o } else { h }, h == NONE, idx & ~IC_ACCESSOR, keep) }
         if idx == IC_ABSENT { c.need_epoch(); if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
         if h == NONE {
+            if vm.jit_is_fixed(o, idx, a) && (c.slots[i].at == AT_CONST || c.noted(JR_SHAPE) == 0) {
+                // a method of the library, as Math.floor: it is what it is until a program changes it
+                vm.jit_need_same(mut c, i, o)
+                if vm.jit_pin(o, idx) { if !keep { c.pop() }; c.push_k(vm.prop_value(o.to_u64(), idx.to_u64())); return c.pc + 1 }
+            }
             let from = c.value_at(d, vm.jit_place_of(o, idx))
             let id = c.identity(i)
             if !keep { c.pop() }
@@ -3232,7 +3316,7 @@ pub fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
                 if g == TY_UNKNOWN || (g == TY_OBJ && c.object(about) == NONE && c.fact(CA_ARRAY, c.identity(about)) is .None) { return c.unknown() }
             }
             // so does what these are given, for the machine code of jit_native
-            if c.noted(JR_COLD) < 2 && ((id >= N_STRING + 13 && id <= N_STRING + 28) || (argc > 0 && (id == N_STRING || id == N_BOOLEAN || id == N_NUMBER || id == N_GLOBAL + 2 || id == N_GLOBAL + 4 || id == N_NODE + 46))) {
+            if c.noted(JR_COLD) < 2 && ((id >= N_STRING + 13 && id <= N_STRING + 28) || (argc > 0 && (id == N_STRING || id == N_BOOLEAN || id == N_NUMBER || id == N_GLOBAL + 2 || id == N_GLOBAL + 3 || id == N_GLOBAL + 4 || id == N_NODE + 46))) {
                 for i in (if id > N_STRING && id <= N_STRING + 28 { base + 1 } else { base + 2 })..c.slots.len() { if c.guess(i) == TY_UNKNOWN { return c.unknown() } }
             }
             // and what is in the array, for its other methods
@@ -3250,7 +3334,7 @@ pub fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
             if r != NONE || c.failed { return r }
             // (what was not known yet may have been the reason)
             if c.noted(JR_COLD) < 2 && done_in_place(id) { for i in base + 1..c.slots.len() { if c.guess(i) == TY_UNKNOWN { return c.unknown() } } }
-            return if list != 0 { vm.jit_apply_any(mut c, base, list - 2, id) } else if c.extra > 0 || !calls_only(id) { c.step() } else { c.call_out(argc, c.native) }
+            return if list != 0 { vm.jit_apply_any(mut c, base, list - 2, id) } else if c.extra > 0 || !(calls_only(id) || stand_place(id) != 255 && (argc == 0 || sorts(stand_place(id)))) { c.step() } else { c.call_out(argc, c.native) }
         }
         if vm.objs[f.to_u64()].kind is .Bound { .. } {
             if vm.jit_unbind(mut c, base, f) { return vm.jit_call(mut c, argc) }
@@ -3269,7 +3353,7 @@ pub fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
 
 /// Whether `jit_native` has machine code for native function `id`, if it is given what that is for.
 priv fn done_in_place(id: u32) -> bool {
-    (id >= N_STRING && id <= N_STRING + 40) || (id >= N_MATH && id <= N_MATH + 46) || (id > N_MAP && id < N_MAP + 60) || (id >= N_NUMBER && id <= N_NUMBER + 10) || id == N_REGEXP + 10 || id == N_REGEXP + 11 || id == N_GENERATOR
+    (id >= N_STRING && id <= N_STRING + 40) || (id >= N_MATH && id <= N_MATH + 46) || (id > N_MAP && id < N_MAP + 60) || (id >= N_NUMBER && id <= N_NUMBER + 10) || id == N_NUMBER + 12 || id == N_REGEXP + 10 || id == N_REGEXP + 11 || id == N_GENERATOR
         || id == N_OBJECT + 1 || id == N_OBJECT + 20 || id == N_OBJECT + 28 || id == N_OBJECT + 29 || id == N_OBJECT + 41
         || id == N_ARRAY + 1 || id == N_ARRAY + 3 || id == N_ARRAY + 10 || id == N_ARRAY + 15 || id == N_ARRAY + 17 || id == N_ARRAY + 32 || id == N_ARRAY + 36
 }
@@ -4084,9 +4168,10 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if id >= N_STRING + 15 && id < N_STRING + 20 && (argc == 1 || (argc == 2 && id < N_STRING + 19)) { return c.seek_text(base, argc, id) }
     if id >= N_STRING + 25 && id < N_STRING + 28 && argc == 0 { return c.trim_text(base, id) }
     if (id == N_STRING && argc == 1) || (id == N_NUMBER + 10 && argc <= 1) { return c.as_text(base, argc, id) }
+    if id == N_NUMBER + 12 && argc == 1 { return c.as_fixed(base, id) }
     if argc == 1 && (id == N_REGEXP + 10 || id == N_REGEXP + 11 || id == N_STRING + 38 || id == N_STRING + 40) { return c.match_text(base, id) }
     if (id == N_STRING + 36 && argc == 2) || (id == N_STRING + 31 && argc == 1) { return vm.jit_change_text(mut c, base, id) }
-    if ((id == N_NUMBER || id == N_GLOBAL + 4) && argc == 1) || (id == N_GLOBAL + 2 && (argc == 1 || argc == 2)) { return c.as_number(base, argc, id) }
+    if ((id == N_NUMBER || id == N_GLOBAL + 3 || id == N_GLOBAL + 4) && argc == 1) || (id == N_GLOBAL + 2 && (argc == 1 || argc == 2)) { return c.as_number(base, argc, id) }
     if id == N_TYPED + 50 || id == N_TYPED + 34 || (id >= N_NODE + 81 && id < N_NODE + 99) || id == N_NODE + 225 || id == N_NODE + 219 { return vm.jit_on_bytes(mut c, base, argc, id) }
     if id >= N_DATAVIEW + 10 && id < N_DATAVIEW + 50 { return vm.jit_data_method(mut c, base, argc, id) }
     if id == N_NODE + 80 && argc == 4 { return c.decode_bytes(base, id) }

@@ -44,6 +44,7 @@ const DO = {
   search: { f: (s) => [s.indexOf('b'), s.includes(s.slice(0, s.length >> 1) + 'b'), s.lastIndexOf(s.slice(0, s.length >> 1) + 'b'), s.split(s.slice(0, s.length >> 1) + 'b'), Buffer.from(s).indexOf(s.slice(0, s.length >> 1) + 'b')] },
   build: { f: (s) => { let o = ''; for (const c of s) o = c + o + c; let q = ''; for (let i = 0; i < s.length; i += 7) q += s.slice(i, i + 7); return [o.charCodeAt(5), q === s, o.length]; } },
   upper: { f: (s) => [s.toLocaleUpperCase('tr'), s.toLocaleLowerCase('lt'), s.toLowerCase()], before: ['', 'I', 'A'], after: ['', '\u0301', '\u03a3'] },
+  foundWords: { f: (s) => { const x = new Intl.Segmenter('en', { granularity: 'word' }).segment(s.slice(0, 1 << 18)); return [[...x].length, x.containing(s.length >> 1)]; }, units: ['漢', '人民', '共和国是', 'ひ', 'ア', 'コンピューター', 'ｶﾞ', '㍿', '々', 'ー', 'ก', 'ไทย', 'ๆ', 'ฯ', 'ลาว', 'ລາວ', 'ໆ', 'ខ្មែរ', 'ៗ', 'ក', 'မြန်မာ', 'က', '့', 'ᦀ', '한국', 'aก', '1漢'] },
   segments: { f: (s) => [...new Intl.Segmenter('en').segment(s.slice(0, 1 << 17))].length }, words: { f: (s) => [...new Intl.Segmenter('en', { granularity: 'word' }).segment(s.slice(0, 1 << 17))].length }, sentences: { f: (s) => [...new Intl.Segmenter('en', { granularity: 'sentence' }).segment(s.slice(0, 1 << 17))].length },
   number: { f: (s) => [Number(s), parseFloat(s), parseInt(s), quiet(() => BigInt(s))], units: ['0', '9', ' ', '1', '.', '_', 'f'], before: ['', '0x', '1e', '0.', '-'], after: ['', '1', 'e5'] },
   date: { f: (s) => [Date.parse(s), quiet(() => Temporal.PlainDateTime.from(s)), quiet(() => Temporal.Duration.from(s)), quiet(() => Temporal.TimeZone)], before: ['', '2020-01-01T00:00', 'P1', '2020-01-01['], after: ['', 'Z', ']'] },
@@ -125,7 +126,8 @@ async function measure(bin) {
   }
 }
 /** Whether the time grew much faster than the text over the last two steps: 16 times as much is in proportion, 256 times is the square. */
-const grows = ({ took }) => { const last = took.at(-1)?.[1] ?? 0, before = took.at(-3)?.[1] ?? 1; return last === Infinity || (last > 500 && last / Math.max(before, 1) > 50); };
+const growth = (took, n) => { const i = took.findLastIndex((x) => x[0] === n); return i < 2 ? 0 : took[i][1] / Math.max(took[i - 2][1], 1); };
+const grows = ({ took }) => { const last = took.at(-1)?.[1] ?? 0; return last === Infinity || (last > 500 && growth(took, took.at(-1)[0]) > 50); };
 const tell = ({ took, end }) => took.slice(-3).map(([n, ms]) => `${n}: ${ms === Infinity ? '?' : ms} ms`).join(', ') + (end ? ` (${end})` : '');
 
 const started = Date.now();
@@ -136,6 +138,8 @@ for (const [k, c] of own) {
   if (!grows(c)) continue;
   const n = c.took.at(-1)[0], there = d?.took.find((x) => x[0] === n)?.[1] ?? (d?.took.at(-1)?.[1] ?? 0) * (n / (d?.took.at(-1)?.[0] ?? n)) ** 2;
   if (!args.includes('--all') && there * 4 > (c.took.at(-1)[1] === Infinity ? 8000 : c.took.at(-1)[1])) continue;
+  // slower, but by the same measure
+  if (!args.includes('--all') && c.took.at(-1)[1] !== Infinity && growth(d?.took ?? [], n) > 25 && growth(c.took, n) < 128) continue;
   bad++;
   console.log(`${c.name}\n  Node: ${d ? tell(d) : 'not run'}\n  bode: ${tell(c)}`);
 }
