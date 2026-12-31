@@ -1611,7 +1611,8 @@ Rules:
 - **What profilers read without a call** (@datadog/pprof). The frame of AsyncLocalStorage lies in the isolate where V8 has it, and its entries in a table laid out like V8's hash
   maps, all in one chain, as our hashes are not V8's (`v8_show_frame`). It is made again each time that native code is entered, and only once an addon has asked for the frame.
 - **Samples come with a signal.** While an addon takes a profile, the engine sends SIGPROF to its own thread for each sample, as V8's sampler does: such addons put a handler of
-  theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample.
+  theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample. The event loop sends one when it has slept.
+  pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
 - A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
   (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.

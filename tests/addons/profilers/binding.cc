@@ -84,6 +84,11 @@ static struct sigaction before;
 static CpuProfiler *profiler;
 static ProfilerId running;
 
+/** Whether there is place for a handle without memory: V8 has blocks of 1022. */
+static bool has_room(Isolate *isolate) {
+  auto *data = reinterpret_cast<internal::HandleScopeData *>(reinterpret_cast<char *>(isolate) + internal::Internals::kIsolateHandleScopeDataOffset);
+  return data->limit - data->next >= 1 && data->limit - data->next <= 1022;
+}
 static void handler(int sig, siginfo_t *info, void *context) {
   if (refuse) { refused++; return; }
   Seen s;
@@ -92,9 +97,12 @@ static void handler(int sig, siginfo_t *info, void *context) {
   s.to = base::TimeTicks::Now();
   Isolate *isolate = Isolate::GetCurrent();
   s.value = read(isolate);
-  HandleScope scope(isolate);
-  Local<Context> entered = isolate->GetEnteredOrMicrotaskContext();
-  s.id = entered.IsEmpty() ? -1 : node::AsyncHooksGetExecutionAsyncId(entered);
+  s.id = -1;
+  if (has_room(isolate)) {
+    HandleScope scope(isolate);
+    Local<Context> entered = isolate->GetEnteredOrMicrotaskContext();
+    if (!entered.IsEmpty()) s.id = node::AsyncHooksGetExecutionAsyncId(entered);
+  }
   const int i = count.load();
   if (i < 4096) { seen[i] = s; count = i + 1; }
 }

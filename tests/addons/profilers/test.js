@@ -40,6 +40,14 @@ async function samples() {
   }
 }
 
+/** Samples come while the program sleeps, too. */
+async function sleeps() {
+  addon.start(false);
+  for (let i = 0; i < 40; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  const [within, , calls] = addon.stop();
+  say('asleep', calls > 20, within > 20);
+}
+
 /** Few objects of which each stands for much memory: that alone has to bring collections. */
 async function heavy() {
   let gone = 0;
@@ -67,7 +75,7 @@ else if (part === 'frames') frames();
 else {
   say('empty', addon.empty());
   frames();
-  samples().then(heavy).then(() => {
+  samples().then(sleeps).then(heavy).then(() => {
     for (const args of [['--no-async-context-frame', __filename, 'frames'], ['--max-old-space-size=40', '--expose-gc', __filename, 'fill'], ['--max-old-space-size=40', '--expose-gc', __filename, 'back']]) {
       const r = spawnSync(process.execPath, args, { encoding: 'utf8' });
       say(r.stdout + r.stderr.slice(0, 600), r.status);
