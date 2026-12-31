@@ -1666,11 +1666,16 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
         if vm.objs[f.to_u64()].kind is .Native { id, .. } {
             if id == N_ARRAY && held <= 1 { return vm.jit_construct_array(mut c, base, held, f) }
             if id == N_PROXY && held == 2 && c.extra == 0 { let to = vm.jit_new_proxy(mut c, base, f); if to != NONE { return to } }
-            if (id == N_MAP || id == N_MAP + 20) && held == 0 { return vm.jit_new_coll(mut c, base, f, id == N_MAP + 20) }
+            if (id == N_MAP || id == N_MAP + 20) && held == 0 { return vm.jit_new_coll(mut c, base, f, id == N_MAP + 20, false) }
             if id == N_DATAVIEW && vm.builtin_id(.Obj(f)) == id && vm.jit_new_view(mut c, base, held, f, VIEW_DATA) is .Some(to) { return to }
             if id >= N_TYPED && id < N_TYPED + TA_KINDS.to_u32() { return vm.jit_new_typed(mut c, base, held, f, (id - N_TYPED).to_u8()) }
         }
     }
+    // a class derived from one of these
+    if supers && held == 0 { if vm.objs[f.to_u64()].kind is .Native { id, realm, .. } { if realm.to_u32() == vm.realm {
+        if id == N_MAP || id == N_MAP + 20 { return vm.jit_new_coll(mut c, base, f, id == N_MAP + 20, true) }
+        if id == N_ARRAY { return vm.jit_derived_array(mut c, base, f) }
+    } } }
     if vm.objs[f.to_u64()].kind is .Native { ctor, .. } && ctor && list is .None && base == whose && c.extra == 0 && f != vm.intr[I_PROMISE] { return c.call_out(held.to_u32(), c.native) }
     let Kind.Closure { proto, realm, .. } = vm.objs[f.to_u64()].kind else { return c.step() }
     let derived = vm.protos[proto.to_u64()].derived
@@ -1847,6 +1852,35 @@ priv fn Jc.spread_out(mut c: Jc, i: u64, like: Vec<Value>, supers: bool) {
     c.op = if supers { .SuperCall(like.len().to_u32()) } else { .New(like.len().to_u32()) }
 }
 
+/// The prototype for what `super()` makes in class `t`, new.target in slot `i`, which is that class from here on. NONE, with nothing done, if this is not to be relied on.
+priv fn Vm.jit_derived_proto(mut vm: Vm, mut c: Jc, i: u64) -> u32 {
+    let t = c.object(i)
+    if c.noted(JR_SHAPE) >= 3 || !(vm.objs[t.to_u64()].kind is .Closure { .. }) || !c.need(i, TY_OBJ) { return NONE }
+    let q = vm.find_prop(t, .Atom(A_PROTOTYPE))
+    if q == NONE || vm.prop_flags(t.to_u64(), q.to_u64()) & F_ACCESSOR != 0 { return NONE }
+    let p = vm.prop_value(t.to_u64(), q.to_u64()).obj_id()
+    vm.watch(t)
+    if p == NONE || !vm.jit_pin(t, q) { return NONE }
+    vm.jit_need_same(mut c, i, t)
+    p
+}
+
+/// `super()` in a class derived from Array.
+priv fn Vm.jit_derived_array(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> u32 {
+    if c.alloc == 0 || c.l.packed == 0 || f != vm.intr[I_ARRAY] || c.extra > 0 || !c.need(base, TY_OBJ) { return c.step() }
+    let p = vm.jit_derived_proto(mut c, base + 1)
+    if p == NONE { return c.step() }
+    vm.jit_need_same(mut c, base, f)
+    c.pins = 0
+    c.make_array(p, 0, 0)
+    c.pops(2)
+    // (no CA_ARRAY: that also says which prototype it has)
+    c.push_reg(TY_OBJ, RSI)
+    let id = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
+    c.pc + 1
+}
+
 /// `new Array()` and `new Array(n)`, where there is room for `n` elements from the start.
 priv fn Vm.jit_construct_array(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32) -> u32 {
     if c.alloc == 0 || c.l.packed == 0 || f != vm.intr[I_ARRAY] || c.extra > 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_RANGE) >= 2 { return c.step() }
@@ -1910,14 +1944,15 @@ priv fn Vm.jit_new_proxy(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> u32 {
     c.pc + 1
 }
 
-/// `new Map()` and `new Set()`, with one of the empty collections that `Vm.new_map_store` keeps ready.
-priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool) -> u32 {
+/// `new Map()` and `new Set()`, or `super()` in a class `derived` from them, with one of the empty collections that `Vm.new_map_store` keeps ready.
+priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool, derived: bool) -> u32 {
     let l = c.l
     let p = vm.intr[if is_set { I_SET_PROTO } else { I_MAP_PROTO }]
     if c.alloc == 0 || l.packed == 0 || p == NONE || c.extra > 0 || c.noted(JR_SHAPE) >= 3 || !c.need(base, TY_OBJ) { return c.step() }
     // that of another realm has another prototype; it cannot be changed
     let q = vm.find_prop(f, .Atom(A_PROTOTYPE))
     if q == NONE || vm.prop_value(f.to_u64(), q.to_u64()).obj_id() != p { return c.step() }
+    if derived { p = vm.jit_derived_proto(mut c, base + 1); if p == NONE { return c.step() } }
     let shape = vm.root_shape(.Obj(p), 0)
     if shape <= DICT_SHAPE { return c.step() }
     vm.jit_need_same(mut c, base, f)
