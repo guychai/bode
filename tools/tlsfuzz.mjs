@@ -75,7 +75,7 @@ process.on('uncaughtException', (e) => { say('WRONG: uncaught', e); });
 function damage(r) {
   const i = r.int(2), n = r.chance(0.8) ? r.int(4) : r.int(9), at = r.chance(0.35) ? r.int(12) : r.int(400), size = 1 + r.int(4);
   const change = r.of([
-    () => `b[${at} % b.length] ^= ${1 << r.int(8)}; return b;`, () => `b[${at} % b.length] = ${r.of([0, 1, 127, 128, 255])}; return b;`, () => `b[b.length - 1 - ${r.int(40)} % b.length] ^= ${1 << r.int(8)}; return b;`,
+    () => `b[${at} % b.length] ^= ${1 << r.int(8)}; return b;`, () => `const at = ${at} % b.length, v = ${r.of([0, 1, 127, 128, 255])}; b[at] = b[at] === v ? v ^ 1 : v; return b;`, () => `b[b.length - 1 - ${r.int(40)} % b.length] ^= ${1 << r.int(8)}; return b;`,
     () => 'return Buffer.alloc(0);', () => 'return Buffer.concat([b, b]);', () => `return b.subarray(0, ${at} % b.length);`, () => 'return null;', () => `last = b; hold = 1; return Buffer.alloc(0);`,
     // pieces lost and put in, with the length of the record as it should be then, or not
     () => `b = Buffer.concat([b.subarray(0, 5 + ${at} % (b.length - 4)), b.subarray(5 + ${at} % (b.length - 4) + ${size})]); ${r.chance(0.8) ? 'b.writeUInt16BE(b.length - 5, 3); ' : ''}return b;`,

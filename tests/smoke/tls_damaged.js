@@ -115,6 +115,8 @@ const kOther = {
 const kRetry = {
   'nothing': [0, 9, null], 'a record of no kind after it': [0, 1, at(0, 99)], 'an alert after it': [0, 2, alert(2, 40)], 'an empty record after it': [0, 2, before(22, 3, 3, 0, 0)], 'data after it': [0, 2, before(23, 3, 3, 0, 1, 0)],
   'another record version': [0, 2, at(2, 9)], 'the same hello without its share': [0, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 51))], 'no suites': [0, 2, suites()],
+  'an old version in the second hello of the server': [1, 2, at(9, 0)], 'another one chosen': [1, 2, instead(43, bytes(3, 3))], 'none chosen': [1, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 43))],
+  'another suite in it': [1, 2, (b) => { const p = parts(b).suites; b[p + 1] = b[p + 1] === 2 ? 1 : 2; return b; }], 'a suite nobody has in it': [1, 2, (b) => at(parts(b).suites, 0xee)(b)], 'no share in it': [1, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 51))],
   'the request twice': [1, 0, (b) => Buffer.concat([b, b])], 'something behind the second hello of the server': [1, 2, (b) => { const r = Buffer.concat([b, bytes(8, 0, 0, 2, 0, 0)]); r.writeUInt16BE(r.length - 5, 3); return r; }],
   'another random': [0, 2, (b) => { b[20] ^= 1; return b; }],
 };
