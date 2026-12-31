@@ -25,8 +25,10 @@ function show(node, callers, seen) {
 const deepest = (node) => 1 + Math.max(0, ...node.children.map(deepest));
 function profile(depth, ...functions) {
   say('started', addon.start(1024, depth), addon.start(1024, depth));
-  for (const f of functions) { drop(); f([]); }
+  const lists = functions.map(() => []);
+  functions.forEach((f, i) => f(lists[i]));
   const [tree, sound, count] = addon.tree(), seen = new Set();
+  lists.length = 0;
   addon.stop();
   show(tree, [], seen);
   say(tree.name, tree.children.length > 0, 'sound', sound, 'samples', count > 100, 'not too deep', deepest(tree) <= depth + 1);
@@ -35,6 +37,8 @@ function profile(depth, ...functions) {
 }
 
 say('without one', addon.tree());
+// nothing was allocated yet, which is a profile too
+for (let i = 0; i < 2; i++) { addon.start(512 * 1024, 64); const [tree, sound] = addon.tree(); say(tree.name, sound); addon.stop(); }
 profile(128, test1, named, made);
 // of deeper stacks the innermost functions
 profile(2, test1, named, made);
