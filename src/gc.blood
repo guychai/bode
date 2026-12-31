@@ -10,6 +10,42 @@ pub fn Vm.maybe_gc(mut vm: Vm) needs { Io } {
 }
 
 pub fn Vm.gc(mut vm: Vm) needs { Io } {
+    vm.spare_give()
+    vm.collection()
+    vm.spare_take()
+}
+
+/// What the collector has yet to look at is a list that can become as long as the heap has references, and it is made when memory may be at its end: an allocation that fails
+/// ends the process. So addresses for it are taken beforehand, and given back to the system for the time of a collection. As nobody writes there they take no memory.
+@inline
+priv fn Vm.spare_give(mut vm: Vm) needs { Io } {
+    if vm.pages.spare == 0 { return }
+    let _ = Libc.munmap_at(vm.pages.spare, vm.pages.spare_size)
+    vm.pages.spare = 0
+}
+pub fn Vm.spare_take(mut vm: Vm) needs { Io } {
+    // (with a limit from the start, all of it is little: `pages_begin`)
+    let size = std.num.min(std.num.min(GC_ROOM_LEAST + (vm.objs.len() + vm.pages.due) * GC_ROOM_EACH, GC_ROOM_MOST), vm.pages.limit / 64) & 0xFFFFFFFFFFFFF000
+    while size >= GC_ROOM_LEAST / 4 {
+        // the program needs some of what is left, too
+        let more = (size / 4) & 0xFFFFFFFFFFFFF000
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+        let at = Libc.mmap_at(0, size + more, 3, 0x22, -1, 0)
+        if at < 0xFFFFFFFFFFFFF000 {
+            let _ = Libc.munmap_at(at + size, more)
+            vm.pages.spare = at
+            vm.pages.spare_size = size
+            return
+        }
+        size = (size / 4 * 3) & 0xFFFFFFFFFFFFF000
+    }
+}
+const GC_ROOM_LEAST: u64 = 1 << 22
+/// Bytes for each object that there may be until the next collection: lists grow by doubling, and the old one stays until the new one is filled.
+const GC_ROOM_EACH: u64 = 64
+const GC_ROOM_MOST: u64 = 1 << 27
+
+priv fn Vm.collection(mut vm: Vm) needs { Io } {
     let work: Vec<Value> = []
     let start = vm.gc_clock()
     let (began, had) = (thread_ns(), vm.objects_in_use())
@@ -66,6 +102,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let gone: Vec<u32> = []
     vm.former.for_each { o, _ => { if !vm.is_marked(o.to_u64()) { gone.push(o) } } }
     for o in gone { vm.former.remove(o) }
+    if vm.prof.allocated.len() > 0 { vm.forget_dead_samples() }
     vm.forget_thrown()
     if vm.node.napi.enter != 0 { vm.napi_clear_dead() }
     if vm.node.v8.isolate != 0 { vm.v8_clear_dead() }
@@ -112,15 +149,21 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
         if vm.heap_limit > 0 { vm.pace_to_limit(used, live) }
         if vm.pages.limit != NO_LIMIT { vm.pace_to_memory(used, live) }
         // what new WeakRefs keep is not worth running out of memory for, and the next one lets go of it
-        if vm.heap_full && in_use < live { vm.heap_full = false; vm.gc(); return }
+        if vm.heap_full && in_use < live { vm.heap_full = false; vm.collection(); return }
         // code and names may be what fills it
-        if vm.heap_full && !tidied && vm.tidy_helps() { vm.heap_full = false; vm.tidy.wanted = true; vm.gc(); return }
+        if vm.heap_full && !tidied && vm.tidy_helps() { vm.heap_full = false; vm.tidy.wanted = true; vm.collection(); return }
     }
     if vm.pages.group > 0 { vm.pace_to_group(live) }
     // as many objects may be made until the next one: the table does not move meanwhile, and what is not used takes no memory, but may count for a limit
     let free = vm.objs.len() - live
-    if vm.jit.layout.packed != 0 && vm.pages.due > free { vm.room_for_objs(vm.pages.due - free + GROUP) }
+    if vm.jit.layout.packed != 0 && vm.pages.due > free {
+        let (all, places) = (live + vm.pages.due + GROUP, vm.objs.cap() - live)
+        // where the system has no memory for so many, the next one comes when the places there are have been taken
+        if all > vm.objs.cap() && !vm.objs_fit(all) { vm.pace(std.num.min(vm.pages.due, std.num.max(places, std.num.max(live / 16, 20000)))) }
+        else { vm.room_for_objs(vm.pages.due - free + GROUP) }
+    }
     vm.heap_paced(vm.pages.due)
+    if vm.prof.heap { vm.sample_from_here() }
     vm.gc_says([start, marked, swept, read, done, vm.gc_clock()], live, tidied)
 }
 
@@ -383,8 +426,8 @@ pub fn Vm.mark_kind(mut vm: Vm, o: u32, mut work: Vec<Value>) {
             if vm.maps.data[slot.to_u64()].keys.len() >= SOME_ENTRIES { vm.heap.long += vm.maps.data[slot.to_u64()].bytes() / 8 }
             // weak maps: values are traced by mark_ephemerons once their keys are known live
             if !weak {
-                for v in vm.maps.data[slot.to_u64()].keys { work.push(v) }
-                for v in vm.maps.data[slot.to_u64()].vals { work.push(v) }
+                for i in 0..vm.maps.data[slot.to_u64()].keys.len() { vm.mark_value(vm.maps.data[slot.to_u64()].keys[i], mut work) }
+                for i in 0..vm.maps.data[slot.to_u64()].vals.len() { vm.mark_value(vm.maps.data[slot.to_u64()].vals[i], mut work) }
             }
         },
         .BuiltinIter { target, text, .. } => work.push(if text { .Str(target) } else { obj_or_undef(target) }),
