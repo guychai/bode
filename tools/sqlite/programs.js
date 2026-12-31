@@ -227,7 +227,7 @@ const kinds = {
       const is = schema(), lost = was.filter((l) => !is.includes(l)).map((l) => JSON.parse(l));
       const how = contents() !== had || is.some((l) => !was.includes(l)) ? 'changed' : !lost.length ? 'as before' : lost.every(([type, of]) => type === 'index' && temp.includes(of)) ? 'without the indexes' : 'changed';
       lines.push(`HIDDEN ${sql} -> ${r}, ${how}`); s.whole(db); db.close();
-      const from = d === 'o' ? other : at; if (from !== ':memory:') { fs.mkdirSync(`${dir}/files`, { recursive: true }); fs.copyFileSync(from, `${dir}/files/${seed}.db`); }
+      const from = d === 'o' ? other : at; if (from !== ':memory:') { fs.mkdirSync(`${dir}/files`, { recursive: true }); fs.copyFileSync(from, `${dir}/files/${seed}.${d}.db`); }
       s.clean();
     };
     for (let i = 4 + rnd(6); i > 0; i--) make();
@@ -294,8 +294,10 @@ const kinds = {
 /** What is in the copies that `alters` and `schemas` left in the folder of a program: said by Node. */
 function files() {
   for (const f of fs.readdirSync(dir).sort()) {
-    const db = new DatabaseSync(`${dir}/${f}`, { readOnly: true }), ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };
-    const all = ask('SELECT type, name, sql FROM sqlite_schema ORDER BY 1, 2') + ['t', 'log', 'u'].map((t) => ask(`SELECT * FROM ${t}`)).join(), whole = ask('PRAGMA integrity_check'); db.close();
+    // (under the name that it had: a view can tell it)
+    const o = f.endsWith('.o.db'), db = new DatabaseSync(o ? ':memory:' : `${dir}/${f}`, { readOnly: !o }), of = o ? 'o.' : ''; if (o) db.exec(`ATTACH '${dir}/${f}' AS o`);
+    const ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };
+    const all = ask(`SELECT type, name, sql FROM ${of}sqlite_schema ORDER BY 1, 2`) + ['t', 'log', 'u'].map((t) => ask(`SELECT * FROM ${of}${t}`)).join(), whole = ask(`PRAGMA ${of}integrity_check`); db.close();
     console.log(`${f} ${whole === '[["ok"]]' ? 'ok' : `DAMAGED ${whole.slice(0, 200)}`} ${sha(all)} ${all.slice(0, 200)}`);
   }
 }
