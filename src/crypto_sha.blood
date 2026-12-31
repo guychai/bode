@@ -1,0 +1,286 @@
+/// SHA-384 and SHA-512 as machine code written at run time, for processors with AVX2, BMI1 and BMI2.
+///
+/// The loop in crypto_hash.blood, and the one of Blood's library, stay for other processors and for `--jitless`, and give the same. Without these instructions they
+/// take up to twice as long. Two blocks go through the message schedule side by side, one in each half of the 32 bytes of a register, while the rounds of the first
+/// one run: other parts of the processor do that, so it costs nearly nothing. The second block then has only its rounds. Within a round the order of the sums counts:
+/// what comes from the newest number is added last, as the next round waits for that. Nothing here depends on the message but how many blocks it has.
+namespace bode
+
+/// Where the code is; zero without it.
+@derive(Copy)
+pub struct ShaKit { tried: bool = false, wide: u64 = 0 }
+
+// Places in the frame: a row of 32 bytes for each two rounds (the sums of schedule and constants, of the first block and of the second), and behind them
+priv const OLD_RSP: i32 = 1280
+priv const DATA: i32 = 1288
+priv const LEFT: i32 = 1296
+priv const LAST: i32 = 1304
+priv const FRAME: i32 = 1344
+
+/// The registers of the vectors that are none of the schedule's.
+priv const T1: u8 = 10
+priv const T2: u8 = 11
+priv const T3: u8 = 12
+priv const T4: u8 = 13
+priv const TURN: u8 = 9
+priv const EIGHTH: u8 = 8
+
+/// An instruction with three operands (`Asm.vex`).
+priv fn Asm.vex_rr(mut a: Asm, map: u8, pp: u8, wide: bool, long: bool, op: u8, reg: u8, second: u8, rm: u8) {
+    a.vex(map, pp, wide, long, reg, second, rm)
+    a.data(op)
+    a.data(0xC0 | ((reg & 7) << 3) | (rm & 7))
+}
+/// The same with a place in memory, whose distance always takes four bytes.
+priv fn Asm.vex_m(mut a: Asm, map: u8, pp: u8, long: bool, op: u8, reg: u8, second: u8, base: u8, disp: i32) {
+    a.vex(map, pp, false, long, reg, second, base)
+    a.data(op)
+    a.data(0x80 | ((reg & 7) << 3) | (base & 7))
+    if (base & 7) == 4 { a.data(0x24) }
+    let d = disp.cast_unsigned()
+    for k in 0..4u32 { a.data(((d >> (k * 8)) & 255).to_u8()) }
+}
+/// d = g without the bits of e.
+priv fn Asm.andn(mut a: Asm, d: u8, e: u8, g: u8) { a.vex_rr(2, 0, true, false, 0xF2, d, e, g) }
+/// On 32 bytes: sums of four numbers, xor, shifts, and the 8 upper bytes of `lo` with the 8 lower ones of `hi`, in each half.
+priv fn Asm.vadd(mut a: Asm, d: u8, x: u8, y: u8) { a.vex_rr(1, 1, false, true, 0xD4, d, x, y) }
+priv fn Asm.vxor(mut a: Asm, d: u8, x: u8, y: u8) { a.vex_rr(1, 1, false, true, 0xEF, d, x, y) }
+priv fn Asm.vshr(mut a: Asm, d: u8, s: u8, n: u8) { a.vex_rr(1, 1, false, true, 0x73, 2, d, s); a.data(n) }
+priv fn Asm.vshl(mut a: Asm, d: u8, s: u8, n: u8) { a.vex_rr(1, 1, false, true, 0x73, 6, d, s); a.data(n) }
+priv fn Asm.vjoin(mut a: Asm, d: u8, hi: u8, lo: u8) { a.vex_rr(3, 1, false, true, 0x0F, d, hi, lo); a.data(8) }
+
+/// The row of the frame at `to` + `at`: register `x` plus the constants at rsi + `at` / 2.
+priv fn Asm.sha_row(mut a: Asm, x: u8, to: u8, at: i32) {
+    a.vex_m(2, 1, true, 0x5A, T1, 0, RSI, at / 2)
+    a.vadd(T1, T1, x)
+    a.vex_m(1, 2, true, 0x7F, T1, 0, to, at)
+}
+
+/// Row `j` of the next eight: register j, which holds the numbers of sixteen places before.
+priv fn Asm.sha_step(mut a: Asm, j: u8) {
+    a.vjoin(T1, (j + 1) & 7, j)
+    a.vjoin(T2, (j + 5) & 7, (j + 4) & 7)
+    let before = (j + 7) & 7
+    a.vadd(j, j, T2)
+    // turned by 1 and by 8, and shifted by 7
+    a.vshr(T2, T1, 7)
+    a.vshr(T3, T1, 1)
+    a.vshl(T4, T1, 63)
+    a.vex_rr(2, 1, false, true, 0x00, T1, T1, EIGHTH)
+    a.vxor(T2, T2, T3)
+    a.vxor(T1, T1, T4)
+    a.vxor(T1, T1, T2)
+    a.vadd(j, j, T1)
+    // turned by 19 and by 61, and shifted by 6
+    a.vshr(T1, before, 6)
+    a.vshl(T3, before, 3)
+    a.vshr(T4, before, 19)
+    a.vxor(T1, T1, T3)
+    a.vxor(T1, T1, T4)
+    a.vshl(T3, T3, 42)
+    a.vshr(T4, T4, 42)
+    a.vxor(T1, T1, T3)
+    a.vxor(T1, T1, T4)
+    a.vadd(j, j, T1)
+    a.sha_row(j, RBP, 256 + j.to_i32() * 32)
+}
+
+/// `n` rounds, 8 or 16, whose sums are at rbp + `lane`; with `steps` after each two of them a row of the schedule for sixteen rounds later, which other parts of the processor do.
+priv fn Asm.sha_some(mut a: Asm, n: u64, lane: i32, steps: bool) {
+    let names: [u8; 8] = [RAX, RBX, RCX, RDX, R8, R9, R10, R11]
+    // the bits in which the second and the third of the eight numbers are not the same
+    let (differ, last) = (R15, R14)
+    for i in 0..n {
+        // after each round the numbers move on by one name
+        let r: [u8; 8] = [0; 8]
+        for k in 0..8u64 { r[k] = names[(k + 16 - i) & 7] }
+        let (x, y, e, h) = (r[0], r[1], r[4], r[7])
+        // what comes from `e` last: the number before has just been made, and all others wait for it
+        a.add_m(h, mem(RBP, lane + (i / 2).to_i32() * 32 + (i & 1).to_i32() * 8))
+        a.andn(R13, e, r[6])
+        a.rotate_x(true, R12, e, 41)
+        a.add(h, R13)
+        a.rotate_x(true, R13, e, 18)
+        a.xor64(R12, R13)
+        a.rotate_x(true, R13, e, 14)
+        a.xor64(R12, R13)
+        a.mov(R13, e)
+        a.and64(R13, r[5])
+        a.add(h, R13)
+        a.add(h, R12)
+        a.add(r[3], h)
+        // what most of the three have: the second, but where it differs from both others
+        a.mov(last, x)
+        a.xor64(last, y)
+        a.and64(differ, last)
+        a.xor64(differ, y)
+        a.add(h, differ)
+        a.rotate_x(true, R12, x, 39)
+        a.rotate_x(true, R13, x, 34)
+        a.xor64(R12, R13)
+        a.rotate_x(true, R13, x, 28)
+        a.xor64(R12, R13)
+        a.add(h, R12)
+        std.mem.swap(mut differ, mut last)
+        if steps && i & 1 == 1 { a.sha_step((i / 2).to_u8()) }
+    }
+}
+/// The state in the registers, and back.
+priv fn Asm.sha_begin(mut a: Asm) {
+    for (i, r) in [(0i32, RAX), (1, RBX), (2, RCX), (3, RDX), (4, R8), (5, R9), (6, R10), (7, R11)] { a.load64(r, mem(RDI, i * 8)) }
+    a.mov(R15, RBX)
+    a.xor64(R15, RCX)
+}
+priv fn Asm.sha_end(mut a: Asm) {
+    for (i, r) in [(0i32, RAX), (1, RBX), (2, RCX), (3, RDX), (4, R8), (5, R9), (6, R10), (7, R11)] { a.add_to(mem(RDI, i * 8), r) }
+}
+
+/// Code that takes the addresses of the state and of whole blocks, and their number, which is not 0.
+priv fn sha512_code(at: u64) -> std.Option<(Vec<u8>, u64)> {
+    let a = Asm.at(at)
+    let sums = a.label()
+    let turn = a.label()
+    let eighth = a.label()
+    a.bind(sums)
+    for x in SHA512_K { for k in 0..8u32 { a.data(((x >> (k * 8)) & 255).to_u8()) } }
+    a.bind(turn)
+    for i in 0..16u8 { a.data(i ^ 7) }
+    a.bind(eighth)
+    for i in 0..16u8 { a.data((i & 8) | ((i + 1) & 7)) }
+    a.align()
+    let start = a.here()
+    let kept: [u8; 6] = [RBX, RBP, R12, R13, R14, R15]
+    for r in kept { a.push(r) }
+    a.mov(RAX, RSP)
+    a.sub_i(RSP, FRAME)
+    a.and_i(RSP, -32)
+    a.store64(mem(RSP, OLD_RSP), RAX)
+    a.store64(mem(RSP, DATA), RSI)
+    a.store64(mem(RSP, LEFT), RDX)
+
+    let two = a.label()
+    let both = a.label()
+    let end = a.label()
+    a.bind(two)
+    a.load64(RSI, mem(RSP, DATA))
+    // the last block alone is taken twice
+    a.mov(RCX, RSI)
+    a.cmp64_mi(mem(RSP, LEFT), 1)
+    a.jcc(CC_E, both)
+    a.add_i(RCX, 128)
+    a.bind(both)
+    a.address(R12, turn)
+    a.vex_m(2, 1, true, 0x5A, TURN, 0, R12, 0)
+    a.vex_m(2, 1, true, 0x5A, EIGHTH, 0, R12, 16)
+    a.mov(RBX, RSI)
+    a.address(RSI, sums)
+    for j in 0..8u8 {
+        let from = j.to_i32() * 16
+        a.vex_m(1, 2, false, 0x6F, j, 0, RBX, from)
+        a.vex_m(3, 1, true, 0x38, j, j, RCX, from)
+        a.data(1)
+        a.vex_rr(2, 1, false, true, 0x00, j, j, TURN)
+        a.sha_row(j, RSP, j.to_i32() * 32)
+    }
+    // the first block, and the schedule of both
+    a.lea(RBP, mem(RSP, 0))
+    a.lea(R12, mem(RSP, 1024))
+    a.store64(mem(RSP, LAST), R12)
+    a.sha_begin()
+    let again = a.label()
+    a.align()
+    a.bind(again)
+    a.sha_some(16, 0, true)
+    a.add_i(RSI, 128)
+    a.add_i(RBP, 256)
+    a.cmp_m(RBP, mem(RSP, LAST))
+    a.jcc(CC_NE, again)
+    a.sha_some(16, 0, false)
+    a.sha_end()
+    a.add64_mi(mem(RSP, LEFT), -1)
+    a.jcc(CC_E, end)
+    // the second block
+    a.lea(RBP, mem(RSP, 0))
+    a.lea(RSI, mem(RSP, 1280))
+    a.sha_begin()
+    let more = a.label()
+    a.align()
+    a.bind(more)
+    a.sha_some(8, 16, false)
+    a.add_i(RBP, 128)
+    a.cmp(RBP, RSI)
+    a.jcc(CC_NE, more)
+    a.sha_end()
+    a.add64_mi(mem(RSP, DATA), 256)
+    a.add64_mi(mem(RSP, LEFT), -1)
+    a.jcc(CC_NE, two)
+    a.bind(end)
+    // the upper halves are cleared, or older instructions would wait for them
+    for b in [0xC5u8, 0xF8, 0x77] { a.data(b) }
+    a.load64(RSP, mem(RSP, OLD_RSP))
+    for i in 0..6u64 { a.pop(kept[5 - i]) }
+    a.ret()
+    if !a.finish() { return .None }
+    .Some((std.mem.take(mut a.code), start))
+}
+
+/// Takes the whole blocks of `data` into the state.
+pub fn sha512_run(code: u64, mut state: [u64], data: [u8]) needs { Native } requires state.len == 8 {
+    if data.len < 128 { return }
+    let _ = Native.call3(code, Native.words_at(mut state, 0, 0), Native.place_of_text(data, data.len, 0, 0), data.len / 128)
+}
+
+priv fn Asm.cpuid(mut q: Asm, leaf: i64) { q.imm(RAX, leaf); q.imm(RCX, 0); q.data(0x0F); q.data(0xA2) }
+
+/// Whether there are AVX2, BMI1 and BMI2, and the system keeps the registers of 32 bytes.
+priv fn asks_for_avx2(at: u64) -> Vec<u8> {
+    let q = Asm.at(at)
+    let no = q.label()
+    q.push(RBX)
+    q.cpuid(0)
+    q.cmp32_i(RAX, 7)
+    q.jcc(CC_B, no)
+    q.cpuid(1)
+    // the system uses xgetbv, and AVX
+    q.and32_i(RCX, 0x18000000)
+    q.cmp32_i(RCX, 0x18000000)
+    q.jcc(CC_NE, no)
+    q.imm(RCX, 0)
+    for b in [0x0Fu8, 0x01, 0xD0] { q.data(b) }
+    q.and32_i(RAX, 6)
+    q.cmp32_i(RAX, 6)
+    q.jcc(CC_NE, no)
+    q.cpuid(7)
+    q.and32_i(RBX, 0x128)
+    q.cmp32_i(RBX, 0x128)
+    q.jcc(CC_NE, no)
+    q.imm(RAX, 1)
+    q.pop(RBX)
+    q.ret()
+    q.bind(no)
+    q.imm(RAX, 0)
+    q.data(0x5B)
+    q.ret()
+    if q.finish() { std.mem.take(mut q.code) } else { [] }
+}
+
+/// Makes the code, once, if the processor has the instructions and machine code is allowed.
+pub fn Vm.sha_kit(mut vm: Vm) -> ShaKit needs { Io } {
+    if vm.node.sha.tried { return vm.node.sha }
+    vm.node.sha.tried = true
+    if !vm.jit.on { return vm.node.sha }
+    if !vm.jit.ready { vm.jit_setup(); if !vm.jit.on { return vm.node.sha } }
+    let size: u64 = 8192
+    let at = Libc.mmap_at(0, size, 3, 0x22, -1, 0)
+    if at == 0xFFFFFFFFFFFFFFFF { return vm.node.sha }
+    vm.node.own.regions.push((at, size))
+    let q = asks_for_avx2(at)
+    if q.len() == 0 { return vm.node.sha }
+    let _ = Native.copy_in(at, q.view_of(), q.len())
+    if Native.mprotect(at, size, 5) != 0 || Native.call0(at) != 1 { return vm.node.sha }
+    let .Some((code, start)) = sha512_code(at) else { return vm.node.sha }
+    if code.len() > size || Native.mprotect(at, size, 3) != 0 { return vm.node.sha }
+    let _ = Native.copy_in(at, code.view_of(), code.len())
+    if Native.mprotect(at, size, 5) == 0 { vm.node.sha.wide = start }
+    vm.node.sha
+}

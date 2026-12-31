@@ -163,7 +163,26 @@ that have nothing but names, those of `tools/glibc/symbols.txt` in their oldest 
 initialisers itself, and has `fstat`, `lstat`, `atexit` and `pthread_atfork`, which old systems have only in a part that is linked in. The functions behind the names are still the system's, so nothing is
 slower, and a function that is not in the list is an error of the linker. What glibc has only since 2.29 is asked of the kernel (`getdents64`, `pidfd_open`), or looked
 for while bode runs: without `posix_spawn_file_actions_addchdir_np` a child that starts in a folder is made with `fork`. `tools/oldtest.sh` starts the binary in containers of old
-systems, with the smoke tests and the addons, and looks at the versions that it asks for. The processor has to know AVX2 (`x86-64-v3`), which Node does not ask for.
+systems, with the smoke tests and the addons, and looks at the versions that it asks for.
+
+**Old processors.** The binary needs x86-64-v2 (SSE4.2 and POPCNT, about 2009), where Blood would make it for v3 (AVX2 and BMI2, about 2013); Node 26 starts on still older ones. What is worth
+newer instructions is machine code that asks the processor first, of our own (`Vm.cpu_features`) or in Blood's library; Blood keeps `@target_feature` and `cpu_has` to its own library. The compiler of WebAssembly stays off without BMI2 and LZCNT.
+`tools/build.sh` says `BLOOD_CPU=nehalem` and not `x86-64-v2`. That is the same level, but by the second name LLVM turns rotations into `shld`, which is slow on AMD: SHA-512 took 2.3 times and
+SHA-3 2.1 times as long as in a build for v3. By the first it writes `rol`. Measured in December 2026 on GitHub's machines (Intel, Zen 4 and Zen 5), a build for `nehalem` against one for v3, in turn and both with the profile:
+
+| | Time for v2, v3 = 1 |
+|---|---|
+| `programs.mjs`, `servers.mjs`, nearly all of `run.mjs` | 1.0, within chance |
+| SHA-256, AES in GCM and CBC, which ask the processor | 1.0 |
+| JSON, UTF-8, decoding hex and base64, zlib, MD5; RSA, ECDSA, Ed25519, ML-KEM | 0.9 to 1.1 |
+| SHA-3, BLAKE2b, ChaCha20 | 1.1 to 1.35 |
+| encoding base64, Camellia, ARIA, SM4 | 1.1 to 1.55 |
+| SHA-512 | 1.35 on Intel, 1.5 to 2.0 on AMD; as machine code of our own (`crypto_sha.blood`) 0.9 to 0.95 |
+| comparing buffers, `indexOf` of buffers and strings, encoding hex | 1.05 to 2.0; since they take 16 bytes at a time, 0.85 to 1.2 |
+| gzip, which looks for equal bytes | 1.0; since then 0.7 to 0.8 |
+
+What the compiler adds from elsewhere must be as old: conversions of half-precision numbers came from the `libgcc` of the building system, which some systems build for v3, so they are our own (`half_bits`, `half_value`).
+`tools/cputest.sh` looks at all instructions of the binary, and starts it on an emulated Nehalem.
 
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
@@ -905,6 +924,7 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_blocks.blood` | ARIA, Camellia and SM4, for the same modes |
 | `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
+| `src/crypto_sha.blood` | SHA-384 and SHA-512 in machine code, for processors with AVX2 and BMI2 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
@@ -933,8 +953,8 @@ Node's tests find out whether there is cryptography.
   PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
   all of them, or measured it, so a compiler may have made a branch of one.
-- **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
-  (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
+- **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), the multiplication under RSA, Diffie-Hellman and the prime curves
+  (`mont_kit`), and SHA-384 and SHA-512 where data are hashed or a password is stretched (`sha_kit`; signatures and TLS take Blood's). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
   secret, only on lengths. After a change compare random input with Node, with and without `--jitless` (`tests/smoke/long_numbers.js`).
   From 16 words on (RSA, Diffie-Hellman) products are made in blocks of eight by eight words, whose sums stay in registers, and squares have code of their own.
