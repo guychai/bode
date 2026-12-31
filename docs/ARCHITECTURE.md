@@ -1536,6 +1536,8 @@ What does not work:
   but isolated-vm: that one makes engines of its own with V8's `Isolate::Allocate`, runs modules in them, copies values between them and talks to V8's inspector, which bode has not
   to offer. Streams, pipes and the other functions for files are missing, and a process gets only descriptors that are open already. These functions exist, so that the
   addon loads, and end the process with a message when called. `uv_backend_fd` answers -1, as the loop has no descriptor to wait for.
+- OpenSSL: Node gives its functions to addons, and bode has none. nodegit (some 110 of them, for libgit2 and libssh2), ursa-optional, x509, node-webcrypto-ossl and ssh2's
+  optional addon want them, of which ssh2 does without. The headers are not in the packed folder, so most do not even compile there.
 - In a loop of an addon's own, what the pool, files, UDP or signals have to tell comes in the loop of the thread, when `uv_run()` of the other has returned.
 - External strings are copied, which the API allows and reports.
 
