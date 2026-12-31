@@ -107,6 +107,18 @@ const held = {};
 for (let i = 0; i < 20000; i++) { held['k' + (i % 5)] = [i]; if (i % 5 === 4) for (let k = 4; k >= 0; k--) if (held['k' + k][0] !== i - 4 + k || !byKey(held, 'k' + k)) throw new Error('wrong value'); }
 say('held', names(held), Object.keys(held).length);
 
+// names that are put together anew each time, as many as there are
+const put = [{}, { a: 1 }, { a: 1, b: 2 }];
+let left = 0;
+for (let i = 0; i < 20000; i++) {
+  const o = put[i % 3], name = 'n' + (i >> 2) % 12;
+  o[name] = i;
+  if (o[name] !== i) throw new Error('wrong value');
+  if (i % 7 === 0 && i > 12000) { left += Object.keys(o).length; }
+  if (!byKey(o, 'n' + (i >> 2) % 12) || name in o) throw new Error('still there');
+}
+say('put together', left, put.map(names).join(' '));
+
 // the value is let go of
 const many = {};
 for (let i = 0; i < 3000; i++) { many.a = 1; many.b = 2; many.c = 3; many.d = [i]; many.gone = { i }; byName(many); if (many.d[0] !== i) throw new Error('lost'); delete many.d; delete many.c; }
