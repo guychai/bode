@@ -1,0 +1,234 @@
+/// Where a debugger may stop, as V8 has it.
+///
+/// The compiler notes for each statement where its code begins, and its place in the source (`stop_at`). V8 gives that place to the first instruction of the statement that does
+/// something. To read a variable that no other function shares is nothing yet: what comes then stops at its own place, if it has one, so `return a.x` stops at `x`. And if what the
+/// statement needs is still in the accumulator from the one before, as in `const b = f(); return b`, it has no place of its own at all.
+///
+/// All of that can be seen in the code, so nobody has to think about it before a debugger asks.
+namespace bode
+
+/// The place of a statement that has none: only instructions with places of their own count.
+pub const PLACE_OWN: u32 = 1073741823
+
+/// What the first instructions of a statement came to, unless it is a place.
+priv const AT_FIRST: u32 = 4294967294
+priv const AT_NONE: u32 = 4294967293
+/// Values that are no locals: `this`, `arguments`, and the missing `this` of a call.
+priv const VAL_THIS: u32 = 4294967292
+priv const VAL_ARGUMENTS: u32 = 4294967291
+priv const VAL_NO_THIS: u32 = 4294967290
+priv const VAL_ARG: u32 = 1073741824
+
+/// What is known of the accumulator: the variables whose value it has, and whether it is really there or was only asked for.
+struct Held { names: Vec<u32> = [], made: bool = false }
+
+/// Reads instructions as long as they only read variables.
+struct Reader {
+    held: Held
+    stack: Vec<u32> = []
+    any: bool = false
+    /// The place of the variable read last, which goes to an instruction without one.
+    last: u32 = 4294967294
+}
+
+priv fn Reader.read(mut r: Reader, v: u32, pos: u32) {
+    if r.any && pos != NONE { r.last = pos }
+    r.any = true
+    if !r.held.names.contains(v) { r.held = Held { names: [v], made: false } }
+}
+/// An instruction at `pos` takes the accumulator: if the value has to be fetched first, that is the first instruction.
+priv fn Reader.used(r: Reader, pos: u32) -> u32 { if r.held.made && pos != NONE { pos } else { AT_FIRST } }
+/// One that has no place, but takes the last.
+priv fn Reader.taken(r: Reader) -> u32 { if r.any { r.last } else { AT_FIRST } }
+
+/// The places to stop at of a function: [instruction, place * 2 + (1 for a return)], in order.
+pub fn Vm.exact_stops(vm: Vm, proto: u32) -> Vec<u32> {
+    let stops = vm.notes_of(proto).stops
+    if stops.len() == 0 { return stops }
+    let p = proto.to_u64()
+    let targets: Set<u32> = Set.new()
+    for pc in 0..vm.protos[p].pos.len() {
+        let (a, b) = jump_targets(vm.plain_op(vm.protos[p].code_at + pc.to_u32()))
+        if a != NONE { let _ = targets.insert(a) }
+        if b != NONE { let _ = targets.insert(b) }
+    }
+    let out: Vec<u32> = []
+    for i in 0..stops.len() / 2 {
+        let (pc, place) = (stops[i * 2], stops[i * 2 + 1])
+        if place & 1 == 1 { out.push(pc); out.push(place); continue }
+        let next = if i * 2 + 2 < stops.len() && stops[i * 2 + 3] & 1 == 0 { stops[i * 2 + 2] } else { NONE }
+        let at = vm.first_place(p, pc, next, targets)
+        if at == AT_NONE { continue }
+        if at != AT_FIRST { out.push(pc); out.push(at * 2) }
+        else if place >> 1 != PLACE_OWN { out.push(pc); out.push(place) }
+    }
+    out
+}
+
+/// The place that the first instruction of a statement has which does something, AT_FIRST if it is that of the statement, or AT_NONE if none is left for it.
+/// `next`: where the next statement begins.
+priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, targets: Set<u32>) -> u32 {
+    let base = vm.protos[p].code_at
+    let n = vm.protos[p].pos.len().to_u32()
+    let r = Reader { held: vm.held_at(p, from, targets, 0) }
+    let pc = from
+    let steps: u32 = 0
+    while pc < n && steps < 400 {
+        steps += 1
+        if pc == next && pc != from { return if targets.contains(pc) { AT_FIRST } else { AT_NONE } }
+        let op = vm.plain_op(base + pc)
+        let pos = vm.protos[p].pos[pc.to_u64()]
+        let then = if pc + 1 < n { vm.plain_op(base + pc + 1) } else { Op.Nop }
+        match op {
+            .Nop | .Strictly | .Count(_) | .ThisInitCheck | .GlobalProbe(_) => {},
+            .GetLocal(s) | .GetLocalChecked { slot: s, .. } => { r.read(s, pos); r.stack.push(s) },
+            .GetArg(s) => { r.read(VAL_ARG + s, pos); r.stack.push(VAL_ARG + s) },
+            .LoadThis => {
+                if vm.protos[p].kind == FK_ARROW { return AT_FIRST }
+                r.read(VAL_THIS, NONE)
+                r.stack.push(VAL_THIS)
+            },
+            .LoadArguments => { r.read(VAL_ARGUMENTS, pos); r.stack.push(VAL_ARGUMENTS) },
+            .ArgCount => return pos,
+            .ArgAt => return r.used(pos),
+            .Undef => {
+                // behind a function that is called, it stands for its `this`
+                let called = pc > from && r.stack.len() > 0 && r.stack[r.stack.len() - 1] != VAL_NO_THIS && !r.stack.contains(VAL_NO_THIS) && !takes_undefined(then)
+                if !called { return AT_FIRST }
+                r.stack.push(VAL_NO_THIS)
+            },
+            .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } => return if then is .Undef { r.taken() } else if r.any && pos != NONE { pos } else { AT_FIRST },
+            .Num(_) | .True | .False | .Null | .Str(_) => {
+                if op is .Num(x) && is_arithmetic(then) && x == std.f64.trunc(x) && std.f64.abs(x) < 1073741824.0 { return r.used(vm.protos[p].pos[pc.to_u64() + 1]) }
+                if op is .Str(a) {
+                    if then is .GetElem | .GetElemKeep { return vm.protos[p].pos[pc.to_u64() + 1] }
+                    if a == A_EMPTY && vm.comes_first(p, pc + 1, true) { pc += 1; continue }
+                }
+                // a condition that is known makes no code
+                let truth = match op { .True => true, .Num(x) => x != 0.0 && x == x, .Str(a) => a != A_EMPTY, _ => false }
+                match then {
+                    .JmpIfFalse(t) => { pc = if truth { pc + 2 } else { t }; continue },
+                    .JmpIfTrue(t) => { pc = if truth { t } else { pc + 2 }; continue },
+                    .JmpIfFalseKeep(_) if truth => { pc += 2; continue },
+                    .JmpIfTrueKeep(_) if !truth => { pc += 2; continue },
+                    .Pop => { pc += 2; continue },
+                    _ => {},
+                }
+                return AT_FIRST
+            },
+            .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } => return if pos == NONE { AT_FIRST } else { pos },
+            .GetElem | .GetElemKeep | .SetElem | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetGlobal(_) | .SetGlobalProbed(_) | .Neg | .Plus | .BitNot | .SpreadSteps { .. } => return r.used(pos),
+            .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Le | .Gt | .Ge | .In | .InstanceOf => return r.used(pos),
+            .SetLocal(s) | .SetLocalChecked { slot: s, .. } | .PutLocal(s) => {
+                let v = r.stack.pop() ?? NONE
+                if v != s { return AT_FIRST }
+                if !(op is .PutLocal(_)) { r.stack.push(v) }
+            },
+            .Pop => { let _ = r.stack.pop() ?? NONE },
+            .Return | .ReturnAsync => return if r.held.made && r.stack.len() > 0 { AT_NONE } else { AT_FIRST },
+            .Call(k) => return if k <= 2 && r.stack.contains(VAL_NO_THIS) && !(then is .TextDone) && pos != NONE { pos } else { AT_FIRST },
+            .New(k) => {
+                if r.stack.len() <= k.to_u64() { return AT_FIRST }
+                r.read(r.stack[r.stack.len() - 1 - k.to_u64()], NONE)
+                return r.used(pos)
+            },
+            .TemplateObject(_) => return if pos == NONE { AT_FIRST } else { pos },
+            .NewArray(_) => {
+                if r.stack.contains(VAL_NO_THIS) || r.stack.len() > 0 && vm.is_spread_call(p, pc) { return AT_FIRST }
+                if !vm.comes_first(p, pc + 1, false) { return r.taken() }
+            },
+            .NewObject => { if !vm.comes_first(p, pc + 1, false) { return r.taken() } },
+            .MakeClosure(_) | .Regex { .. } | .MakeClass { .. } => return r.taken(),
+            _ => return if is_arithmetic(op) { r.used(pos) } else { AT_FIRST },
+        }
+        pc += 1
+    }
+    AT_FIRST
+}
+
+priv fn is_arithmetic(op: Op) -> bool { op is .Add | .AddPart(_) | .Sub | .Mul | .Div | .Mod | .Exp | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr }
+/// Whether `undefined` before this instruction is a value of the program.
+priv fn takes_undefined(op: Op) -> bool {
+    op is .Eq | .Ne | .StrictEq | .StrictNe | .Return | .ReturnAsync | .Pop | .ArrayPush | .DefineProp(_) | .SetLocal(_) | .PutLocal(_) | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetElem | .GetElem | .JmpIfFalse(_) | .JmpIfTrue(_)
+}
+/// Does what is spread first begin a literal, or (`text`) what has no text before it a template?
+priv fn Vm.comes_first(vm: Vm, p: u64, from: u32, text: bool) -> bool {
+    let n = vm.protos[p].pos.len().to_u32()
+    for pc in from..std.num.min(n, from + 200) {
+        match vm.plain_op(vm.protos[p].code_at + pc) {
+            .TextOf(_) => return text,
+            .SpreadSteps { .. } | .CopyDataProps | .ArraySpread => return !text,
+            .ArrayPush | .ArrayHole | .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } | .DefineElem | .DefineGetter | .DefineSetter | .SetProtoLit | .SetHome | .Return | .Throw | .SetLocal(_) | .PutLocal(_) | .Pop => return false,
+            _ => {},
+        }
+    }
+    false
+}
+/// Is the array at `pc` that of the arguments of `new f(...x)`?
+priv fn Vm.is_spread_call(vm: Vm, p: u64, pc: u32) -> bool {
+    let n = vm.protos[p].pos.len().to_u32()
+    for i in pc + 1..std.num.min(n, pc + 200) {
+        match vm.plain_op(vm.protos[p].code_at + i) {
+            .NewSpread | .CallSpread => return true,
+            .Return | .Throw | .Pop | .SetLocal(_) | .PutLocal(_) => return false,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// What the accumulator has before the instruction at `pc`: the value of a variable that was set just before.
+priv fn Vm.held_at(vm: Vm, p: u64, pc: u32, targets: Set<u32>, deep: u32) -> Held {
+    let base = vm.protos[p].code_at
+    if pc == 0 || targets.contains(pc) || deep > 4 { return Held {} }
+    let at = pc - 1
+    let names: Vec<u32> = []
+    if vm.plain_op(base + at) is .Pop {
+        if at == 0 || targets.contains(at) { return Held {} }
+        at -= 1
+    }
+    loop {
+        match vm.plain_op(base + at) {
+            .SetLocal(s) | .SetLocalChecked { slot: s, .. } => names.push(s),
+            .PutLocal(s) if names.len() == 0 => names.push(s),
+            _ => break,
+        }
+        // (where ways meet, the value is there)
+        if targets.contains(at) || at == 0 { return Held { names, made: true } }
+        at -= 1
+    }
+    if names.len() == 0 { return Held {} }
+    match vm.plain_op(base + at) {
+        .GetLocal(s) | .GetLocalChecked { slot: s, .. } => {
+            let before = vm.held_at(p, at, targets, deep + 1)
+            let made = before.made && before.names.contains(s)
+            names.push(s)
+            if made { for x in before.names { if !names.contains(x) { names.push(x) } } }
+            Held { names, made }
+        },
+        .LoadThis => { names.push(VAL_THIS); Held { names, made: false } },
+        .Await | .Yield(_) | .YieldRaw | .YieldStarCheck { .. } | .ResumeMode(_) | .TrimStack(_) => Held { names, made: false },
+        .FinishClass | .ClassElem { .. } | .ClassRun(_) | .MakeClass { .. } | .InitFields | .SetFields => Held {},
+        .ArrayPush | .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } | .DefineElem | .DefineGetter | .DefineSetter | .SetProtoLit => Held { names, made: vm.is_fixed_literal(p, at) },
+        _ => Held { names, made: true },
+    }
+}
+/// A literal of nothing but constants, which is made at once: does one end at `at`?
+priv fn Vm.is_fixed_literal(vm: Vm, p: u64, at: u32) -> bool {
+    let i = at
+    let open: u32 = 1
+    while i > 0 {
+        i -= 1
+        match vm.plain_op(vm.protos[p].code_at + i) {
+            .Num(_) | .Str(_) | .True | .False | .Null | .BigInt(_) | .Neg | .ArrayHole | .SetProtoLit => {},
+            .ArrayPush | .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } | .DefineElem => {},
+            .NewArray(_) | .NewObject => {
+                // (is it the outermost one? What comes before is no part of a literal then)
+                if i == 0 || !(vm.plain_op(vm.protos[p].code_at + i - 1) is .NewArray(_) | .NewObject | .Num(_) | .Str(_) | .ArrayPush | .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. }) { return true }
+            },
+            _ => return false,
+        }
+        open += 1
+    }
+    false
+}
