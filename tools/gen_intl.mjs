@@ -130,7 +130,7 @@ const print = (L) => {
   const names = (type) => new Intl.DisplayNames(L, { type }), regions = names("region"), currencies = names("currency"), languages = names("language");
   const units = (unitDisplay) => [...UNITS, ...COMPOUND, "acre-per-byte"].map((unit) => { const f = new Intl.NumberFormat(L, { style: "unit", unit, unitDisplay, numberingSystem: "latn" }); return [f.format(1), f.format(5)]; });
   return JSON.stringify([REGIONS.map((r) => regions.of(r)), ALL_CURRENCIES.map((c) => currencies.of(c)), LANGUAGES.map((l) => languages.of(l)), units("long"), units("short"), units("narrow"),
-    new Intl.NumberFormat(L).resolvedOptions().numberingSystem, new Intl.RelativeTimeFormat(L, { style: "short" }).format(-3, "month")]);
+    new Intl.NumberFormat(L).resolvedOptions().numberingSystem, new Intl.RelativeTimeFormat(L, { style: "short" }).format(-3, "month"), zones(L)]);
 };
 
 /** The locales there is data for, by language. */

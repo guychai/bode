@@ -14,3 +14,4 @@ for (const [language, TZ] of [['de_DE.UTF-8', 'America/New_York'], ['fr_FR.UTF-8
 }
 // Britain and Ireland had one time all year then, which has no name
 for (const zone of ['Europe/London', 'Europe/Dublin']) for (const style of ['long', 'longGeneric']) console.log(zone, new Intl.DateTimeFormat('en', { timeZone: zone, timeZoneName: style }).format(Date.UTC(1970, 5, 1)));
+for (const [locale, zone, t] of [['ps-AF', 'America/Dawson', 126822000000], ['ms-ID', 'Asia/Barnaul', 796356000000], ['en', 'Europe/Warsaw', 213033000000]]) for (const style of ['long', 'longGeneric']) console.log(locale, zone, new Intl.DateTimeFormat(locale, { timeZone: zone, timeZoneName: style }).format(t));
