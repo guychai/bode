@@ -792,6 +792,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   - Parts of 64 KB and more are lists of bytes of their own in the queue: what was moved, or serialized for this message only, changes hands without a copy, other bytes are copied once, by the sender.
   - Without memory for a message its sender gets a `DataCloneError`, and nothing of it has been detached or sent. If only the receiver lacks it, `messageerror` comes instead of the message. Sizes
     are asked for before they are allocated (`can_allocate`, from 16 MB on), as an allocation that fails ends the process; smaller ones still do that.
+    Texts and messages go further (`can_spare`): they ask from 64 KB on and leave 16 MB for all that does not ask. What goes on taking memory in pieces, as when texts are put
+    together for a message or for JSON, counts them and asks once for 8 MB (`take_spare`), since asking takes 4 µs. `postMessage`, `structuredClone`, `v8.serialize`,
+    `v8.deserialize`, `JSON.stringify` and `buffer.toString()` (from 1 MB on) then throw, where Node ends. Objects, arrays, and texts joined elsewhere still end the process.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
   - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
@@ -1118,8 +1121,14 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   with the data of the language. Each language is asked of in a process of its own, as V8 crashes on some patterns; the
   generator then starts again without them.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
-- **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
-  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
+- **Collation** (`src/collation.blood`, tables in `src/collation.bin`, 2.6 MB, made by `tools/gen_collation.mjs` from the data in Node's binary): ICU's own tables, in a section `.bode_collation`
+  of the binary that is mapped when a text first needs it. `collator.js` chooses the table for a language and a way to sort, and puts it and the options into one number, the
+  key; `sys.collate(key, a, b)` does the rest. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
+  whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
+  the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
+  that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
+  `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
+- **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
@@ -2034,6 +2043,7 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
 - *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
   of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
+- *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a

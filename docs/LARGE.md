@@ -241,12 +241,45 @@ What the main thread's time goes to, and what a helper could take from it at mos
   most are ways that are made when they are first taken. To wake a thread costs about as much (an estimate). Whole functions and loops, which are large enough to be handed over, are 11 % of
   that time, 2 to 3 % of the clock; with the pieces that are made after repeated exits it would be 8 %, before the copy of all that the compiler reads in the heap and the slower interpreter
   meanwhile. So it was not built.
-- **The same work for each small way** is not to be had either. 20,000 functions with a branch that is taken once, late, cost 2.4 µs for each way, all in all: for the 28,000 ways of large tsc that is
-  0.07 s of 3. Such a way calls `malloc` never and copies 13 KB, of which `Jc`, 3.3 KB that move three times, is the most; all copying is 8 % of it. The rest is misses of the cache (the byte code
-  that is translated, the memory that is written to) and many small steps.
+- **The same work for each small way** is small only where the way is. 20,000 functions with a branch that is taken once, late, cost 2.4 µs for each way, all in all. Such a way calls `malloc` never and
+  copies 13 KB, of which `Jc`, 3.3 KB that move three times, is the most; all copying is 8 % of it. The rest is misses of the cache (the byte code that is translated, the memory that is written to) and
+  many small steps. Those of large tsc are larger: 29,156 took 500 ms, 17 µs each, clocks included (run 52890645733). See the next section.
 - **Freeing in large serve**: 5 to 6 %, of which the sweep of texts and `free` of libc are the largest parts with 1 to 2 % each. What looked like twice as much were `read` and `write`, taken for
   what an old address on the stack said.
+- **Waking the pool's threads**, 4 % of the main thread in large serve: each job wakes one, since the threads sleep again before the next job comes. Calling only the first and having each call the
+  next while there is work saved the main thread 10 to 30 % for most groups of small jobs (`stat`, `randomBytes`), but nothing in large serve, and a server that sends files got 1 to 8 % slower on
+  six machines out of six, also where both were built without a profile. Dropped; why it is slower was not found out.
+- **The way to a native function**: `reverse` of an array with one element takes 36 ns, Node 10. Counted with a debugger, one round of such a loop is 644 instructions: 110 are the loop and the call around
+  it, 80 leave machine code and come back, 181 are `jit_through` (which function, may it be called here, its entry in `vm.natives`, realm, result, handles, the collector, whether the code to go back
+  to still stands), 61 find the function by its number, and 207 are `reverse`. A call without leaving machine code could save 150 to 200 (an estimate). But `jit_through` and `call_native` are at
+  most 0.5 % of the main thread in each of the 16 programs measured (serve and loading babel 0.5, large babel 0.4, css, prettier and tsc 0.3), so half of it would bring 0.25 %.
 - **Marking**: less than 3 % of tsc, see "One thread marks" in ARCHITECTURE.md. **Parsing ahead**: see there too; it cost more CPU time than it saved by the clock.
+
+## Large tsc: the two main threads side by side
+
+The program that is furthest from Node by the clock. Milliseconds of the main thread, from samples every 250 µs by the clock in five runs of each, laid over the least time of seven (`tools/count/against.mjs`
+in `wip/shares`, run 52889374479, two machines). What Node does on other threads is not in it. The kinds are told apart by names on the stack, so a few per cent may be in the wrong row.
+
+| | Node | bode | more | Node, slower machine | bode, slower machine | more |
+|---|---|---|---|---|---|---|
+| Running the program | 820 | 1341 | 521 | 1346 | 2199 | 853 |
+| Making machine code | 49 | 555 | 506 | 71 | 829 | 758 |
+| Collections | 114 | 205 | 91 | 147 | 221 | 74 |
+| Parser, byte code | 208 | 174 | -34 | 327 | 263 | -64 |
+| Threads, files, all else | 82 | 118 | 36 | 106 | 179 | 73 |
+| All | 1270 | 2390 | 1120 | 2000 | 3690 | 1690 |
+
+- **Running the program**, on the faster machine: bode's is machine code of functions 715, the interpreter with the steps out of machine code 377, shared machine code 237, native functions 12. Node's is
+  machine code of functions 332, built-in pieces for properties 196, for calls 135, others 62, its runtime in C++ 89, its interpreter 6. In bode no function has more than 34 ms, no shared piece more than 51 (reading
+  properties).
+- **Making machine code** is the largest difference that has one cause: V8 does it on other threads. In bode it is flat: the largest are copying with 26 ms, `jit_keep_stubs` with 24 and `Jc.stub` with 18, about 1 % of the
+  time each. Of 55,063 pieces 29,156 are ways that are made when they are first taken (57 % of the time), 12,975 are made after repeated exits (30 %), 1,878 are whole functions (7 %), 10,942 exits (5 %).
+- **Making a way only after it was taken some times**, with the interpreter until then, was counted instead of built. Of the ways 9 % run once only, 23 % at most 5 times, 31 % at most 10 times, half more
+  than 50 times, and their shares of the time are the same. So ten times would save at most 32 % of about 317 ms (their share of the 555), 100 of 2390 or 4 %, but the interpreter would have to do about 235,000 runs in place of machine code. For a gain of 3 % each
+  of these could cost no more than 0.12 µs, leaving machine code and coming back included; with a limit of 5 or 100 runs it is less still. The rest of a function takes longer than that in the
+  interpreter (an estimate, it was not measured here). Of large babel, eslint, prettier and serve 26 to 33 % of the ways run at most 10 times, so they are no better.
+
+So there is no single change above 3 % in this program: what is left are many small ones, or another thread for the whole of it, which the section above counts.
 
 ## What is left
 
