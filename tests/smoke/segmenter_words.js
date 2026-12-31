@@ -31,3 +31,6 @@ for (const [name, t] of Object.entries(texts)) {
 }
 // texts without a space take time that grows with their length only
 for (const name of ['zh', 'ja', 'th', 'lo', 'km', 'my']) { const t = texts[name].replace(/[^\p{L}\p{M}]/gu, ''), long = t.repeat(Math.ceil(2e5 / t.length)); let n = 0; for (const x of s.segment(long)) n += x.isWordLike; console.log(name, n > 2e4 && n < 2e5, n); }
+// marks, signs of no script and odd characters between those of dictionaries
+for (const t of ['a\u{16fe4}', ' \u{16fe4}', '漢\u{16fe4}\u0301漢', '1\u06001', '1٫5', 'a¸b', 'a\u0e83b', 'アｶﾞ漢', '〱ー漢', '漢〱ー々', '゠ｰ\ud800ｰ漢', '゠ｰ\ud800漢ー字ｰ漢', '𖿤1ໆー々ｰ', '゛1ໆー々ｰ', '①〇', '㌔㍿', 'ﾞ漢', '한국漢字한국', '_ア_漢_'])
+  console.log(JSON.stringify(t), [...s.segment(t)].map((x) => x.index + (x.isWordLike ? 'w' : '-')).join(' '));
