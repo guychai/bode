@@ -38,13 +38,16 @@ function child(locales, seed, count, from) {
     print(n, `${locale} ${JSON.stringify(o)}`, [f.format(1), f.format(-1234.56), f.format(12345678), f.format(NaN), f.formatRange(1, 3), f.formatRange(-5000, 2e6), f.formatRange(7, 7), f.resolvedOptions()]);
   }
   for (let n = Math.max(from - locales.length * USUAL.length, 0); n < count; n++) {
-    const d = dice(Math.imul(seed, 0x9E3779B1) ^ Math.imul(n + 1, 0x85EBCA6B)), { below, of } = d, locale = of(locales), o = options(d), kind = below(8), number = () => (below(3) ? of(NUMBERS) : below(2e6) / 10 ** below(7) * 10 ** below(9) * (below(4) ? 1 : -1)), a = number(), b = below(12) ? number() : a;
+    const d = dice(Math.imul(seed, 0x9E3779B1) ^ Math.imul(n + 1, 0x85EBCA6B)), { below, of } = d, locale = of(locales), o = options(d), kind = below(10), number = () => (below(3) ? of(NUMBERS) : below(2e6) / 10 ** below(7) * 10 ** below(9) * (below(4) ? 1 : -1)), near = (v) => (o.roundingIncrement > 1 && typeof v === 'number' ? Number(v.toPrecision(14)) : v), a = near(number()), b = below(12) ? near(number()) : a;
+    // (`near`: with an increment ICU cuts a double to about 15 digits before it rounds, so that "floor" to steps of 0.02 makes more of 1551.4999999999998 than it is)
     if (isSpoilt(locale, o)) delete o.currencyDisplay;
     // (Node takes digits apart in exponents that are two code units each)
     if ((o.numberingSystem === 'adlm' || /^(?:ff-Adlm|ccp)/.test(locale)) && (o.notation === 'scientific' || o.notation === 'engineering')) delete o.notation;
     // (Node writes ranges with the digits of the language if an option asks for Latin ones)
     if ((kind === 4 || kind === 5) && o.numberingSystem === 'latn') delete o.numberingSystem;
     const result = attempt(() => {
+      if (kind === 8) { const p = new Intl.PluralRules(locale, { ...o, type: below(2) ? 'cardinal' : 'ordinal' }); return [[a, b, 0, 1, 2, 3, 5, 11, 21, 1.5, 1e3, 1e6].map((v) => p.select(v)), p.resolvedOptions()]; }
+      if (kind === 9) { const r = new Intl.RelativeTimeFormat(locale, { style: of(['long', 'short', 'narrow']), numeric: of(['always', 'auto']) }), unit = of(['second', 'minute', 'hours', 'day', 'week', 'months', 'quarter', 'year']); return [a, b, 0, -0, 1, -1, 2, -2, 5, -1.5, 1e3].map((v) => attempt(() => [r.format(v, unit), r.formatToParts(v, unit)])); }
       const f = new Intl.NumberFormat(locale, o);
       if (kind === 3) return f.formatToParts(a);
       if (kind === 4) return f.formatRange(a, b);
@@ -52,7 +55,7 @@ function child(locales, seed, count, from) {
       if (kind === 6) return f.resolvedOptions();
       return kind === 7 ? [a, b, 0, 1, 2, 1e3, 1e4, 1e5, 1e6].map((v) => f.format(v)) : f.format(a);
     });
-    print(locales.length * USUAL.length + n, `${locale} ${JSON.stringify(o)} ${shown(a)} ${shown(b)} ${['format', 'format', 'format', 'parts', 'range', 'parts of a range', 'options', 'several'][kind]}`, result);
+    print(locales.length * USUAL.length + n, `${locale} ${JSON.stringify(o)} ${shown(a)} ${shown(b)} ${['format', 'format', 'format', 'parts', 'range', 'parts of a range', 'options', 'several', 'plural', 'relative'][kind]}`, result);
   }
 }
 await compare(fileURLToPath(import.meta.url), USUAL.length, child);
