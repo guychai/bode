@@ -238,7 +238,7 @@ class Maker {
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
     if (!KINDS && r.chance(SCOPES && d < 2 ? 0.6 : 0.02)) return this.scopes(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
-    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154, 166, 166, 167, 167, 169, 169, 170, 170, 173, 173]) : BOUND && d < 2 && r.chance(0.5) ? r.of([164, 175, 175]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162, 171, 171, 177, 177]) : r.int(d > 2 ? 15 : 181);
+    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154, 166, 166, 167, 167, 169, 169, 170, 170, 173, 173]) : BOUND && d < 2 && r.chance(0.5) ? r.of([164, 175, 175]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162, 171, 171, 177, 177]) : r.int(d > 2 ? 15 : 183);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -746,6 +746,35 @@ ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally 
 ${pad}  let l = ['a', 1, 'b']; const o = { toString() { if (deep > 2) return 'o'; deep++; try { return 'o' + l.join('|') + [1, 'x'].join('*'); } finally { deep--; } } };
 ${pad}  const vs = ['a', 'bc', 1, 25, '', 0.5, null, undefined, true, -0, 1e21, NaN, o, 7n, Symbol('q'), [1, [2]]], ls = [['one', 'two'], [1, 2, 3], ['x', 1.5, null], [], Array.from({ length: ${r.of([31, 32, 33, 60])} }, (_, i) => i), Object.freeze(['f', 0]), [o, 'k'], [, 'h']];
 ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally { Array.prototype.join = join; delete Array.prototype[1]; } }\n`;
+      }
+      case 181: { // tags of objects that their prototypes have, while tags, getters and prototypes change
+        const what = () => r.of(['u', 'u', 'b', 'mp', 'vs[j % vs.length]', 'vs[j % 4]', 'vs[j & 1]', 'k', 'k2', '{}', 'new Map()', 'new K()', 'new Uint16Array(j & 3)', '5n', 'j', '"s"', 'px', '[j]', 'Object.create(k)']);
+        const ask = (e) => r.of([`Object.prototype.toString.call(${e})`, `ts.call(${e})`, `tag(${e})`, `tag(${e}).slice(8, -1)`, `(tag(${e}) === ${r.of(['"[object Uint8Array]"', '"[object Map]"', '"[object Kk]"', '"[object ArrayBuffer]"'])})`, `(${e})[T]`]);
+        const turn = () => 20 + r.int(70);
+        const change = () => r.of(['', '', '', '', '', `if (j === ${turn()}) K.prototype[T] = ${r.of(['"Other"', '5', 'undefined', '"x".repeat(80)', '"Kk"'])}`, `if (j === ${turn()}) def(${r.of(['K.prototype', 'k', 'u', 'mp', 'b', 'Uint8Array.prototype', 'Object.getPrototypeOf(k2)'])}, ${r.of(['{ value: "New", configurable: true }', '{ get() { return "G" + (this === k); }, configurable: true }', '{ value: j, configurable: true }'])})`, `if (j === ${turn()}) delete ${r.of(['K.prototype', 'k', 'u', 'mp'])}[T]`, `if (j === ${turn()}) Object.setPrototypeOf(${r.of(['k', 'mp', 'u', 'b'])}, ${r.of(['null', 'K.prototype', 'Map.prototype', 'Int8Array.prototype', 'Object.prototype'])})`, `if (j === ${turn()}) ${r.of(['u = new Float32Array(1)', 'u = mp', 'b = u', 'mp = new Set()', 'k = new (class extends K {})()', 'Object.freeze(K.prototype)'])}`, `if (j === ${turn()}) def(Map.prototype, { value: "Mm", configurable: true })`, `if (j === ${turn()}) def(TA, { ${r.of(['value: "Ty"', 'get() { return "ty"; }', 'get: was.get'])}, configurable: true })`]);
+        const body = Array.from({ length: 2 + r.int(4) }, () => `try { ${change()}; log(${ask(what())}); } catch (e) { log(e.name); } `).join('');
+        return `${pad}if (TURN) { const T = Symbol.toStringTag, ts = Object.prototype.toString, tag = (v) => ts.call(v), def = (o, d) => { Object.defineProperty(o, T, d); }, TA = Object.getPrototypeOf(Uint8Array.prototype), was = Object.getOwnPropertyDescriptor(TA, T), wasMap = Object.getOwnPropertyDescriptor(Map.prototype, T);
+${pad}  class K {} K.prototype[T] = 'Kk'; let u = new Uint8Array(3), b = u.buffer, mp = new Map(), k = new K(), k2 = new (class extends K { constructor() { super(); this.q = 1; } })(); const px = new Proxy(u, {}), vs = [u, b, mp, k, {}, [1], null, new DataView(b), new Int32Array(1), Promise, new Date(0), Symbol('y')];
+${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally { Object.defineProperty(TA, T, was); Object.defineProperty(Map.prototype, T, wasMap); delete Uint8Array.prototype[T]; } }
+`;
+      }
+      case 182: { // constructors that many classes share: fields, super(...args), lists of all lengths, while classes, prototypes and what is returned change
+        const val = () => r.of(['j', '"t"', 'undefined', '[]', '{}', 'null', 'j / 2', 'this.a', '() => this', 'function () {}', 'n++']);
+        const name = () => r.of(['a', 'b', 'c', 'd', '#p', '#p', '#q', '[sy]', '["e" + (j & 1)]', '3', 'constructor2']);
+        const fields = () => [...new Set(Array.from({ length: r.int(5) }, name))].map((f) => `${f}${r.int(6) ? ` = ${val()}` : ''};`).join(' ');
+        const args = () => r.of(['...x', '...x', '...x', '...x, 1', 'x[0]', '', '...x.slice(1)']);
+        const cls = (base) => `class ${r.of(['', 'Nm'])} extends ${base} { ${fields()} ${r.of(['', `constructor(...x) { super(${args()}); ${r.of(['', 'this.m = x.length;', 'this.a = 5;', 'this.z = new.target === undefined;'])} }`, `constructor(...x) { super(${args()}); }`])} }`;
+        const turn = () => 20 + r.int(70);
+        const change = () => r.of(['', '', '', '', `if (j === ${turn()}) Object.setPrototypeOf(M1, ${r.of(['A', 'B', 'F', 'Array', 'Map', 'R'])})`, `if (j === ${turn()}) Object.defineProperty(${r.of(['A', 'M1', 'M2'])}.prototype, '${r.of(['a', 'b', 'm'])}', { set(v) { log('set'); }, get() { return 'got'; }, configurable: true })`, `if (j === ${turn()}) back = ${r.of(['() => ({ a: 1, b: 2 })', '() => Object.freeze({ a: 1 })', '() => [1]', '() => same', '() => new Proxy({}, {})', '() => Object.preventExtensions({ a: 0 })', '() => { const o = { q: 1, a: 2, w: 3 }; delete o.q; return o; }'])}`, `if (j === ${turn()}) l.push(j)`, `ks[j % ks.length] = ${cls(r.of(['M1', 'M2', 'A']))}`]);
+        const make = () => r.of(['new ks[j % ks.length](...l)', 'new ks[j % ks.length](...ls[j % 7])', 'new ks[j % ks.length]()', 'new ks[j % ks.length](j, 2)', 'new ks[j & 1](...ls[j & 3])', 'new M2(...ls[j % 7])', 'new M1(...l)', 'new fs[j % 6](...ls[j % 7])']);
+        const body = Array.from({ length: 1 + r.int(3) }, () => `try { ${change()}; tell(${make()}); } catch (e) { log(e.name + e.message.slice(0, 40)); } `).join('');
+        return `${pad}if (TURN) { const sy = Symbol('sy'), same = {}; let n = 0, j = 0, back = () => undefined; const l = [1, 'k'], ls = [[], [1], [1, 2], ['a', 'b', 'c'], [1, 2, 3, 4, 5, 6, 7, 8, 9], Array.from({ length: 35 }, (_, i) => i), [, 1]];
+${pad}  class A { ${fields().replace(/this\.a/g, '1')} constructor(a = 'no', ...m) { this.a = a; this.n = m.length; } } class B { constructor() { this.count = arguments.length; } } class R { constructor() { return back(); } } function F(x) { this.f = x; }
+${pad}  const Mix = (Base) => ${cls('Base')}; class M1 extends Mix(A) { ${fields()} } class M2 extends Mix(${r.of(['B', 'R', 'F', 'Mix(A)'])}) {} const fs = [A, B, F, M1, M2, Array];
+${pad}  const tell = (o) => log(Reflect.ownKeys(o).slice(0, 12).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k), v = d.value; return String(k) + (typeof v === 'function' ? 'f' + v.name : typeof v === 'object' && v ? 'o' : String(v)) + (d.writable ? 'w' : '') + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : ''); }).join() + (o instanceof M1));
+${pad}  const ks = Array.from({ length: ${r.of([2, 5, 9, 14])} }, (_, i) => i & 1 ? ${cls('M1')} : ${cls('M2')});
+${pad}  for (j = 0; j < ${r.of([90, 130])}; j++) { ${body}} }
+`;
       }
       case 178: { // collections of all four kinds, made and filled one by one, with keys of all kinds, some of them kept, while the collector works and their methods change
         const k = () => r.of(['ks[j % ks.length]', 'ks[j % ks.length]', '{ j }', 'ks[0]', 'last', 'j', '"t" + (j & 3)', 'j % 9 ? ks[1] : 5']), v = () => r.of(['j', '{ j }', 'c', '"v" + j', 'last', 'undefined']);

@@ -100,7 +100,14 @@ pub fn Jc.prefers_int(c: Jc, i: u64) -> bool {
 priv fn Jc.prefer_ints(c: Jc, a: u64, b: u64) -> bool {
     let (x, y) = (c.prefers_int(a), c.prefers_int(b))
     if x && y { return true }
-    if x { c.slots[a].ty == TY_INT && c.in_general(a) && c.has_small(b) } else if y { c.slots[b].ty == TY_INT && c.in_general(b) && c.has_small(a) } else { false }
+    if x { c.slots[a].ty == TY_INT && c.in_general(a) && (c.has_small(b) || c.loaded_small(b)) } else if y { c.slots[b].ty == TY_INT && c.in_general(b) && (c.has_small(a) || c.loaded_small(a)) } else { false }
+}
+
+/// Whether slot `i` was just read from a list, always as a double, and was an integer when this was compiled. To look whether it is one now costs no more than to turn the integer
+/// that it meets into a double, and in `sum = sum + list[i] | 0` no round has to wait for the one before to be turned there and back.
+priv fn Jc.loaded_small(c: Jc, i: u64) -> bool {
+    let s = c.slots[i]
+    s.at == AT_XMM && s.ty == TY_NUM && c.noted(JR_RANGE) == 0 && s.hint is .Num(x) && small_int(x)
 }
 
 /// Whether slot `i` is in a general register, whole or not.
@@ -2626,7 +2633,7 @@ pub fn Jc.elements(mut c: Jc, i: u64) -> (u8, u8) {
 /// Whether machine code can work on the elements of typed array `o`.
 pub fn Vm.jit_can_view(vm: Vm, o: u32) -> bool {
     let t = vm.ta_view(o)
-    !t.oob && !t.tracks && !t.immutable && holds_numbers(t.kind)
+    !t.oob && !t.immutable && holds_numbers(t.kind)
 }
 
 /// Whether the elements of typed arrays of this kind are numbers in a form that machine code reads and writes.
@@ -2646,8 +2653,9 @@ pub fn Vm.jit_bytes(mut vm: Vm, mut c: Jc, i: u64, o: u32) -> (u8, u8) {
     c.a.jcc(CC_NE, out)
     c.a.cmp8_mi(mem(d, l.typed_kind.to_i32()), kind)
     c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
-    c.a.jcc(CC_NE, out)
+    // one that is as long as its buffer, which can get another length: only a call can give it that, and after a call nothing of this is known any more
+    let either = vm.ta_view(o).tracks || c.noted(JR_SHAPE) > 0
+    if !either { c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0); c.a.jcc(CC_NE, out) }
     c.a.load32(p, mem(d, l.typed_buffer.to_i32()))
     c.a.times(p, p, l.obj_size.to_i32())
     c.a.add(p, R13)
@@ -2658,12 +2666,24 @@ pub fn Vm.jit_bytes(mut vm: Vm, mut c: Jc, i: u64, o: u32) -> (u8, u8) {
     c.a.load32(p, mem(p, l.buffer_slot.to_i32()))
     c.a.imul_i(p, p, std.mem.size_of<Vec<u8>>().to_i32())
     c.a.add_m(p, mem(R15, l.v_bufs))
+    let (fixed, sure) = (c.a.label(), c.a.label())
+    c.a.load64(RAX, mem(d, l.typed_offset.to_i32()))
+    if either {
+        c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
+        c.a.jcc(CC_E, fixed)
+        c.a.load64(n, mem(p, 8))
+        c.a.sub(n, RAX)
+        c.a.jcc(CC_B, out)
+        if shift_of(kind) > 0 { c.a.shr_i(n, shift_of(kind)) }
+        c.a.jmp(sure)
+    }
+    c.a.bind(fixed)
     // it lies within the bytes as long as these are not made fewer
     c.a.load64(n, mem(d, l.typed_len.to_i32()))
-    c.a.load64(RAX, mem(d, l.typed_offset.to_i32()))
     c.a.lea(RCX, mem_x(RAX, n, match ta_elem_size(kind) { 1 => 0, 2 => 1, 4 => 2, _ => 3 }, 0))
     c.a.cmp_m(RCX, mem(p, 8))
     c.a.jcc(CC_A, out)
+    c.a.bind(sure)
     c.a.load64(p, mem(p, 0))
     c.a.add(p, RAX)
     c.note_bytes(id, kind.to_u32(), p, n)
@@ -2918,15 +2938,12 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
             if c.at.base == 0 { c.way_does(WAY_APPEND) }
             c.a.cmp(r, n)
             c.a.jcc(CC_AE, slow)
-            let d = c.take()
-            c.a.mov(d, r)
-            c.a.shl_i(d, 3)
-            c.a.add(d, p)
+            let at = mem_x(p, r, 3, 0)
             slow = c.other_way()
             if c.at.base == 0 { c.way_does(WAY_APPEND) }
-            c.cell_is(mem(d, 0), TY_EMPTY)
+            c.cell_is(at, TY_EMPTY)
             c.a.jcc(CC_E, slow)
-            c.store_beside(mem(d, 0), v)
+            c.store_beside(at, v)
             c.assigned(2, dropped)
         },
         .TypedArray { .. } => {
@@ -4218,6 +4235,22 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.cmp8_mi(mem(f, l.o_kind.to_i32()), l.k_closure.to_u8())
     c.a.jcc(CC_NE, slow)
     c.a.bind(known)
+    c.list_for_call(d, n, slow)
+    c.pins = 0
+    c.flush(c.pc)
+    if from != base {
+        c.move_down(base, from)
+        c.move_down(base + 1, from + 1)
+    }
+    c.spread_at_home(from + 2, base + 2)
+    c.pops(c.slots.len() - base)
+    c.op = .Call(MANY_ARGS)
+    c.call_many(base, c.call)
+}
+
+/// Leaves for `slow` unless the object at address `d` is an array whose elements can be arguments. Changes rax and `n`.
+pub fn Jc.list_for_call(mut c: Jc, d: u8, n: u8, slow: u32) {
+    let l = c.l
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
     c.a.jcc(CC_NE, slow)
     c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
@@ -4237,19 +4270,18 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.jcc(CC_E, slow)
     c.a.jmp(look)
     c.a.bind(whole)
-    c.pins = 0
-    c.flush(c.pc)
+}
+
+/// The elements of the array whose number is in the home of slot `list` go to the homes from slot `to` on. rcx is how many they are then. Changes rax, rbx, rdx and r8.
+pub fn Jc.spread_at_home(mut c: Jc, list: u64, to: u64) {
+    let l = c.l
     // rax: the elements, rcx: how many, rbx: how many of them were copied, rdx: where to
-    c.a.load32(RAX, c.home(from + 2).plus(8))
+    c.a.load32(RAX, c.home(list).plus(8))
     c.a.times(RAX, RAX, l.obj_size.to_i32())
     c.a.add(RAX, R13)
     c.a.load64(RCX, mem(RAX, l.o_elems.to_i32() + 8))
     c.a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
-    if from != base {
-        c.move_down(base, from)
-        c.move_down(base + 1, from + 1)
-    }
-    c.a.lea(RDX, c.home(base + 2))
+    c.a.lea(RDX, c.home(to))
     c.a.imm(RBX, 0)
     let copy = c.a.label()
     let copied = c.a.label()
@@ -4262,8 +4294,12 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.add_i(RBX, 1)
     c.a.jmp(copy)
     c.a.bind(copied)
-    c.pops(c.slots.len() - base)
-    c.op = .Call(MANY_ARGS)
+}
+
+/// Calls the function in the home of slot `base` with the ecx arguments that lie there, by the shared code `by`.
+pub fn Jc.call_many(mut c: Jc, base: u64, by: u64) -> u32 {
+    let l = c.l
+    let news = makes_new(c.op)
     let exit = c.new_exit(JX_STEP, 0)
     let k = c.exits.len() - 1
     let on = c.a.label()
@@ -4273,11 +4309,12 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.a.imm(RAX, exit.to_i64() | ((base + 1).to_i64() << 32))
     c.a.add(RBX, RAX)
     c.a.lea(RDX, c.home(base))
-    c.a.call_to(c.call)
+    c.a.call_to(by)
     c.a.bind(on)
+    if news { c.made_at(c.home(base)) }
     c.resumes[k].0 = on
     c.exits[k].depth = base.to_u32()
-    c.push(Slot { ty: TY_SOME })
+    c.push(Slot { ty: if news { TY_OBJ } else { TY_SOME } })
     c.pc + 1
 }
 
@@ -4306,16 +4343,16 @@ pub fn Vm.jit_reflected_getter(mut vm: Vm, mut c: Jc) -> u32 {
     c.call_moved(base, 2)
 }
 
-/// GetProp, GetPropKeep, GetElem, GetElemKeep, GetSuper and SetProp after the shared code found no value: calls the getter or setter that it noted, or leaves the instruction to the interpreter.
+/// GetProp, GetPropKeep, GetElem, GetElemKeep, GetSuper, SetProp and SetElem after the shared code found no value: calls the getter or setter that it noted, or leaves the instruction to the interpreter.
 pub fn Jc.call_getter(mut c: Jc) -> u32 {
-    let sets = c.op is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. }
+    let sets = c.op is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetElem
     let keep = c.op is .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. } | .GetElemKeep
     let slow = c.other_way()
     c.fills()
     c.a.cmp64_mi(mem(R15, WORDS_GETTER * 8), 0)
     c.a.jcc(CC_E, slow)
     // (`super.x` has the object that it is asked for under the one where the look begins, and the name)
-    if c.op is .GetSuper { c.pops(2) } else if c.op is .GetElem | .GetElemKeep { c.pop() }
+    if c.op is .GetSuper { c.pops(2) } else if c.op is .GetElem | .GetElemKeep { c.pop() } else if c.op is .SetElem { c.drop_under(1) }
     let i = if sets { c.top() - 1 } else { c.top() }
     let base = if keep { i + 1 } else { i }
     // `this` is written like all else, not copied from where it was just written: the CPU would stall
@@ -4643,23 +4680,49 @@ priv fn Vm.jit_tag_of(mut vm: Vm, mut c: Jc, base: u64) -> u32 needs { Units } {
     let t = c.guess(i)
     if t == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() }
     let o = if t == TY_OBJ { c.object(i) } else { NONE }
+    // (one that was made here has no example yet)
+    if t == TY_OBJ && o == NONE && c.noted(JR_COLD) < 2 { return c.unknown() }
     // (what a number, a text or a boolean would find)
     let p = if t == TY_OBJ { o } else if is_num(t) { vm.intr[I_NUMBER_PROTO] } else if t == TY_STR { vm.intr[I_STRING_PROTO] } else if t == TY_BOOL { vm.intr[I_BOOLEAN_PROTO] } else { NONE }
     let nothing = t == TY_UNDEF || t == TY_NULL
     let bare = o != NONE && vm.prop_count(o.to_u64()) == 0 && vm.proto_at(o.to_u64()) is .Obj(_)
+    // the answer where a prototype has a tag, and the kind of typed array that it is for
+    let (tagged, of) = (NONE, NONE)
     if !nothing {
         if p == NONE || vm.objs[p.to_u64()].kind is .Proxy { .. } { return NONE }
         if t == TY_OBJ && !bare && vm.shape_of(o) <= DICT_SHAPE { return NONE }
-        if !(vm.locate_key(p, .Sym(SYM_TO_STRING_TAG)) is .Some((_, at)) && at == IC_ABSENT) { return NONE }
+        let .Some((h, at)) = vm.locate_key(p, .Sym(SYM_TO_STRING_TAG)) else { return NONE }
+        if at != IC_ABSENT {
+            // (an own one is for the interpreter)
+            if h == NONE { return NONE }
+            let i = (at & ~IC_ACCESSOR).to_u64()
+            if at & IC_ACCESSOR == 0 {
+                let .Str(s) = vm.prop_value(h.to_u64(), i) else { return NONE }
+                if vm.str_len(s) > TAG_MOST || !vm.jit_pin(h, at) { return NONE }
+                tagged = vm.tag_answer(s)
+            } else {
+                let Kind.TypedArray { kind, .. } = vm.objs[p.to_u64()].kind else { return NONE }
+                if vm.builtin_id(vm.prop_getter(h.to_u64(), i)) != N_TYPED + 24 || !vm.jit_pin(h, i.to_u32()) { return NONE }
+                of = kind.to_u32()
+                tagged = vm.intern_str("[object ${ta_name(kind)}]")
+            }
+        }
     }
     if !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) || !c.need_native(base + 1, N_OBJECT + 4) || !c.need(i, if is_num(t) { TY_NUM } else { t }) { return NONE }
-    let name = match t { TY_UNDEF => A_IS_UNDEFINED, TY_NULL => A_IS_NULL, TY_BOOL => A_IS_BOOLEAN, TY_STR => A_IS_STRING, TY_OBJ => vm.tag_name(o), _ => A_IS_NUMBER }
+    let name = if tagged != NONE { tagged } else { match t { TY_UNDEF => A_IS_UNDEFINED, TY_NULL => A_IS_NULL, TY_BOOL => A_IS_BOOLEAN, TY_STR => A_IS_STRING, TY_OBJ => vm.tag_name(o), _ => A_IS_NUMBER } }
     if !nothing { if t != TY_OBJ { vm.watch_for(p, .Sym(SYM_TO_STRING_TAG), false) }; c.need_epoch() }
     if t == TY_OBJ {
         let l = c.l
         let d = c.object_at(i)
         if bare { vm.jit_need_bare(mut c, d, vm.proto_at(o.to_u64()).obj_id()) } else { vm.jit_need_look(mut c, i, d, vm.shape_of(o)) }
-        if name == A_IS_ARRAY { c.need_kind(i, d, l.k_array, CA_ARRAY) } else {
+        if tagged != NONE {
+            // what it is does not matter then, but for a proxy, and where the getter asks for it
+            let out = c.side(JR_SHAPE)
+            if of != NONE { c.typed_or(d, of.to_u8(), out) } else {
+                c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
+                c.a.jcc(CC_E, out)
+            }
+        } else if name == A_IS_ARRAY { c.need_kind(i, d, l.k_array, CA_ARRAY) } else {
             let out = c.side(JR_SHAPE)
             for k in [l.k_array, l.k_proxy] {
                 c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), k.to_u8())
@@ -4712,7 +4775,14 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         return if (id == RESOLVE || id == RESOLVED) && argc <= 1 { c.jit_resolve(base, argc) } else { NONE }
     }
     if id == N_ARRAY + 1 && argc == 1 && c.noted(JR_TYPE) > 0 && c.noted(JR_SHAPE) < 3 && c.slots[base + 2].ty <= TY_SOME { return c.is_any_array(base, id) }
-    if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return if id == N_FUNCTION_CALL && argc > 0 { vm.jit_call_loose(mut c, base, argc) } else { NONE } }
+    let tags = id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && vm.builtin_id(.Obj(c.object(base + 1))) == N_OBJECT + 4
+    // (a function that looks at tags is small and a part of many others, and each copy of it counts here)
+    let most: u32 = if tags { 6 } else { 3 }
+    if c.noted(JR_SHAPE) >= most || c.noted(JR_TYPE) >= 3 {
+        if id != N_FUNCTION_CALL || argc == 0 { return NONE }
+        let r = vm.jit_call_loose(mut c, base, argc)
+        return if r != NONE || c.failed { r } else { vm.jit_call_native(mut c, base, argc, id) }
+    }
     let x = base + 2
     let all = argc + 2
     if id == N_GENERATOR { return vm.jit_gen_next(mut c, base, argc, id) }
@@ -4871,7 +4941,10 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if (id == N_BIGINT + 1 || id == N_BIGINT + 2) && argc == 2 { return vm.jit_big_cut(mut c, base, id) }
     if id == N_BOOLEAN && argc == 1 { return c.to_boolean(base, id) }
     if ((id > N_NUMBER && id < N_NUMBER + 5) || id == N_GLOBAL + 5) && argc == 1 { return c.what_number(base, id) }
-    if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && vm.builtin_id(.Obj(c.object(base + 1))) == N_OBJECT + 4 { return vm.jit_tag_of(mut c, base) }
+    if tags {
+        let r = vm.jit_tag_of(mut c, base)
+        if r != NONE || c.failed { return r }
+    }
     if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && c.object(x) != NONE {
         let r = vm.jit_ask_typed(mut c, base)
         if r != NONE { return r }

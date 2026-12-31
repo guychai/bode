@@ -148,6 +148,8 @@ pub struct Compiler {
     ast: Ast
     /// Nobody wants the value of the expression that comes next.
     drops: bool = false
+    /// Somebody wants the value of the assignment that comes next (`Compiler.asks_again`).
+    again: bool = false
     /// The value `x` in `r += x`, or `r + x` in `r = r + x`, that `sums_up` said yes to.
     onto: u32 = 4294967295
     /// That is what the function gives (SUM_GIVEN).
@@ -1228,6 +1230,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     if f.is_generator { c.emit_gen_start() }
     if f.expr_body != NONE {
         c.stop_at_expr(f.expr_body)
+        c.asks_again(f.expr_body)
         if !f.is_async && !f.is_generator && c.gives_sum(f.expr_body) { c.onto = c.sums_up(f.expr_body); c.gives = true }
         c.compile_expr(f.expr_body)?
         c.gives = false
@@ -1307,7 +1310,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             c.emit_init_name(nm)
         },
         .Return(e) => {
-            if e == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(e)?; c.emit_async_gen_return_await() }
+            if e == NONE { let _ = c.emit(Op.Undef) } else { c.asks_again(e); c.compile_expr(e)?; c.emit_async_gen_return_await() }
             c.fns[fi].return_end = c.ast.nodes[s.to_u64()].end
             c.emit_exit(Exit.Return)?
             c.count_never_after(s)
@@ -2586,8 +2589,39 @@ priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32)
     }
 }
 
+/// Before the value of `e` is asked for by one that would also be content with `a.x = v; v` for `a.x = v`: a setter gives something else back, which machine code can only
+/// drop (`Jc.call_getter`).
+priv fn Compiler.asks_again(mut c: Compiler, e: u32) { c.again = c.node(c.unparen(e)) is .Assign { op: P_ASSIGN, .. } }
+
+/// Whether `e` can be evaluated once more after an assignment, and is still what it was: a constant, a variable that no other function sees, or `a.x = v` with such a `v`,
+/// where that is what counts. This, or NONE.
+priv fn Compiler.lasting(c: Compiler, e: u32) -> u32 {
+    let at = c.unparen(e)
+    loop {
+        match c.node(at) {
+            .Assign { op: P_ASSIGN, target, value } if c.node(c.unparen(target)) is .Member { .. } | .Index { .. } => at = c.unparen(value),
+            .Str(_) | .True | .False | .Null | .Num { .. } => return at,
+            .Ident(id) => return if !c.any_dyn && (c.is_own(c.atom(id)) || (c.atom(id) == A_UNDEFINED && c.resolve(A_UNDEFINED) is .Global)) { at } else { NONE },
+            _ => return NONE,
+        }
+    }
+}
+
+/// Ends an assignment to a property, whose value `value` is asked for if `again` says so.
+priv fn Compiler.emit_again(mut c: Compiler, again: bool, value: u32) needs { Stack } fails { SyntaxError } {
+    if !again { return }
+    let v = c.lasting(value)
+    if v == NONE { return }
+    let _ = c.emit(Op.Pop)
+    let mark = c.noted()
+    c.compile_expr(v)?
+    c.mark_at(mark)
+}
+
 priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32) needs { Stack } fails { SyntaxError } {
     let t = c.unparen(target)
+    let again = c.again
+    c.again = false
     if c.compile_class_assign(op, t, value)? { return }
     if op == P_ASSIGN {
         match c.node(t) {
@@ -2596,14 +2630,18 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
             },
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
+                c.asks_again(value)
                 c.compile_expr(value)?
                 let _ = c.emit(Op.SetProp(c.atom(name)))
+                c.emit_again(again, value)?
             },
             .Index { obj, prop, .. } => {
                 c.compile_expr(obj)?
                 c.compile_expr(prop)?
+                c.asks_again(value)
                 c.compile_expr(value)?
                 let _ = c.emit(Op.SetElem)
+                c.emit_again(again, value)?
             },
             .Array(_) | .Object(_) => {
                 c.compile_expr(value)?

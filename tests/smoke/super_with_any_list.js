@@ -1,0 +1,24 @@
+// super(...args) and new f(...args) in a constructor that many classes share, with lists of all lengths, while base classes, prototypes and the way lists are gone through change
+'use strict';
+const show = (name, r) => console.log(name, Array.isArray(r) ? r.join() : r);
+const attempt = (f) => { try { return f(); } catch (e) { return e.name + ': ' + e.message; } };
+class A { constructor(a = 'none', b, ...more) { this.a = a; this.b = b; this.n = more.length; this.count = arguments.length; } }
+class B { x = 1; constructor(...all) { this.all = all.length; } }
+const Mix = (Base) => class Some extends Base { constructor(...args) { super(...args); this.mixed = args.length; } };
+const lists = [[], [1], [1, 2], [1, 2, 3], ['a', 'b', 'c', 'd', 'e'], Array.from({ length: 12 }, (_, i) => i), Array.from({ length: 40 }, (_, i) => i), [, 7], [undefined], [null, null]];
+const classes = Array.from({ length: 24 }, (_, i) => i % 3 === 0 ? class extends Mix(A) {} : i % 3 === 1 ? class extends Mix(B) { constructor(...a) { super(...a); this.own = i; } } : Mix(Mix(A)));
+const tell = (o) => JSON.stringify(o) + (Object.getPrototypeOf(o) === o.constructor.prototype);
+const all = (times) => { const seen = new Set(); let wrong = 0; for (let i = 0; i < times; i++) { const C = classes[i % 24], l = lists[(i * 7) % 10], o = new C(...l); if (Object.getPrototypeOf(o) !== C.prototype || o.mixed !== l.length) wrong++; seen.add(tell(o)); } return wrong + ' ' + [...seen].sort().join(' ').length + ' ' + seen.size; };
+show('all', all(6000));
+show('one', tell(new classes[0](1, 2, 3, 4)));
+// new.target, and functions that are no classes
+{ function F(...a) { this.f = a.length; this.t = new.target === F; } const kinds = [F, A, B, class extends F {}, F.bind(null, 1), Date, Array, Map, class extends Array {}, new Proxy(A, {}), Object]; let r; const make = (f, l) => new f(...l); for (let i = 0; i < 6000; i++) { const f = kinds[i % 11], l = f === Map || f === Object || f === Date ? [] : lists[1 + i % 4]; const o = make(f, l); if (i > 5980) r = (r ?? '') + (o instanceof Date ? 'date' : tell(o)) + ' '; } show('kinds', r); }
+{ const make = (f, l) => new f(...l); for (let i = 0; i < 3000; i++) make([A, B, classes[i % 24]][i % 3], lists[i % 10]); show('no constructors', [() => 1, { }, 5, undefined, Math.max, async function () {}, { m() {} }.m].map((f) => attempt(() => make(f, [1])))); show('classes without new', attempt(() => classes[1].call({}, 1))); }
+// what the base class is changes late
+{ class Child extends A { constructor(...args) { super(...args); this.c = 1; } } const more = Array.from({ length: 12 }, () => class extends Child {}); const run = (n) => { let o; for (let i = 0; i < n; i++) o = new more[i % 12](...lists[i % 6]); return tell(o); }; show('before', run(3000)); Object.setPrototypeOf(Child, B); show('other base', run(3000)); Object.setPrototypeOf(Child, class { constructor(...a) { return { made: a.length }; } }); show('returns', run(300)); Object.setPrototypeOf(Child, Array); show('list', run(300)); Object.setPrototypeOf(Child, () => 1); show('arrow', attempt(() => run(10))); Object.setPrototypeOf(Child, A); show('again', run(3000)); more[3].prototype.extra = 5; show('prototype', new more[3](1).extra); }
+// twice, and not at all
+{ class Twice extends A { constructor(...a) { super(...a); if (a.length === 5) super(...a); } } class Never extends A { constructor(...a) { if (a.length !== 5) super(...a); } } const kinds = Array.from({ length: 9 }, (_, i) => i & 1 ? class extends Twice {} : class extends Never {}); for (let i = 0; i < 4000; i++) new kinds[i % 9](...lists[i % 4]); show('twice', [attempt(() => new kinds[1](...lists[4])), attempt(() => new kinds[0](...lists[4]))]); }
+// lists that are gone through in another way
+{ const kinds = Array.from({ length: 9 }, () => class extends Mix(A) {}); const run = (n) => { let sum = 0; for (let i = 0; i < n; i++) sum += new kinds[i % 9](...lists[i % 6]).count; return sum; }; show('usual', run(3000)); const P = Object.getPrototypeOf([][Symbol.iterator]()), next = P.next; let calls = 0; P.next = function () { calls++; return next.call(this); }; const r = run(60); P.next = next; show('next', [r, calls]); const it = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function* () { yield 'only'; }; const q = run(60); Array.prototype[Symbol.iterator] = it; show('iterator', [q, run(60)]); }
+// a stack trace, and an error within
+{ class Bad { constructor(...a) { if (a.length === 5) throw new Error('five'); this.k = a.length; } } const kinds = Array.from({ length: 9 }, () => class Named extends Mix(Bad) {}); const run = (i, l) => new kinds[i % 9](...l); for (let i = 0; i < 4000; i++) run(i, lists[i % 4]); try { run(2, lists[4]); } catch (e) { show('error', e.message + ' ' + e.stack.split('\n').slice(1, 4).map((x) => x.trim().split(' (')[0]).join(' / ')); } }

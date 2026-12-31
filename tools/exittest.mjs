@@ -39,6 +39,10 @@ const OTHERS = {
   'part of a hundred functions': `let s = 0; const H = [${Array.from({ length: 8 }, (_, k) => `(x) => x + ${k}`)}]; function g(x) { return x >= 1000 ? H[x & 7](x) : x; } const F = [${Array.from({ length: 100 }, (_, k) => `function (x) { return g(x) + ${k}; }`)}]; for (const f of F) for (let i = 0; i < 3000; i++) f(i & 511); function a(i) { s += F[i % 100](2000); }`,
   // (the first object after there was no more room for one is the interpreter's: the rest of the literal need not be)
   'literal without room': "const a = (() => { let s; class E { constructor(type, o = undefined) { if (arguments.length === 0) throw 1; s = { type: `${type}`, b: !!o?.b, c: !!o?.c, d: 1, e: null, f: 2 }; } } const O = { c: 1 }; return (i) => { new E('x', i < 8000 ? undefined : O); return s; }; })();",
+  'tag of bytes, buffers and maps': 'const V = [new Uint8Array(3), new ArrayBuffer(2)], M = new Map(); let s = 0; const tag = (v) => Object.prototype.toString.call(v); function a(i) { s += tag(V[i & 1]).length + Object.prototype.toString.call(M).length; }',
+  'tag of nine kinds': 'const V = [new Uint8Array(3), new ArrayBuffer(2), new Map(), new Set(), {}, [1], "a", 5, () => 1]; let s = 0; function a(i) { s += Object.prototype.toString.call(V[i % 9]).length; }',
+  'fields for many classes': "let s; class B { x = 1; #y = 2; z; constructor() { this.w = 3; } } const K = Array.from({ length: 30 }, () => class extends B {}); function a(i) { s = new K[i % 30](); }",
+  'super of a mixin with lists of all lengths': "let s; class B { constructor(...m) { this.n = m.length; } } const Mix = (Base) => class extends Base { constructor(...m) { super(...m); this.k = 1; } }; const K = Array.from({ length: 30 }, () => class extends Mix(B) { constructor(...m) { super(...m); } }), L = Array.from({ length: 9 }, (_, n) => Array(n).fill(n)); function a(i) { s = new K[i % 30](...L[i % 9]); }",
   'hundred literals of regular expressions': `let s; function a(i) { ${Array.from({ length: 100 }, (_, k) => `s = /r${k}/;`).join(' ')} }`,
   'values of nine objects': "const O = { t: { y: 0, z: 0 } }; for (const k of 'abcdefgh') O[k] = { z: 1 }; let s = 0; function g(a, b, c, d, e, f, h, j, t) { t.y = 1; return a; } function a(i) { s += O.a.z + O.b.z + O.c.z + O.d.z + O.e.z + O.f.z + O.g.z + O.h.z + O.t.z; return g(O.a, O.b, O.c, O.d, O.e, O.f, O.g, O.h, O.t); }",
   'write two kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { A[i & 1][i & 7] = i; }',
@@ -79,6 +83,9 @@ const OTHERS = {
   'spread of object': 'let s = 0; const x = { a: 1 }; function a(i) { s = { ...x, i }; }',
   'getters of many': `let s = 0; const V = ${MANY} get q() { return k; } })); function a(i) { s += V[i % 10].q; }`,
   'setters of many': `const V = ${MANY} set q(v) { this.z = v; } })); function a(i) { V[i % 10].q = i; }`,
+  'setters by key': 'class S { set q(v) { this.z = v; } set r(v) { this.y = v; } } const V = new S(), K = ["q", "r"]; function a(i) { V[K[i & 1]] = i; }',
+  'setters whose value is used': 'let s = 0; class S { set q(v) { this.z = v; } } const V = new S(), f = (k, v) => V[k] = v, g = (v) => V.q = v; function a(i) { s += f("q", i) + g(i); }',
+  'setters that hand on': 'const P = {}; for (const n of ["q", "r"]) Object.defineProperty(P, n, { set(v) { return this.t[n] = v; } }); class S { set q(v) { this.z = v; } set r(v) { this.y = v; } } const O = Object.create(P); O.t = new S(); function a(i) { O.q = i; O.r = i; }',
   'methods of many': `let s = 0; const V = ${MANY} m() { return k; } })); function a(i) { s += V[i % 10].m(); }`,
   'default of parameter': 'let s = 0; function g(x, y = x + 1) { return x + y; } function a(i) { s = g(i) + g(i, 2); }',
   arguments: 'let s = 0; function g() { return arguments.length; } function a(i) { s = g(i, 1, 2); }',
@@ -133,6 +140,7 @@ const OTHERS = {
   // small library functions, and what they are called with
   'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
   'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
+  'Object.create(others)': 'let s = 0; const P = Array.from({ length: 20 }, (_, x) => ({ x })); function a(i) { s += Object.create(P[i % 20]).x; }',
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
   'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
   'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
