@@ -154,21 +154,21 @@ fn Conn.save_cursors(mut c: Conn, mut v: Vdbe, bt: u64, root: u32, me: u64) need
 }
 fn Conn.save_others(mut c: Conn, bt: u64, root: u32) needs { Sys } fails { SqlErr } {
     for s in 0..c.stmts.len() {
-        if !c.stmts[s].running { continue }
-        let cur = std.mem.replace(mut c.stmts[s].cur, [])
+        if !c.stmts[s][0].running { continue }
+        let cur = std.mem.replace(mut c.stmts[s][0].cur, [])
         for i in 0..cur.len() {
             if cur[i].kind == CK_TREE && cur[i].bt == bt && cur[i].c.state == CU_VALID && (root == 0 || cur[i].c.root == root) {
                 let r = try c.bts[bt].save(mut cur[i].c)
                 cur[i].fresh = false
-                if move r is .Err(e) { c.stmts[s].cur = move cur; fail e }
+                if move r is .Err(e) { c.stmts[s][0].cur = move cur; fail e }
             }
         }
-        c.stmts[s].cur = move cur
+        c.stmts[s][0].cur = move cur
     }
 }
 fn Conn.keep_others(mut c: Conn) needs { Sys } fails { SqlErr } { for d in 0..c.dbs.len() { c.save_others(c.dbs[d].bt, 0)? } }
 /// All other statements are compiled anew at their next start. One that is at work goes on with what it has open, and ends with an error when it wants to open more.
-pub fn Conn.expire(mut c: Conn) { c.gen += 1; for s in 0..c.stmts.len() { if c.stmts[s].running { c.stmts[s].expired = true } } }
+pub fn Conn.expire(mut c: Conn) { c.gen += 1; for s in 0..c.stmts.len() { if c.stmts[s][0].running { c.stmts[s][0].expired = true } } }
 /// Before a rollback: if it takes back changes of the schema, other statements cannot go on.
 fn Conn.lose_others(mut c: Conn) needs { Sys } fails { SqlErr } {
     let schema = false
@@ -176,7 +176,7 @@ fn Conn.lose_others(mut c: Conn) needs { Sys } fails { SqlErr } {
     if !schema { c.keep_others()?; return }
     for d in 0..c.dbs.len() {
         let i = c.dbs[d].bt
-        for s in 0..c.stmts.len() { if c.stmts[s].running { for u in mut c.stmts[s].cur { if u.kind == CK_TREE && u.bt == i { u.c.state = CU_LOST; u.fresh = false } } } }
+        for s in 0..c.stmts.len() { if c.stmts[s][0].running { for u in mut c.stmts[s][0].cur { if u.kind == CK_TREE && u.bt == i { u.c.state = CU_LOST; u.fresh = false } } } }
     }
 }
 fn Conn.close_cursor(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
@@ -779,7 +779,8 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 else if v.cur[i].eph && v.cur.len() > 1 { c.save_cursors(mut v, bt, v.cur[i].c.root, i)? }
                 v.cur[i].stale()
                 v.cur[i].c.skip = 0
-                let side = c.bts[bt].seek_row(mut v.cur[i].c, row)?
+                // (a row that changes is mostly the one that the loop is at)
+                let side = if (o.p5 & OPF_UPDATE) != 0 && c.bts[bt].is_on(v.cur[i].c, row)? { 0 } else { c.bts[bt].seek_row(mut v.cur[i].c, row)? }
                 match v.r[b + o.p2.to_u64()] {
                     .Blob(d) | .Text(d) => c.bts[bt].insert(mut v.cur[i].c, side, row, d.view_of())?,
                     _ => c.bts[bt].insert(mut v.cur[i].c, side, row, [])?,
@@ -1144,26 +1145,26 @@ pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
 }
 
 /// Takes a statement out of the list while it runs. An empty one stands there meanwhile; those are kept, since making and
-/// freeing one takes as long as a small instruction or two.
-fn Conn.take_out(mut c: Conn, s: u64) -> Vdbe { let empty = c.empties.pop() ?? Vdbe {}; std.mem.replace(mut c.stmts[s], move empty) }
-fn Conn.put_back(mut c: Conn, s: u64, move v: Vdbe) { let empty = std.mem.replace(mut c.stmts[s], move v); if c.empties.len() < 4 { c.empties.push(move empty) } }
+/// freeing one takes as long as a small instruction or two. Each lies in a list of one, so that only a handle moves: it has near a thousand bytes.
+fn Conn.take_out(mut c: Conn, s: u64) -> Vec<Vdbe> { let empty = c.empties.pop() ?? [Vdbe {}]; std.mem.replace(mut c.stmts[s], move empty) }
+fn Conn.put_back(mut c: Conn, s: u64, move v: Vec<Vdbe>) { let empty = std.mem.replace(mut c.stmts[s], move v); if c.empties.len() < 4 { c.empties.push(move empty) } }
 
 /// Runs statement `s` until its next row. After an error or the end it can be run again.
 pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
     let v = c.take_out(s)
-    if !v.running {
-        if v.born != c.expired { c.put_back(s, move v); fail plain_err(SCHEMA) }
+    if !v[0].running {
+        if v[0].born != c.expired { c.put_back(s, move v); fail plain_err(SCHEMA) }
         if c.active == 0 { c.interrupted = false }
-        c.start(mut v)
+        c.start(mut v[0])
     }
     c.now = 0
-    let no = std.mem.replace(mut v.refused, .None)
-    let r: Result<u8, SqlErr> = if move no is .Some(e) { .Err(e) } else { try c.run(mut v) }
+    let no = std.mem.replace(mut v[0].refused, .None)
+    let r: Result<u8, SqlErr> = if move no is .Some(e) { .Err(e) } else { try c.run(mut v[0]) }
     let out: u8 = 0
     let bad: Option<SqlErr> = .None
     match move r {
-        .Ok(x) => { out = x; if x == ST_DONE { let h = try c.halt(mut v, .None); if move h is .Err(e) { bad = .Some(e) } } },
-        .Err(e) => { let h = try c.halt(mut v, .Some(e)); if move h is .Err(e2) { bad = .Some(e2) } },
+        .Ok(x) => { out = x; if x == ST_DONE { let h = try c.halt(mut v[0], .None); if move h is .Err(e) { bad = .Some(e) } } },
+        .Err(e) => { let h = try c.halt(mut v[0], .Some(e)); if move h is .Err(e2) { bad = .Some(e2) } },
     }
     c.put_back(s, move v)
     if move bad is .Some(e) { fail e }
@@ -1171,13 +1172,13 @@ pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
 }
 /// Ends a statement that has not come to its end. What it did is kept, unless that fails.
 pub fn Conn.reset(mut c: Conn, s: u64) needs { Sys } fails { SqlErr } {
-    if !c.stmts[s].running { return }
+    if !c.stmts[s][0].running { return }
     let v = c.take_out(s)
-    let r = try c.halt(mut v, .None)
+    let r = try c.halt(mut v[0], .None)
     c.put_back(s, move v)
     r?
 }
-pub fn Conn.finalize(mut c: Conn, s: u64) needs { Sys } { let _ = try c.reset(s); c.stmts[s] = Vdbe {}; c.free_stmts.push(s) }
+pub fn Conn.finalize(mut c: Conn, s: u64) needs { Sys } { let _ = try c.reset(s); c.stmts[s] = [Vdbe {}]; c.free_stmts.push(s) }
 
 /// Closes what a statement has open and commits or takes back what it did.
 fn Conn.halt(mut c: Conn, mut v: Vdbe, move err: Option<SqlErr>) needs { Sys } fails { SqlErr } {
