@@ -2277,6 +2277,11 @@ list of the arguments that is made in place, and without one a call of what it s
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
 `tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
+Contexts that ran the same script share its functions, and a function has machine code for one realm at a time, whose objects are in it. When it gets hot in another realm, that takes it over (`jit_take`): it is
+compiled anew, frames that are in the old code stay there, and callers in the realm before find the interpreter behind its door. So does a function that is to become a part of what another realm compiles.
+Programs that make a context for each piece of their work, as jest does for each file of tests, would run the same modules in the interpreter from the second on otherwise. For contexts that take turns this would be
+worse than nothing, as each would have a part of its functions without code: who had a function before only gets it back while the realm that has it rests, and has to find it hot for longer each time
+(`jit_may_take`). The heat of a function in other realms than that of its code is counted apart (`JT_CODE`), so that nobody asks for code at each call that there will be none for.
 
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and where to go on (`WORDS_AFTER`), and tell the rest in the number of the
 exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, back into machine code, next native, with nothing between them that one of them does not need. The table of exits is not asked,
