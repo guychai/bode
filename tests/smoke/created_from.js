@@ -2,8 +2,8 @@
 // Object.create of all kinds of prototypes, again and again.
 const assert = require('assert');
 const make = (p) => Object.create(p);
-const base = { own: 1, hello() { return 'hello ' + this.name; } };
-class Named { constructor(n) { this.name = n; } get loud() { return this.name.toUpperCase(); } }
+const base = { own: 1, hello() { return 'hello ' + this.name2; } };
+class Named { constructor(n) { this.name = n; } get loud() { return this.name2.toUpperCase(); } }
 const frozen = Object.freeze({ f: 1 });
 const proxy = new Proxy({ far: 'away' }, {});
 const kinds = [base, Named.prototype, Object.prototype, null, frozen, proxy, [1, 2], () => 3, Object.create(null)];
@@ -14,7 +14,7 @@ for (let i = 0; i < 3000; i++) {
   assert.strictEqual(Object.getPrototypeOf(o), p);
   assert.strictEqual(Object.keys(o).length, 0);
   assert(Object.isExtensible(o));
-  if (p !== frozen) { o.name = 'n' + i; assert.strictEqual(o.name, 'n' + i); }
+  if (p !== frozen) { o.name2 = 'n' + i; assert.strictEqual(o.name2, 'n' + i); }
   for (let k = 0; k < 12; k++) o['p' + k] = k;
   assert.strictEqual(o.p11, 11);
   if (p === base) assert.strictEqual(o.hello(), 'hello n' + i);
