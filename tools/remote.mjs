@@ -1,11 +1,11 @@
 // Runs commands on GitHub's machines (.github/workflows/try.yml), each on one of its own, with a bode built from a pushed branch, and prints what they print.
-//   node tools/remote.mjs [--branch NAME] [--bin RUN] [--base RUN] [--needs "node-tests test262 wasm bubblewrap"] [--on ubuntu-24.04-arm] [--lines N] [--get DIR] [COMMAND...]
-// Without commands it only builds. --on takes machines of another kind, as those with arm64. --bin takes the bode of an earlier run, of this workflow or of tests.yml, and builds nothing; --base puts that of another run
+//   node tools/remote.mjs [--branch NAME] [--bin RUN] [--base RUN] [--needs "node-tests test262 wasm bubblewrap arm64"] [--lines N] [--get DIR] [COMMAND...]
+// Without commands it only builds. With `arm64` among the needs all of it happens on machines of that kind. --bin takes the bode of an earlier run, of this workflow or of tests.yml, and builds nothing; --base puts that of another run
 // beside it as ./base/bode, to compare. --show RUN waits for a run that was started before and prints it. --get fetches the binary and what the commands put into out/. It needs `gh`, and ends with 1 if anything failed.
 import { spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const o = { branch: '', bin: '', base: '', needs: '', on: 'ubuntu-latest', lines: '60', get: '', show: '' }, commands = [];
+const o = { branch: '', bin: '', base: '', needs: '', lines: '60', get: '', show: '' }, commands = [];
 const a = process.argv.slice(2);
 for (let i = 0; i < a.length; i++) {
   if (a[i].startsWith('--') && a[i].slice(2) in o) o[a[i].slice(2)] = a[++i] ?? '';
@@ -31,7 +31,7 @@ if (!run) {
     if (here && here !== there) console.error(`note: GitHub has ${there.slice(0, 8)} as ${branch}, not ${here.slice(0, 8)}`);
   }
   const id = `${Date.now().toString(36)}-${process.pid}`;
-  await out('gh', ['workflow', 'run', 'try.yml', '--ref', branch, '-f', `id=${id}`, '-f', `commands=${JSON.stringify(commands)}`, '-f', `binary=${o.bin}`, '-f', `base=${o.base}`, '-f', `needs=${o.needs}`, '-f', `on=${o.on}`], false);
+  await out('gh', ['workflow', 'run', 'try.yml', '--ref', branch, '-f', `id=${id}`, '-f', `commands=${JSON.stringify(commands)}`, '-f', `binary=${o.bin}`, '-f', `base=${o.base}`, '-f', `needs=${o.needs}`], false);
   for (let i = 0; !run && i < 30; i++) {
     await sleep(5000);
     run = JSON.parse(await out('gh', ['run', 'list', '-w', 'try.yml', '-L', '40', '--json', 'databaseId,displayTitle'])).find((r) => r.displayTitle === `try ${id}`)?.databaseId;
