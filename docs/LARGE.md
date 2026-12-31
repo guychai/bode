@@ -312,12 +312,12 @@ Nanoseconds for a call, least of four rounds in turn, bode built without a profi
 | 5 objects | 310 | 232 | an order with its lines | 2,072 | 1,434 |
 | 5 strings of 40 | 276 | 311 | 1000 rows | 305,000 | 418,000 |
 | a string of 4000 | 1,135 | 1,540 | an object with `toJSON` | 1,364 | 490 |
-| 4000 units, not Latin | 1,161 | 4,597 | a dictionary of 200 names | 8,214, now 6,344 | 2,114 |
+| 4000 units, not Latin | 1,161 | 4,597 | a dictionary of 200 names | 8,214, now a quarter less | 2,114 |
 
 - **Small texts** take 30 to 65 ns more than in Node, whatever is in them. No part of that stands out: going from machine code into the native and back is a quarter to a third, making
   the string a fifth, `json_stringify` and `json_plain` a seventh each, the look for `toJSON` in `Object.prototype` a tenth. Large texts are level or faster.
 - **Dictionaries**, and all objects whose shape is their own, took a whole property out of the shape for each name, which was copied twice. Name, flags
-  and value are now read one after the other: 19 to 23 % less.
+  and value are now read one after the other: 23 to 29 % less.
 - **Tried and left out**: one function for all small values in the three loops (lists of whole numbers 19 % slower, of strings 16 %), and a check of short texts with a comparison less
   (strings 4 to 10 % slower).
 - **Doubles** are a quarter digits and a fifth the search for the shortest ones.
