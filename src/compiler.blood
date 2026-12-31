@@ -45,6 +45,9 @@ pub struct Scope {
     start: u32 = 0
     /// Its entry in the notes for functions that wait (defer.blood).
     noted: u32 = 4294967295
+    /// Where names are in `bindings`, for the first `covered` of them: only in scopes with very many (`Scope.cover`).
+    index: Map<u32, u32> = Map.new()
+    covered: u64 = 0
 }
 
 @derive(Copy)
@@ -122,6 +125,8 @@ pub struct FnState {
 
 pub struct Compiler {
     ast: Ast
+    /// Nobody wants the value of the expression that comes next.
+    drops: bool = false
     /// Pool id -> VM atom.
     atoms: Vec<u32>
     protos: Vec<FuncProto>
@@ -383,6 +388,7 @@ pub fn Compiler.patch(mut c: Compiler, at: u32, target: u32) {
         .StarOwn(_) => Op.StarOwn(target),
         .SpreadSteps { own, .. } => Op.SpreadSteps { plain: target, own },
         .Pairs(_) => Op.Pairs(target),
+        .TakeApart(_) => Op.TakeApart(target),
         .TextOf(_) => Op.TextOf(target),
         .RunFields(_) => Op.RunFields(target),
         .DynGet { name, .. } => Op.DynGet { name, target },
@@ -536,12 +542,38 @@ pub fn Compiler.push_scope(mut c: Compiler, is_func: bool) {
     c.scopes.push(Scope { bindings: [], has_env: false, env_size: 0, is_func, fn_index: fi, start: c.here() })
 }
 
+pub const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Scopes with more names than this get an index.
+const MANY_NAMES: u64 = 128
+
+/// The place of a name in `bindings`, or NOWHERE. The index may lack the last names, and names hidden for a while (compile_class.blood) are not
+/// where it says.
+@inline
+pub fn Scope.place_of(s: Scope, name: u32) -> u64 {
+    if s.covered > 0 {
+        if s.index.lookup(name) is .Some(i) { if s.bindings[i.to_u64()].name == name { return i.to_u64() } }
+    }
+    for i in s.covered..s.bindings.len() { if s.bindings[i].name == name { return i } }
+    NOWHERE
+}
+
+/// Brings the index up to date, if there are enough names for one.
+pub fn Scope.cover(mut s: Scope) {
+    let n = s.bindings.len()
+    if n <= MANY_NAMES { return }
+    while s.covered < n {
+        let name = s.bindings[s.covered].name
+        if !s.index.contains(name) { s.index.insert(name, s.covered.to_u32()) }
+        s.covered += 1
+    }
+}
+
 /// Declares a binding in the innermost scope (no-op if it already exists there).
 pub fn Compiler.declare(mut c: Compiler, name: u32, kind: u8) -> Binding {
     let si = c.scopes.len() - 1
-    for b in c.scopes[si].bindings {
-        if b.name == name { return b }
-    }
+    c.scopes[si].cover()
+    let at = c.scopes[si].place_of(name)
+    if at != NOWHERE { return c.scopes[si].bindings[at] }
     let fi = c.fns.len() - 1
     let captured = c.fns[fi].captured.contains(name) || c.fns[fi].captured.contains(NONE) || c.fns[fi].has_eval
     let b = Binding { name, kind, is_env: captured, slot: 0 }
@@ -571,14 +603,14 @@ pub fn Compiler.resolve(c: Compiler, name: u32) -> Loc {
     for k in 0..n {
         let si = n - 1 - k
         let s = c.scopes[si]
-        for b in s.bindings {
-            if b.name == name {
-                if b.is_env { return .Env { hops, slot: b.slot, kind: b.kind } }
-                if s.fn_index == cur_fn { return .Local { slot: b.slot, kind: b.kind } }
-                // Uncaptured binding of an outer function: cannot be referenced (capture analysis
-                // is by name, so this does not happen); fall through to global.
-                return .Global
-            }
+        let at = s.place_of(name)
+        if at != NOWHERE {
+            let b = s.bindings[at]
+            if b.is_env { return .Env { hops, slot: b.slot, kind: b.kind } }
+            if s.fn_index == cur_fn { return .Local { slot: b.slot, kind: b.kind } }
+            // Uncaptured binding of an outer function: cannot be referenced (capture analysis
+            // is by name, so this does not happen); fall through to global.
+            return .Global
         }
         if s.has_env { hops += 1 }
     }
@@ -676,8 +708,7 @@ pub fn Compiler.emit_init_name(mut c: Compiler, name: u32) {
 /// Top-level script let/const/class names are recorded in the outermost scope as globals.
 priv fn Compiler.is_global_lex(c: Compiler, name: u32) -> bool {
     if c.scopes.len() == 0 { return false }
-    for b in c.scopes[0].bindings { if b.name == name { return false } }
-    true
+    c.scopes[0].place_of(name) == NOWHERE
 }
 
 /// Emits PushEnv for the innermost scope if it has an environment, and TDZ initialization.
@@ -985,9 +1016,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     }
     // Named function expression: its own name, unless shadowed by params/vars/etc.
     if callee_name != NONE {
-        let exists = false
-        for b in c.scopes[fsi].bindings { if b.name == callee_name { exists = true } }
-        if !exists { let _ = c.declare(callee_name, BK_CALLEE) }
+        if c.scopes[fsi].place_of(callee_name) == NOWHERE { let _ = c.declare(callee_name, BK_CALLEE) }
     }
     c.class_fn_declare(f.kind)
     let has_env = c.scopes[fsi].has_env
@@ -1150,14 +1179,11 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
     c.set_pos(s)
     let labels = std.mem.take(mut c.fns[c.f()].pending_labels)
     let fi = c.f()
-    c.fns[fi].first_pos = c.fns[fi].cur_pos
-    c.fns[fi].first_at = match c.node(s) {
-        .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } => c.here(),
-        _ => NONE,
-    }
+    c.fns[fi].first_at = NONE
     if c.debug { c.stop_at_stmt(s) }
+    if c.node(s) is .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .With { .. } { c.begins_statement(c.fns[fi].cur_pos) }
     match c.node(s) {
-        .ExprStmt(e) => { c.compile_expr(e)?; c.cv_store() },
+        .ExprStmt(e) => { if c.fns[c.f()].cv == NONE { c.compile_unused(e)? } else { c.compile_expr(e)?; c.cv_store() } },
         .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
         .Empty => {},
         .Debugger => { let _ = c.emit(Op.Debugger) },
@@ -1303,6 +1329,7 @@ pub fn Compiler.compile_var_decl(mut c: Compiler, kind: u8, decls: List) needs {
             let _ = c.emit(Op.Pop)
             continue
         }
+        if (kind == DECL_VAR || kind == DECL_LET || kind == DECL_CONST) && c.compile_taken_apart(target, init, kind != DECL_VAR)? { continue }
         c.compile_expr(init)?
         if kind == DECL_USING || kind == DECL_AWAIT_USING { c.emit_dispose_add(kind) }
         if c.node(target) is .Array(_) { c.set_pos(init) }
@@ -1519,7 +1546,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
         c.compile_var_decl(kind, decls)?
     } else if init != NONE {
         if c.node(init) is .VarDecl { kind, decls } { c.compile_var_decl(kind, decls)? }
-        else { c.stop_at_expr(init); c.compile_expr(init)?; let _ = c.emit(Op.Pop) }
+        else { c.stop_at_expr(init); c.compile_unused(init)? }
     }
     let per_iter = lexical && c.scopes[c.scopes.len() - 1].has_env
     if per_iter { let _ = c.emit(Op.CopyEnv) }
@@ -1538,8 +1565,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     if per_iter { let _ = c.emit(Op.CopyEnv) }
     if update != NONE {
         c.stop_at_expr(update)
-        c.compile_expr(update)?
-        let _ = c.emit(Op.Pop)
+        c.compile_unused(update)?
     }
     let _ = c.emit(Op.Jmp(top))
     c.patch_all(no)
@@ -1847,10 +1873,25 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) needs { Stack } fails { Sy
     c.fns[c.fns.len() - 1].cur_pos = saved
 }
 
+/// What comes next begins a statement, or an expression that counts as one, which is reported at `pos`.
+pub fn Compiler.begins_statement(mut c: Compiler, pos: u32) {
+    let fi = c.fns.len() - 1
+    c.fns[fi].first_pos = pos
+    c.fns[fi].first_at = c.here()
+}
+
+/// What we have done so far for an expression V8 does later: `was_first` tells whether that began a statement, as what comes next then does.
+priv fn Compiler.still_first(mut c: Compiler, was_first: bool) {
+    if was_first { let h = c.here(); c.fns[c.fns.len() - 1].first_at = h }
+}
+
+/// Does the next instruction begin a statement?
+priv fn Compiler.is_first(c: Compiler) -> bool { let fi = c.fns.len() - 1; c.fns[fi].first_at.to_u64() == c.fns[fi].code.len() }
+
 /// A name that a statement begins with is reported at the statement, as V8 does.
 pub fn Compiler.at_statement(mut c: Compiler) {
     let fi = c.fns.len() - 1
-    if c.fns[fi].first_at.to_u64() == c.fns[fi].code.len() { c.fns[fi].cur_pos = c.fns[fi].first_pos }
+    if c.is_first() { c.fns[fi].cur_pos = c.fns[fi].first_pos }
 }
 
 priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails { SyntaxError } {
@@ -1874,7 +1915,9 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             let exprs = between(quasis, exprs)
             let q0 = c.item(quasis, 0)
             let N.TemplateElem { cooked, .. } = c.node(q0) else { return }
+            let first = c.is_first() && c.atom(cooked) == A_EMPTY
             let _ = c.emit(Op.Str(c.atom(cooked)))
+            c.still_first(first)
             for i in 0..exprs.len {
                 c.compile_expr(c.item(exprs, i))?
                 c.set_pos(c.item(exprs, i))
@@ -1893,7 +1936,9 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             }
         },
         .Array(l) => {
+            let first = c.is_first() && l.len > 0 && c.item(l, 0) != NONE && c.node(c.item(l, 0)) is .Spread(_)
             let _ = c.emit(Op.NewArray(l.len))
+            c.still_first(first)
             for i in 0..l.len {
                 let el = c.item(l, i)
                 if el == NONE { let _ = c.emit(Op.ArrayHole); continue }
@@ -1933,7 +1978,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .Class(ci) => c.compile_class(ci)?,
         .Unary { op, arg } => c.compile_unary(op, if op == OP_DELETE { c.unparen(arg) } else { arg })?,
-        .Update { op, prefix, arg } => c.compile_update(op, prefix, c.unparen(arg))?,
+        .Update { op, prefix, arg } => { let drops = c.drops; c.drops = false; c.compile_update(op, prefix || drops, c.unparen(arg))? },
         .Binary { .. } | .Logical { .. } => c.compile_operators(e)?,
         .Cond { .. } => {
             // the end of `a ? b : c ? d : ...` can be far away
@@ -1955,10 +2000,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .Assign { op, target, value } => c.compile_assign(op, target, value)?,
         .Seq(l) => {
-            for i in 0..l.len {
-                c.compile_expr(c.item(l, i))?
-                if i + 1 < l.len { let _ = c.emit(Op.Pop) }
-            }
+            for i in 0..l.len { if i + 1 < l.len { c.compile_unused(c.item(l, i))? } else { c.compile_expr(c.item(l, i))? } }
         },
         .Member { obj, name, .. } => {
             if c.fns[c.fns.len() - 1].args_direct && c.is_args_read(e) { let _ = c.emit(Op.ArgCount); return }
@@ -1990,13 +2032,14 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .TaggedTemplate { tag, quasi } => c.compile_tagged_template(tag, quasi)?,
         .NewTarget => {
-            if c.at_script_top() { fail c.err(e, "new.target expression is not allowed here") }
+            if c.at_script_top() { fail SyntaxError { pos: c.ast.nodes[e.to_u64()].end - 6, msg: "new.target expression is not allowed here" } }
             let _ = c.emit(Op.LoadNewTarget) },
         .Spread(_) => fail c.err(e, "unexpected spread"),
         .Yield { arg, delegate } => { c.compile_yield(arg, delegate)?; c.count_resumed(e) },
         .Await(arg) => { c.compile_expr(arg)?; c.emit_await(); c.count_resumed(e) },
         .ImportMeta => { let _ = c.emit(Op.ImportMeta) },
         .ImportCall { spec, options, phase } => {
+            c.fns[c.fns.len() - 1].first_at = NONE
             c.compile_expr(spec)?
             if options == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(options)? }
             let _ = c.emit(Op.ImportCall(phase))
@@ -2196,6 +2239,17 @@ priv fn Compiler.at_member(mut c: Compiler, obj: u32) {
         .Member { .. } | .Index { .. } => c.set_pos(obj),
         _ => {},
     }
+}
+
+/// An expression whose value nobody wants. `i++` is `++i` there: no copy of the old value is kept for it.
+priv fn Compiler.compile_unused(mut c: Compiler, e: u32) needs { Stack } fails { SyntaxError } {
+    if c.node(c.unparen(e)) is .Assign { op: P_ASSIGN, target, value } {
+        c.set_pos(e)
+        if c.compile_taken_apart(target, value, false)? { return }
+    }
+    c.drops = c.node(c.unparen(e)) is .Update { .. }
+    c.compile_expr(e)?
+    let _ = c.emit(Op.Pop)
 }
 
 priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32) needs { Stack } fails { SyntaxError } {
@@ -2629,7 +2683,10 @@ priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: V
 }
 
 priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails { SyntaxError } {
+    let first = false
+    if l.len > 0 && c.is_first() { if c.node(c.item(l, 0)) is .Prop { kind, .. } { first = kind == PROP_SPREAD } }
     let _ = c.emit(Op.NewObject)
+    c.still_first(first)
     let has_proto = false
     for i in 0..l.len {
         let p = c.item(l, i)
@@ -2641,7 +2698,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
             continue
         }
         if kind == PROP_SHORTHAND {
-            if c.node(value) is .Assign { .. } { fail c.err(p, "Invalid shorthand property initializer") }
+            if c.node(value) is .Assign { .. } { fail SyntaxError { pos: c.ast.nodes[p.to_u64()].pos, msg: "Invalid shorthand property initializer", end: c.ast.nodes[p.to_u64()].end } }
             c.compile_expr(value)?
             let _ = c.emit(Op.DefineProp(c.static_key_atom(key)?))
             continue

@@ -16,6 +16,18 @@ refused(['--input-type=x', '-e', '1'], '--input-type');
 assert.ok(run(['--dns-result-order=x', '-e', '1']).stderr.includes("The argument '--dns-result-order' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received 'x'"));
 refused(['--experimental-default-type=module', '-e', '1'], 'bad option');
 assert.strictEqual(run(['--disable-proto=x', '-e', '1']).status, 12);
+refused(['--no-no-addons', '-e', '1'], 'bad option: --no-no-addons');
+refused(['--expose-gc=1', '-e', '1'], 'illegal value for flag --expose-gc=1 of type bool');
+// a switch with nothing behind its `=` is on
+assert.strictEqual(run(['--permission=', '--allow-fs-read=*', '-p', 'process.permission.has("fs.write")']).stdout, 'false\n');
+assert.strictEqual(run(['-p', 'process.permission?.has("fs.write")'], { NODE_OPTIONS: '--permission= --allow-fs-read=*' }).stdout, 'false\n');
+
+// arguments that are no UTF-8, and an empty HOME
+{
+  const r = spawnSync('/bin/sh', ['-c', `"$0" -p 'process.argv[1]' "$(printf 'a\\377\\376b')"`, process.execPath], { encoding: 'utf8', env });
+  assert.strictEqual(r.stdout, 'a\ufffd\ufffdb\n', r.stderr);
+  assert.strictEqual(run(['-p', 'JSON.stringify(os.homedir())'], { HOME: '' }).stdout, '""\n');
+}
 assert.strictEqual(run(['--title=named', '-p', 'process.title']).stdout, 'named\n');
 
 // the exit code is a number for listeners, however it was set
@@ -49,6 +61,35 @@ for (const [args, text] of [[['-pe'], '--eval requires an argument'], [['-pe', '
   assert.strictEqual(r.status, 9, args.join(' '));
   assert.ok(r.stderr.includes(text), `${args.join(' ')}: ${r.stderr}`);
 }
+
+// errors of the library that belong to a line of the program show that line
+write('modules/package.json', '{}');
+write('modules/m.mjs', 'export default 1;');
+const wants = write('modules/wants.cjs', "'use strict';\nrequire('./m.mjs');\n");
+const touches = write('modules/touches.cjs', "'use strict';\n\n({}).__proto__;\n");
+for (const [args, place, code] of [[['--no-experimental-require-module', wants], `${wants}:2\nrequire('./m.mjs');\n^\n`, 'ERR_REQUIRE_ESM'], [['--disable-proto=throw', touches], `${touches}:3\n({}).__proto__;\n`, 'ERR_PROTO_ACCESS']]) {
+  const r = run(args);
+  assert.ok(r.stderr.startsWith(place) && r.stderr.includes(code), r.stderr);
+}
+// a module that is taken for a script is said to be one, also where only its `await` shows it
+const awaits = write('modules/awaits.cjs', 'await 1;\n');
+assert.match(run([awaits]).stderr, /Failed to load the ES module: .*awaits\.cjs/);
+
+// `await` where a module cannot have it, also with types
+for (const [code, text, typed] of [['class A { static { await 1 } }', 'Unexpected reserved word', 'Expected ident'], ['function f() { await 1 }', 'Unexpected reserved word', "await isn't allowed in non-async function"]]) {
+  assert.ok(run(['--input-type=module', '-e', code]).stderr.includes(`SyntaxError: ${text}\n`), code);
+  assert.match(run(['--input-type=module-typescript', '-e', code]).stderr, new RegExp(`SyntaxError.*: ${typed}\\n`), code);
+}
+
+// --watch without a file runs what comes over standard input; refusals that are only reported refuse nothing
+const watching = require('child_process').spawn(process.execPath, ['--watch'], { stdio: ['pipe', 'pipe', 'inherit'] });
+let shown = '';
+watching.stdout.on('data', (d) => { shown += d; if (shown.includes('Waiting for file changes')) watching.kill(); });
+watching.on('close', () => assert.match(shown, /^from stdin\nCompleted running ''\./));
+watching.stdin.end('console.log("from stdin")');
+const there = "fs.exists(__filename, (is) => console.log(fs.existsSync('.'), is))";
+assert.strictEqual(run(['--permission-audit', write('exists.js', `const fs = require('fs'); ${there}`)]).stdout, 'true true\n');
+assert.match(run(['--permission', '--allow-fs-read=/a,/b', '-e', '1']).stderr, /Passing a comma-separated list/);
 
 // a program that is a script without a #! line runs in the shell, as execvp() has it
 const script = write('no-line', 'echo "$0 $1 $#"\n');

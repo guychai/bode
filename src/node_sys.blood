@@ -74,6 +74,10 @@ pub shareable extern service Libc {
     fn getppid() -> i32 = "getppid"
     fn getuid() -> u32 = "getuid"
     fn setuid(id: u32) -> i32 fails { std.os.Errno } = "setuid"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn end_now(code: i32) = "_exit"
     fn setgid(id: u32) -> i32 fails { std.os.Errno } = "setgid"
     fn seteuid(id: u32) -> i32 fails { std.os.Errno } = "seteuid"
     fn setegid(id: u32) -> i32 fails { std.os.Errno } = "setegid"
@@ -146,7 +150,6 @@ pub shareable extern service Libc {
     @c_symbol("bode_wasm_vector") fn wasm_vector_function() -> std.ffi.CFn<fn(mut [u8], u64, u64, u64)>
     fn fill_at(at: u64, c: i32, n: u64) -> u64 = "memset"
     fn copy_at(to: u64, from: u64, n: u64) -> u64 = "memmove"
-    fn localtime_r(@ptr mut at: [u8], @ptr mut tm: [u8]) -> u64 = "localtime_r"
     fn confstr(name: i32, @ptr mut out: [u8], n: u64) -> u64 = "confstr"
     fn getrlimit(what: i32, @ptr mut limit: [u8]) -> i32 = "getrlimit"
     fn setrlimit(what: i32, @ptr mut limit: [u8]) -> i32 = "setrlimit"
@@ -167,6 +170,7 @@ pub shareable extern service Libc {
     fn getrandom(mut buf: [u8], flags: u32) -> i64 fails { std.os.Errno } = "getrandom"
     fn writev(fd: i32, @ptr mut parts: [u8], count: i32) -> i64 fails { std.os.Errno } = "writev"
     fn sendmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn pwritev2(fd: i32, @ptr parts: [u8], n: i32, off: i64, flags: i32) -> i64 fails { std.os.Errno } = "pwritev2"
     fn recvmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
     /// The result is an errno, not -1.
     fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
@@ -238,7 +242,6 @@ pub const SP_RENAME: u8 = 10
 pub const SP_LINK: u8 = 11
 pub const SP_SYMLINK: u8 = 12
 pub const SP_SETENV: u8 = 13
-pub const SP_ZONE: u8 = 14
 
 /// `path` with a 0 behind it, None if there is one in it.
 priv fn ended(path: [u8]) -> Option<Vec<u8>> {
@@ -281,13 +284,6 @@ pub fn sys_path2(op: u8, x: [u8], y: [u8]) -> i64 needs { Libc } {
             SP_RENAME => Libc.rename(p, q)?,
             SP_LINK => Libc.link(p, q)?,
             SP_SYMLINK => Libc.symlink(p, q)?,
-            // the rules of zone y under the name x: libc reads TZ only in tzset
-            SP_ZONE => {
-                let .Ok(tz) = try std.ffi.CStr.from_bytes(b"TZ") else { return -22 }
-                let _ = Libc.setenv(tz, q, 1)?
-                Libc.tzset()
-                Libc.setenv(tz, p, 1)?
-            },
             _ => { let r = Libc.setenv(p, q, 1)?; if x == b"TZ" { Libc.tzset() }; r },
         } }
         match r { .Ok(v) => v.to_i64(), .Err(e) => neg(e) }
@@ -378,7 +374,7 @@ priv fn signal_set(sig: i32) -> SigSet {
 
 /// What to start: `argv` and `envp` are NUL-free byte strings; `fds[i]` becomes descriptor i of
 /// the child (closed when negative).
-pub struct SpawnRequest { file: Vec<u8>, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>, cwd: Vec<u8>, fds: Vec<i32>, detached: bool }
+pub struct SpawnRequest { file: Vec<u8>, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>, cwd: Vec<u8>, fds: Vec<i32>, detached: bool, uid: Option<u32>, gid: Option<u32> }
 
 /// Replaces this process with another program. Only returns, a negated errno, when that failed.
 pub fn sys_execve(file: Vec<u8>, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i64 needs { Libc } {
@@ -425,16 +421,18 @@ pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
         // Descriptors inside the target range move above it first, so no dup2 overwrites a source.
         let n = r.fds.len().to_i32()
         let moved: Vec<i32> = []
+        let sources: Vec<i32> = []
         let fail_with: i64 = 0
         for i in 0..r.fds.len() {
             let fd = r.fds[i]
-            if fd < 0 { continue }
+            if fd < 0 { sources.push(-1); continue }
             if fd < n && fd != i.to_i32() {
                 match try Libc.fcntl(fd, F_DUPFD_CLOEXEC, n) {
                     .Ok(d) => { moved.push(d); fd = d },
                     .Err(e) => { fail_with = neg(e) },
                 }
             }
+            sources.push(fd)
             let _ = Libc.actions_dup2(mut actions, fd, i.to_i32())
         }
         if r.cwd.len() > 0 { let _ = Libc.actions_chdir(mut actions, cwd) }
@@ -450,13 +448,17 @@ pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
         let _ = Libc.attrs_flags(mut attrs, if r.detached { 0x8C } else { 0x0C })
 
         let pid = IntBox { v: 0 }
-        if fail_with == 0 {
+        // a script without a #! line (ENOEXEC) goes to the shell, as execvp() has it
+        let .Ok(shell) = try std.ffi.CStr.from_bytes(std.bytes.of_str("/bin/sh").view_of()) else { return -22 }
+        let words: Vec<u64> = [shell.as_ptr(), file.as_ptr()]
+        for i in 1..argv.len() { words.push(argv[i]) }
+        if argv.len() < 2 { words.push(0) }
+        if fail_with == 0 && (r.uid is .Some(_) || r.gid is .Some(_)) {
+            let started = spawn_as(r, sources, file, shell, cwd, argv, words, envp)
+            if started < 0 { fail_with = started } else { pid.v = started.to_i32() }
+        } else if fail_with == 0 {
             let e = Libc.posix_spawn(mut pid, file, actions, attrs, argv.view_of(), envp.view_of())
-            if e == 8 { // ENOEXEC: a script without a #! line, which execvp() gives to the shell
-                let .Ok(shell) = try std.ffi.CStr.from_bytes(std.bytes.of_str("/bin/sh").view_of()) else { return -22 }
-                let words: Vec<u64> = [shell.as_ptr(), file.as_ptr()]
-                for i in 1..argv.len() { words.push(argv[i]) }
-                if argv.len() < 2 { words.push(0) }
+            if e == ENOEXEC {
                 e = Libc.posix_spawn(mut pid, shell, actions, attrs, words.view_of(), envp.view_of())
             }
             if e != 0 { fail_with = -(e.to_i64()) }
@@ -468,6 +470,59 @@ pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
     }
 }
 priv const F_DUPFD_CLOEXEC: i32 = 1030
+priv const ENOEXEC: i32 = 8
+
+/// The same for another user or group, which posix_spawn() has nothing for: a copy of this process gives up its rights and becomes the program. Other threads may have held any lock when
+/// the copy was made, so it takes no memory and does nothing but ask the system; what fails there comes back over a socket, which closes by itself once the program runs.
+priv fn spawn_as(r: SpawnRequest, sources: Vec<i32>, file: std.ffi.CStr, shell: std.ffi.CStr, cwd: std.ffi.CStr, argv: Vec<u64>, words: Vec<u64>, envp: Vec<u64>) -> i64 needs { Libc } {
+    let (ours, theirs) = sys_socketpair()
+    if ours < 0 { return ours }
+    // (out of the way of the descriptors that the program gets)
+    let report = errno_of(try Libc.fcntl(theirs.to_i32(), F_DUPFD_CLOEXEC, sources.len().to_i32()))
+    let _ = try Libc.close(theirs.to_i32())
+    if report < 0 { let _ = try Libc.close(ours.to_i32()); return report }
+    let word: [u8; 1] = [0]
+    let pid = errno_of(try Libc.fork())
+    if pid == 0 {
+        word[0] = (-become(r, sources, file, shell, cwd, argv, words, envp)).to_u8()
+        let _ = try Libc.write(report.to_i32(), word)
+        Libc.end_now(127)
+    }
+    let _ = try Libc.close(report.to_i32())
+    let result = pid
+    if pid > 0 {
+        loop {
+            let got = errno_of64(try Libc.read(ours.to_i32(), mut word))
+            if got == -4 { continue } // EINTR
+            if got > 0 { let _ = sys_waitpid(pid.to_i32(), false); result = -(word[0].to_i64()) }
+            break
+        }
+    }
+    let _ = try Libc.close(ours.to_i32())
+    result
+}
+
+/// In the copy: takes the descriptors, the folder and the rights that were asked for, in the order of libuv, and becomes the program. Only returns with a negated errno.
+priv fn become(r: SpawnRequest, sources: Vec<i32>, file: std.ffi.CStr, shell: std.ffi.CStr, cwd: std.ffi.CStr, argv: Vec<u64>, words: Vec<u64>, envp: Vec<u64>) -> i64 needs { Libc } {
+    let ready = errno_of(try {
+        if r.detached { let _ = Libc.setsid()? }
+        for i in 0..sources.len() {
+            let (from, to) = (sources[i], i.to_i32())
+            if from < 0 { continue }
+            if from == to { let _ = Libc.fcntl(to, 2, 0)? } else { let _ = Libc.dup2(from, to)? }
+        }
+        if r.cwd.len() > 0 { let _ = Libc.chdir(cwd)? }
+        // the groups of this process are not the program's; who may not change them has none to give away
+        let _ = try Libc.setgroups(0, 0)
+        if r.gid is .Some(id) { let _ = Libc.setgid(id)? }
+        if r.uid is .Some(id) { let _ = Libc.setuid(id)? }
+        for sig in 1..65i32 { let _ = Libc.signal(sig, 0) }
+        Libc.sigprocmask(2, signal_set(0), 0)?
+    })
+    if ready < 0 { return ready }
+    let e = errno_of(try Libc.execve(file, argv.view_of(), envp.view_of()))
+    if e == -(ENOEXEC.to_i64()) { errno_of(try Libc.execve(shell, words.view_of(), envp.view_of())) } else { e }
+}
 
 /// Reaps `pid`: (pid, wait status), (0, 0) while it runs, or a negated errno.
 pub fn sys_waitpid(pid: i32, nohang: bool) -> (i64, i32) needs { Libc } {
@@ -550,23 +605,6 @@ pub fn sys_open_missing_stdio() needs { Libc } {
 pub fn sys_keep_descriptors() needs { Libc } {
     for fd in 3..65536 { if errno_of(try Libc.fcntl(fd.to_i32(), 2, 1)) < 0 && fd > 15 { return } }
 }
-
-/// The name libc gives the local time zone at `secs`, such as "CET". strftime() would give it, too, but reads the environment for that, which only the main
-/// thread may do: another one may be changing it. The name is in the struct, and is never freed.
-pub fn sys_zone_abbreviation(secs: i64) -> Vec<u8> needs { Libc, Native, std.Unsafe } {
-    let at: [u8; 8] = [0; 8]
-    for i in 0..8 { at[i] = ((secs >> (i.to_i64() * 8)) & 255).to_u8() }
-    let tm: [u8; 64] = [0; 64]
-    let v: Vec<u8> = []
-    if Libc.localtime_r(mut at, mut tm) != 0 {
-        let name: u64 = 0
-        for i in 0..8u64 { name = name | (tm[TM_ZONE + i].to_u64() << (i * 8).to_u32()) }
-        if name != 0 { while v.len() < 32 && peek8(name + v.len()) != 0 { v.push(peek8(name + v.len())) } }
-    }
-    v
-}
-/// Where tm_zone is in a struct tm.
-priv const TM_ZONE: u64 = 48
 
 pub fn sys_getpriority(pid: u32) -> i64 needs { Libc } { Libc.getpriority(0, pid).to_i64() }
 pub fn sys_setpriority(pid: u32, value: i32) -> i64 needs { Libc } { errno_of(try Libc.setpriority(0, pid, value)) }

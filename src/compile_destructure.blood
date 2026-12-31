@@ -32,6 +32,98 @@ pub fn Compiler.compile_destructure(mut c: Compiler, pat: u32, init: bool) needs
     }
 }
 
+/// The most values and targets of a pattern that does without an array.
+priv const APART_MOST: u32 = 8
+
+/// `[a, b] = [b, a]` as a statement, and `const [a, b] = [x, y]`: the values stay on the stack, and there is neither array nor iterator, as nobody could tell. If the
+/// program has changed how arrays are gone through, the pattern is done as any other. False if it is not of that kind; then there is no code for it yet.
+pub fn Compiler.compile_taken_apart(mut c: Compiler, pat: u32, value: u32, init: bool) -> bool needs { Stack } fails { SyntaxError } {
+    let .Array(l) = c.node(pat) else { return false }
+    let list = c.unparen(value)
+    let .Array(vals) = c.node(list) else { return false }
+    let (m, k) = (l.len, vals.len)
+    if m == 0 || k == 0 || m > APART_MOST || k > APART_MOST { return false }
+    // whether code of the program can run between the first value and the last
+    let acts = false
+    for i in 0..m {
+        let e = c.item(l, i)
+        if e == NONE || c.node(e) is .Spread(_) | .Assign { .. } { return false }
+        let t = c.unparen(e)
+        match c.node(t) {
+            .Ident(id) => {
+                if c.dyn_hops(c.atom(id)).len() > 0 { return false }
+                if c.resolve(c.atom(id)) is .Global { acts = true }
+            },
+            .Member { obj, .. } => { if init || c.is_super_member(t) || !c.is_read_only(obj) { return false }; acts = true },
+            .Index { obj, prop, .. } => { if init || c.is_super_member(t) || !c.is_read_only(obj) || !c.is_read_only(prop) { return false }; acts = true },
+            _ => { return false },
+        }
+    }
+    for i in 0..k { let v = c.item(vals, i); if v == NONE || c.node(v) is .Spread(_) { return false } }
+    // (with more targets than values the iterator would be at its end somewhere on the way)
+    if acts && k < m { return false }
+    let fi = c.f()
+    for i in 0..k { c.compile_expr(c.item(vals, i))? }
+    let seen = c.emit(Op.TakeApart(0))
+    // What the iterator would be if the program gave it a `return` meanwhile: its position and the array, as in raw_iter.blood; and an error
+    let slot = c.fns[fi].nlocals
+    let jtry: u32 = 0
+    if acts {
+        c.fns[fi].nlocals += 3
+        let _ = c.emit(Op.Num(0.0))
+        let _ = c.emit(Op.PutLocal(slot))
+        jtry = c.emit(Op.TryStart(0))
+    }
+    for i in 0..m {
+        let t = c.unparen(c.item(l, i))
+        let w = c.emit_target_ref(t, init)?
+        if acts {
+            let _ = c.emit(Op.Num(i.to_f64() + 1.0))
+            let _ = c.emit(Op.PutLocal(slot))
+        }
+        let _ = c.emit(if i < k { Op.Pick(w + k - 1 - i) } else { Op.Undef })
+        c.emit_target_store(t, init, w)?
+    }
+    let still: u32 = 0
+    if acts { let _ = c.emit(Op.TryEnd); still = c.emit(Op.TakeApart(0)) }
+    for _ in 0..k { let _ = c.emit(Op.Pop) }
+    let ends: Vec<u32> = [c.emit(Op.Jmp(0))]
+    if acts {
+        // [v1 .. vN exc]
+        c.patch_here(jtry)
+        let _ = c.emit(Op.PutLocal(slot + 2))
+        let _ = c.emit(Op.ListOf(k))
+        let _ = c.emit(Op.PutLocal(slot + 1))
+        let _ = c.emit(Op.IterRegsCloseQuiet(slot))
+        let _ = c.emit(Op.GetLocal(slot + 2))
+        c.emit_rethrow()
+        c.patch_here(still)
+        let _ = c.emit(Op.ListOf(k))
+        let _ = c.emit(Op.PutLocal(slot + 1))
+        c.emit_regs_close(slot)
+        ends.push(c.emit(Op.Jmp(0)))
+    }
+    c.patch_here(seen)
+    let _ = c.emit(Op.ListOf(k))
+    c.set_pos(value)
+    c.compile_destructure(pat, init)?
+    let _ = c.emit(Op.Pop)
+    for j in ends { c.patch_here(j) }
+    true
+}
+
+/// Whether an expression only reads names and properties and calculates: there may be code for it twice.
+priv fn Compiler.is_read_only(c: Compiler, e: u32) -> bool {
+    match c.node(e) {
+        .This | .Ident(_) | .Num { .. } | .Str(_) => true,
+        .Paren(x) => c.is_read_only(x),
+        .Member { obj, optional, .. } => !optional && c.is_read_only(obj),
+        .Index { obj, prop, optional } => !optional && c.is_read_only(obj) && c.is_read_only(prop),
+        .Binary { l, r, .. } => c.is_read_only(l) && c.is_read_only(r),
+        _ => false,
+    }
+}
+
 /// [v] -> v === undefined ? default : v
 priv fn Compiler.emit_default(mut c: Compiler, value: u32) needs { Stack } fails { SyntaxError } {
     let _ = c.emit(Op.Dup)

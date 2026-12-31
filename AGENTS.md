@@ -52,7 +52,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `tools/` | Test runners and generators |
 | `tests/` | Baselines of both test suites, and smoke tests |
 
-Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/temporal_zone_names.blood`,
+Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/zone_names.blood`, `src/zone_data.blood`,
 `src/temporal_calendar_tables.blood`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
@@ -114,6 +114,7 @@ node tools/holdtest.mjs --seconds 600                     # do built-in function
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
+node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 ```
 

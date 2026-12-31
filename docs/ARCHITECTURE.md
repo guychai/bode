@@ -182,6 +182,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
   of two units too, as soon as it has met one (`jit_pair_step`).
+  `[a, b] = [b, a]` as a statement and `const [a, b] = [x, y]` make no array either (`compile_taken_apart`): the values stay on the stack. `TakeApart` asks whether anybody could tell, and the code that
+  does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
@@ -224,7 +226,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   most classes are made once; one that is made again by the same code over the same prototype (in a factory) shares its shapes from the second time on (`Shapes.class_again`).
   Accessors get their names (`get x`) from the parser. `defineProperty` that only changes whether a property is listed or can be deleted changes these flags and nothing else (`define_flags`).
 - **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
-- **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read.
+- **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read. Their paths are made by `node_url.blood` in one walk, as texts of strangers may have a hundred thousand of `../`.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
   copies it.
@@ -567,6 +569,9 @@ for them, `C`.
 - **Names of scripts:** the lexer notes where `//# sourceURL=` and `//# sourceMappingURL=` stand (`Ast.url_at`, `map_at`), so
   a text that only looks like one, in a string say, is none. A script has the name it was compiled with and, if it gives
   itself one, a `url`: traces show that, without the offsets that `vm.Script` was given.
+- **Our JavaScript for what is C++ or V8 in Node** (SQLite, WebAssembly, addons, messages, Intl) is not in traces, or only as `new NumberFormat (<anonymous>)`:
+  `veil_of` in `node_bind.blood` says which modules. So an uncaught error of theirs shows the program's line. Single functions that only make errors are
+  hidden with `hideStackFrames`. Errors for callbacks are made with `lateException`, without frames, as the event loop has none that say anything.
 
 ## Web APIs and newer library modules
 
@@ -582,6 +587,9 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   lookups of the module loaders, so nothing is paid until something is mounted.
 - **Standard streams** (`internal/stdio.js`): the kind of the descriptor decides the class, as in Node: a
   terminal, a socket for pipes and sockets, a file stream. Writes to files and terminals wait until all is written.
+  Those to pipes do not, so that a reader who does nothing cannot stop the program. The descriptor stays as it is, as others share it: `write_now`
+  asks for each write that it must not wait. What is left at the end of the process goes out then (`settle`), and a turn of the loop that writes more than
+  a megabyte waits for a reader who is at work, or else long output would pile up in memory.
 - **`fs.glob()`** (`internal/glob.js`): one generator walks the tree and asks for directories; the synchronous
   and the asynchronous form only differ in how they answer it.
 - **`perf_hooks`**: `internal/perf_observe.js` keeps entries and observers. Other modules ask
@@ -759,6 +767,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
   transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
   one of them travels they are joined by a `Link`: a queue for each direction in memory of C, with one mutex, and a pair of sockets (`src/node_link.blood`).
+  - Parts of 64 KB and more are lists of bytes of their own in the queue: what was moved, or serialized for this message only, changes hands without a copy, other bytes are copied once, by the sender.
+  - Without memory for a message its sender gets a `DataCloneError`, and nothing of it has been detached or sent. If only the receiver lacks it, `messageerror` comes instead of the message. Sizes
+    are asked for before they are allocated (`can_allocate`, from 16 MB on), as an allocation that fails ends the process; smaller ones still do that.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
   - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
@@ -1057,8 +1068,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 
 `Intl` and the locale-dependent methods of `Number`, `BigInt`, `Date`, `String` and arrays are written in JavaScript, in
 `lib/internal/intl/`; the bare engine (`--engine`) has none of it. `index.js` puts them into a global object: the
-`Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` get
-the classes of the main realm.
+`Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` have
+`Intl` and `WebAssembly` of their own: `lib/internal/context_library.js` runs in the realm of the context and loads these modules there
+again when they are first needed. Tables stay those of the main realm, and so do the objects that `internal/shared_objects.js` knows.
+Such modules may use nothing but names of the language, as `Buffer` and the timers do not exist there; `tools/lint_lib.mjs` looks.
 
 - **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
   parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and
@@ -1096,11 +1109,14 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
 - **Objects** are `Kind.Temporal`: a day number, the time of the day in nanoseconds, a calendar and a zone; durations are
   ten numbers. `temporal_math.blood` has the 128-bit integers for what doesn't fit 64 bits. Nothing exact is ever a double:
   `total()` divides integers and rounds once.
-- **Time zones** (`temporal_zone.blood`): a zone is a number, an offset or an index into `vm`'s list of zones, whose TZif
-  file is read once, when an offset is asked for; the rule at the end of the file serves the years after its table.
-  `temporal_zone_names.blood` has the names and links, written by `tools/gen_zone_names.mjs` from tzdata. The identifier
-  that a program gave is kept, and equality follows the links. Before 1970 a hundred or so zones can differ from Node.js:
-  some systems keep the history of zones that ICU takes for another one's (Africa/Accra, Pacific/Majuro).
+- **Time zones** (`temporal_zone.blood`) come with bode, as Node's come with ICU: what a container has below `/usr/share/zoneinfo`, if anything, does not
+  matter. `tools/gen_zones.mjs` asks Node for the names, the changes of the clocks, what each time is called and the zones of the regions, and writes
+  `zone_names.blood` and `zone_data.blood` (its head describes the format); after it, `tools/gen_intl.mjs` has to run, as the locales have the names by
+  number. A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
+  gave is kept, and equality follows the links.
+- **The zone of the environment** is one for `Date`, Intl and Temporal: `vm.here_zone()`, found again after `TZ` changed. The rules for `TZ` are ICU's, not
+  those of the C library (`Zones.environment`). `Date` remembers between which two changes of the clocks it was last, and so rarely looks anything up. The C
+  library knows `TZ`, too, for addons and SQLite's `localtime`, which reads the system's files in Node as well.
 - **Calendars** (`temporal_calendar.blood`): a day number to a date and back, by rule. Three need tables
   (`tools/gen_calendar_tables.mjs`): the Chinese and Korean ones for 1900 to 2102, Umm al-Qura for 1300 to 1600 AH, and
   the years in which the Persian calendar leaves its rule. Outside of the tables Chinese and Korean years come from mean
@@ -1707,6 +1723,13 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
+**Variables of loops.** Behind `i < n` with two integers, `i + 1` fits 32 bits without a test (`Slot.room`, set by `Jc.compared`). Where the paths of an `if` in the loop meet, the first one says whether that is still known; others that do not know it make sure. A result that goes to a local
+at once is calculated in the register that this local has (`Jc.takes_over`): the old value is gone from there on, and the local counts as undefined until it is assigned, within one
+instruction. The compiler of bytecode writes `i++` as `++i` where nobody wants the value (`compile_unused`), or a copy would hold on to the register. Where a version begins, numbers in registers that a loop
+around it assigns count as not at home (`Jc.leave_homes`), even if they are: the first round comes with what was read there, and all later ones would write it home only to go on the same way.
+The jump back to a loop that begins with a test does the test itself (`Jc.turned`): its code is written again if nothing in it depends on where it lies, and then a round has one jump less. Only short rounds are ended like that.
+Processors take one or two jumps in a cycle, so that decides about loops of a few instructions.
+
 **Which register is given up** when all are in use: the one whose value costs least to have again (`Jc.take`), and among equals the one that is read last (`last_wanted`). `JitFun.reads` says
 of each instruction which local it reads and where the path goes on; the next 100 are looked at, on into the caller where the function is a part of one. After three conditions
 nobody knows what comes, and then it is the register that was used longest ago. SHA-1 takes about a tenth less this way.
@@ -1823,7 +1846,7 @@ that gets one of these ends the path with a way of its own kind (`WAY_LOOK`): wh
 known. What was seen is kept for each instruction (`JitState.looks`), so that pieces made later need not stop there (`jit_recall`); the collector takes dead examples out. The versions of a loop
 that led to such a place only know the loop up to there and are *partial*: later pieces do not go on in them, but make a version that has all of it. So `const a = f(); for (…) a[i]` has the whole
 loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
-the last that a loop gets, or made when an unusual way needs it, as whoever gets into that one stays there.
+only made once a loop has no room for more and for a path that fits none of its versions, as whoever gets into that one stays there.
 
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
