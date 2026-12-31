@@ -85,14 +85,16 @@ const own = (pid) => ['Pss_Anon', 'Pss_Shmem'].reduce((sum, k) => sum + Number(n
 let quiet = false;
 async function start(bin, name, options = [], sampler = null) {
   const [exe, ...vars] = files.get(bin).split(','), env = { ...process.env, NODE_ENV: 'production' };
-  for (const v of vars) { const at = v.indexOf('='); env[v.slice(0, at)] = v.slice(at + 1); }
+  for (const v of vars) { const at = v.indexOf('='); env[v.slice(0, at)] = v.slice(at + 1).replaceAll(';', ','); }
+  const gc = { us: 0, n: 0, last: '' };
   if (sampler) env.BODE_JIT = [env.BODE_JIT, 'map'].filter(Boolean).join();
   const args = [exe, ...options, '--require', path.join(DIR, 'keep.js'), path.join(DIR, `${name}.js`), String(behind).trim()];
   if (sampler) args.unshift(...sampler.command);
-  const from = now(), child = spawn(args[0], args.slice(1), { env, stdio: ['ignore', 'pipe', sampler?.log ?? (quiet ? 'ignore' : 'inherit')] });
+  const from = now(), child = spawn(args[0], args.slice(1), { env, stdio: ['ignore', 'pipe', sampler?.log ?? (/log/.test(env.BODE_GC) ? 'pipe' : quiet ? 'ignore' : 'inherit')] });
+  if (!sampler && child.stderr) { let rest = ''; child.stderr.on('data', (d) => { const l = (rest + d).split('\n'); rest = l.pop(); for (const x of l) { const m = /^gc: (\d+) us.*stops before (\d+)/.exec(x); if (m) { gc.us += Number(m[1]) + Number(m[2]); gc.n++; gc.last = x; } } }); }
   quiet = true; // what it warns of, it does each time
   const [port] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw new Error(`${bin} ${name}: it ended`); })]);
-  return { bin, name, child, port: Number(port), from, users: [] };
+  return { bin, name, child, port: Number(port), from, users: [], gc };
 }
 async function enter(s, count) {
   const app = APPS[s.name];
@@ -108,10 +110,10 @@ async function enter(s, count) {
 const leave = async (s) => { s.child.kill('SIGKILL'); for (const u of s.users) { u.fail = undefined; if (APPS[s.name].chat) u.socket.disconnect(); else u.socket.destroy(); } await once(s.child, 'exit'); };
 /** As fast as answers come. */
 async function rush(s, seconds, only) {
-  const from = now(), had = cpu(s.child.pid);
+  const from = now(), had = cpu(s.child.pid), { us, n: times } = s.gc;
   let n = 0;
   await Promise.all(s.users.slice(0, 16).map(async (u, k) => { for (let i = k; now() - from < seconds * 1000; i++) { await u.do(only ?? i); n++; } }));
-  return { cpu: (cpu(s.child.pid) - had) * 1000 / n, rate: n * 1000 / (now() - from) };
+  return { cpu: (cpu(s.child.pid) - had) * 1000 / n, rate: n * 1000 / (now() - from), gc: (s.gc.us - us) / n, every: n / (s.gc.n - times) };
 }
 /** `rate` requests a second, at fixed moments. */
 async function steady(s, seconds, rate, times) {
@@ -254,7 +256,17 @@ for (const name of Object.keys(APPS).filter((n) => names.length === 0 || names.i
     for (const s of servers) { const l = []; for (const i of app.same) l.push(body(await s.users[0].do(i))); answers.push(l); }
     for (const [b, l] of answers.entries()) l.forEach((text, i) => { if (text !== answers.at(-1)[i]) { wrong++; console.log(`${name}: ${bins[b]} answers request ${app.same[i]} otherwise:\n${text.slice(0, 600)}\nand not\n${answers.at(-1)[i].slice(0, 600)}`); } });
   }
-  for (const s of servers) { await rush(s, o.seconds * 2); s.cpu = Infinity; s.rate = 0; s.times = []; }
+  for (const s of servers) { await rush(s, Number(process.env.WARM ?? o.seconds * 2)); s.cpu = Infinity; s.rate = 0; s.times = []; s.all = []; }
+  if (process.env.WARM) {
+    for (const s of servers) { if (/DROP/.test(s.bin)) s.child.kill('SIGUSR2'); await rush(s, Number(process.env.WARM)); }
+    for (let r = 0; r < o.rounds; r++) for (const s of r % 2 ? servers.toReversed() : servers) s.all.push(await rush(s, o.seconds));
+    row('CPU of a request, median', servers.map((s) => middle(s.all.map((g) => g.cpu)))); row('the least', servers.map((s) => Math.min(...s.all.map((g) => g.cpu))));
+    row('requests a second, median', servers.map((s) => middle(s.all.map((g) => g.rate))));
+    if (servers.some((s) => s.gc.n)) { row('of it collections, us', servers.map((s) => middle(s.all.map((g) => g.gc)))); row('requests for a collection', servers.map((s) => middle(s.all.map((g) => g.every)))); }
+    row('memory, MB', servers.map((s) => own(s.child.pid)));
+    for (const s of servers) { if (s.gc.last) console.log(s.bin, s.gc.last); clearInterval(s.watch); await leave(s); }
+    continue;
+  }
   for (let r = 0; r < o.rounds; r++) for (const s of servers) { const got = await rush(s, o.seconds); s.cpu = Math.min(s.cpu, got.cpu); s.rate = Math.max(s.rate, got.rate); }
   row('CPU of a request, us', servers.map((s) => s.cpu));
   row('requests a second', servers.map((s) => s.rate));
