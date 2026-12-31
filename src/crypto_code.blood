@@ -29,9 +29,12 @@ priv const PCLMUL: u32 = 0x0F3A44
 
 /// Loads the arguments: the keys to rdi, the rounds * 16 to r8, the data to rdx, the number of blocks to rcx, the chaining block to rsi.
 priv fn aes_enter(mut a: Asm) {
+    a.enter_c()
     a.load64(RSI, mem(RDI, K_CHAIN))
     a.load64(R8, mem(RDI, K_ROUNDS))
     a.shl_i(R8, 4)
+    // (the key before the last one, see `aes_rounds`)
+    if ARM64 { a.sub_i(R8, 16) }
     a.load64(RDX, mem(RDI, K_DATA))
     a.load64(RCX, mem(RDI, K_BLOCKS))
     a.load64(R9, mem(RDI, K_POWERS))
@@ -40,6 +43,22 @@ priv fn aes_enter(mut a: Asm) {
 
 /// Runs the rounds over xmm0 to xmm(n - 1). Uses xmm14 and rax.
 priv fn aes_rounds(mut a: Asm, n: u8, enc: bool) {
+    if ARM64 {
+        // a round begins with its key there, so the last one has two
+        a.imm(RAX, 0)
+        let again = a.label()
+        a.bind(again)
+        a.load128(14, mem_x(RDI, RAX, 0, 0))
+        for i in 0..n { a.arm_aes(enc, true, i, 14) }
+        a.add_i(RAX, 16)
+        a.cmp(RAX, R8)
+        a.jcc(CC_NE, again)
+        a.load128(14, mem_x(RDI, RAX, 0, 0))
+        for i in 0..n { a.arm_aes(enc, false, i, 14) }
+        a.load128(14, mem_x(RDI, RAX, 0, 16))
+        for i in 0..n { a.vec(PXOR, i, 14) }
+        return
+    }
     a.load128(14, mem(RDI, 0))
     for i in 0..n { a.vec(PXOR, i, 14) }
     a.imm(RAX, 16)
@@ -96,6 +115,7 @@ priv fn ghash_step(mut a: Asm, n: u8) {
         a.vec(PSHUFB, 3, 13)
         if i == 0 { a.vec(PXOR, 3, 15) }
         a.load128(4, mem(R9, (n - 1 - i).to_i32() * 16))
+        if ARM64 { a.arm_products(3, 4, 0, 1, 2); continue }
         for (part, to) in [(0x00u8, 0u8), (0x11, 1), (0x10, 2), (0x01, 2)] {
             a.fmov(5, 3)
             a.vec_n(PCLMUL, 5, 4, part)
@@ -162,12 +182,12 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
     kit.encrypt = a.here()
     aes_enter(mut a)
     aes_loops(mut a, KIT_ECB, true)
-    a.ret()
+    a.leave_c()
 
     kit.decrypt = a.here()
     aes_enter(mut a)
     aes_loops(mut a, KIT_ECB, false)
-    a.ret()
+    a.leave_c()
 
     kit.ctr = a.here()
     aes_enter(mut a)
@@ -178,14 +198,14 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
     aes_loops(mut a, KIT_CTR, true)
     a.vec(PSHUFB, 15, 13)
     a.store128(mem(RSI, 0), 15)
-    a.ret()
+    a.leave_c()
 
     kit.cbc_dec = a.here()
     aes_enter(mut a)
     a.load128(15, mem(RSI, 0))
     aes_loops(mut a, KIT_CBC, false)
     a.store128(mem(RSI, 0), 15)
-    a.ret()
+    a.leave_c()
 
     // each block needs the one before
     kit.cbc_enc = a.here()
@@ -205,7 +225,7 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
     a.jmp(again)
     a.bind(end)
     a.store128(mem(RSI, 0), 0)
-    a.ret()
+    a.leave_c()
 
     kit.ghash = a.here()
     aes_enter(mut a)
@@ -232,9 +252,9 @@ pub fn aes_code(at: u64) -> std.Option<(Vec<u8>, AesKit)> {
     a.bind(done)
     a.vec(PSHUFB, 15, 13)
     a.store128(mem(RSI, 0), 15)
-    a.ret()
+    a.leave_c()
 
-    if !a.finish() { return .None }
+    if !a.finish() || (ARM64 && a.misused) { return .None }
     .Some((std.mem.take(mut a.code), kit))
 }
 
@@ -249,13 +269,17 @@ pub fn aes_run(code: u64, mut keys: [u8], rounds: u64, mut data: [u8], mut chain
 pub fn Vm.aes_kit(mut vm: Vm) -> AesKit needs { Io } {
     if vm.node.kit.tried { return vm.node.kit }
     vm.node.kit.tried = true
-    if ARM64 || !vm.jit.on { return vm.node.kit }
+    if !vm.jit.on { return vm.node.kit }
     if !vm.jit.ready { vm.jit_setup(); if !vm.jit.on { return vm.node.kit } }
     // private and anonymous
     let at = Libc.mmap_at(0, 8192, 3, 0x22, -1, 0)
     if at == 0xFFFFFFFFFFFFFFFF { return vm.node.kit }
     vm.node.own.regions.push((at, 8192))
     // which instructions there are: rbx is the caller's
+    if ARM64 {
+        // AT_HWCAP: HWCAP_AES and HWCAP_PMULL
+        if Native.getauxval(16) & 0x18 != 0x18 { return vm.node.kit }
+    } else {
     let q = Asm.at(at)
     q.push(RBX)
     q.imm(RAX, 1)
@@ -270,10 +294,12 @@ pub fn Vm.aes_kit(mut vm: Vm) -> AesKit needs { Io } {
     // carry-less products, byte shuffles, AES
     let wanted: u64 = (1 << 1) | (1 << 9) | (1 << 25)
     if has & wanted != wanted { return vm.node.kit }
+    }
     let .Some((code, kit)) = aes_code(at) else { return vm.node.kit }
     if code.len() > 8192 || Native.mprotect(at, 8192, 3) != 0 { return vm.node.kit }
     let _ = Native.copy_in(at, code.view_of(), code.len())
     if Native.mprotect(at, 8192, 5) != 0 { return vm.node.kit }
+    vm.jit_flush(at, code.len())
     vm.node.kit = kit
     kit
 }

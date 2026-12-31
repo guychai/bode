@@ -2401,7 +2401,7 @@ When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- progra
 ## Processors
 
 bode is made for x86-64. On Linux with arm64 it builds and runs as well, on every such processor (`-march=armv8-a`, as Node's own binaries). The JIT and regular expressions have machine code there, too:
-[ARM64.md](ARM64.md) says how. WebAssembly is interpreted, and ciphers and hash functions take their plain ways.
+[ARM64.md](ARM64.md) says how. WebAssembly is interpreted; AES has machine code, SHA-512 and long numbers take their plain ways.
 
 **How the source knows.** Blood (0.0.27) has no constant for the processor, so `ARM64` in `src/target.blood` is one. `tools/build.sh` sets it on such a machine and puts it back
 afterwards. Being a constant it costs nothing: what is for the other processor is not in the binary.

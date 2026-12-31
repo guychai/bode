@@ -45,7 +45,7 @@ Only `src/jit_asm_arm64.blood` knows arm64. `Asm`'s methods go there where `ARM6
 | **Pages** | 4 KB | by the kernel, `page_size()` |
 | **Order of memory** | all writes in order | machine code belongs to one engine and reads nothing of others but flags that need no order; `Atomics` are functions in Blood |
 
-WebAssembly's machine code and that of cryptography write opcodes of x86-64 themselves (`Asm.rr`, `rm`, `vex`). They stay off there.
+WebAssembly's machine code and that for SHA-512 and for long numbers write opcodes of x86-64 themselves (`Asm.rr`, `rm`, `vex`). They stay off there.
 
 ## How it is tested
 
@@ -85,7 +85,10 @@ Joining a copy with the operation behind it (`arm_from`), done in the back end a
 - constants of doubles, which take up to five instructions each time, from beside the code or kept in a register over a loop;
 - `x | 0` of a double with `fjcvtzs`, where the processor has it (from ARMv8.3 on; the system says so);
 - places in `vm` beyond 32 KB, which take an instruction more, moved nearer (they have 1 to 3 % of the time in machine code);
-- machine code for WebAssembly, AES and SHA, which arm64 has instructions for.
+- machine code for WebAssembly, whose loops take 19 times as long as in Node, and for the long numbers of RSA (2.3 times). SHA needs none: Blood's own takes 1.0 to 1.3 times what Node's does.
+
+**AES** (ECB, CBC, CTR, GCM) has the processor's instructions, `aese`, `aesd` and `pmull`, in the same generator as on x86-64 (`crypto_code.blood`). A round begins with its key there and ends with it
+on x86-64, so `aes_rounds` has a loop of its own; keys, counters, chaining and the reduction of GHASH are the same source. The system says whether the instructions are there (`AT_HWCAP`).
 
 **Tried, and taken out again: tags in registers.** A fifth of all instructions in the machine code of tsc and webpack only make constants, and 2 to 3 % make the tags that cells are compared with
 (`0xFFF90006` takes two). With three of these tags in x25 to x27, which nothing else uses, each such comparison was one instruction instead of three. tsc, webpack, eslint, prettier and babel took as
