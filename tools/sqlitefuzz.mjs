@@ -15,6 +15,7 @@
 //   power        what was not synced before a random moment is there or not, in pieces of 512 bytes, as after a loss of power. The writes are taken from a run of the writer
 //   fail         some calls in a row, or one, end with an error (no room, a bad disk), and the writer goes on: each transaction is there or not, for it and for others
 // `--writer node` lets Node write in these three: it must do so without a fault, or the test is wrong.
+// What goes wrong in Node alone by known faults of SQLite, or damages Node's own file while that of bode stays whole, is counted in the last line and is no failure.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,8 +32,16 @@ const run = (file, argv, seconds = 200) => new Promise((resolve) => {
   p.stdout.setEncoding('utf8').on('data', (d) => { out += d; }); p.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
   p.on('error', (e) => { err += e.message; }); p.on('close', (code, signal) => { clearTimeout(t); resolve({ out, err, code, signal }); });
 });
-let bad = 0;
+let bad = 0, faults = 0; const own = [];
 const report = (text) => { if (++bad <= show) console.log(text); };
+
+/** A fault of SQLite 3.54: VACUUM makes the indexes of the new file again and finds a table of TEMP that has the name of the one that is meant. If that has no such columns, or the same values twice, VACUUM fails, else the index is lost. Is this that, and bode right? */
+const tempFault = (want, got) => /^HIDDEN .*VACUUM( o)? -> ((virtual tables may not be indexed|no such column: .+|UNIQUE constraint failed: .+), as before|ok, without the indexes)$/.test(want) && got === want.replace(/ -> .*/, ' -> ok, as before');
+
+/** Whether a line says that a file is damaged. */
+const damaged = (l) => /^DAMAGED |^PRAGMA integrity_check -> .*(\*\*\* in database|missing from index|wrong # of entries|non-unique|malformed)/.test(l);
+/** Has Node damaged its own file, where the two differ first, while that of bode is whole to the end? Then the fault is Node's, and there is nothing to compare from there on. */
+const nodeDamage = (want, got, at) => (damaged(want[at] ?? '') || (/malformed"$/.test(want[at]) && damaged(want.slice(at + 1).find((l) => /^DAMAGED |^PRAGMA integrity_check /.test(l)) ?? ''))) && !got.some(damaged);
 
 /** Ten seeds at a time, each kind with both programs. */
 async function compare(kind, seeds, dir) {
@@ -42,10 +51,16 @@ async function compare(kind, seeds, dir) {
     const [x, y] = await Promise.all([0, 1].map(async (i) => { const d = path.join(dir, `${i}`, 'files'), r = await run(process.execPath, [programs, 'files', d]); fs.rmSync(d, { recursive: true, force: true }); return (r.out + r.err).trimEnd().split('\n'); })), at = x.findIndex((l, i) => l !== y[i]);
     if (at >= 0 || x.length !== y.length) report(`alters, what Node reads in a file:\n  written by Node: ${x[at]}\n  written by bode: ${y[at]}`);
   }
+  if (kind === 'schemas') {
+    const d = path.join(dir, '1', 'files');
+    if (fs.existsSync(d)) for (const l of (await run(process.execPath, [programs, 'files', d]).then((r) => (r.out + r.err).trimEnd().split('\n')))) if (!/^\d+\.db ok /.test(l)) report(`schemas, what Node reads in a file that bode has made with VACUUM: ${l}`);
+    for (const i of [0, 1]) fs.rmSync(path.join(dir, `${i}`, 'files'), { recursive: true, force: true });
+  }
   const parts = (r) => r.out.split('== ').slice(1).map((t) => t.trimEnd().split('\n')), n = parts(a), o = parts(b);
   n.forEach((want, i) => {
-    const got = o[i] ?? [], at = want.findIndex((l, j) => l !== got[j]);
-    if (at < 0 && got.length === want.length) return;
+    const got = o[i] ?? [], at = want.findIndex((l, j) => { if (l === got[j]) return false; if (!tempFault(l, got[j])) return true; faults++; return false; });
+    if (at < 0 && got.length === want.length) { const l = got.find(damaged); if (l) report(`${kind}, seed ${seeds[i]}: both programs damaged their file: ${l}`); return; }
+    if (b.code === 0 && got.length && nodeDamage(want, got, at)) { own.push(`${kind} ${seeds[i]}`); return; }
     report(`${kind}, seed ${seeds[i]}, step ${at}:\n  ${want.slice(Math.max(1, at - 4), at).join('\n  ')}\n  Node: ${want[at]}\n  bode: ${got[at] ?? (b.err.slice(-800) || b.signal || 'nothing')}`);
   });
 }
@@ -139,5 +154,5 @@ for (const kind of args.length ? args : known) {
 }
 try { await Promise.all(Array.from({ length: jobs }, async (_, i) => { while (work.length) await work.shift()(path.join(tmp, `${i}`)); })); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 if (failed) console.log(`fail: an error reached ${failed} programs`);
-console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'} (--seed ${first})`);
+console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'}${faults ? `, ${faults} times VACUUM went wrong in Node by a fault of SQLite with TEMP tables` : ''}${own.length ? `, ${own.length} times Node damaged its own file (${own.join(', ')})` : ''} (--seed ${first})`);
 process.exitCode = bad ? 1 : 0;
