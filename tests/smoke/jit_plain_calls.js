@@ -121,3 +121,75 @@ const hot = (f, ...args) => { let r; for (let i = 0; i < ROUNDS; i++) r = f(...a
   Object.defineProperty(C, Symbol.hasInstance, { value: () => true }); say(all()); Object.setPrototypeOf(B, { __proto__: Function.prototype, [Symbol.hasInstance]: () => false }); say(all());
   F.prototype = 1; say(one(new C(), F), one(1, F)); delete A[Symbol.hasInstance]; say(one(values[1], A));
 }
+
+// ---- instanceof of values of many types, and what they do when the class changes
+{
+  class A { } class B { } const V = [1, 'a', undefined, null, true, new A(), {}, [1], 1.5, 5n, Symbol('s'), new Proxy(new A(), {}), Object.create(null), () => 1], is = (v) => v instanceof A;
+  const all = () => { let r = 0; for (let i = 0; i < ROUNDS; i++) if (is(V[i % V.length])) r++; return r; };
+  say(all(), all()); Object.setPrototypeOf(V[6], A.prototype); say(all()); A.prototype.constructor = B; say(all());
+  Object.defineProperty(A, Symbol.hasInstance, { value: (v) => v === null }); say(all());
+}
+
+// ---- fields of classes derived from Map, Set and others
+{
+  class Q extends Map { x = 1; #z = this.size; 'a b' = [this.x]; w = 4; v = 5; z() { return this.#z; } } class S extends Set { x = 'x'; } class W extends WeakMap { x = 2; }
+  class E extends Error { code = 'E'; } class L extends Array { x = 3; y = 4; } class P extends Promise { x = 5; } class U extends Uint8Array { x = 6; }
+  const own = (o) => JSON.stringify(Object.getOwnPropertyDescriptors(o));
+  const q = hot(() => { const m = new Q([[1, 2]]); m.set(3, 4); return m; }); say(own(q), q.z(), q.size, [...q]);
+  say(own(hot(() => new S([1]))), own(hot(() => new W())), hot(() => new E('m')).code, own(hot(() => new L(2))), own(hot(() => new P(() => 0))), own(hot(() => new U(1))));
+  // a field that is there already, one that cannot be added, and an accessor above it
+  class Closed { constructor() { return Object.preventExtensions(new Map()); } } class C extends Closed { x = 1; } say(hot(() => attempt(() => new C())));
+  class Fixed { constructor() { return Object.defineProperty(new Map(), 'x', { value: 0 }); } } class F extends Fixed { x = 1; } say(hot(() => attempt(() => new F())));
+  Object.defineProperty(Map.prototype, 'x', { set() { say('never'); }, configurable: true }); say(own(hot(() => new Q()))); delete Map.prototype.x;
+  // the same fields for an object of another kind
+  let next; class Any { constructor() { return next; } } class N extends Any { x = 1; y = 2; } const make = (o) => { next = o; return own(new N()); };
+  hot(() => make(new Map())); for (const o of [{}, [], new Set(), () => 1, new Date(0), new Map([[1, 2]])]) say(attempt(() => make(o)));
+}
+
+// Maps and sets of lists: filled in place, with keys of all kinds, the same ones twice, holes, pairs that are none, and what looks on
+{
+  const show = (c) => (c instanceof Map ? [...c].map(([k, v]) => `${Object.is(k, -0) ? '-0' : String(k)}=${String(v)}`) : [...c].map(String)).join() + ' of ' + c.size;
+  const O = { toString: () => 'O' }, S = Symbol('s'), kept = [];
+  const maps = [
+    (i) => new Map([[i, i + 1]]), (i) => new Map([['a', i], ['b', 2], ['a', 3]]), () => new Map([]), () => new Map(undefined), () => new Map(null), (i) => new Map([[-0, i], [0, 2]]),
+    (i) => new Map([[NaN, i], [NaN, 2]]), (i) => new Map([[O, S], [S, O], [undefined, null], [null, undefined], [true, false], [1.5, i]]), (i) => new Map([[1n, i], [1n, 2]]),
+    (i) => new Map([[i, 1, 2]]), (i) => new Map([[i]]), (i) => new Map([[, i]]), (i) => new Map([[i, ]]), () => new Map([[]]), () => new Map([{ 0: 'x', 1: 'y' }]),
+    (i) => new Map(Array.from({ length: i % 40 }, (_, k) => [k % 25, `v${k}`])), (i) => new Map([['x' + i, i], ['x' + i, 2]]), (i) => new Map(new Map([[i, 2]])),
+    (i) => { const m = new Map([[i, [i]]]); m.set('more', 1).set('and', 2).delete(i); return m; }, (i) => { const m = new Map([[i % 100, 1]]); kept[i % 100] = m; return kept[(i * 7) % 100] ?? m; },
+  ];
+  const sets = [
+    (i) => new Set([i]), (i) => new Set(['a', 'b', 'a', 'a' + i, 'a' + i]), () => new Set([]), () => new Set(), () => new Set(null), (i) => new Set([-0, 0, NaN, NaN, i]), () => new Set([1n, 1n]), () => new Set([, 1]),
+    (i) => new Set([O, S, undefined, null, true, i]), (i) => new Set(Array.from({ length: i % 40 }, (_, k) => k % 25)), () => new Set('hello'), (i) => new Set(new Set([i, 2])),
+  ];
+  for (const f of [...maps, ...sets]) { let last, n = 0; for (let i = 0; i < 3000; i++) { last = f(i); n += last.size; } console.log(show(last), n); }
+  const bad = [(x) => new Map([x]), (x) => new Map(x), (x) => new Set(x)];
+  for (const f of bad) for (const x of [1, 'ab', true, {}, Symbol.iterator]) {
+    let r; for (let i = 0; i < 300; i++) try { r = f(x).size; } catch (e) { r = `${e.name}: ${e.message}`; }
+    console.log(r);
+  }
+  // the same places after others were there
+  const m = (l) => new Map(l), s = (l) => new Set(l), own = Object.assign([[1, 2]], { *[Symbol.iterator]() { yield ['own', 1]; yield ['two', 2]; } });
+  class L extends Array { *[Symbol.iterator]() { yield ['derived', 1]; } }
+  for (let i = 0; i < 2000; i++) { m([[i, 1]]); s([i]); }
+  console.log(show(m(own)), show(s(own)), show(m(L.of(1, 2))), show(s(L.of(1, 2))), show(m(m([[1, 2]]))), show(s(s([1]))), show(m([[1, 2], [3, 4]].values())), show(s([1, 2].values())));
+  console.log(show(m([Object.freeze([1, 2])])), show(m(Object.freeze([[1, 2]]))), show(m(Object.setPrototypeOf([[1, 2]], { __proto__: null, *[Symbol.iterator]() { yield ['bare', 1]; } }))));
+  const l = [[1, 2]]; l.length = 3; try { console.log(show(m(l))); } catch (e) { console.log(e.message); }
+  const add = Set.prototype.add, set = Map.prototype.set; let seen = 0;
+  Set.prototype.add = function(x) { seen++; return add.call(this, x); }; Map.prototype.set = function(k, v) { seen++; return set.call(this, k, v + 1); };
+  console.log(show(m([[1, 2], [3, 4]])), show(s([1, 2, 1])), seen);
+  Set.prototype.add = add; Map.prototype.set = set;
+  console.log(show(m([[1, 2], [3, 4]])), show(s([1, 2, 1])), seen);
+  const it = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function*() { yield ['mine', this.length]; };
+  const mine = [m([[1, 2]]), s([1, 2])]; Array.prototype[Symbol.iterator] = it;
+  console.log(...mine.map(show), show(m([[1, 2]])));
+}
+
+// ---- typeof and instanceof of variables that callbacks share
+{
+  class A { } class B { } let C = A; const many = [1, 'a', undefined, null, true, new A(), {}, [1], 1.5, 5n, Symbol('s'), new Proxy(new A(), {}), new Proxy(() => 1, {}), Object.create(null), () => 1, new Map(), class { }, Math.max, (() => 1).bind(null)];
+  const names = (list) => { const r = {}; for (const v of list) { const t = typeof v, is = v instanceof C; if ([1, 2].some((x) => v === x) && t !== 'number') say('never'); r[t] = (r[t] ?? 0) + 1; if (is) r.is = (r.is ?? 0) + 1; } return JSON.stringify(r); };
+  for (let i = 0; i < ROUNDS / 10; i++) names(many); say(names(many)); C = B; say(names(many)); C = Object; say(names(many));
+  C = { [Symbol.hasInstance]: (v) => v === null }; say(names(many)); C = {}; say(attempt(() => names(many))); C = 1; say(attempt(() => names([{}])));
+  const early = () => { const r = [() => typeof late, () => late instanceof A].map((f) => attempt(f)); let late = new A(); return [...r, typeof late, (() => late instanceof A)()].join(); };
+  say(hot(early));
+}
