@@ -129,6 +129,11 @@ const OTHERS = {
   // small callbacks
   ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
     reduce: '(r, p) => r + p.id, 0', reduceRight: '(r, p) => r + p.id, 0' }).map(([m, f]) => [`small ${m}`, `const L = Array.from({ length: 20 }, (_, i) => ({ id: i, a: { id: i % 9 } })); let s = 0; function a(i) { L.${m}(${f}); }`])),
+  // (compiled before there is anything that stands in for these)
+  ...Object.fromEntries(['forEach', 'map', 'some'].map((m) => [`${m} with a function from outside`, `const L = [1, 2, 3]; let s = 0; const g = (x) => { s += x; }; function a(i) { L.${m}(g); }`])),
+  'replace with a function': `const T = 'a<b>&c', M = { '<': '&lt;', '>': '&gt;' }, g = (c) => M[c] || c; let s = 0; function a(i) { s += T.replace(/[&<>]/g, g).length; }`,
+  'replace of a text with a function': `const g = (c) => c + '!'; let s = 0; function a(i) { s += 'some-long-name'.replace('long', g).length; }`,
+  'replaceAll with groups': `const g = (m, c) => c.toUpperCase(); let s = 0; function a(i) { s += 'some-long-name'.replaceAll(/-([a-z])/g, g).length; }`,
   'reduce without a start': `const L = [1, 2, 3, 4, 5, 6, 7, 8]; let s = 0; function a(i) { s = L.reduce((x, y) => x + y) + L.reduceRight((x, y) => x + y); }`,
 };
 for (const [name, code] of Object.entries(OTHERS)) programs.set(name, code);
