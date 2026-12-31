@@ -18,6 +18,7 @@ for (const f of ['() => w()', F, 'async () => w()', 'class { constructor() { w()
 
 ]) t(s.replaceAll('F', f));
 for (const s of [
+ `(function n() { w(); }).call(${F}, x = 1)`, `o.q = [${F}]; (function n() { w(); }).call(o.q[0])`, `(${F}).call(class {}, x = 1)`, `(${F}).call(class Q {}, x = 1)`, `(${F}).call(Object.assign(() => 1, { p: 1 }), 1)`, `o.q = [${F}]; o.q[0].f = ${F}; o.q[0].f()`,
  `(${F}); o.p = (1, ${F}); (0, o.p)()`, `(function () {}, 1); o.p = (1, ${F}); (0, o.p)()`, `(function () {}); x = function () {}; o.p = (1, ${F}); (0, o.p)()`, `(function () {}); x = () => 1; o.p = (1, ${F}); (0, o.p)()`, `(function () {}); (() => 1); o.p = (1, ${F}); (0, o.p)()`,
  `(function () {}); (function () { o.p = (1, ${F}); (0, o.p)() })()`, `(function () {}); (() => { o.p = (1, ${F}); (0, o.p)() })()`, `(function () { (function () {}); })(); o.p = (1, ${F}); (0, o.p)()`, `(function () {}); class A { x = 1; m() {} } o.p = (1, ${F}); (0, o.p)()`, `(function () {}); class A {} o.p = (1, ${F}); (0, o.p)()`, `(function () {}); function g() {} o.p = (1, ${F}); (0, o.p)()`,
  `!function () {}, o.p = (1, ${F}); (0, o.p)()`, `!function () {}(), ${F}()`, `!${F}(x = 1)`, `!${F}(x = 1), ${F}(y = 1)`, `+${F}(x = 1)`, `void ${F}(x = 1)`, `(async function () { w(); })(x = 1)`, `o.p = (async function () { w(); }); (0, o.p)()`, `o.p = (0, async function () { w(); }); (0, o.p)()`,
