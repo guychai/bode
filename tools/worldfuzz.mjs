@@ -82,7 +82,7 @@ const makeFar = () => vm.runInNewContext('({ list: [7, 8, 9], obj: { x: 70, y: 7
   'at: (l, i) => l[i], maps: (l, v) => l.map((e) => [e, v]).length, names: (o) => { let t = ""; for (const k in o) t += k; return t; }, puts: (o, v) => { o.nothing = v; return o.nothing; }, floors: (v) => Math.floor(v), says: (o) => \`\${o}\`, has: (o) => "nothing" in o, calls: (f, v) => f.call(null, v) })');
 // (a context that stays while others come and go)
 const older = makeFar();
-let far = null;
+let far = null, newFar = false;
 let fuse = 0, deed = null, now = null;
 let hits = 0;
 const hit = () => { hits++; if (fuse > 0 && --fuse === 0) deed(now); return 1; };
@@ -135,7 +135,7 @@ function world(k) {
   w.em.on('two', (v) => { w.seen = [v]; });
   w.bigs = [2n ** 90n + 1n, -(2n ** 130n), 7n, 2n ** 64n - 1n];
   w.far = far;
-  if (far) { w.kin = new far.Kin(4); w.mix = Object.setPrototypeOf({ x: 6 }, far.obj); }
+  if (newFar) { w.kin = new far.Kin(4); w.mix = Object.setPrototypeOf({ x: 6 }, far.obj); }
   w.older = older;
   w.f.fill(2.5);
   w.dv.setInt32(4, 77);
@@ -144,7 +144,8 @@ function world(k) {
 }
 const out = (t) => write(1, t + '\\n');
 const only = (n, f, turns, at, wait, deeds) => {
-  if (has(S(f) + deeds, 'far') || has(S(f), 'kin') || has(S(f) + deeds, 'mix')) far = makeFar();
+  newFar = has(S(f) + deeds, 'far') || has(S(f), 'kin') || has(S(f) + deeds, 'mix');
+  if (newFar) far = makeFar();
   const w = now = world(n % 3);
   hits = 0;
   let hash = 0, tail = '', again = 0;
