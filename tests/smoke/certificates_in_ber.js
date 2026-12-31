@@ -39,6 +39,18 @@ const cases = {
   'all open-ended': all(der, open),
   'all with longer lengths': all(der, long),
   'very deep': join(...Array(50000).fill(Buffer.from([0x30, 0x80]))),
+  'very deep, with all ends': join(...Array(50000).fill(Buffer.from([0x30, 0x80])), Buffer.alloc(100000)),
+  'a signature in pieces of pieces': open(0x30, signed.all, algorithm.all, join(...Array(20000).fill(Buffer.from([0x23, 0x80])), signature.all, Buffer.alloc(40000))),
+  'the signed part very deep': open(0x30, join(...Array(20000).fill(Buffer.from([0x30, 0x80])), signed.all, Buffer.alloc(40000)), algorithm.all, signature.all),
+  'a length beyond the end': join(Buffer.from([0x30, 0x83, 0, 0xff, 0xff]), body),
+  'the largest length': join(Buffer.from([0x30, 0x88, 0x7f, 255, 255, 255, 255, 255, 255, 255]), body),
+  'a length that would be negative': join(Buffer.from([0x30, 0x88, 255, 255, 255, 255, 255, 255, 255, 255]), body),
+  'a length of more bytes than there are': Buffer.from([0x30, 0xff, 1, 2, 3]),
+  'an inner length beyond the end': open(0x30, join(Buffer.from([0x30, 0x83, 0, 0xff, 0xff]), signed.body), algorithm.all, signature.all),
+  'an inner length into the next element': open(0x30, long(0x30, join(signed.body, algorithm.all.subarray(0, 4))), algorithm.all.subarray(4), signature.all),
+  'nothing in it': open(0x30),
+  'only its beginning': Buffer.from([0x30, 0x80]),
+  'one byte': Buffer.from([0x30]),
 };
 const armour = (b) => `-----BEGIN CERTIFICATE-----\n${b.toString('base64').replace(/.{64}(?=.)/g, '$&\n')}\n-----END CERTIFICATE-----\n`;
 for (const [name, given] of Object.entries(cases)) {
