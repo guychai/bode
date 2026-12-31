@@ -173,9 +173,10 @@ SHA-3 2.1 times as long as in a build for v3. By the first it writes `rol`. Meas
 | SHA-256, AES in GCM and CBC, which ask the processor | 1.0 |
 | JSON, UTF-8, decoding hex and base64, zlib, MD5; RSA, ECDSA, Ed25519, ML-KEM | 0.9 to 1.1 |
 | SHA-3, BLAKE2b, ChaCha20 | 1.1 to 1.35 |
-| `indexOf` of buffers and strings, encoding base64, Camellia, ARIA, SM4 | 1.1 to 1.7 |
-| SHA-512 | 1.35 on Intel, 1.5 to 2.0 on AMD |
-| comparing buffers, encoding hex | 1.05 to 1.9, 1.6 to 2.0 |
+| encoding base64, Camellia, ARIA, SM4 | 1.1 to 1.55 |
+| SHA-512 | 1.35 on Intel, 1.5 to 2.0 on AMD; as machine code of our own (`crypto_sha.blood`) 0.9 to 0.95 |
+| comparing buffers, `indexOf` of buffers and strings, encoding hex | 1.05 to 2.0; since they take 16 bytes at a time, 0.85 to 1.2 |
+| gzip, which looks for equal bytes | 1.0; since then 0.7 to 0.8 |
 
 What the compiler adds from elsewhere must be as old: conversions of half-precision numbers came from the `libgcc` of the building system, which some systems build for v3, so they are our own (`half_bits`, `half_value`).
 `tools/cputest.sh` looks at all instructions of the binary, and starts it on an emulated Nehalem.
