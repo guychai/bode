@@ -19,7 +19,7 @@ const makers = () => {
   const over = new Function('v', 'let s = 0; for (const x of v) s += Number(x); return s;');
   const names = new Function('v', 'let s = ""; for (const k in v) if (Object.prototype.hasOwnProperty.call(v, k)) s += k; return s.length;');
   const outside = new Function('v', 'n', 'let s = 0; for (let i = 0; i < n; i++) { if (v[i] === undefined) s++; if (i in v) s += 10; if (Object.hasOwn(v, i)) s += 1000; } return s;');
-  const during = new Function('v', 'at', 'f', 'let s = 0; for (let i = 0; i < 40; i++) { if (i === at) f(v); const x = v[i]; s = s * 3 % 65521 + (x === undefined ? 1 : Number(x) + 2); v[i] = x ?? 0; s += v.length + v.byteLength; } return s;');
+  const during = new Function('v', 'at', 'f', 'const zero = typeof v[0] === "bigint" ? 0n : 0; let s = 0; for (let i = 0; i < 40; i++) { if (i === at) f(v); const x = v[i]; s = s * 3 % 65521 + (x === undefined ? 1 : Number(x) + 2); v[i] = x ?? zero; s += v.length + v.byteLength; } return s;');
   return { sum, equal, put, over, names, outside, during };
 };
 const all = makers();
