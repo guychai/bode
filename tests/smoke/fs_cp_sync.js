@@ -45,9 +45,19 @@ async function each(name, make, options = {}, from = 's', to = 'd') {
   await each('folder below a link to itself', () => { file('s/a/b', '1'); fs.mkdirSync('d'); fs.symlinkSync('../s', 'd/l'); try { fs.cpSync('s', path.resolve('d/l/c')); } catch (e) { console.log(e.code); } });
   await each('times', () => { file('s/a', '1'); fs.chmodSync('s/a', 0o444); fs.utimesSync('s/a', 1e9, 1e9); fs.utimesSync('s', 1e9, 1e9); }, { preserveTimestamps: true });
   console.log(fs.statSync('d').mtimeMs, fs.statSync('d/a').mtimeMs);
+  // Root may read and write everything, so these are not in the text of what is printed, which has to be the same in containers.
   if (process.getuid() !== 0) {
+    const lines = [], { log } = console;
+    console.log = (...what) => lines.push(what.join(' '));
     await each('may not be read', () => file('s/a', 'x', 0));
     await each('may not be written', () => { file('s/a', 'new'); file('d/a', 'old', 0o444); });
+    console.log = log;
+    require('assert').deepStrictEqual(lines, [
+      "may not be read sync: Error EACCES cp 13 d undefined | EACCES, Permission denied 'd'", '   ',
+      "may not be read promise: Error EACCES copyfile -13 d/a undefined | EACCES: permission denied, copyfile 'd/a'", '   ',
+      "may not be written sync: Error EACCES cp 13 d undefined | EACCES, Permission denied 'd'", '   d/a:444=old',
+      'may not be written promise: undefined', '   d/a:644=new',
+    ]);
   }
   process.chdir('/');
   fs.rmSync(base, { recursive: true, force: true });

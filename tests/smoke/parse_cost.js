@@ -15,6 +15,12 @@ for (const mode of ['', '"use strict";']) for (const [name, make] of Object.entr
   const short = cost(text), long = cost(text + tail);
   if (long > 4 * (short + empty) + 60) { bad++; console.log(`${mode} ${name}: ${long.toFixed()} ms with a comment behind it, ${short.toFixed()} without, ${empty.toFixed()} for the comment`); }
 }
+// functions that are called at once, each with a name of its own: four times as many of them take four times as long, not sixteen times
+const fresh = { inside: (i) => `(() => { x = () => { q${i}; }; })();`, declared: (i) => `(() => { let q${i}; })();`, called: (i) => `(function (a) { x = function q${i}() { return a; }; })();`, property: (i) => `(() => { x.q${i} = () => {}; })();`, private: (i) => `(() => { class C { #q${i}; } })();` };
+for (const [name, make] of Object.entries(fresh)) {
+  const [few, many] = [4000, 16000].map((n) => cost(`var x;\n${Array.from({ length: n }, (_, i) => make(i)).join('\n')}`));
+  if (many > 8 * few + 60) { bad++; console.log(`names ${name}: ${many.toFixed()} ms for 16000 functions, ${few.toFixed()} for 4000`); }
+}
 // a file of some MB with all of that takes about twice the time of its half to load and to run. (Not where a collection is forced every so many allocations: each costs what the heap has,
 // so that twice the program takes four times as long, whatever the parser does.)
 const forced = /^(always|dead|\d)/.test(process.env.BODE_GC ?? '');
