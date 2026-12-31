@@ -44,7 +44,9 @@ Pre-alpha: do not run anything important on it.
 
 ## Build
 
-[mise](https://mise.jdx.dev) installs the versions of Blood and Node that `mise.toml` names; without it, any Blood of that version will do.
+On Linux (x86-64) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
+older ones cannot read the profile that bode is built by, and `tools/build.sh` does without it then and says so. [mise](https://mise.jdx.dev) installs the versions of Blood and
+Node that `mise.toml` names; without it, any Blood of that version will do.
 
 ```sh
 mise trust && mise install && eval "$(mise env -s bash)"
@@ -77,7 +79,7 @@ They are expected in `third_party/node/test`, a checkout of Node v26.15.1.
 
 ## License and credits
 
-bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data;
+bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data and Mozilla's root certificates;
 the terms of these are in [NOTICE](NOTICE).
 
 Created in [T3 Code](https://t3.codes).

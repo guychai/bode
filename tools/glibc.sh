@@ -7,7 +7,7 @@ set -e
 from=$(cd "$(dirname "$0")/glibc" && pwd)
 mkdir -p "$1"
 dir=$(cd "$1" && pwd)
-clang=$(command -v clang)
+clang=$(command -v clang) || { echo "tools/glibc.sh: bode is linked with clang, which is not installed (README.md, \"Build\")" >&2; exit 1; }
 "$clang" -c "$from/start.s" -o "$dir/Scrt1.o"
 for lib in libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libgcc_s.so.1; do
   # each name is a function that does nothing; the versions come from a script for the linker
