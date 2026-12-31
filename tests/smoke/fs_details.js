@@ -5,6 +5,7 @@ const fs = require('fs'), fsp = fs.promises, os = require('os'), path = require(
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'details-'));
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 process.chdir(dir);
+process.umask(0o022);
 const show = (v) => (v instanceof Error ? `${v.name} [${v.code}] ${v.message.replaceAll(process.cwd(), '.')}` : Buffer.isBuffer(v) ? `buffer of ${v.length}` : v && v.dev !== undefined ? v.constructor.name : JSON.stringify(v) ?? String(v));
 const lines = [];
 const now = (name, f) => { let r; try { r = show(f()); } catch (e) { r = `throws ${show(e)}`; } lines.push(`${name}: ${r}`); };
@@ -83,5 +84,18 @@ const promised = (name, p) => p.then((v) => lines.push(`${name}: ${show(v)}`), (
   await h.close();
   now('streams', () => [Reflect.ownKeys(fs.ReadStream.prototype), Reflect.ownKeys(fs.WriteStream.prototype)]);
   now('autoClose', () => { fs.WriteStream.prototype.autoClose = 1; });
+  { // options that an object has from its class or prototype
+    class Options { get encoding() { return 'latin1'; } get flag() { return 'a'; } get mode() { return 0o600; } get recursive() { return true; } }
+    for (const [name, o] of [['a class', new Options()], ['a prototype', Object.create({ encoding: 'latin1', flag: 'a', mode: 0o600, recursive: true })]]) {
+      for (const f of ['writeFile', 'appendFile']) {
+        fs[`${f}Sync`]('inherited', '\u00e9', o); fs[`${f}Sync`]('inherited', '\u00e9', o); await fsp[f]('inherited', '\u00e9', o);
+        now(`${f}, options of ${name}`, () => [fs.readFileSync('inherited', 'hex'), fs.statSync('inherited').mode & 0o777]);
+        fs.unlinkSync('inherited');
+      }
+      fs.mkdirSync('tree/below', { recursive: true });
+      const found = await fsp.readdir('.', o);
+      now(`readdir, options of ${name}`, () => [found.includes('tree'), found.includes('tree/below'), fs.readdirSync('.', o).includes('tree/below')]);
+    }
+  }
   console.log(lines.join('\n'));
 })();
