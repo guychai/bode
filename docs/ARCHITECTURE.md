@@ -210,6 +210,11 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
   parser agrees that they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With
   `BODE_DEV_LIB` all is parsed. An error in a library function therefore only shows when it is called.
+  Tried, and not worth it: keeping the trees until functions are no longer compiled from them (to parse functions again costs 15 to 50 ms in large programs, the trees 5 % more memory
+  and as much time); a parser that only skips functions (V8's reads 100 to 180 MB/s, at most 1.6 times as much as ours, which builds the whole tree); looking up the names of a
+  file sixteen at a time, so that the processor fetches them together (0.1 %).
+- **Loading files** costs more in the loader's own JavaScript than in the system: `node_paths.blood` normalizes paths and turns them into file URLs, and what is there is asked once while
+  the outermost `require` runs (`known` in `cjs/loader.js`), as in Node. All system calls of loading jsdom's 1100 files take 2 % of its time.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
   Buffers in one system call). Each does the usual case and otherwise says that it did not: the
@@ -1709,6 +1714,9 @@ share a register (`part_held`), as they may differ on another path. Every store 
 property has to go through `store_prop` or `store_heap`, which see to it. A store to one property number says nothing about the others, as two objects never share a place, so
 only what is known of the same number ends.
 Variables of scopes have the same two facts, `CA_VAR_NUM` and `CA_VAR_DBL` (`store_var`): one scope may be known by several names, so a store ends what is known of all variables with that number.
+A small function that is made part of its caller names its scopes from there, by levels of calls (`Jc.scope_id`). If its closure was made in a scope of the caller (`CA_FROM`: just made there, or
+compared before the call, `jit_find_scope`), both use the caller's name, so `const add = (x) => { sum += x; }` in a loop keeps `sum` in a register over all rounds. That look is only made in loops, and
+only for functions that read or write such variables (`JitFun.vars`). A sum of 32 bits that goes into a variable is compared there, once, so that the next round finds an integer of 32 bits.
 
 **Objects in properties** (`CA_HAS`). `this._writableState` is read again in each function that a chunk goes through. That property number `v` of an object is the object with
 identity `is` stays known like an integer does, and what is known of that object (its shape, its integers) holds for the property without another look. Where paths meet, such names are lost last.

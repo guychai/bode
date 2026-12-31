@@ -184,7 +184,7 @@ const seeds = Array.from({ length: Math.ceil(o.count / BATCH) }, (_, i) => o.see
 async function worker() {
   for (let seed; Date.now() < end && (seed = seeds.shift()) !== undefined;) {
     const node = await ask(engines[0], `${seed}`);
-    if (node.end) { late++; continue; }
+    if (node.end) { late++; slow.push(`${seed}:${node.lines.length} Node`); continue; }
     const mine = [];
     for (const e of engines.slice(1)) { mine.push(await ask(e, `${seed}`)); if (mine.at(-1).end === 'late') break; }
     if (mine.at(-1).end === 'late') { late++; slow.push(`${seed}:${mine.at(-1).lines.length} ${engines[mine.length][0]}`); continue; }
