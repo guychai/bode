@@ -349,9 +349,9 @@ pub struct JitState {
     known: Map<u32, u32> = Map.new()
     /// Of those, the ones that are gone: no other function gets their numbers as long as there is that code.
     withheld: Set<u32> = Set.new()
-    /// Shapes that versions and ways expect of objects (`Jc.add_fact`). Those that the code itself has are found by looking through it: `jit_keep_shapes`.
+    /// Shapes that the code has, and that versions and ways expect of objects: `Jc.knows`.
     shapes: Set<u32> = Set.new()
-    /// By shape: whether the code has it, up to `looked`.
+    /// By shape: whether something in the code looks like it, up to `looked`.
     coded: Vec<bool> = []
     looked: u64 = 0
     /// Bytes of code of functions that are gone.
@@ -631,15 +631,17 @@ pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) needs { Io } {
         if vm.jit.funs[i].realm != id { k += 1; continue }
         if vm.jit.foreign.try_pop() is .Some(last) && k < vm.jit.foreign.len() { vm.jit.foreign[k] = last }
         let proto = vm.jit.funs[i].proto
+        vm.jit_is_gone(i)
+        // (another realm may have it by now, with code of its own)
         if (vm.jit.fun_of.lookup(proto) ?? NONE) != i.to_u32() { continue }
         vm.jit.fun_of.remove(proto)
-        vm.jit_is_gone(i)
         vm.jit_shut_door(proto)
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_ENTRY] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_ARRIVE] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_BEGIN] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_HEAT] = 0
     }
+    vm.jit_drops_dead()
 }
 
 /// Functions were freed, and their numbers may be given to others. Their own machine code is not entered again; if that of another function
@@ -664,23 +666,32 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
         if by == NONE || !vm.scripts[by.to_u64()].dead { let _ = vm.jit.withheld.insert(p) }
     }
     if vm.jit.withheld.len() > WITHHELD_MOST { vm.jit_outdate("functions that are gone") }
-    if vm.jit.dead > DEAD_MOST && vm.jit.dead > vm.jit.used / 2 { vm.jit_outdate("most of it is of functions that are gone") }
+    vm.jit_drops_dead()
 }
 const WITHHELD_MOST: u64 = 2000
 /// So many bytes of code that nobody can enter again are worth it to drop all, when they are most of it.
-const DEAD_MOST: u64 = 0x400000
+const DEAD_MOST: u64 = 0x100000
+
+/// Drops all machine code if most of it is dead.
+priv fn Vm.jit_drops_dead(mut vm: Vm) {
+    if vm.jit.dead > DEAD_MOST && vm.jit.dead > vm.jit.used / 2 { vm.jit_outdate("most of it is of functions that are gone") }
+}
 
 /// Function `fun` of `vm.jit.funs`, or its realm, was freed.
 priv fn Vm.jit_is_gone(mut vm: Vm, fun: u64) { vm.jit.dead += vm.jit.funs[fun].bytes; vm.jit.funs[fun].bytes = 0 }
 
-/// Unused shapes are about to be let go: tells `live` of those that machine code knows. It compares shapes, and gives them to objects, as numbers of 32 bits in its
-/// instructions, so whatever looks like one there is one, at any byte; a few too many do no harm. The tables that it looks shapes up in are emptied.
-pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) needs { Io } {
-    if vm.jit.room == 0 { return }
-    // (the first ones may be written as one byte)
-    for s in 2..std.num.min(live.len(), 128) { vm.keep_shape(mut live, s) }
-    for s in vm.jit.shapes.items_view() { if s.to_u64() < live.len() { vm.keep_shape(mut live, s.to_u64()) } }
-    // (code is only added, and what it had last time is still a shape: only what is new is looked through)
+/// Unused shapes are about to be let go. Tells `live` of those that machine code knows (`Jc.knows`), unless they begin with a prototype that is gone or are of a single
+/// object that is: no object will ever have one of these again. True in the answer is every shape whose number may not go to another one: those, and whatever looks
+/// like one in the code, at any byte, in case that somebody forgot to tell. (Shapes that were only found there do not stay themselves: most are no shapes at all, and each
+/// kept a chain of others, so that new ones got higher numbers, of which again some were found.) The tables that code looks shapes up in are emptied.
+pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) -> Vec<bool> needs { Io } {
+    if vm.jit.room == 0 { return [] }
+    let gone: Vec<bool> = Vec.filled(live.len(), false)
+    for (key, to) in vm.shapes.roots.entries() {
+        let p = key & 0xFFFFFFFF
+        if p != NONE.to_u64() && (!vm.is_marked(p) || vm.objs[p].kind is .Free) { gone[place(to)] = true }
+    }
+    // (code is only added, and the numbers that it had last time still stand for the same: only what is new is looked through)
     let seen = std.mem.replace(mut vm.jit.coded, [])
     if vm.jit.looked > vm.jit.used { vm.jit.looked = vm.jit.used }
     if seen.len() < live.len() { seen.append_copy(Vec.filled(live.len() - seen.len(), false)) }
@@ -690,10 +701,26 @@ pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) needs { Io } {
         if s < live.len() { seen[s] = true }
         at += 1
     }
-    for s in 2..live.len() { if seen[s] { vm.keep_shape(mut live, s) } }
-    vm.jit.coded = seen
+    // (the first ones may be written as one byte)
+    for s in 2..std.num.min(live.len(), 128) { seen[s] = true }
+    for x in vm.jit.shapes.items_view() {
+        let s = place(x)
+        if s >= live.len() { continue }
+        seen[s] = true
+        if live[s] || vm.shapes.info[s].own { continue }
+        let r = s
+        loop {
+            let f = place(vm.shapes.info[r].from)
+            // (the first of a chain came from itself, one that was let go from nothing)
+            if live[r] || gone[r] || f == r { break }
+            r = f
+        }
+        if !gone[r] { vm.keep_shape(mut live, s) }
+    }
+    vm.jit.coded = seen.clone()
     vm.jit.looked = vm.jit.used
     if vm.jit.places.len() > 0 { vm.jit_clear_places() }
+    seen
 }
 
 /// Machine code `c` compares the number of function `proto`.

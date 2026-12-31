@@ -2539,10 +2539,11 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 **When to start over.** Code that relies on `vm.epoch` (`JitFun.relies`) is forgotten when it finds that this has advanced; other code stays. A function is never given up for that: after
 `AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
 When a script is gone, the numbers of its functions go to others. A number that machine code of a living script has in it (`vm.jit.known`) is withheld (`vm.jit.withheld`) and not given again until all machine code
-goes; only when `WITHHELD_MOST` wait does it go for that. It also goes when most of it, and 4 MB, is code of functions that are gone (`vm.jit.dead`). `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
-Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`), and their numbers are used again. Those that machine code knows stay (`jit_keep_shapes`): numbers in its instructions are found
-by looking at every byte of what is new in it since the last time, and what versions and ways expect is noted by `add_fact`. So machine code must have the number of a shape as 32 bits in one piece, and whoever keeps shapes elsewhere for
-machine code has to empty that in `trim_shapes`. `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
+goes; only when `WITHHELD_MOST` wait does it go for that. It also goes when most of it, and 1 MB, is code of functions that are gone, or of realms that are (`vm.jit.dead`). `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
+Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`) or 500 contexts are gone, and their numbers are used again. Those that machine code has stay whole (`jit_keep_shapes`): whoever
+writes a shape into code calls `Jc.knows`, or adds a fact with it. Not those that begin with a prototype that is gone, as no object can get one again: of these only the numbers wait until the code goes, and so
+does every number that looks like one in the bytes of the code. (To keep those shapes as well made memory grow with each context: most are no shapes at all.) Whoever keeps shapes in a table for machine code has to
+empty that in `trim_shapes`. `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
