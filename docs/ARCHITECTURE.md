@@ -200,7 +200,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
   `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
-- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`FnState.mark`, `Compiler.at_mark`):
+- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`Compiler.mark`, `Compiler.at_mark`):
   `x = [1, nope()]` at the statement, `f(1).x(nope())` at `x`. Behind a call, a property is reported at its dot. `tests/smoke/error_positions.js` has 420 of them.
 - **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
   of it. The others stay in place, so jump targets and positions keep their meaning.
@@ -1503,8 +1503,14 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   which is put over an instruction of `vm.code`: at a breakpoint, or, for a step, where the frames on the stack go on.
   The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes beside the code of
   programs, as packed bytes (`Notes`), since hardly anybody ever asks; it adds no instructions.
-- **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
-  `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
+- **Stops are where V8 has them**: statements, calls and returns. V8 gives the place of a statement to its first instruction that does something, and to read a
+  variable in a register is nothing yet: `return a.x` stops at `x`, and `return b` behind `const b = f()` nowhere, as the value is there already. `src/debug_places.blood` works
+  that out from the finished code (`Vm.exact_stops`) once a debugger asks for a function, and leaves out what cannot be reached; compiling knows nothing of it. An
+  instruction that V8 does not have, or has in another order, needs a look there. `resolve` in `debugger.js` says to which place a breakpoint goes: V8 goes by the order of
+  the code, not of the source. `tests/smoke/debug_places.js` compares both, and steps. What differs still: constructors that a class gets without having written one, and
+  fields with constant values, have a stop in V8; one behind `try { return … } finally { … }` that is never reached has none; nor have several `X.prototype.y = …` in a row, which
+  V8 makes one of; and a variable that a class within its function reads in its head counts as shared. A step into loses its way in V8 behind a return that `finally` holds
+  up and behind `yield*`, so that it skips what follows; here it goes on. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
   into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
 - **Exceptions**: whether one is caught is read off the handlers on the stack. Functions of the library that catch only to
   report what a program did not are listed as `reporters` by their modules, and do not count.
