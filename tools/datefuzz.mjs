@@ -9,31 +9,24 @@
 //
 // Not tried, as bode goes by the standard there (docs/ARCHITECTURE.md): Chinese and Korean dates but for the years 2031 to 2050, as Node's Intl has other days
 // than its Temporal in some years, objects of Temporal before 1582, and what `standard()` takes out.
-import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import path from 'node:path';
+import { compare, dice, print } from './localefuzz.mjs';
 
 const CALENDARS = [undefined, 'buddhist', 'chinese', 'coptic', 'dangi', 'ethioaa', 'ethiopic', 'gregory', 'hebrew', 'indian', 'islamic-civil', 'islamic-tbla', 'islamic-umalqura', 'iso8601', 'japanese', 'persian', 'roc'];
 const USUAL = [{}, { dateStyle: 'full', timeStyle: 'full' }, { dateStyle: 'long' }, { dateStyle: 'medium', timeStyle: 'short' }, { dateStyle: 'short' }, { year: 'numeric', month: '2-digit', day: '2-digit' }, { month: 'short', day: 'numeric', hour: 'numeric' },
   { era: 'short' }, { weekday: 'short', hour: '2-digit', minute: '2-digit', dayPeriod: 'short' }, { year: '2-digit', month: 'long' }, { month: 'numeric', day: 'numeric' }, { minute: 'numeric', fractionalSecondDigits: 2 }, { year: 'numeric', month: 'narrow', day: 'numeric', weekday: 'narrow' }];
-const ZONES = ['UTC', 'America/New_York', 'Asia/Kolkata', 'Europe/Berlin', '+05:30'], CYCLES = ['h11', 'h12', 'h23', 'h24'], names = ['long', 'short', 'narrow'], digits = ['numeric', '2-digit'];
+const ZONES = ['UTC', 'America/New_York', 'Asia/Kolkata', 'Europe/Berlin', '+05:30'], ALL_ZONES = Intl.supportedValuesOf('timeZone'), CYCLES = ['h11', 'h12', 'h23', 'h24'], names = ['long', 'short', 'narrow'], digits = ['numeric', '2-digit'];
 
-function dice(seed) {
-  let s = seed | 0;
-  const below = (n) => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % n; };
-  return { below, of: (list) => list[below(list.length)] };
-}
 /** Random options. Each field is there once in `often`, on average. */
 function options({ below, of }) {
   const o = {}, maybe = (name, values, often) => { if (below(often) === 0) o[name] = of(values); };
   if (below(4) === 0) for (const name of ['dateStyle', 'timeStyle']) maybe(name, ['full', 'long', 'medium', 'short'], 2);
   else {
     maybe('weekday', names, 4); maybe('era', names, 8); maybe('year', digits, 2); maybe('month', [...digits, ...names], 2); maybe('day', digits, 2); maybe('dayPeriod', names, 8);
-    maybe('hour', digits, 3); maybe('minute', digits, 3); maybe('second', digits, 4); maybe('fractionalSecondDigits', [1, 2, 3], 9); maybe('timeZoneName', ['short', 'long', 'shortOffset', 'longOffset'], 9);
+    maybe('hour', digits, 3); maybe('minute', digits, 3); maybe('second', digits, 4); maybe('fractionalSecondDigits', [1, 2, 3], 9); maybe('timeZoneName', ['short', 'long', 'shortOffset', 'longOffset', 'shortGeneric', 'longGeneric'], 4);
   }
   maybe('hour12', [true, false], 6); maybe('hourCycle', CYCLES, 6); maybe('calendar', CALENDARS.slice(1), 2); maybe('numberingSystem', ['latn', 'deva', 'hanidec', 'thai'], 20);
-  o.timeZone = of(ZONES);
+  o.timeZone = of(o.timeZoneName !== undefined && below(3) ? ALL_ZONES : ZONES);
   return o;
 }
 const isStyled = (o) => o.dateStyle !== undefined || o.timeStyle !== undefined;
@@ -51,7 +44,6 @@ const lacking = ({ dateStyle, timeStyle }) => { const zoned = timeStyle === 'ful
 const isLunar = (calendar) => calendar === 'chinese' || calendar === 'dangi';
 /** Prints a line for each format, from the one numbered `from`. */
 function child(locales, seed, count, from) {
-  const print = (n, what, result) => console.log(`${n} ${what} => ${JSON.stringify(result)}`.replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
   for (let n = from; n < locales.length * USUAL.length; n++) {
     const locale = locales[Math.floor(n / USUAL.length)], calendar = CALENDARS[(n + seed) % CALENDARS.length], o = { ...USUAL[n % USUAL.length], calendar, timeZone: 'UTC' }, f = new Intl.DateTimeFormat(locale, o);
     print(n, `${locale} ${JSON.stringify(o)}`, [f.format(1709219045000), f.format(1.001e12), f.formatRange(1.7e12, 1.7051e12), f.resolvedOptions()]);
@@ -78,50 +70,4 @@ function child(locales, seed, count, from) {
   }
 }
 
-const args = process.argv.slice(2);
-if (args[0] === '--child') { child(args[4].split(','), +args[1], +args[2], +args[3]); process.exit(0); }
-
-const o = { count: 20000, seed: 1, bin: './bode', node: process.execPath, jobs: 2, show: 20 }, wanted = [];
-for (let i = 0; i < args.length; i++) {
-  if (!args[i].startsWith('--')) { wanted.push(args[i]); continue; }
-  const name = args[i].slice(2);
-  if (!Object.hasOwn(o, name)) throw new Error(`unknown option ${args[i]}`);
-  o[name] = typeof o[name] === 'number' ? +args[++i] : args[++i];
-}
-const run = (bin, locales, seed, count, from) => new Promise((resolve) => {
-  const p = spawn(path.resolve(bin), [fileURLToPath(import.meta.url), '--child', seed, count, from, locales.join(',')], { stdio: ['ignore', 'pipe', 'pipe'] }), out = [], err = [];
-  p.stdout.on('data', (d) => out.push(d)); p.stderr.on('data', (d) => err.push(d));
-  p.on('close', (code, signal) => resolve({ lines: Buffer.concat(out).toString().split('\n').slice(0, -1), failed: code === 0 ? undefined : `${signal ?? code} ${Buffer.concat(err).toString().trim().split('\n').slice(0, 5).join(' ')}` }));
-});
-function allLocales() {
-  const module = { exports: {} };
-  new Function('module', readFileSync(new URL('../lib/internal/intl/shared.js', import.meta.url), 'utf8'))(module);
-  return module.exports.locales.split('|').flatMap((line) => { const [language, ...rest] = line.split(' '); return [language, ...rest.map((r) => `${language}-${r}`)]; });
-}
-const locales = wanted.length ? wanted : allLocales(), blocks = [], SIZE = 40;
-for (let i = 0; i < locales.length; i += SIZE) blocks.push(locales.slice(i, i + SIZE));
-let tried = 0, different = 0, crashes = 0;
-await Promise.all(Array.from({ length: o.jobs }, async () => {
-  for (let block; (block = blocks.pop()) !== undefined;) {
-    const seed = o.seed + blocks.length, count = Math.ceil(o.count / Math.ceil(locales.length / SIZE)), total = block.length * USUAL.length + count, ours = await run(o.bin, block, seed, count, 0), theirs = [];
-    // V8 stops the process on a few patterns that lose the year; it goes on behind these
-    while (theirs.length < total) {
-      const { lines, failed } = await run(o.node, block, seed, count, theirs.length);
-      theirs.push(...lines);
-      if (failed === undefined) break;
-      if (!failed.startsWith('SIG')) throw new Error(`Node failed: ${failed}`);
-      theirs.push(undefined);
-      crashes++;
-    }
-    tried += theirs.length;
-    if (ours.failed !== undefined) { different++; console.log(`bode failed: ${ours.failed}, after ${ours.lines.at(-1)}`); }
-    for (let i = 0; i < ours.lines.length; i++) {
-      if (theirs[i] === undefined || theirs[i] === ours.lines[i]) continue;
-      if (different++ >= o.show) continue;
-      const at = theirs[i].indexOf(' => ');
-      console.log(`${theirs[i].slice(0, at)}\n  Node: ${theirs[i].slice(at + 4)}\n  bode: ${ours.lines[i].slice(at + 4)}`);
-    }
-  }
-}));
-console.log(`${tried} formats, ${different} different${crashes ? `, ${crashes} left out as they stop Node` : ''}`);
-process.exit(different ? 1 : 0);
+await compare(fileURLToPath(import.meta.url), USUAL.length, child);
