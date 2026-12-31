@@ -208,15 +208,18 @@ pub fn Conn.begin(mut c: Conn, d: u64, write: bool, exclusive: bool) needs { Sys
     if !was { let base = c.base(i); while c.bts[i].marks.len() < base + c.saves.len() { let _ = c.bts[i].mark() } }
 }
 
-/// Commits what all databases have changed: all of it or nothing.
+/// Commits what all databases have changed: all of it or nothing. If someone still reads one of them (BUSY) the transaction stays open; after any other
+/// error the files have what they had before.
 pub fn Conn.commit_all(mut c: Conn) needs { Sys } fails { SqlErr } {
     c.flush_fts_of(true)?
     let writing: Vec<u64> = []
     let files: Vec<u64> = []
     for d in 0..c.dbs.len() {
         let i = c.dbs[d].bt
-        if !c.bts[i].writing { continue }
-        writing.push(i)
+        if c.bts[i].writing { writing.push(i) }
+    }
+    for i in writing { c.bts[i].busy_ms = c.busy_ms; c.bts[i].shut_out()? }
+    for i in writing {
         if c.bts[i].auto_vacuum == 1 && c.bts[i].changed() { c.save_others(i, 0)?; let _ = c.bts[i].vacuum_free(0)? }
         if c.bts[i].journaled() { files.push(i) }
     }
@@ -245,16 +248,25 @@ pub fn Conn.commit_all(mut c: Conn) needs { Sys } fails { SqlErr } {
         try { c.bts[i].commit_write(super_name)? } catch {
             e => {
                 for k in writing { c.bts[k].rollback() }
-                if super_name != "" { let _ = os_unlink(super_name) }
+                // it stays as long as a journal needs it that could not be put back yet
+                if super_name != "" { drop_super(super_name) }
                 fail e
             },
         }
     }
-    if super_name != "" { let _ = os_unlink(super_name); os_sync_dir(super_name) }
-    // from here on it is committed; an error now can only leave work for the next one who opens the file
-    let bad: Option<SqlErr> = .None
-    for i in writing { try { c.bts[i].commit_finish()? } catch { e => bad = .Some(move e) } }
-    if move bad is .Some(e) { if super_name == "" { fail move e } }
+    if super_name != "" {
+        let _ = os_unlink(super_name)
+        os_sync_dir(super_name)
+        for i in writing { let _ = try c.bts[i].commit_finish(true) }
+        return
+    }
+    // the end of the only journal is what commits; if it cannot be removed the others go back too
+    for own in [true, false] {
+        for i in writing {
+            if files.contains(i) != own { continue }
+            try { c.bts[i].commit_finish(false)? } catch { e => { for k in writing { c.bts[k].rollback() }; fail e } }
+        }
+    }
 }
 fn hex_of(v: u64) -> str { let s: str = ""; let x = v; let d: [u8] = "0123456789ABCDEF"; let i: u64 = 7; loop { s.push_byte(d[(x >> (i * 4)) & 15]); if i == 0 { break }; i -= 1 }; s }
 

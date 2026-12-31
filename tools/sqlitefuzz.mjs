@@ -13,14 +13,15 @@
 // Kinds that need `strace` (tools/sqlite/crash.js). Afterwards both programs open the files, in turns: all has to be whole and as after the last commit:
 //   kill         the writer is killed exactly at its Nth write, sync, truncation or removal of a file
 //   power        what was not synced before a random moment is there or not, in pieces of 512 bytes, as after a loss of power. The writes are taken from a run of the writer
-// `--writer node` lets Node write in these two: it must do so without a fault, or the test is wrong.
+//   fail         some calls in a row, or one, end with an error (no room, a bad disk), and the writer goes on: each transaction is there or not, for it and for others
+// `--writer node` lets Node write in these three: it must do so without a fault, or the test is wrong.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'alters', 'kill', 'power'];
+const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'alters', 'kill', 'power', 'fail'];
 const option = (name, or) => { const i = args.indexOf(name); return i < 0 ? or : args.splice(i, 2)[1]; };
 const count = +option('--count', 100), first = +option('--seed', 1) % 1e9, bode = path.resolve(option('--bin', path.join(HERE, '../bode'))), jobs = +option('--jobs', 2), show = +option('--show', 3), writer = option('--writer', 'bode') === 'node' ? process.execPath : bode;
 for (const k of args) if (!known.includes(k)) { console.error(`no such kind: ${k}`); process.exit(2); }
@@ -115,11 +116,28 @@ async function power(seed, dir) {
   }
 }
 
+const CALLS = { 'pwrite64': 500, 'fsync,fdatasync': 50, 'ftruncate': 10, 'unlink': 8, 'openat': 25, 'pread64': 120, [CHANGES]: 500 };
+let failed = 0;
+// (with a journal in memory Node loses the database too if putting back fails as well, and does not keep two files together: there it is always one error, and one file)
+async function fail(seed, dir) {
+  let x = seed * 48271 % 2147483647 || 1; const rnd = (n) => (x = x * 48271 % 2147483647) % n; rnd(2);
+  const mode = [...MODES, 'MEMORY'][seed % 5], calls = Object.keys(CALLS)[rnd(7)], nth = 1 + rnd(CALLS[calls]), error = calls.startsWith('pwrite64') && rnd(2) ? 'ENOSPC' : 'EIO'; fs.mkdirSync(dir, { recursive: true });
+  await run(process.execPath, [crash, 'new', dir, mode, seed]);
+  // now and then also in the temporary files, which have no name
+  const only = calls === 'pwrite64' && rnd(3) === 0 ? [] : ['a.db', 'a.db-journal', 'a.db-wal', 'b.db', 'b.db-journal'].flatMap((f) => ['-P', path.join(dir, f)]), when = `${nth}..${nth + (seed % 5 === 4 ? 0 : [0, 0, 2, 5][rnd(4)])}`;
+  const r = await run('strace', ['-f', '-qq', '-o', '/dev/null', ...only, '-e', `trace=${calls}`, '-e', `inject=${calls}:error=${error}:when=${when}`, writer, crash, 'go-on', dir, mode, seed]);
+  let said; try { said = JSON.parse(r.out); } catch { said = { bad: [r.err.slice(-600) || r.signal], log: [] }; }
+  if (said.errors) failed++;
+  if (!said.bad.length) { const l = await run(process.execPath, [crash, 'look', dir, '0']), both = !/WAL|MEMORY/.test(mode) && (seed >> 2) % 2 === 0; if (JSON.parse(l.out).slice(0, both ? 2 : 1).some((f) => f.whole !== 'ok' || !said.may.includes(f.n))) said.bad.push(`Node finds ${l.out.trim()}, may be ${said.may}`); }
+  if (said.bad.length) report(`fail, seed ${seed}, ${mode}, ${error} for ${calls} ${when}: ${said.bad[0]}\n  ${said.log.join('\n  ')}`);
+}
+
 const work = [];
 for (const kind of args.length ? args : known) {
-  if (kind === 'kill' || kind === 'power') { const n = Math.ceil(count / (kind === 'kill' ? 1 : 10)); for (let i = 0; i < n; i++) work.push((dir) => ({ kill, power })[kind](first + i, path.join(dir, kind))); }
+  if (['kill', 'power', 'fail'].includes(kind)) { const n = Math.ceil(count / (kind === 'power' ? 10 : 1)); for (let i = 0; i < n; i++) work.push((dir) => ({ kill, power, fail })[kind](first + i, path.join(dir, kind))); }
   else for (let i = 0; i < count; i += 10) work.push((dir) => compare(kind, Array.from({ length: Math.min(10, count - i) }, (_, j) => first + i + j), path.join(dir, kind)));
 }
 try { await Promise.all(Array.from({ length: jobs }, async (_, i) => { while (work.length) await work.shift()(path.join(tmp, `${i}`)); })); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+if (failed) console.log(`fail: an error reached ${failed} programs`);
 console.log(`${args.length ? args.join(', ') : 'all kinds'}: ${count} of each, ${bad ? `${bad} wrong` : 'none wrong'} (--seed ${first})`);
 process.exitCode = bad ? 1 : 0;
