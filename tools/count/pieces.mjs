@@ -1,24 +1,15 @@
 // What making machine code consists of: BODE_JIT=time and BODE_JIT=ran of a bode that counts.   node tools/count/pieces.mjs tsc babel eslint webpack small
 // `small`: 20,000 functions with a branch that is taken once, late. `tail`: the same, with 40 more statements behind the branch.
 import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
-const ROOT = path.resolve(import.meta.dirname, '../..'), DIR = path.join(ROOT, 'third_party/packages'), sum = (l, f) => l.reduce((s, m) => s + f(m), 0);
+import { program, DIR, ROOT } from './programs.mjs';
+const sum = (l, f) => l.reduce((s, m) => s + f(m), 0);
 const F = ['at', 'took', 'install', 'bytes', 'kind', 'proto', 'pc', 'ran', 'faults', 'ops', 'exits', 'p0', 'p1', 'p2', 'p3'];
-const synthetic = (tail) => `const N = 20000, fs = []; for (let i = 0; i < N; i++) fs.push(new Function('a', 'b', 'let c = a + b; if (a > ' + (1000 + i) + ') { c = c * 2 + a; } ${tail} return c;'));
-let s = 0; for (const f of fs) { for (let k = 0; k < 400; k++) s += f(k, 1); } for (const f of fs) s += f(1e6, 1); console.log(s);`;
-function program(what) {
-  if (what === 'small' || what === 'tail') { const f = `/tmp/${what}.cjs`; fs.writeFileSync(f, synthetic(what === 'tail' ? 'c = c + a * 3; c = c - b; '.repeat(20) : '')); return [f]; }
-  if (what === 'webpack') {
-    fs.writeFileSync('/tmp/wp.cjs', `const r = require('module').createRequire(${JSON.stringify(path.join(DIR, 'node_modules/x.js'))}); const webpack = r('webpack');
-      webpack({ mode: 'production', context: ${JSON.stringify(DIR)}, entry: { a: r.resolve('moment/moment.js'), b: r.resolve('lodash/lodash.js'), c: r.resolve('immutable/dist/immutable.js') }, output: { path: '/tmp/wpout' }, optimization: { minimize: false } }, (e, s) => { console.log(e ?? s.compilation.errors.length, s?.compilation.modules.size); });`);
-    return ['/tmp/wp.cjs'];
-  }
-  return [path.join(ROOT, 'tools/profile/large.mjs'), what];
-}
+let covs = [];
 const run = (what, mode) => {
   const r = spawnSync(path.join(ROOT, 'bode'), program(what), { cwd: DIR, encoding: 'utf8', maxBuffer: 1 << 30, env: { ...process.env, BODE_JIT: mode, NODE_DISABLE_COMPILE_CACHE: '1' } });
-  if (r.status !== 0) console.log(what, mode, r.status, r.signal, r.stderr.replace(/^made .*\n/gm, '').slice(-800));
+  if (r.status !== 0) console.log(what, mode, r.status, r.signal, r.stderr.replace(/^(made|cov) .*\n/gm, '').slice(-800));
+  covs = [...r.stderr.matchAll(/^cov (.*)$/gm)].map((m) => m[1].split(' ').map(Number));
   return [...r.stderr.matchAll(/^made (.*)$/gm)].map((m) => { const w = m[1].split(' '), o = {}; F.forEach((f, i) => { o[f] = Number(w[i]); }); o.cov = w[15] === '-' ? [] : w[15].split(',').slice(0, 20).map(Number); o.about = w[16]; o.name = w.slice(17).join(' '); return o; });
 };
 const us = (n) => (n / 1000).toFixed(1), pc = (a, b) => `${(100 * a / b).toFixed(0)}%`;
@@ -59,7 +50,17 @@ for (const what of process.argv.slice(2)) {
   const turns = new Map(); for (const m of l) if (m.kind === 2) { const w = m.about.split('/'), k = `${w[2]}/${w[5]}/${w[1]}`; turns.set(k, `${turns.get(k) ?? ''}${w[0]} `); }
   const by = new Map(); for (const [k, v] of turns) if (v.split(' ').length > 2) { const x = `${k.split('/')[2]}: ${v}`; by.set(x, (by.get(x) ?? 0) + 1); }
   console.log(`  reasons in turn at places with several: ${[...by].sort((a, b) => b[1] - a[1]).slice(0, 25).map(([k, n]) => `${k}x${n}`).join(', ')}`);
+  // what a piece takes, by least squares over all ways and pieces after exits: one, for each instruction, each exit, each 100 bytes, each page fault
+  { const k = l.filter((m) => m.kind === 2 || m.kind === 6), X = k.map((m) => [1, m.ops, m.exits, m.bytes / 100, m.faults]), n = 5, A = Array.from({ length: n }, () => Array(n + 1).fill(0));
+    k.forEach((m, i) => { for (let a = 0; a < n; a++) { for (let b = 0; b < n; b++) A[a][b] += X[i][a] * X[i][b]; A[a][n] += X[i][a] * m.took / 1000; } });
+    for (let a = 0; a < n; a++) { const p = A[a][a]; for (let b = a; b <= n; b++) A[a][b] /= p; for (let c = 0; c < n; c++) if (c !== a) { const q = A[c][a]; for (let b = a; b <= n; b++) A[c][b] -= q * A[a][b]; } }
+    console.log(`  fitted, us: a piece ${A[0][n].toFixed(2)}, an instruction ${A[1][n].toFixed(3)}, an exit ${A[2][n].toFixed(3)}, 100 bytes ${A[3][n].toFixed(3)}, a page fault ${A[4][n].toFixed(2)}; all faults ${(sum(l, (m) => m.faults) * A[4][n] / 1000).toFixed(0)} ms`); }
   const r = run(what, 'ran');
+  { // how often the same instruction was translated
+    const by = (key) => { const g = new Map(); for (const c of covs) { const x = key(c), e = g.get(x) ?? [0, 0]; e[0]++; e[1] += c[6]; g.set(x, e); } const nth = []; for (const [n, ran] of g.values()) for (let i = 1; i <= n; i++) { const b = i <= 4 ? i : i <= 8 ? 5 : i <= 16 ? 6 : i <= 32 ? 7 : 8; nth[b] = (nth[b] ?? 0) + 1; } return `${g.size} places, ${(covs.length / g.size).toFixed(2)} times each, ${[...g.values()].filter((e) => e[1] === 0).length} never ran; by n-th ${['', '1', '2', '3', '4', '5-8', '9-16', '17-32', '33-'].map((x, i) => (nth[i] ? `${x}: ${pc(nth[i], covs.length)}` : '')).filter(Boolean).join(', ')}`; };
+    console.log(`  translated ${covs.length} instructions: anywhere ${by((c) => c[1] * 1e6 + c[2])}`);
+    console.log(`    in the same copy of the function ${by((c) => `${c[1]}/${c[2]}/${c[3]}/${c[4]}`)}`);
+    const own = covs.filter((c) => c[4] === 0).length; console.log(`    in the function itself ${pc(own, covs.length)}`); }
   for (const kind of [0, 2, 6]) {
     const k = r.filter((m) => m.kind === kind); if (!k.length) continue;
     const t = Array(20).fill(0); for (const m of k) m.cov.forEach((x, i) => { t[i] += x; });
