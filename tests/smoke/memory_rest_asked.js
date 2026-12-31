@@ -23,13 +23,15 @@ if (process.argv[2] === 'server') {
     /** When the server does something although nobody asks; false if it never does, as Node. */
     const works = async (ms) => { await sleep(50); const had = ran(), end = performance.now() + ms; while (performance.now() < end) { if (ran() - had > 1) return true; await sleep(1); } return false; };
     await ask('w');
+    await sleep(50);
     const before = ran();
-    await sleep(4000);
+    // the first time all of it, until nothing was done for a while
+    if (await works(9000)) for (let had = -1; had !== ran();) { had = ran(); await sleep(700); }
     const whole = ran() - before;
     const waits = [];
     for (let i = 0; i < 5 && whole > 0; i++) {
       await ask('w');
-      if (!await works(5000)) break;
+      if (!await works(9000)) break;
       const [ms, again] = await ask('a');
       assert.strictEqual(again, sum);
       waits.push(ms);

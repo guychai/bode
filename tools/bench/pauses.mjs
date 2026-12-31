@@ -70,9 +70,11 @@ async function measure(bin, millions) {
   }
   const waits = [];
   for (let i = 0; i < o.tries; i++) {
-    const s = await burst(), at = await rests(s, known.get(millions) + 500);
+    // (when it begins depends on how long the last collection took)
+    const s = await burst(), at = await rests(s, known.get(millions) * (from === undefined ? 1 : 3) + 500);
     if (at !== undefined) await sleep(length * i / o.tries);
-    waits.push(await wait());
+    // (it did not rest this time, though it does)
+    if (at !== undefined || from === undefined) waits.push(await wait());
   }
   child.kill();
   await once(child, 'exit');
