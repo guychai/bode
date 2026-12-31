@@ -24,7 +24,7 @@ Pre-alpha: do not run anything important on it.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb, swc, onnxruntime and polars.
   `tools/suitetest.mjs` runs the test suites of some 180 packages themselves, of noble-curves only the quick part, as large BigInts are slower than in Node.
-  They end as with Node, except that one test of parse5 is too slow for its limit; what differs for a reason is in `tests/suites/stays.txt`.
+  They end as with Node; what differs for a reason is in `tests/suites/stays.txt`.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
@@ -51,6 +51,8 @@ mise trust && mise install && eval "$(mise env -s bash)"
 tools/build.sh       # produces ./bode
 ./bode file.js
 ```
+
+The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
 
 ## test262
 
