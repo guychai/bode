@@ -211,6 +211,43 @@ Even the last step leaves 1.4 GB: most of the memory is not garbage, and more co
 An object takes 96 bytes here, whatever it has, with room for three properties, and a list outside for more or for elements; in V8 it is 24 and 8 for each property. With 3.3 million living objects
 of 9.5 million places that is 914 MB. The notes about machine code are another 130 MB, for 53 MB of code; before they were packed (`jit_pack.blood`) it was 367 MB.
 
+## Other threads: counted, and not built for machine code
+
+What the main thread's time goes to, and what a helper could take from it at most (2026-12-30, `wip/shares`). Times by the clock in seconds, each the least of several runs (run
+52869600117). Shares of bode's main thread in %, from samples every 250 µs by the clock, eight rounds (run 52876268244, other machines).
+
+| Program | Node | CPU beyond its clock | Node, one thread | bode | machine code | marking | freeing, rest of collections | parser, byte code | system calls, memory | the program, all else | without machine code |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| load typescript | 0.17 | 0.00 | 0.18 | 0.19 | 1 | 1 | 2 | 77 | 5 | 14 | 0.19 |
+| load babel | 0.18 | 0.05 | 0.21 | 0.18 | 11 | 1 | 2 | 32 | 5 | 50 | 0.16 |
+| load jsdom | 0.44 | 0.10 | 0.54 | 0.47 | 11 | 2 | 3 | 42 | 4 | 39 | 0.42 |
+| load eslint | 0.10 | 0.01 | 0.12 | 0.10 | 4 | 1 | 2 | 44 | 5 | 44 | 0.10 |
+| jsdom | 0.63 | 0.13 | 0.75 | 0.62 | 10 | 2 | 3 | 45 | 3 | 36 | 0.56 |
+| css | 0.83 | 0.22 | 0.92 | 0.83 | 13 | 2 | 4 | 34 | 3 | 44 | 0.72 |
+| misc | 0.55 | 0.13 | 0.62 | 0.47 | 7 | 1 | 3 | 34 | 5 | 49 | 0.44 |
+| jest | 0.45 | 0.10 | 0.58 | 0.45 | 9 | 2 | 4 | 37 | 3 | 46 | 0.41 |
+| tsc | 0.72 | 0.77 | 1.14 | 0.96 | 17 | 4 | 2 | 12 | 2 | 63 | 0.80 |
+| large eslint | 0.98 | 0.97 | 1.45 | 1.21 | 20 | 4 | 3 | 8 | 1 | 64 | 0.97 |
+| large babel | 0.75 | 0.66 | 1.19 | 0.89 | 17 | 5 | 2 | 9 | 2 | 64 | 0.74 |
+| large prettier | 1.03 | 1.03 | 1.56 | 1.66 | 15 | 7 | 2 | 3 | 1 | 72 | 1.42 |
+| large tsc | 1.87 | 1.82 | 2.95 | 3.55 | 22 | 6 | 2 | 7 | 1 | 62 | 2.76 |
+| large serve | 4.90 | 1.90 | 6.10 | 4.81 | 11 | 4 | 7 | 3 | 17 | 59 | 4.30 |
+| webpack | 1.55 | 1.35 | 2.08 | 2.35 | | | | | | | |
+
+- **Node on one thread** (`--single-threaded`) is what bode's work compares with. bode is slower than that in large tsc, webpack, large prettier and the loading of TypeScript only. The rest of
+  the difference by the clock is what V8 does on other threads.
+- **webpack** waits for terser in a worker for 73 % of its time, so its shares say nothing. With terser on the main thread both take the same CPU time.
+- **The last column is a bound**, not a promise. Large tsc makes some 54,000 pieces of machine code, half of them in 11 µs or less by `BODE_JIT=time`, whose own clocks are more than 2 µs of that, and
+  most are ways that are made when they are first taken. To wake a thread costs about as much (an estimate). Whole functions and loops, which are large enough to be handed over, are 11 % of
+  that time, 2 to 3 % of the clock; with the pieces that are made after repeated exits it would be 8 %, before the copy of all that the compiler reads in the heap and the slower interpreter
+  meanwhile. So it was not built.
+- **The same work for each small way** is not to be had either. 20,000 functions with a branch that is taken once, late, cost 2.4 µs for each way, all in all: for the 28,000 ways of large tsc that is
+  0.07 s of 3. Such a way calls `malloc` never and copies 13 KB, of which `Jc`, 3.3 KB that move three times, is the most; all copying is 8 % of it. The rest is misses of the cache (the byte code
+  that is translated, the memory that is written to) and many small steps.
+- **Freeing in large serve**: 5 to 6 %, of which the sweep of texts and `free` of libc are the largest parts with 1 to 2 % each. What looked like twice as much were `read` and `write`, taken for
+  what an old address on the stack said.
+- **Marking**: less than 3 % of tsc, see "One thread marks" in ARCHITECTURE.md. **Parsing ahead**: see there too; it cost more CPU time than it saved by the clock.
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and

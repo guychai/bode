@@ -211,7 +211,7 @@ pub struct Deflater {
     level: i64 = 6
     strategy: i64 = 0
     wbits: u64 = 15
-    /// 2 * window size bytes: history, then lookahead
+    /// Up to 2 * window size bytes: history, then lookahead. This and `prev` grow with what comes, see `make_room`.
     win: Vec<u8> = []
     head: Vec<u16> = []
     prev: Vec<u16> = []
@@ -234,7 +234,6 @@ pub struct Deflater {
     dfreq: Vec<u32> = []
     bits: BitSink = BitSink {}
     out: Vec<u8> = []
-    fixed_codes: Vec<u16> = []
     /// level 0: how often the window moved without the hash table; 2 for more than once, or a new window
     moved: u8 = 0
 }
@@ -243,26 +242,89 @@ pub struct Deflater {
 priv enum DeflateStep { Waits, Block, Ended }
 
 pub fn Deflater.new(level: i64, wbits: u64, mem_level: u64, strategy: i64) -> Deflater {
-    let w = 1u64 << wbits
     let d = Deflater { level: if level < 0 { 6 } else { level }, strategy, wbits, hash_bits: std.num.max(mem_level + 7, 15), sym_limit: (1u64 << (mem_level + 6)) - 1 }
-    d.win = Vec.filled(2 * w + 8, 0u8)
     d.head = Vec.filled(1u64 << d.hash_bits, 0u16)
-    d.prev = Vec.filled(w, 0u16)
     d.clear_freqs()
-    d.fixed_codes = canonical_codes(fixed_lit_lengths().view_of())
     d
 }
 
-pub fn fixed_lit_lengths() -> Vec<u8> {
-    let v: Vec<u8> = Vec.filled(288, 8u8)
-    for i in 144..256u64 { v[i] = 9 }
-    for i in 256..280u64 { v[i] = 7 }
+/// Makes the window long enough for `n` bytes, at most twice its size, and some that are only read, and the chains for as many positions.
+/// A server has a stream for each WebSocket, and most of them only ever see short messages.
+@inline
+priv fn Deflater.make_room(mut d: Deflater, n: u64) { if d.win.len() < n + 8 { d.grow_window(n) } }
+@inline(never)
+priv fn Deflater.grow_window(mut d: Deflater, n: u64) {
+    let w = 1u64 << d.wbits
+    let size = std.num.max(n, std.num.min(2 * w, std.num.max(1024, 2 * d.win.len())))
+    let win: Vec<u8> = Vec.filled(size + 8, 0u8)
+    win.copy_from_slice(0, d.win.view_of(), 0, d.win.len())
+    d.win = win
+    if d.prev.len() < w {
+        let prev: Vec<u16> = Vec.filled(std.num.min(size, w), 0u16)
+        for i in 0..d.prev.len() { prev[i] = d.prev[i] }
+        d.prev = prev
+    }
+}
+
+// The fixed codes, which nearly all short messages have: lengths, and codes with their bits in the order in which they are written. Those of distances have five bits.
+priv const FIXED_LENGTHS: [u8; 288] = fixed_lengths()
+priv const FIXED_CODES: [u16; 288] = fixed_codes()
+priv const FIXED_DIST_LENGTHS: [u8; 30] = [5; 30]
+priv const FIXED_DIST_CODES: [u16; 30] = fixed_dist_codes()
+// and what a reader looks up by its next nine bits (`Prefix.root`)
+pub const FIXED_ROOT: [u16; 512] = fixed_root()
+pub const FIXED_DIST_ROOT: [u16; 512] = fixed_dist_root()
+
+priv fn fixed_lengths() -> [u8; 288] {
+    let v: [u8; 288] = [8; 288]
+    let i: u64 = 144
+    while i < 256 { v[i] = 9; i += 1 }
+    while i < 280 { v[i] = 7; i += 1 }
+    v
+}
+priv fn fixed_codes() -> [u16; 288] {
+    let v: [u16; 288] = [0; 288]
+    let s: u64 = 0
+    while s < 144 { v[s] = reverse_code(48 + s, 8).to_u16(); s += 1 }
+    while s < 256 { v[s] = reverse_code(400 + s - 144, 9).to_u16(); s += 1 }
+    while s < 280 { v[s] = reverse_code(s - 256, 7).to_u16(); s += 1 }
+    while s < 288 { v[s] = reverse_code(192 + s - 280, 8).to_u16(); s += 1 }
+    v
+}
+priv fn fixed_dist_codes() -> [u16; 30] {
+    let v: [u16; 30] = [0; 30]
+    let s: u64 = 0
+    while s < 30 { v[s] = reverse_code(s, 5).to_u16(); s += 1 }
+    v
+}
+priv fn fixed_root() -> [u16; 512] {
+    let (codes, lens) = (fixed_codes(), fixed_lengths())
+    let v: [u16; 512] = [0; 512]
+    let s: u64 = 0
+    while s < 288 {
+        let at = codes[s].to_u64()
+        while at < 512 { v[at] = ((s << 4) | lens[s].to_u64()).to_u16(); at += 1u64 << lens[s].to_u64() }
+        s += 1
+    }
+    v
+}
+priv fn fixed_dist_root() -> [u16; 512] {
+    let v: [u16; 512] = [0; 512]
+    let s: u64 = 0
+    while s < 32 {
+        let at = reverse_code(s, 5)
+        while at < 512 { v[at] = ((s << 4) | 5).to_u16(); at += 32 }
+        s += 1
+    }
     v
 }
 
 priv fn Deflater.clear_freqs(mut d: Deflater) {
-    d.lfreq = Vec.filled(286, 0u32)
-    d.dfreq = Vec.filled(30, 0u32)
+    if d.lfreq.len() == 0 { d.lfreq = Vec.filled(286, 0u32); d.dfreq = Vec.filled(30, 0u32) }
+    else {
+        for i in 0..d.lfreq.len() { d.lfreq[i] = 0 }
+        for i in 0..d.dfreq.len() { d.dfreq[i] = 0 }
+    }
     d.syms.clear()
 }
 
@@ -306,6 +368,7 @@ pub fn Deflater.params(mut d: Deflater, level: i64, strategy: i64) {
 
 pub fn Deflater.dictionary(mut d: Deflater, dict: [u8]) {
     let n = std.num.min(dict.len(), 1u64 << d.wbits)
+    d.make_room(n)
     d.win.copy_from_slice(0, dict, dict.len() - n, n)
     d.at = n
     d.block_start = n.to_i64()
@@ -352,6 +415,7 @@ priv fn Deflater.fill(mut d: Deflater, input: [u8]) -> u64 {
         }
         let n = std.num.min(input.len() - taken, more)
         if n == 0 { break }
+        d.make_room(d.at + d.ahead + n)
         d.win.copy_from_slice(d.at + d.ahead, input, taken, n)
         d.ahead += n
         taken += n
@@ -599,6 +663,7 @@ priv fn Deflater.run_stored(mut d: Deflater, input: [u8], flush: i64, room: u64)
         free += w
     }
     let n = std.num.min(free, input.len() - taken)
+    d.make_room(d.at + n)
     d.win.copy_from_slice(d.at, input, taken, n)
     d.at += n
     taken += n
@@ -631,11 +696,13 @@ priv fn Deflater.keep_stored(mut d: Deflater, bytes: [u8]) {
     if n == 0 { return }
     if n >= w {
         d.moved = 2
+        d.make_room(w)
         d.win.copy_from_slice(0, bytes, n - w, w)
         d.at = w
         d.unhashed = w
     } else {
         if 2 * w - d.at <= n { d.move_down() }
+        d.make_room(d.at + n)
         d.win.copy_from_slice(d.at, bytes, 0, n)
         d.at += n
         d.unhashed += std.num.min(n, w - d.unhashed)
@@ -702,10 +769,7 @@ priv fn Deflater.end_block(mut d: Deflater, last: bool) {
         d.store(bytes.view_of(), last)
     } else if use_fixed {
         d.bits.put(mut d.out, 2 | tail, 3)
-        let codes = d.fixed_codes.clone()
-        let dcodes: Vec<u16> = []
-        for i in 0..30u64 { dcodes.push(reverse_code(i, 5).to_u16()) }
-        d.write_symbols(codes, fixed_lit_lengths(), dcodes, Vec.filled(30, 5u8))
+        d.write_symbols(FIXED_CODES, FIXED_LENGTHS, FIXED_DIST_CODES, FIXED_DIST_LENGTHS)
     } else {
         d.bits.put(mut d.out, 4 | tail, 3)
         d.bits.put(mut d.out, nl - 257, 5)
@@ -718,13 +782,13 @@ priv fn Deflater.end_block(mut d: Deflater, last: bool) {
             d.bits.put(mut d.out, cc[s].to_u64(), cl[s].to_u64())
             if s >= 16 { d.bits.put(mut d.out, (r >> 5).to_u64(), if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) }
         }
-        d.write_symbols(canonical_codes(ll.view_of()), ll, canonical_codes(dl.view_of()), dl)
+        d.write_symbols(canonical_codes(ll.view_of()).view_of(), ll.view_of(), canonical_codes(dl.view_of()).view_of(), dl.view_of())
     }
     d.block_start += raw_len.to_i64()
     d.clear_freqs()
 }
 
-priv fn Deflater.write_symbols(mut d: Deflater, lc: Vec<u16>, ll: Vec<u8>, dc: Vec<u16>, dl: Vec<u8>) {
+priv fn Deflater.write_symbols(mut d: Deflater, lc: [u16], ll: [u8], dc: [u16], dl: [u8]) {
     let b = d.bits
     for s in d.syms {
         if s < 512 {

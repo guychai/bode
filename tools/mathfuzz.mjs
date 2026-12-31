@@ -27,7 +27,32 @@ const FUNCTIONS = {
   'whole%': (x, y, i) => whole(x, i) % whole(y, i * 7), 'whole%=': (x, y, i) => { let r = whole(x, i); r %= whole(y, i * 7); return r; },
   '%7': (x, y, i) => whole(x, i) % 7, '%-7': (x, y, i) => whole(x, i) % -7, '%8': (x, y, i) => whole(x, i) % 8, '%1': (x) => x % 1, '%2**32': (x, y, i) => whole(x, i) % 4294967296, '%2**53': (x, y, i) => whole(x, i) % 9007199254740992,
 };
+/** The digits of the point just between `x` and the next larger number, cut off after some, or with one more behind: what is hard to read. */
+function between(x, i) {
+  double[0] = Math.abs(x) < Infinity ? Math.abs(x) : 1;
+  const e = (halves[1] >>> 20) || 1, m = (BigInt(halves[1] & 0xFFFFF) << 32n | BigInt(halves[0] >>> 0) | (halves[1] >>> 20 ? 1n << 52n : 0n)) * 2n + 1n, two = e - 1076;
+  let digits = String(two >= 0 ? m << BigInt(two) : m * 5n ** BigInt(-two)), ten = two >= 0 ? 0 : two;
+  const cut = [0, 0, 17, 18, 19, 20, 21, 30][i % 8];
+  if (cut && digits.length > cut) { ten += digits.length - cut; digits = digits.slice(0, cut); }
+  if (i % 3 === 1) { digits += '1'; ten--; }
+  const at = i % (digits.length + 1);
+  return `${digits.slice(0, at)}.${digits.slice(at)}e${ten + digits.length - at}`;
+}
+/** A number at a half of the last digit that `toFixed(digits)` gives, or next to one. */
+function half(x, i, digits) {
+  double[0] = (whole(x, 11 + i % 53) + 0.5) / 10 ** digits;
+  halves[0] += i % 5 - 2;
+  return double[0];
+}
 const TEXTS = {
+  // (with constants: machine code then writes them)
+  fixed: (x, y, i) => `${x.toFixed(2)} ${x.toFixed(9)} ${y.toFixed(15)} ${half(x, i, 1).toFixed(1)} ${half(x, i, 2).toFixed(2)} ${half(y, i, 3).toFixed(3)} ${half(x, i, 6).toFixed(6)} ${half(y, i, 10).toFixed(10)} ${half(x, i, 15).toFixed(15)}`,
+  between: (x, y, i) => { const t = between(x, i); return `${Number(t)} ${JSON.parse(t[0] === '.' ? `0${t}` : t.endsWith('.') ? `${t}0` : t.replace(/^0+(?=\d)/, '').replace('.e', '.0e'))} ${parseFloat(`-${t}x`)}`; },
+  bases: (x, y, i) => {
+    const b = 2 + i % 35, t = whole(x, i).toString(b).replace('-', '') + whole(y, i * 7).toString(b).slice(i % 9).replace('-', ''), p = { 2: '0b', 8: '0o', 16: '0x' }[b];
+    return `${parseInt(t, b)} ${parseInt(t)} ${p ? `${Number(p + t)} ${(0, eval)(p + t)}` : ''}`;
+  },
+  decimals: (x, y, i) => { const n = whole(x, 11 + i % 53) / 10 ** (i % 9), t = `${n} ${JSON.stringify([n, y])} ${n.toFixed(i % 7)} ${n.toPrecision(1 + i % 21)}`; return `${t} ${Number(String(n))} ${n + 'px'}`; },
   String: (x) => String(x), toString: (x, y, i) => x.toString(2 + i % 35), toFixed: (x, y, i) => x.toFixed(i % 101), toPrecision: (x, y, i) => x.toPrecision(1 + i % 100), toExponential: (x, y, i) => x.toExponential(i % 101),
   Number: (x, y, i) => String(Number(x.toExponential(i % 21))), Date: (x) => { const d = new Date(x % 1e13); return d.getTime() + ' ' + (x === x && Math.abs(x) < 1 / 0 ? d.toISOString() : ''); },
 };
