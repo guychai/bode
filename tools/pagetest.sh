@@ -24,7 +24,7 @@ echo 'root:x:0:0:root:/tmp:/bin/sh' > etc/passwd
   printf '#!/bin/busybox sh\n/bin/busybox --install -s /bin\nmount -t devtmpfs none /dev; mount -t proc none /proc; mount -t sysfs none /sys; mkdir -p /dev/shm; mount -t tmpfs none /dev/shm\n'
   printf 'export PATH=/bin HOME=/tmp; ip link set lo up; cd /bode; uname -mr; echo "pages of $(getconf PAGESIZE 2>/dev/null || bode -p "process.memoryUsage.rss() %% 65536 === 0 ? 65536 : 0") bytes"\n'
   printf 'bode -p "process.arch + process.version + String.fromCharCode(32) + (process.memoryUsage.rss() >> 20) + String.fromCharCode(32) + (77).toString()"\n'
-  for name; do printf 'f=; [ %s != basic ] || f=--engine; bode $f tests/smoke/%s.js > /tmp/said 2>&1; code=$?; echo "%s: exit $code"; [ $code = 0 ] || tail -12 /tmp/said\n' "$name" "$name" "$name"; done
+  for name; do printf 'f=; [ %s != basic ] || f=--engine; bode $f tests/smoke/%s.js > /tmp/said 2>&1; code=$?; echo "%s: exit $code"; [ $code = 0 ] || { head -20 /tmp/said; echo ...; tail -20 /tmp/said; }\n' "$name" "$name" "$name"; done
   printf 'echo ALL-RAN; poweroff -f\n'
 } > init
 chmod +x init
