@@ -135,10 +135,13 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
     // (as in V8, which looks for functions that a program has written or that are built in, and takes no notice of bound ones, proxies and other objects)
     let skipping = until is .Obj(o) && (vm.objs[o.to_u64()].kind is .Closure { .. } || vm.objs[o.to_u64()].kind is .Native { .. })
     if skipping {
-        // an `until` function that is not running hides every frame
+        // an `until` function that is not running hides every frame, unless it waits for what runs
         let found = false
         for f in vm.frames { if vm.same_value(f.func, until) { found = true } }
-        if !found { return }
+        if !found {
+            if vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_) { vm.async_sites(limit, until, mut out) }
+            return
+        }
     }
     let n: u64 = 0
     // number of a frame whose caller stepped it
@@ -234,7 +237,7 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
         out.push(.Num((if waits { f.pc } else if f.pc > 0 { f.pc - 1 } else { 0 }).to_f64()))
         out.push(.Num((if f.construct { RF_CONSTRUCT } else if waits { RF_ASYNC } else { 0 }).to_f64()))
     }
-    if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, mut out) }
+    if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, .Undef, mut out) }
 }
 
 /// How traces show the functions of the script that `proto` belongs to.
@@ -245,11 +248,17 @@ priv fn Vm.is_floor(vm: Vm, f: Value) -> bool needs { Units } {
     false
 }
 
-/// The frames waiting for the running promise reaction: async functions suspended at `await`.
-priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
+/// Most functions among which `until` is looked for: those that wait can do so in a circle.
+const WAITING_MOST: u64 = 100000
+
+/// The frames waiting for the running promise reaction: async functions suspended at `await`. If `until` is a function, only those that wait for it.
+priv fn Vm.async_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) needs { Units } {
+    let skipping = !(until is .Undef)
+    let looked: u64 = 0
     let p = vm.reaction_result(vm.node.reacting, vm.node.settling)
     let n: u64 = 0
-    while n < limit {
+    while n < limit && looked < WAITING_MOST {
+        looked += 1
         let .Obj(po) = p else { return }
         let Kind.Promise { state, .. } = vm.objs[po.to_u64()].kind else { return }
         if state != 0 { return }
@@ -264,7 +273,9 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             let Kind.Generator { slot, .. } = vm.objs[g.to_u64()].kind else { return }
             let frame = vm.gens.data[slot.to_u64()].frame
             let stack = vm.gens.data[slot.to_u64()].stack.view_of()
-            if vm.veil(frame.proto) == VEIL_NONE {
+            if skipping {
+                if vm.same_value(frame.func, until) { skipping = false }
+            } else if vm.veil(frame.proto) == VEIL_NONE {
                 out.push(frame.func)
                 let b = frame.base.to_u64()
                 out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
@@ -274,7 +285,9 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
                 n += 1
             }
         } else if vm.waiting_record(h) is .Some(r) {
-            if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
+            if skipping {
+                if vm.same_value(vm.rec_get(r, 3), until) { skipping = false }
+            } else if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
                 out.push(vm.rec_get(r, 3))
                 out.push(.Undef)
                 out.push(.Num(0.0))
@@ -288,12 +301,14 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             if eid >= N_PROMISE + 83 && eid <= N_PROMISE + 86 {
                 let .Obj(eo) = e else { return }
                 let .Obj(rec) = vm.native_data(eo) else { return }
-                out.push(e)
-                out.push(.Undef)
-                out.push(.Num(0.0))
-                out.push(vm.rec_get(rec, 1))
-                out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
-                n += 1
+                if !skipping {
+                    out.push(e)
+                    out.push(.Undef)
+                    out.push(.Num(0.0))
+                    out.push(vm.rec_get(rec, 1))
+                    out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
+                    n += 1
+                }
             }
         }
         p = vm.reaction_result(h, to)
@@ -361,7 +376,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
         }
         if fl & (RF_NATIVE | RF_COMBINATOR) != 0 {
             out.push(CallSite {
-                func: raw[i], this_val: raw[i + 1], name: vm.function_label(raw[i], NONE), file: "", line: 0, col: 0, construct,
+                func: raw[i], this_val: raw[i + 1], name: vm.native_label(raw[i]), file: "", line: 0, col: 0, construct,
                 top_level: false, arrow: false, strict: false, is_async: fl & RF_ASYNC != 0, native: true,
                 index: if fl & RF_COMBINATOR != 0 { pc.to_u32() } else { NONE },
             })
@@ -399,6 +414,16 @@ pub fn Vm.function_label(vm: Vm, f: Value, proto: u32) -> str needs { Units } {
     }
     if proto == NONE { "" } else { vm.str_to_utf8(vm.compiled_name(proto)) }
 }
+/// The name of a built-in function in a trace. V8 has names of its own for the methods of DataView, whatever their `name` is.
+priv fn Vm.native_label(vm: Vm, f: Value) -> str needs { Units } {
+    let id = vm.native_id(f)
+    if id != NONE && id >= N_DATAVIEW + 10 && id < N_DATAVIEW + 50 {
+        let sets = id >= N_DATAVIEW + 30
+        let n = dv_type_name((id - N_DATAVIEW - (if sets { 30 } else { 10 })).to_u8())
+        return if sets { "DataView.prototype.set$n" } else { "DataView.prototype.get$n" }
+    }
+    vm.function_label(f, NONE)
+}
 /// The name in the source, else the one made up.
 pub fn Vm.compiled_name(vm: Vm, proto: u32) -> u32 {
     let p = proto.to_u64()
@@ -411,6 +436,18 @@ pub fn Vm.frame_label(vm: Vm, func: Value, proto: u32, this: Value) -> str needs
     if vm.protos[p].kind == FK_CLASS_FIELD_INIT { return if vm.is_callable(this) { "<static_initializer>" } else { "<instance_members_initializer>" } }
     let name = vm.function_label(func, proto)
     if name == "" && vm.protos[p].kind == FK_METHOD && vm.is_callable(this) { "<static_initializer>" } else { name }
+}
+
+/// calledByPackage(): whether the code of the program that is nearest to this call lies in a folder node_modules.
+pub fn Vm.called_by_package(vm: Vm) -> bool {
+    let i = vm.frames.len()
+    while i > 0 {
+        i -= 1
+        let s = vm.protos[vm.frames[i].proto.to_u64()].script.to_u64()
+        if s >= vm.scripts.len() || vm.scripts[s].library || vm.scripts[s].name == "" { continue }
+        return vm.scripts[s].name.contains("/node_modules/")
+    }
+    false
 }
 
 /// The innermost `limit` JavaScript frames.

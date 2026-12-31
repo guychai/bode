@@ -564,6 +564,7 @@ export const SUITES = {
   nodemon: { version: '3.1.14', repo: 'remy/nodemon', commit: 'cfebe2feb2054a13fa6b9c493c1cd826ffccf167', install: MOCHA_11, run: [['mocha', '--timeout=30000', '--ui=bdd', 'test/**/*.test.js']], limit: 600 },
   mobx: { version: '7.1.9', repo: 'mobxjs/mobx', commit: '2f18fc80e1e08c16188a7ff26981d7334bdc404a', run: [['jest', '--selectProjects', 'mobx']] },
   vue: { version: '3.5.48', repo: 'vuejs/core', commit: '66fe123e2cf87e5e9ee752e0d90af2494ca3048c', install: [['npx', '-y', 'pnpm@12.29.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--project=unit', '--project=unit-jsdom']], limit: 600 },
-  zod: { version: '4.6.7', repo: 'colinhacks/zod', commit: 'b500a2ee95134f81d74da7911d7378dd2853d042', install: [['npx', '-y', 'pnpm@11.26.0', '--pm-on-fail=ignore', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest', '--typecheck.enabled=false']], limit: 600 },
+  // (pnpm reads the workspaces only from a file, and the lock file lacks an entry for zod itself as other packages want it, which pnpm adds)
+  zod: { version: '4.6.7', repo: 'colinhacks/zod', commit: 'b500a2ee95134f81d74da7911d7378dd2853d042', install: [['sh', '-c', 'echo "packages: [packages/*]" > pnpm-workspace.yaml'], ['npx', '-y', 'pnpm@11.26.0', '--pm-on-fail=ignore', 'install', '--ignore-scripts', '--no-frozen-lockfile']], run: [['vitest', '--typecheck.enabled=false']], limit: 600 },
   otplib: { version: '13.6.0', repo: 'yeojz/otplib', commit: '637c9bb1e179cfe017484ebff34df411082934a2', install: [['npx', '-y', 'pnpm@11.26.0', 'install', '--ignore-scripts', '--frozen-lockfile']], run: [['vitest']] },
 };
