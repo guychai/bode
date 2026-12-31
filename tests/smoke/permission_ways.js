@@ -9,7 +9,7 @@ if (process.permission === undefined) {
   fs.copyFileSync(__filename, path.join(may, 'ways.js'));
   const run = (way, ...flags) => {
     const { stdout, stderr } = spawnSync(process.execPath, ['--no-warnings', '--permission', `--allow-fs-read=${may}`, ...flags, path.join(may, 'ways.js'), way], { cwd: not, encoding: 'utf8', timeout: 60000 });
-    const said = way.startsWith('report') ? /^Error: .*/m.exec(stderr)?.[0] ?? stderr : stderr;
+    const said = way.startsWith('report') ? `${/^Error: .*/m.exec(stderr)?.[0] ?? stderr}${stderr.includes('secret') ? ' and a secret' : ''}` : stderr;
     console.log(`-- ${way}\n${stdout}${said}`.trimEnd().replaceAll(top, '<top>'));
     console.log('beside:', fs.readdirSync(not).join(' '), (fs.statSync(path.join(not, 'a')).mode & 0o777).toString(8));
   };
@@ -21,6 +21,7 @@ if (process.permission === undefined) {
     run('server');
     run('listen', '--allow-net');
     run('report-signal'); run('report-exception'); run('report-default');
+    run('report-stack');
   } finally { fs.rmSync(top, { recursive: true }); }
   return;
 }
@@ -94,6 +95,8 @@ const ways = {
     setTimeout(() => console.log('goes on'), 1000);
   },
   'report-exception'() { Object.assign(process.report, { directory: not, filename: 'made', reportOnUncaughtException: true }); throw new Error('the end'); },
+  // where an error comes from is shown with the line there: not one of a file that the program names itself
+  'report-stack'() { const e = new Error('the end'); e.stack = `Error: the end\n    at ${path.join(not, 'a')}:1:1`; Promise.reject(e); },
   'report-default'() { process.report.reportOnUncaughtException = true; throw new Error('the end'); },
 };
 ways[process.argv[2]]();
