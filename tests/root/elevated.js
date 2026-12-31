@@ -7,7 +7,7 @@ const program = file('program.js', `
 const { globalPaths } = require('module');
 console.log('ids differ:', process.getuid() !== process.geteuid(), process.getgid() !== process.getegid());
 console.log('NODE_PATH:', globalPaths.includes('/given'), 'HOME:', globalPaths.some((p) => p.startsWith('/given')), 'tmpdir:', require('os').tmpdir());
-console.log('extra certificates:', require('tls').getCACertificates('extra').length, 'cache:', require('module').getCompileCacheDir());
+console.log('extra certificates:', require('tls').getCACertificates('extra').length, 'cache:', require('module').getCompileCacheDir() !== undefined);
 console.log('still in process.env:', process.env.NODE_PATH);
 process.emitWarning('a warning');`);
 const env = { NODE_OPTIONS: `--require ${preload}`, NODE_PATH: '/given', HOME: '/given', TMP: '/given', NODE_EXTRA_CA_CERTS: path.join(dir, 'none.pem'), NODE_COMPILE_CACHE: path.join(dir, 'cache'), NODE_REDIRECT_WARNINGS: path.join(dir, 'warnings') };
