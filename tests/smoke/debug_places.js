@@ -173,3 +173,10 @@ for (const l of [0, 2, 3, 4, 8, 10, 11, 13, 16, 17, 18, 19, 20, 21, 23]) {
   const places = lines[l].split('').map((_, c) => { const b = at(l, c); if (b.breakpointId) clear(b); return b.locations?.map((x) => `${x.lineNumber + 1}:${x.columnNumber}`).join() ?? b.error; });
   console.log(`line ${l + 1}: ${places.map((p, c) => (p === places[c - 1] ? '' : `${c}->${p}`)).filter(Boolean).join(' ')}`);
 }
+
+// ---- code around all functions: of a script, and of a module
+const loose = 'var t = 1;\n\nwhile (t > 0) {\n  if (t++ === 5) {\n    t = 0;\n  }\n}\nfunction f() {\n  return t;\n}\n\nf();\n// end\n';
+const lined = (name) => console.log(name, `${loose}\n`.split('\n').map((_, l) => { const b = at(l); if (b.breakpointId) clear(b); return `${l + 1}->${b.locations?.map((x) => `${x.lineNumber + 1}:${x.columnNumber}`).join() ?? b.error}`; }).join(' '));
+new vm.Script(loose, { filename: 'loose.js' }).runInThisContext();
+lined('script');
+import(`data:text/javascript,${encodeURIComponent(loose)}`).then(() => { lined('module'); });
