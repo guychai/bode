@@ -2502,6 +2502,17 @@ priv fn Vm.jit_view_at(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32) -> Mem {
     mem_x(p, r, shift_of(kind), 0)
 }
 
+/// The same, but goes to `none` if it has no such element.
+priv fn Vm.jit_view_or(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, none: u32) -> Mem {
+    let kind = vm.ta_view(o).kind
+    let id = c.identity(i)
+    let (p, n) = match c.known_bytes(id, kind.to_u32(), false) { .Some(at) => at, .None => vm.jit_bytes(mut c, i, o) }
+    let r = c.reg(k)
+    if n != NO_REG { c.a.cmp(r, n) } else { c.a.cmp_m(r, c.length_beside(id)) }
+    c.a.jcc(CC_AE, none)
+    mem_x(p, r, shift_of(kind), 0)
+}
+
 /// Slot `i` as an index below `n`, which is in a register; leaves otherwise.
 priv fn Jc.index(mut c: Jc, i: u64, n: u8) -> u8 {
     let r = c.reg(i)
@@ -2572,6 +2583,7 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units 
     let i = k - 1
     let (ti, tk) = (c.guess(i), c.guess(k))
     if vm.jit_is_proxy(c, i) && tk != TY_UNKNOWN { return vm.jit_proxy_get(mut c, i, .Empty, k, keep) }
+    if c.noted(JR_HOLE) >= 2 && vm.jit_looks_outside(c, i, k) { return vm.jit_get_outside(mut c, keep) }
     if (ti == TY_OBJ || ti == TY_UNKNOWN) && (c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2) { return vm.jit_get_key(mut c, keep) }
     if ti == TY_UNKNOWN || tk == TY_UNKNOWN { return c.unknown() }
     let o = c.object(i)
@@ -2606,6 +2618,54 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units 
     }
 }
 
+/// Whether slot `i` is a typed array of a kind that machine code reads, always, and `k` an integer that is not always within it.
+priv fn Vm.jit_looks_outside(vm: Vm, c: Jc, i: u64, k: u64) -> bool needs { Units } {
+    let o = c.object(i)
+    if o == NONE || c.guess(i) != TY_OBJ || !c.has_index(k) || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2 { return false }
+    vm.objs[o.to_u64()].kind is .TypedArray { .. } && vm.jit_can_view(o)
+}
+
+/// `bytes[i]` where that was outside before: the number, or undefined.
+priv fn Vm.jit_get_outside(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units } {
+    let k = c.top()
+    let i = k - 1
+    let o = c.object(i)
+    if !c.need(i, TY_OBJ) || !c.need_int(k) { return c.step() }
+    let kind = vm.ta_view(o).kind
+    let x = c.take_x()
+    let (none, done) = (c.a.label(), c.a.label())
+    let at = vm.jit_view_or(mut c, i, k, o, none)
+    if kind == TA_FLOAT64 || kind == TA_FLOAT32 {
+        if kind == TA_FLOAT32 { c.a.fload_single(x, at) } else { c.a.fload(x, at) }
+        c.one_nan(x)
+    } else {
+        load_whole(mut c.a, kind, RAX, at)
+        c.a.from_int(x, RAX)
+    }
+    c.a.jmp(done)
+    c.a.bind(none)
+    c.a.fload(x, mem(R15, WORDS_NOTHING * 8))
+    c.a.bind(done)
+    // (a constant index is outside each time)
+    let n = vm.ta_view(o).len
+    let sample = if n > 0 && c.const_int(k) is .None { vm.ta_get(o, n / 2) } else { Value.Undef }
+    c.pops(if keep { 1 } else { 2 })
+    c.push_pack(x, sample)
+    c.pc + 1
+}
+
+/// Loads the integer at `m`, an element of a typed array of this kind.
+pub fn load_whole(mut a: Asm, kind: u8, d: u8, m: Mem) {
+    match kind {
+        TA_INT8 => a.load8_s(d, m),
+        TA_UINT8 | TA_UINT8C => a.load8(d, m),
+        TA_INT16 => a.load16_s(d, m),
+        TA_UINT16 => a.load16(d, m),
+        TA_INT32 => a.load32_s(d, m),
+        _ => a.load32(d, m),
+    }
+}
+
 /// The element of a typed array of this kind that is at `at`, for the top `pops` values.
 pub fn Jc.load_typed(mut c: Jc, kind: u8, at: Mem, pops: u64) -> u32 {
     if kind == TA_FLOAT32 || kind == TA_FLOAT64 {
@@ -2615,14 +2675,8 @@ pub fn Jc.load_typed(mut c: Jc, kind: u8, at: Mem, pops: u64) -> u32 {
         return c.done_x(pops, d)
     }
     let d = c.take()
-    let bits: u8 = match kind {
-        TA_INT8 => { c.a.load8_s(d, at); 7 },
-        TA_UINT8 | TA_UINT8C => { c.a.load8(d, at); 8 },
-        TA_INT16 => { c.a.load16_s(d, at); 15 },
-        TA_UINT16 => { c.a.load16(d, at); 16 },
-        TA_INT32 => { c.a.load32_s(d, at); 31 },
-        _ => { c.a.load32(d, at); 32 },
-    }
+    load_whole(mut c.a, kind, d, at)
+    let bits: u8 = match kind { TA_INT8 => 7, TA_UINT8 | TA_UINT8C => 8, TA_INT16 => 15, TA_UINT16 => 16, TA_INT32 => 31, _ => 32 }
     let to = c.done_int(pops, d, bits)
     if bits == WIDE_BITS { let t = c.top(); c.slots[t].under = WIDE_BITS }
     if bits == 8 || bits == 16 { c.done_under(to, bits) } else { to }
@@ -2648,14 +2702,15 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     let dropped = vm.jit_then_pop(c)
     match vm.objs[o.to_u64()].kind {
         .Array { .. } => {
-            if c.slots[k].hint is .Num(x) { if x >= 0.0 && x.to_u64() == vm.objs[o.to_u64()].elems.len() { return vm.jit_set_key(mut c) } }
+            if c.noted(JR_HOLE) > 0 { return vm.jit_append_at(mut c) }
+            if c.slots[k].hint is .Num(x) { if x >= 0.0 && x.to_u64() == vm.objs[o.to_u64()].elems.len() { return vm.jit_append_at(mut c) } }
             c.settle()
             if !c.need(i, TY_OBJ) || !c.need_int(k) { return c.step() }
             let (p, n) = c.elements(i)
             // one more than there are, or a hole: that is for the shared code
             let r = c.reg(k)
             let slow = c.other_way()
-            if c.at.base == 0 { c.way_does(WAY_KEY) }
+            if c.at.base == 0 { c.way_does(WAY_APPEND) }
             c.a.cmp(r, n)
             c.a.jcc(CC_AE, slow)
             let d = c.take()
@@ -2663,14 +2718,14 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
             c.a.shl_i(d, 3)
             c.a.add(d, p)
             slow = c.other_way()
-            if c.at.base == 0 { c.way_does(WAY_KEY) }
+            if c.at.base == 0 { c.way_does(WAY_APPEND) }
             c.cell_is(mem(d, 0), TY_EMPTY)
             c.a.jcc(CC_E, slow)
             c.store_beside(mem(d, 0), v)
             c.assigned(2, dropped)
         },
         .TypedArray { .. } => {
-            if !vm.jit_can_view(o) || c.noted(JR_HOLE) >= 3 { return c.step() }
+            if !vm.jit_can_view(o) { return c.step() }
             let tv = c.guess(v)
             if tv == TY_UNKNOWN {
                 // (looking did not help: numbers it is)
@@ -2678,18 +2733,22 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
                 c.presume(v, TY_NUM)
             } else if !is_num(tv) { return c.step() }
             let kind = vm.ta_view(o).kind
+            // (where it was outside before, which stores nothing: past the store)
+            let outside = c.noted(JR_HOLE) >= 1
+            let past = c.a.label()
             c.settle()
             if !c.need(i, TY_OBJ) || !c.need_int(k) || !c.need(v, TY_NUM) { return c.step() }
             if kind == TA_FLOAT32 || kind == TA_FLOAT64 {
                 let x = c.xmm(v)
-                let at = vm.jit_view_at(mut c, i, k, o)
+                let at = if outside { vm.jit_view_or(mut c, i, k, o, past) } else { vm.jit_view_at(mut c, i, k, o) }
                 if kind == TA_FLOAT64 { c.a.fstore(at, x) } else { c.a.fnarrow(0, x); c.a.fstore_single(at, 0) }
+                c.a.bind(past)
                 return c.assigned(2, dropped)
             }
             if kind == TA_UINT8C && c.slots[v].ty != TY_INT { return c.step() }
             if !c.has_int32(v) { return c.step() }
             let s = if kind == TA_UINT8C { c.reg(v) } else { c.int32(v) }
-            let at = vm.jit_view_at(mut c, i, k, o)
+            let at = if outside { vm.jit_view_or(mut c, i, k, o, past) } else { vm.jit_view_at(mut c, i, k, o) }
             match kind {
                 TA_UINT8C => {
                     // 0 to 255
@@ -2706,6 +2765,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
                 TA_INT16 | TA_UINT16 => c.a.store16(at, s),
                 _ => c.a.store32(at, s),
             }
+            c.a.bind(past)
             c.assigned(2, dropped)
         },
         .Ordinary => vm.jit_set_key(mut c),
