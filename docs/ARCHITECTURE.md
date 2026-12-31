@@ -200,7 +200,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
-  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
+  those of their shape (proxies, typed arrays), and those whose prototypes show something, get a list of their own each time. Indexes are in the lists as numbers, sorted, before all names, and an
+  array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
@@ -1101,6 +1102,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     `node_inflate.blood` is the way back: an entry of its tables has all that a code stands for (a literal, or a length or distance with its
     extra bits), and codes come from a word of 64 bits that is filled up. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
+  - `gzipSync(data)` and the like, without options and with up to 1 MB, make no stream: `sys.zlibOnce` does all in one call, with
+    the tables of the last one (`vm.node.deflater`), whose window is cleared first: bytes behind the end of the input would change what is
+    found. It gives undefined wherever something is odd or wrong, as damaged input, a length that is not the true one, a lowered `kMaxLength`
+    or a hook that watches streams, and then a stream does it and throws what Node throws.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
     same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
@@ -1183,6 +1188,8 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
 - **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
+- **Usual numbers** go a short way: `formatSimple` in `number.js` writes those without an exponent for the kinds where only digits, groups and what stands around them count; what stands around is
+  taken from the long way. `toLocaleString('en')` keeps the settings of the last language. `numbers_of_languages` holds both ways against each other, and against Node.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
   dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
@@ -1877,6 +1884,19 @@ are no atom share one name, `NAME_NOWHERE`, since no object can have such a prop
 compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
 the length of a typed array, is left to its getter (`not_typed_length`).
 
+**Numbers added to plain objects** (`o[7] = v`) go through the table like names. Their place among the values is that of the moment they came; who lists the keys puts them first.
+A string that says a number has the flag `JsStr.number`, so that `o['7']` in machine code does not take it for a name.
+
+**The day of a date.** `getFullYear`, `getHours` and their kind, local and UTC, ask for the same day again and again. `Vm.day_words` keeps what there is of the last one: from when to when it is, its midnight, and its date.
+Machine code compares the time with these two and reads the rest, or divides what is left since midnight. A day on which clocks are set counts as two. A change of `TZ` empties the words; in other threads
+only the native functions use those of local time, as the main thread may change the zone at any moment.
+
+**Deep equality** of plain data (`sys.samePlain`) is one native function: primitive values, dense arrays, and ordinary objects of one shape with enumerable values under texts. No code of the program can
+run then, so nobody sees the order. At the first of anything else it gives up, and `lib/internal/comparisons.js` begins anew.
+
+**Short ways and hooks.** Each short way for a method of the library relies on hooks that a program may change: the iterator of a prototype, `next`, `Symbol.species`, `Symbol.toPrimitive`, own properties, a
+subclass. `tests/smoke/changed_hooks.js` has a table of uses and changes all of these for each, before and after the code is warm. A new short way belongs into its table.
+
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
@@ -2391,6 +2411,8 @@ children and threads (`last` 2).
   `test` is a keyword.
 - Parameters are read borrows unless marked `mut`/`move`, and the call site must repeat it:
   `f(mut vm, move ast)`.
+- No `std.mem.Arena`, nor `std.ffi.CStr` for texts that are made at run time, which needs one: the first arena takes 16 GB of the address space, which the system
+  writes into every dump of the memory from then on, and each one costs system calls. `ended`, `for_c` (`src/node_sys.blood`) and `c_copy` make texts for C.
 - Every fallible call needs `?`, even in tail position. `try expr` yields a `Result`, and both
   `r?` and `match r { .Err(e) => fail e }` work on it. Use `try { ... } catch { E { .. } => ... }`.
 - `Vec.pop`/`insert`/`remove` fail with `NotFound`. Write `v.pop() ?? default`,
