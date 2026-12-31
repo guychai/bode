@@ -20,5 +20,7 @@ const mid = (l) => l.toSorted((a, b) => a - b)[l.length >> 1] ?? 0, cols = ['all
 const table = (what, rows, by = cols) => { for (const [n, all] of got) { console.log(`\n${n}, ${what}: ${by.map((c) => c.padStart(9)).join('')}`); const keys = new Set(all.flatMap((j) => Object.keys(j[what]))), v = (k, c) => mid(all.map((j) => j[what][k]?.[c] ?? 0));
   if (what === 'layers') { const sum = (c) => mid(all.map((j) => Object.values(j.layers).reduce((a, l) => a + (l[c] ?? 0), 0))); console.log(by.map((c) => sum(c).toFixed(2).padStart(9)).join('') + '  sum'); }
   for (const k of [...keys].sort((a, b) => what === 'layers' ? (a < b ? -1 : 1) : v(b, 'all') - v(a, 'all')).slice(0, rows)) console.log(by.map((c) => v(k, c).toFixed(2).padStart(9)).join('') + '  ' + k.replace(/.*node_modules\//, '').slice(0, 90)); } };
+fs.mkdirSync('out', { recursive: true });
+for (const [n, all] of got) { const o = {}; for (const what of ['layers', 'functions', 'shared']) { o[what] = {}; for (const k of new Set(all.flatMap((j) => Object.keys(j[what])))) { const r = {}; for (const c of cols) { const x = all.reduce((a, j) => a + (j[what][k]?.[c] ?? 0), 0) / all.length; if (x > 0) r[c] = +x.toFixed(4); } o[what][k] = r; } } fs.writeFileSync(`out/${app}-${n}.json`, JSON.stringify(o)); }
 table('layers', 40); table('functions', +(process.env.ROWS ?? 70)); table('shared', 60, ['all']);
 process.exit();
