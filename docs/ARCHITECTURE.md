@@ -478,7 +478,7 @@ system (`release_pages`; never those of the library's image, which other threads
 With a million living objects marking takes 15 ms or more, and a request that comes then must not wait for that. So all of it goes in steps of about a third of a millisecond, between which `Vm.asked`
 looks whether one of the things that the program sleeps for has come. If so while objects are marked, that is given up: the marks of the last collection come back (`Vm.give_up`), nothing was freed, and the next
 long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the next sleep (`Heap.unfreed`). What comes between marking and freeing (weak references, the tables of names) is one step.
-`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came; `tools/bench/pauses.mjs` measures how long requests wait.
+`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came, whereupon the loop turns once and the next rest goes to its end; `tools/bench/pauses.mjs` measures how long requests wait.
 
 ### Large pages
 
@@ -1828,6 +1828,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   `lib/internal/bootstrap/realm.js`). From then on its objects are like all others. Which objects these are is found when the image is made, by marking without the door; what they refer to outside is a list of roots.
   Two rules follow. Nothing in Blood may know such an object by its number, except from a list that `collect_roots` marks: then it is awake, and so is what it knows. And a module of `modules` must not keep something of
   one in `asleep`: what it knows is awake in every program, and no image is written if that is the door itself.
+- **What is told of**: a program is not to notice that a module is in the image. While one is made, the library's `require` notes in the order asked for what each module needs as it loads. In a process with the
+  image the first `require` of a module tells of it and of these, in the order in which they would have been loaded: only then are they in `loaded` and in `process.moduleLoadList`, which is so the same as with
+  `BODE_IMAGE=off` (`tests/smoke/image_modules.js`). All later calls find the module at once, as ever. What a module takes out of another while it loads, and a program may have
+  changed by then (`buffer.kMaxLength`), it looks at again in `module.refresh`, which runs at that moment.
 - **What is shut**: the places of the table of objects that have no object in the image get none later. A new object there would take a page of the file for itself, as the free places are spread among
   the library's objects; behind the table new ones lie close together.
 - **What of it is never freed**: its strings, symbols, BigInts, programs of regular expressions and scripts, since that would give no memory back. So a thorough collection does not read the names in the code of the library.
