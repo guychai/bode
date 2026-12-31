@@ -52,6 +52,8 @@ tools/build.sh       # produces ./bode
 ./bode file.js
 ```
 
+The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
+
 ## test262
 
 ```sh
