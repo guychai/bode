@@ -1547,16 +1547,25 @@ Rules:
   which hands it to `forget_bytes`; `foreign_bytes_work` checks the layout at the start.
 - **Finalizers** run from the event loop. Only those of addons with experimental features run right after a collection,
   where calls that touch the heap end the process, as in Node.
+- **Empty buffers have an address.** ref-napi keeps the addresses of functions in buffers of length 0, so one over foreign memory counts as foreign without a single byte.
+- **Loops of an addon's own** go on only within `uv_run()`, by `turn` in `lib/internal/addons.js`: idle and prepare handles, the wait, check handles, what is closed, and then
+  timers, in libuv's order. With timers before the wait it would sleep for ever once the last one has run. A handle knows its loop (`own`), and what another
+  thread sends to one of another loop waits there (`woken`). The end of a worker uses the same turns for the loop of the thread.
 - **Threads.** The stubs look up the engine of their thread: on a thread that has none they answer `napi_generic_failure`. Work runs in
   the thread pool, in one queue with everything else; thread-safe functions wake the loop through an eventfd.
   Signals that hit a thread of an addon are passed on to the main one (`bode_forward`).
 
 What does not work:
 
-- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll, signal and udp (`lib/internal/addons_udp.js`), `uv_queue_work`, threads, mutexes and the
-  like, seven functions for files, names of hosts, and what it says of the system (`lib/internal/addons_uv.js`). Of 76 published addons with binaries for Linux that were looked at in December 2026 none imports anything else but
-  isolated-vm (`uv_dlopen`, and it needs V8 itself) and @datadog/pprof (`uv_loop_init` and `uv_spawn`, when the memory is full). Streams, processes, the other functions for files and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
-  answers -1, as the loop has no descriptor to wait for.
+- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll, signal and udp (`lib/internal/addons_udp.js`), loops of an addon's own and processes
+  (`lib/internal/addons_loops.js`), `uv_queue_work`, threads, mutexes and the like, seven functions for files, names of hosts, and what it says of the system
+  (`lib/internal/addons_uv.js`). Of 76 published addons with binaries for Linux, and some 80 packages built from source, that were looked at in December 2026 none needs anything else
+  but isolated-vm: that one makes engines of its own with V8's `Isolate::Allocate`, runs modules in them, copies values between them and talks to V8's inspector, which bode has not
+  to offer. Streams, pipes and the other functions for files are missing, and a process gets only descriptors that are open already. These functions exist, so that the
+  addon loads, and end the process with a message when called. `uv_backend_fd` answers -1, as the loop has no descriptor to wait for.
+- OpenSSL: Node gives its functions to addons, and bode has none. nodegit (some 110 of them, for libgit2 and libssh2), ursa-optional, x509, node-webcrypto-ossl and ssh2's
+  optional addon want them, of which ssh2 does without. The headers are not in the packed folder, so most do not even compile there.
+- In a loop of an addon's own, what the pool, files, UDP or signals have to tell comes in the loop of the thread, when `uv_run()` of the other has returned.
 - External strings are copied, which the API allows and reports.
 
 ### Several engines
@@ -1628,6 +1637,13 @@ Rules:
 - An exception of JavaScript waits in the innermost `TryCatch`, and is thrown when the callback returns to JavaScript.
 - An interceptor (`SetHandler`) makes the object a proxy whose traps call the addon.
 - A store of bytes that an addon holds (`BackingStore`) is a pin: the bytes stay where they are until both sides let go.
+- **What profilers read without a call** (@datadog/pprof). The frame of AsyncLocalStorage lies in the isolate where V8 has it, and its entries in a table laid out like V8's hash
+  maps, all in one chain, as our hashes are not V8's (`v8_show_frame`). It is made again each time that native code is entered, and only once an addon has asked for the frame.
+- **Samples come with a signal.** While an addon takes a profile, the engine sends SIGPROF to its own thread for each sample, as V8's sampler does: such addons put a handler of
+  theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample. The event loop sends one when it has slept.
+  pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
+- A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
+  (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
 
 `tools/addon_packages.mjs --bin ./bode` installs packages from npm that use this API or NAN, builds them with node-gyp run by
