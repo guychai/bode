@@ -14,7 +14,23 @@ const SETS = { rsa: [read('agent1-key.pem'), read('agent1-cert.pem')], ec: [read
 const HEAD = `
 const tls = require('node:tls'), { Duplex } = require('node:stream'), SETS = ${JSON.stringify(SETS)}, CA = ${JSON.stringify(CA)};
 const TEXT = [Buffer.from('ask '.repeat(5)), Buffer.alloc(40000, 'answer ')];
-globalThis.play = (o, damage) => new Promise((done) => {
+/** \`again\`: the damaged connection is the second one, with the session of a first; \`retry\`: the server wants a group that the client has, but did not begin with. */
+globalThis.play = async (o, damage) => {
+  const [key, cert] = SETS[o.set], more = { key, cert, ca: CA, minVersion: o.version, maxVersion: o.version, ...(o.ciphers && { ciphers: o.ciphers }), ...(o.groups && { ecdhCurve: o.groups }) };
+  o.context = tls.createSecureContext(o.retry ? { ...more, ecdhCurve: 'P-256' } : more);
+  if (o.again) {
+    o.session = await new Promise((done) => {
+      const ends = [0, 1].map((i) => new Duplex({ read() {}, final(cb) { ends[1 - i].push(null); cb(); }, write(b, enc, cb) { ends[1 - i].push(b); setImmediate(cb); } }));
+      const server = new tls.TLSSocket(ends[1], { isServer: true, secureContext: o.context }).on('error', () => {}).resume(), limits = { minVersion: o.version, maxVersion: o.version };
+      let session;
+      const client = tls.connect({ socket: ends[0], servername: 'agent1', rejectUnauthorized: false, ...limits }).on('session', (s) => { session = s; if (server.destroyed) return; client.end(); }).on('error', () => {}).on('close', () => { server.destroy(); done(session); }).resume();
+      server.on('end', () => server.end());
+    });
+    if (o.session === undefined) say('no session');
+  }
+  await playOne(o, damage);
+};
+const playOne = (o, damage) => new Promise((done) => {
   const states = [], wrong = [];
   let open = 2, over = false;
   /** Two ends of a line; what goes from end i passes through damage(i, record number, record). What is written in pieces goes together, as on a socket: where Node's buffers end is not to be seen. */
@@ -34,7 +50,7 @@ globalThis.play = (o, damage) => new Promise((done) => {
       if (out.length && !to.destroyed && !to.over) to.push(out);
     }
   };
-  const [key, cert] = SETS[o.set], more = { minVersion: o.version, maxVersion: o.version, ...(o.ciphers && { ciphers: o.ciphers }), ...(o.groups && { ecdhCurve: o.groups }) };
+  const [key, cert] = SETS[o.set], more = { minVersion: o.version, maxVersion: o.version, ...(o.ciphers && { ciphers: o.ciphers }), ...(o.groups && { ecdhCurve: o.groups }), ...(o.retry && { ecdhCurve: 'X25519:P-256' }) };
   const watch = (i, s) => {
     const state = states[i] = { got: 0, hash: true, end: false, error: '', secure: false };
     s.on(i ? 'secure' : 'secureConnect', () => { state.secure = true; s.end(TEXT[i]); });
@@ -46,10 +62,10 @@ globalThis.play = (o, damage) => new Promise((done) => {
   const finish = () => { if (over) return; over = true; clearTimeout(timer); clearTimeout(quiet); for (const s of states) { if (s.got > 0 && !s.secure) wrong.push('WRONG: bytes before the end of the handshake'); } done(); log.push(...new Set(wrong), ...states.map((s, i) => (i ? 'server ' : 'client ') + [s.secure, s.got, s.end, s.error].join())); };
   const left = (what = 'left open: ') => { wrong.push(what + sides.map((s) => !s.destroyed)); finish(); for (const s of [...sides, ...ends]) s.destroy(); };
   const timer = setTimeout(left, 4000, 'late: ');
-  const server = new tls.TLSSocket(ends[1], { isServer: true, key, cert, ca: CA, requestCert: o.ask, rejectUnauthorized: false, ALPNProtocols: ['a', 'b'], ...more });
+  const server = new tls.TLSSocket(ends[1], { isServer: true, secureContext: o.context, requestCert: o.ask, rejectUnauthorized: false, ALPNProtocols: ['a', 'b'] });
   const sides = [undefined, server];
   watch(1, server);
-  sides[0] = tls.connect({ socket: ends[0], servername: 'agent1', rejectUnauthorized: false, ALPNProtocols: ['b', 'c'], ...(o.ask && { key, cert }), ...more });
+  sides[0] = tls.connect({ socket: ends[0], servername: 'agent1', rejectUnauthorized: false, ALPNProtocols: ['b', 'c'], session: o.session, ...(o.ask && { key, cert }), ...more });
   watch(0, sides[0]);
 });
 /** Where a text of tests begins again: errors nobody listens for are findings. */
@@ -72,7 +88,7 @@ function damage(r) {
   return `let last, hold = 0; const f = (i, n, b) => { if (i === ${i} && n === ${n}) { ${change} } if (i === ${i} && hold) { hold = 0; return Buffer.concat([b, last]); } return b; };`;
 }
 /** What stays different, and why. */
-function known(a, b) {
+function known(a, b, source) {
   const code = (side, t) => new RegExp(`${side} \\w+,\\d+,\\w+,(\\w*)`).exec(t)?.[1] ?? '', both = (t) => [code('client', t), code('server', t)];
   const octets = (t) => t.replace(/ERR_SSL_(FIRST_OCTET_INVALID|LAST_OCTET_INVALID|SLEN_RECOVERY_FAILED|INVALID_PADDING|DATA_TOO_LARGE_FOR_MODULUS|BAD_SIGNATURE)/g, 'RSA');
   if (octets(a) === octets(b)) return 'what is wrong first in a damaged RSA signature is up to chance';
@@ -82,6 +98,8 @@ function known(a, b) {
   if (/^ERR_SSL_(WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|NOT_ENOUGH_DATA)$/.test(ca) && (sa === sb || /^(ERR_SSL_(PROVIDER_SIGNATURE_FAILURE|BAD_SIGNATURE|DIGEST_CHECK_FAILED))?$/.test(sb))) return 'the names of authorities in a CertificateRequest are not read, as nobody can ask for them: the error is that of what follows';
   if (cb === 'ERR_SSL_UNSOLICITED_EXTENSION') return 'an extension nobody asked for ends the connection (RFC 8446, section 4.2); OpenSSL passes over those that it does not know';
   if (/^ERR_SSL_(BAD_LEGACY_VERSION|VERSION_TOO_LOW)$/.test(sa) && sa === sb) return 'the alert is in a record of a version that exists, not of the one from the damaged ClientHello';
+  if (sb === 'ERR_SSL_BAD_EXTENSION' && /"retry":true/.test(source)) return 'the second ClientHello has to be the first one but for its shares (RFC 8446, section 4.1.2); OpenSSL does not compare them';
+  if (/client true,.*WRONG_VERSION_NUMBER/.test(a) && cb === 'ERR_SSL_WRONG_VERSION_NUMBER') return 'a ServerHello in a record of another version ends the connection at once; OpenSSL goes on, and tells of it once the connection stands';
   return undefined;
 }
 await compare({
@@ -91,7 +109,7 @@ await compare({
     return Array.from({ length: cases }, () => {
       const version = only ? `TLSv${only}` : r.of(['TLSv1.2', 'TLSv1.2', 'TLSv1.3']), set = r.of(['rsa', 'ec']);
       const ciphers = version === 'TLSv1.2' ? r.of(['', set === 'ec' ? 'ECDHE-ECDSA-AES128-GCM-SHA256' : 'ECDHE-RSA-AES128-GCM-SHA256', set === 'ec' ? 'ECDHE-ECDSA-CHACHA20-POLY1305' : 'ECDHE-RSA-CHACHA20-POLY1305', set === 'ec' ? 'ECDHE-ECDSA-AES128-SHA256' : 'ECDHE-RSA-AES256-SHA384', set === 'ec' ? '' : 'AES128-SHA256', set === 'ec' ? '' : 'AES256-GCM-SHA384']) : '';
-      return `${damage(r)}\nreturn play(${JSON.stringify({ version, set, ciphers, groups: r.of(['', '', 'P-256', 'X25519', 'P-521']), ask: r.chance(0.3) })}, f);`;
+      return `${damage(r)}\nreturn play(${JSON.stringify({ version, set, ciphers, groups: r.of(['', '', 'P-256', 'X25519', 'P-521']), ...r.of([{ ask: r.chance(0.3) }, { ask: r.chance(0.3) }, { again: true }, version === 'TLSv1.3' ? { retry: true } : {}]) })}, f);`;
     });
   },
 });

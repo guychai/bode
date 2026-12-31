@@ -1,6 +1,7 @@
 'use strict';
 // What a client and a server of TLS say when somebody in the middle changes their messages: the codes of both ends, as Node has them. And what the hellos of both consist of.
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const tls = require('tls');
@@ -110,6 +111,17 @@ const kOther = {
   'a damaged end': [0, 3, (b) => { b[20] ^= 1; return b; }], 'too short an end': [0, 3, () => bytes(22, 3, 3, 0, 3, 1, 2, 3)],
 };
 
+/** After a client offered a share of X25519 only, a server of P-256 asks for another hello: [side, record, change]. */
+const kRetry = {
+  'nothing': [0, 9, null], 'a record of no kind after it': [0, 1, at(0, 99)], 'an alert after it': [0, 2, alert(2, 40)], 'an empty record after it': [0, 2, before(22, 3, 3, 0, 0)], 'data after it': [0, 2, before(23, 3, 3, 0, 1, 0)],
+  'another record version': [0, 2, at(2, 9)], 'the same hello without its share': [0, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 51))], 'no suites': [0, 2, suites()],
+  'the request twice': [1, 0, (b) => Buffer.concat([b, b])], 'something behind the second hello of the server': [1, 2, (b) => { const r = Buffer.concat([b, bytes(8, 0, 0, 2, 0, 0)]); r.writeUInt16BE(r.length - 5, 3); return r; }],
+  'another random': [0, 2, (b) => { b[20] ^= 1; return b; }],
+};
+const kEmpty = { 'an empty alert': [1, 1, before(21, 3, 3, 0, 0)], 'an empty message': [1, 1, before(22, 3, 3, 0, 0)], 'an empty record of data': [1, 1, before(23, 3, 3, 0, 0)] };
+/** What is damaged in the key of a certificate, by how far it is from its end. */
+const kKey = { 'the kind of its key': -286, 'the tag of its number': -266, 'the tag of its exponent': -5 };
+
 /** What both hellos hold: extensions with their lengths, in the order that they have. */
 async function hellos(version, more, serverMore) {
   const got = [];
@@ -133,6 +145,8 @@ const kOwn = {
   '1.2 server: one that nobody knows': 'UNSOLICITED_EXTENSION | ', '1.3 server: one that nobody knows': 'UNSOLICITED_EXTENSION | ',
   // OpenSSL has an error, goes on all the same, and tells of it once the connection stands
   '1.3 server: version 2 of the record': 'WRONG_VERSION_NUMBER | ',
+  // the second hello has to be the first one but for its shares (RFC 8446, section 4.1.2)
+  '1.3 another hello: another random': 'ECONNRESET | BAD_EXTENSION',
 };
 
 (async () => {
@@ -150,6 +164,15 @@ const kOwn = {
   got['1.2 a key that decrypts, and only schemes of other keys'] = await play('TLSv1.2', (i, n, b) => (i === 0 && n === 0 ? instead(13, bytes(0, 2, 4, 3))(b) : b), plain, plain);
   for (const [what, list] of Object.entries({ 'no schemes': [], 'an odd list of schemes': [4, 1, 4], 'schemes nobody has': [0xee, 0xee] })) got[`1.2 the server asks for a certificate, with ${what}`] = await play('TLSv1.2', (i, n, b) => (i === 1 && n === 3 ? schemes(list)(b) : b), { key, cert }, asks);
   got['1.2 hello without curves'] = (await hellos('TLSv1.2', { ciphers: 'AES128-SHA' }, { ciphers: 'AES128-SHA' }))[0];
+  const spki = new crypto.X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
+  const change = ([side, record, f]) => (i, n, b) => (i === side && n === record ? f(b) : b);
+  for (const [what, how] of Object.entries(kRetry)) got[`1.3 another hello: ${what}`] = await play('TLSv1.3', change(how), { ecdhCurve: 'X25519:P-256' });
+  for (const [what, how] of Object.entries(kEmpty)) got[`1.3 ${what}`] = await play('TLSv1.3', change(how));
+  for (const [what, n] of Object.entries(kKey)) {
+    const f = (b) => { const p = b.indexOf(spki); assert(p > 0); b[p + spki.length + n] ^= 1; return b; };
+    got[`1.2 in the certificate of the server ${what}`] = await play('TLSv1.2', change([1, 1, f]), { rejectUnauthorized: false });
+    got[`1.2 in the certificate of the client ${what}`] = await play('TLSv1.2', change([0, 1, f]), { key, cert }, asks);
+  }
   if (process.argv[2] === 'print') { console.log(JSON.stringify(got, null, 1)); return; }
   const want = JSON.parse(fs.readFileSync(path.join(__dirname, 'tls_damaged.txt'), 'utf8'));
   if (process.versions.bode) Object.assign(want, kOwn);
