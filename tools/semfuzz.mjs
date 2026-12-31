@@ -346,10 +346,58 @@ const run = (bin, texts, env, limit = 60000) => new Promise((done) => {
 });
 const MODES = [['always', { BODE_JIT: 'always' }], ['plain', {}], ['gc', { BODE_JIT: 'always', BODE_GC: 'always,7' }]];
 
-/** What differs and stays, with the reason: see docs/ARCHITECTURE.md, "What differs from Node on purpose". */
+/** What a line has seen, one by one (a value may have spaces in it). */
+const entries = (line) => line.split(/ (?=[^\s=]+=)/);
+/** What differs and stays, with the reason: V8's own mistakes, by the standard and by test262. See "Mistakes of V8 that bode does not make" in docs/ARCHITECTURE.md. */
 const STAYS = [
   // V8 looks at what a class extends after it has evaluated the keys of its members; the standard does so before
-  (a, b) => b.includes('Class extends value') && !a.includes('Class extends value'),
+  (a, b) => {
+    if (!b.includes('Class extends value')) return false;
+    const x = entries(a), y = entries(b).filter((e) => !e.startsWith('ended='));
+    let k = 0;
+    for (const e of x) if (e === y[k]) k++;
+    return !a.includes('Class extends value') || k === y.length;
+  },
+  // V8 closes an iterator that failed itself (`next`, `done`, `value` or what they give) in `yield*` and `for await` of an async function and in Iterator.concat. By the standard only what goes
+  // wrong with a value that came closes it (test262: Iterator/concat/underlying-iterator-not-closed-when-step-throws.js, and `? IteratorStepValue`, AsyncFromSyncIteratorContinuation in the text)
+  (a, b, text) => {
+    if (!/yield\*|for await|Iterator\.concat/.test(text)) return false;
+    const x = entries(a.replaceAll('get return=', 'return=got:')), y = entries(b.replaceAll('get return=', 'return=got:'));
+    let k = 0, last = '';
+    for (const e of x) {
+      if (e === y[k]) k++;
+      else if (!/^return=/.test(e) || !/^(next|throw)=/.test(last)) return false;
+      // (of iterators in one another each is closed)
+      if (!/^return=/.test(e)) last = e;
+    }
+    return k === y.length;
+  },
+  // more than Number.MAX_SAFE_INTEGER is a RangeError for `take` and `drop` since 2025 (test262: Iterator/prototype/drop/limit-rangeerror.js), which V8 does not have yet
+  (a, b, text) => /2 \*\* 53/.test(text) && b.includes('RangeError:9007199254740992 must be positive') && !a.includes('RangeError:9007199254740992'),
+  // in a `with`, V8 looks for the variable that is assigned to only when it has the value; the standard does so before and then once more
+  // (test262: language/statements/with/set-mutable-binding-idref-with-proxy-env.js). For `a++` and `a += 1` V8 looks for it twice, the standard once.
+  // So a proxy there, and what `Symbol.unscopables` names, are asked in another order and number
+  (a, b, text) => {
+    if (!/has\(t, k\)|unscopables/.test(text)) return false;
+    const other = (line) => entries(line).filter((e) => !/^(has|unscopable)=/.test(e)).join(' ');
+    return other(a) === other(b);
+  },
+  // a variable that is read or assigned too early: where its name passes a `with` or what a sloppy `eval` has declared, V8 says that it is not defined, though it is
+  (a, b, text) => {
+    const x = entries(a), y = entries(b);
+    return /with \(|eval\(/.test(text) && x.length === y.length && x.every((e, k) => e === y[k] || e === y[k].replaceAll(/Cannot access '([^']+)' before initialization/g, '$1 is not defined'));
+  },
+  // `var b` in a sloppy eval is the parameter `b`, also when that is a rest or in a pattern: a function whose parameters have no expressions has one scope (FunctionDeclarationInstantiation, step 28).
+  // V8 makes a new `b` that is undefined
+  (a, b, text) => {
+    const name = /^\((?:async )?function\*? ?\([^)]*\.\.\.(\w+)\)/.exec(text)?.[1];
+    return name !== undefined && new RegExp(`eval\\(.*var ${name}\\b`).test(text) && entries(a).length === entries(b).length;
+  },
+  // `yield*` of something that cannot be iterated, in what a call gets: V8 says of the function that is called that it cannot be iterated, or is no function
+  (a, b, text) => {
+    const but = (line) => line.replaceAll(/TypeError:[^=]+? is not (a function|iterable( \(cannot read property Symbol\(Symbol\.iterator\)\))?)/g, '');
+    return /\(.*yield\*/.test(text) && a.includes('TypeError:') && a !== but(a) && but(a) === but(b);
+  },
 ];
 const same = (a, b, text) => a === b || STAYS.some((f) => f(a, b, text));
 

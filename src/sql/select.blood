@@ -13,6 +13,9 @@ pub struct Dest {
     n: i32 = 0
     /// Affinities of the record of a Set.
     aff: i32 = 0
+    /// Its filter, and 1 if texts may be equal without having the same bytes.
+    filter: i32 = 0
+    rough: u16 = 0
     /// Registers of the last row.
     first: i32 = 0
     cur2: i32 = 0
@@ -20,7 +23,24 @@ pub struct Dest {
 }
 
 @derive(Copy)
-struct Sort { order: u32 = 0, cur: i32 = -1, addr: i32 = -1, done: i32 = 0, n_key: i32 = 0, open: i32 = -1, on: bool = false, omit: bool = false }
+struct Sort {
+    order: u32 = 0
+    cur: i32 = -1
+    addr: i32 = -1
+    done: i32 = 0
+    n_key: i32 = 0
+    open: i32 = -1
+    on: bool = false
+    omit: bool = false
+    /// The terms of a DISTINCT that is done as a GROUP BY.
+    of_distinct: bool = false
+    /// So many of the first terms the loops settle: rows are sorted and put out whenever these change.
+    /// The register that says that there was a row, and the routine that puts them out.
+    given: i32 = 0
+    seen: i32 = 0
+    out: i32 = 0
+    ret: i32 = 0
+}
 /// The key of the sorter that has the value of result column `i` already.
 fn Gen.sorted_col(g: Gen, sort: Sort, i: i32) -> i32 {
     if sort.omit { for k in 0..sort.n_key { if g.a.item(sort.order, k.to_u64()).pos.to_i32() == i + 1 { return k } } }
@@ -60,6 +80,7 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
     s = g.a.sels[sel.to_u64()]
     g.fix_columns(sel)
     g.push_down(sel)?
+    g.join_exists(sel)
     g.from_subqueries(sel)?
     s = g.a.sels[sel.to_u64()]
     if s.src != 0 && g.a.srcs[s.src.to_u64()].items.len() == 0 { let _ = g.plan("SCAN CONSTANT ROW") }
@@ -70,6 +91,7 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
     let order = s.order
     if g.a.len(order) == 0 { order = 0 }
     let outer = false
+    let of_distinct = false
     if distinct && !s.aggregate { for i in 0..g.a.len(s.cols) { if g.has_agg(g.a.item(s.cols, i).e, true) { outer = true } } }
     if distinct && s.group == 0 && !s.aggregate && !outer && order != 0 && g.same_columns(order, s.cols) {
         let l: Vec<Item> = []
@@ -78,9 +100,10 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
         s.distinct = false
         s.aggregate = true
         distinct = false
+        of_distinct = true
         g.a.sels[sel.to_u64()] = s
     }
-    let sort = Sort { order }
+    let sort = Sort { order, of_distinct }
     if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0) }
     g.limits(sel, end)?
     s = g.a.sels[sel.to_u64()]
@@ -93,6 +116,7 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
         let k = g.sort_key(order, 0)
         let kk = g.key(move k)
         sort.open = g.op4(.SorterOpen, sort.cur, sort.n_key + n, 0, kk)
+        g.op(.Noop, 0, 0, 0)
         sort.done = g.label()
     }
     let dist_cur = -1
@@ -125,10 +149,21 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
         if sort.on && w.ordered >= g.a.len(order) {
             g.code[sort.open.to_u64()] = Ins { op: .Noop }
             sort.on = false
+        } else if sort.on && w.ordered > 0 {
+            sort.given = w.ordered.to_i32()
+            sort.seen = g.reg()
+            sort.ret = g.reg()
+            sort.out = g.label()
+            g.code[sort.open.to_u64() + 1] = Ins { op: .Integer, p2: sort.seen }
         }
         let mode = w.distinct
         sorted_out = mode == WD_UNIQUE || mode == WD_ORDERED
-        if distinct && mode != WD_UNORDERED && mode != 0 { if mode == WD_UNIQUE { g.code[dist_open.to_u64()] = Ins { op: .Noop } } }
+        if distinct && mode == WD_UNIQUE { g.code[dist_open.to_u64()] = Ins { op: .Noop } }
+        if distinct && mode == WD_ORDERED {
+            // equal rows follow each other: a register that says that there was one takes the place of the tree
+            dist_cur = g.reg()
+            g.code[dist_open.to_u64()] = Ins { op: .Integer, p2: dist_cur }
+        }
         g.inner_loop(sel, -1, mut sort, distinct, mode, dist_cur, mut dest, w.cont, w.brk)?
         g.where_end(mut w)?
     } else {
@@ -138,8 +173,18 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
     g.a.sels[sel.to_u64()].est = est
     if distinct && !sorted_out { let _ = g.sub_plan_note("USE TEMP B-TREE FOR DISTINCT") }
     if sort.on {
-        let _ = g.sub_plan_note("USE TEMP B-TREE FOR ORDER BY")
-        g.sort_tail(sel, sort, n, mut dest)?
+        let left = sort.n_key - sort.given
+        let _ = g.sub_plan_note(if sort.given == 0 { "USE TEMP B-TREE FOR ORDER BY" } else if left == 1 { "USE TEMP B-TREE FOR LAST TERM OF ORDER BY" } else { "USE TEMP B-TREE FOR LAST $left TERMS OF ORDER BY" })
+        if sort.given == 0 { g.sort_tail(sel, sort, n, mut dest)? }
+        else {
+            let over = g.label()
+            g.op(.Gosub, sort.ret, sort.out, 0)
+            g.goto(over)
+            g.at(sort.out)
+            g.sort_tail(sel, sort, n, mut dest)?
+            g.op(.Return, sort.ret, 0, 0)
+            g.at(over)
+        }
     }
     g.at(end)
 }
@@ -193,29 +238,7 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
         if sort.omit { n = at - regs }
     }
     if distinct {
-        if mode == WD_ORDERED {
-            // equal rows follow each other
-            let prev = g.regs(n)
-            let flag = g.reg()
-            // the first row has nothing before it
-            g.consts.push(Const { e: g.a.int(0), reg: flag })
-            let differs = g.label()
-            g.op(.IfNot, flag, differs, 1)
-            for i in 0..n {
-                let c = g.coll(g.a.item(s.cols, i.to_u64()).e)
-                g.op5(.Ne, regs + i, differs, prev + i, if c < 0 { 0 } else { c }, CF_NULL_EQ)
-            }
-            g.goto(cont)
-            g.at(differs)
-            g.op(.Integer, 1, flag, 0)
-            g.op(.Copy, regs, prev, n - 1)
-        } else if mode != WD_UNIQUE {
-            let r = g.temp()
-            g.op4(.Found, dist_cur, cont, regs, n)
-            g.op(.MakeRecord, regs, n, r)
-            g.op(.IdxInsert, dist_cur, r, regs)
-            g.free(r)
-        }
+        g.only_new(mode, dist_cur, regs, n, s.cols, cont)
         if !sort.on && s.offset_reg != 0 { g.op(.IfPos, s.offset_reg.cast_signed(), cont, 1) }
     }
     if sort.on {
@@ -226,12 +249,53 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
             if !sort.omit && it.pos > 0 && g.a.op(it.e) != .Collate && it.pos.to_i32() <= n && dest.kind != .Exists { g.op(.SCopy, regs + it.pos.to_i32() - 1, r, 0) } else { g.expr(it.e, r)? }
         }
         if s.limit_reg != 0 { g.code[sort.open.to_u64()].p3 = if s.offset_reg != 0 { s.offset_reg.cast_signed() + 1 } else { s.limit_reg.cast_signed() } }
+        if sort.given > 0 {
+            // other values of the terms that the loops settle: all rows before come first
+            let prev = g.regs(sort.given)
+            let first = g.label()
+            let same = g.label()
+            g.op(.IfNot, sort.seen, first, 1)
+            let kk = g.code[sort.open.to_u64()].p4
+            g.op4(.Compare, prev, regs - sort.n_key, sort.given, kk)
+            let a = g.here()
+            g.op(.Jump, a + 1, same, a + 1)
+            g.op(.Gosub, sort.ret, sort.out, 0)
+            g.op(.ResetSorter, sort.cur, 0, 0)
+            if s.limit_reg != 0 { g.op(.IfNot, s.limit_reg.cast_signed(), brk, 0) }
+            g.at(first)
+            g.op(.Integer, 1, sort.seen, 0)
+            g.op(.Copy, regs - sort.n_key, prev, sort.given - 1)
+            g.at(same)
+        }
         g.op(.SorterInsert, sort.cur, regs - sort.n_key, sort.n_key + n)
         return
     }
     g.emit(mut dest, regs, n, brk)?
     if s.limit_reg != 0 { g.op(.DecrJumpZero, s.limit_reg.cast_signed(), brk, 0) }
     ()
+}
+/// Leaves for `cont` with a row that was there before. `cur`: the tree of those, or for WD_ORDERED the register that is 0 before the first.
+pub fn Gen.only_new(mut g: Gen, mode: u8, cur: i32, regs: i32, n: i32, list: u32, cont: i32) {
+    if mode == WD_ORDERED {
+        // equal rows follow each other
+        let prev = g.regs(n)
+        let differs = g.label()
+        g.op(.IfNot, cur, differs, 1)
+        for i in 0..n {
+            let c = g.coll(g.a.item(list, i.to_u64()).e)
+            g.op5(.Ne, regs + i, differs, prev + i, if c < 0 { 0 } else { c }, CF_NULL_EQ)
+        }
+        g.goto(cont)
+        g.at(differs)
+        g.op(.Integer, 1, cur, 0)
+        let _ = g.op(.Copy, regs, prev, n - 1)
+    } else if mode != WD_UNIQUE {
+        let r = g.temp()
+        g.op4(.Found, cur, cont, regs, n)
+        g.op(.MakeRecord, regs, n, r)
+        g.op(.IdxInsert, cur, r, regs)
+        g.free(r)
+    }
 }
 /// Hands a row over to the destination.
 fn Gen.emit(mut g: Gen, mut dest: Dest, regs: i32, n: i32, brk: i32) needs { Sys } fails { SqlErr } {
@@ -245,6 +309,7 @@ fn Gen.emit(mut g: Gen, mut dest: Dest, regs: i32, n: i32, brk: i32) needs { Sys
             let r = g.temp()
             g.op4(.MakeRecord, regs, n, r, dest.aff)
             g.op(.IdxInsert, dest.cur, r, regs)
+            if dest.filter != 0 { g.op5(.FilterAdd, dest.filter, 0, regs, n, dest.rough) }
             g.free(r)
         },
         .Eph | .Table | .Fifo | .DistFifo => {

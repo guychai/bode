@@ -142,8 +142,9 @@ async function prepare(name) {
   return { tree, at };
 }
 
-/** The tests in what a program printed as TAP: those with tests below them by the path to them, those of tape and its like by the comment above. */
-function fromTap(text) {
+/** The tests in what a program printed as TAP: those with tests below them by the path to them, those of tape and its like by the comment above.
+ * The comments of ava name no tests: they are about hooks, and what other tests print may stand between. */
+function fromTap(text, isAva) {
   const above = [], found = new Map();
   let group = '', nested = false;
   const add = (id, state, error) => { const old = found.get(id); if (!old || state === 'fail') found.set(id, { state: old?.state === 'fail' ? 'fail' : state, error }); };
@@ -151,7 +152,7 @@ function fromTap(text) {
   for (let i = 0; i < lines.length; i++) {
     const sub = /^( *)# Subtest: (.*)/.exec(lines[i]);
     if (sub) { nested = true; above.length = sub[1].length / 4; above.push(sub[2]); continue; }
-    if (!nested && /^# (?!tests |pass |fail |ok$|skip)/.test(lines[i])) { group = lines[i].slice(2); continue; }
+    if (!nested && !isAva && /^# (?!tests |pass |fail |ok$|skip)/.test(lines[i])) { group = lines[i].slice(2); continue; }
     const m = /^( *)(not )?ok\b(?: \d+)?(?: -)? ?(.*?)(?:\s+# (SKIP|TODO|time=).*?)?(?: \{)?$/i.exec(lines[i]);
     if (!m) continue;
     const state = /skip|todo/i.test(m[4] ?? '') ? 'skip' : m[2] ? 'fail' : 'pass';
@@ -206,7 +207,7 @@ async function results(name, exe, who, { tree, at }) {
     const file = path.join(out, `${i}.results`), printed = path.join(out, `${i}.txt`), exit = path.join(out, `${i}.exit`);
     const text = fs.existsSync(printed) ? fs.readFileSync(printed, 'utf8') : '';
     const add = (id, r) => { if (s.random) id = id.replace(s.random, '*'); let n = 1, as = id; while (found.has(as)) as = `${id} #${++n}`; found.set(as, r); };
-    if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text)) add(id, r);
+    if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text, s.run[i].some((a) => /^(?:.*\/)?ava(?:\/|$)/.test(a)))) add(id, r);
     else if (kind === 'marks') {
       for (const { groups: { id, mark, pass } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: pass !== undefined || /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
     } else if (kind === 'program') {

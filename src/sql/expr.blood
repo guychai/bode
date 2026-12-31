@@ -1,8 +1,24 @@
 /// Code for expressions.
 namespace bode.sql
 
-pub struct AggCol { tab: i32, col: i32, of: TabRef, e: u32, sort_col: i32 = -1, reg: i32 = 0 }
-pub struct AggFunc { e: u32, call: Call, distinct: i32 = -1, reg: i32 = 0, order_cur: i32 = -1, n_args: i32 = 0, once: i32 = 0 }
+/// `outer`: read outside of aggregate functions too, so that a row of the group has to leave it.
+pub struct AggCol { tab: i32, col: i32, of: TabRef, e: u32, sort_col: i32 = -1, reg: i32 = 0, outer: bool = false }
+pub struct AggFunc {
+    e: u32
+    call: Call
+    reg: i32 = 0
+    order_cur: i32 = -1
+    n_args: i32 = 0
+    once: i32 = 0
+    /// Of f(DISTINCT x): the tree of what was seen, how rows come (WD_*), and the register that says for WD_ORDERED that there was one.
+    distinct: i32 = -1
+    mode: u8 = WD_UNORDERED
+    seen: i32 = 0
+    /// Where its tree is opened, emptied and mentioned in the plan.
+    open: i32 = 0
+    empty: i32 = 0
+    note: i32 = 0
+}
 /// What an aggregate query computes.
 pub struct Agg {
     cols: Vec<AggCol> = []
@@ -337,6 +353,7 @@ pub fn Gen.value(mut g: Gen, e: u32, target: i32) -> i32 needs { Sys } fails { S
             let keep = target
             let (r, f) = g.temp_expr(x.l)?
             if r == keep { keep = g.reg() }
+            if f != 0 { let _ = g.about_column(r, COL_NULL, r) }
             g.op(.Integer, 1, keep, 0)
             let j = g.here()
             g.op(if x.op == .IsNull { .IsNull } else { .NotNull }, r, j + 2, 0)
@@ -522,6 +539,10 @@ fn Gen.call(mut g: Gen, e: u32, target: i32) -> i32 needs { Sys } fails { SqlErr
     c.coll = if coll < 0 { 0 } else { coll.to_u8() }
     c.enc = g.enc()
     c.flags |= if (x.flags & EF_IN_CHECK) != 0 { FN_IN_CHECK } else if (x.flags & EF_IN_GEN) != 0 { FN_IN_GEN } else if (x.flags & EF_IN_INDEX) != 0 { FN_IN_INDEX } else { 0 }
+    if n == 1 && !fixed && c.host == 0 {
+        let how = match c.f { .Typeof => COL_TYPE, .Length => COL_LENGTH, .OctetLength => COL_BYTES, _ => 0u8 }
+        if how != 0 && g.about_column(r, how, target) { g.free_range(r, 1); return target }
+    }
     g.p.calls.push(c.clone())
     let det = (x.flags & (EF_IN_CHECK | EF_IN_GEN | EF_IN_INDEX)) != 0
     g.op4(if det { .PureFunc } else { .Function }, 0, r, target, (g.p.calls.len() - 1).to_i32())
@@ -531,7 +552,7 @@ fn Gen.call(mut g: Gen, e: u32, target: i32) -> i32 needs { Sys } fails { SqlErr
 
 // ---------------------------------------------------------------- subqueries
 
-pub struct Routine { e: u32, start: i32, ret: i32, reg: i32, cur: i32 = -1, null_reg: i32 = 0, sub: i32 = 0 }
+pub struct Routine { e: u32, start: i32, ret: i32, reg: i32, cur: i32 = -1, null_reg: i32 = 0, sub: i32 = 0, filter: i32 = 0, rough: u16 = 0 }
 
 /// Code of a scalar subquery or EXISTS: the first of the registers with the result.
 fn Gen.sub_value(mut g: Gen, e: u32) -> i32 needs { Sys } fails { SqlErr } {
@@ -568,8 +589,72 @@ fn Gen.sub_value(mut g: Gen, e: u32) -> i32 needs { Sys } fails { SqlErr } {
 }
 fn Gen.numeric(mut g: Gen, e: u32) -> u32 { let s = g.a.str("INTEGER"); g.a.add(Expr { op: .Cast, l: e, s }) }
 
-/// The set on the right of IN, as an index: its cursor, and a register that tells whether NULL is in it.
-pub fn Gen.in_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> (i32, i32) needs { Sys } fails { SqlErr } {
+pub struct InSet { cur: i32, null_reg: i32, way: u8 = SET_OWN, filter: i32 = 0, rough: u16 = 0 }
+/// The ways to look for a value of `x IN (..)`: a tree made for it, an index of the table (its first column up or down), or the table by rowid.
+pub const SET_OWN: u8 = 0
+pub const SET_INDEX: u8 = 1
+pub const SET_INDEX_DESC: u8 = 2
+pub const SET_ROWID: u8 = 3
+/// `x IN (SELECT column FROM table)` without anything else: an index of the table, or its rowids, have the answer already.
+/// `loop_`: each value has to come once.
+fn Gen.ready_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> Option<(i32, i32, u8)> {
+    let x = g.a.e(e)
+    if x.sel == 0 || (x.flags & EF_CORRELATED) != 0 || g.width(x.l) != 1 { return .None }
+    let s = g.a.sels[x.sel.to_u64()]
+    if s.prior != 0 || s.distinct || s.aggregate || s.values || s.recursive || s.where_ != 0 || s.group != 0 || s.having != 0 || s.limit != 0 || s.win != 0 || g.a.len(s.cols) != 1 || g.a.srcs[s.src.to_u64()].items.len() != 1 { return .None }
+    let it = g.a.srcs[s.src.to_u64()].items[0]
+    if it.sel != 0 || it.is_func || it.recursive || !it.tab.some() || it.tab.db == DB_EPHEMERAL { return .None }
+    let c = g.a.item(s.cols, 0).e
+    let y = g.a.e(c)
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    if g.c.dbs[d].tabs[t].kind != 't' || y.op != .Col || y.tab != it.cur { return .None }
+    if y.col < 0 || y.col == g.c.dbs[d].tabs[t].ipk {
+        if g.c.dbs[d].tabs[t].without_rowid { return .None }
+        let cur = g.cursor()
+        let once = g.once()
+        g.reads(it.tab.db)
+        g.open_table(cur, it.tab, .OpenRead)
+        let nm = g.c.dbs[d].tabs[t].name.clone()
+        let _ = g.plan("USING ROWID SEARCH ON TABLE $nm FOR IN-OPERATOR")
+        g.jump_here(once)
+        return .Some((cur, 0, SET_ROWID))
+    }
+    // the comparison must not change the values that the index has
+    let have = g.col_aff(it.tab, y.col)
+    let want = g.compare_aff(x.l, have)
+    if want > AFF_BLOB && (if want == AFF_TEXT { have != AFF_TEXT } else { have < AFF_NUMERIC }) { return .None }
+    let coll = g.compare_coll(x.l, c)
+    for i in 0..g.c.dbs[d].tabs[t].indexes.len() {
+        let n_key = g.c.dbs[d].tabs[t].indexes[i].n_key
+        if g.c.dbs[d].tabs[t].indexes[i].where_ != "" || g.c.dbs[d].tabs[t].indexes[i].cols[0].col != y.col || g.c.dbs[d].tabs[t].indexes[i].cols[0].coll != coll { continue }
+        if loop_ && (n_key > 1 || g.c.dbs[d].tabs[t].indexes[i].uniq == 0) { continue }
+        let desc = g.c.dbs[d].tabs[t].indexes[i].cols[0].desc
+        let root = g.c.dbs[d].tabs[t].indexes[i].root.cast_signed()
+        let cur = g.cursor()
+        let null_reg = if want_null && g.can_be_null(c) { g.reg() } else { 0 }
+        let once = g.once()
+        g.reads(it.tab.db)
+        let nm = g.c.dbs[d].tabs[t].indexes[i].name.clone()
+        let _ = g.plan("USING INDEX $nm FOR IN-OPERATOR")
+        let k = g.index_key(it.tab, i)
+        g.op4(.OpenRead, cur, root, it.tab.db.cast_signed(), k)
+        if null_reg != 0 { g.null_flag(cur, null_reg, desc) }
+        g.jump_here(once)
+        return .Some((cur, null_reg, if desc { SET_INDEX_DESC } else { SET_INDEX }))
+    }
+    .None
+}
+/// Sets a register to NULL if there is a NULL in the first column of a set: they come first, or last where that goes down.
+fn Gen.null_flag(mut g: Gen, cur: i32, reg: i32, desc: bool) {
+    g.op(.Integer, 0, reg, 0)
+    let a = g.op(if desc { .Last } else { .Rewind }, cur, 0, 0)
+    g.op(.Column, cur, 0, reg)
+    g.p5(COL_NULL.to_u16())
+    g.jump_here(a)
+}
+/// The set on the right of IN: its cursor, a register that tells whether NULL is in it, how to look there (SET_*), and a filter.
+pub fn Gen.in_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> InSet needs { Sys } fails { SqlErr } {
     let x = g.a.e(e)
     for i in 0..g.routines.len() {
         if g.routines[i].e == e && g.routines[i].cur >= 0 && g.routines[i].sub == g.sub_no {
@@ -578,9 +663,10 @@ pub fn Gen.in_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> (i32, i32
             // several loops over one set need a cursor each
             let d = g.cursor()
             g.op(.OpenDup, d, c, 0)
-            return (d, n)
+            return InSet { cur: d, null_reg: n, filter: g.routines[i].filter, rough: g.routines[i].rough }
         }
     }
+    if g.ready_set(e, want_null, loop_) is .Some((cur, null_reg, way)) { return InSet { cur, null_reg, way } }
     let ret = g.reg()
     g.op(.Integer, 0, ret, 0)
     let start = g.here()
@@ -608,16 +694,22 @@ pub fn Gen.in_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> (i32, i32
         info.order.push(0)
         affs.push(a)
     }
+    let rough: u16 = 0
+    for c in info.coll { if c != COLL_BINARY { rough = 1 } }
     let key = g.key(move info)
     g.op4(.OpenEphemeral, cur, n.to_i32(), 0, key)
+    // (rows of a compound query go elsewhere first)
+    let filter: i32 = 0
+    if x.sel != 0 && !varies && !loop_ && g.a.sels[x.sel.to_u64()].prior == 0 { filter = g.reg(); g.op(.Blob, FILTER_SIZE, filter, 0) }
     let null_reg: i32 = 0
     if want_null && n == 1 { null_reg = g.reg() }
     if x.sel != 0 {
         let was = g.plan_push("${if varies { "CORRELATED " } else { "" }}LIST SUBQUERY ${g.a.sels[x.sel.to_u64()].no}")
         g.a.sels[x.sel.to_u64()].order = if g.a.sels[x.sel.to_u64()].limit != 0 { g.a.sels[x.sel.to_u64()].order } else { 0 }
         let k = g.affs(affs)
-        let d = Dest { kind: .Set, cur, aff: k }
+        let d = Dest { kind: .Set, cur, aff: k, filter, rough }
         g.select(x.sel, mut d)?
+        if filter != 0 { let _ = g.plan("CREATE BLOOM FILTER") }
         g.plan_pop(was)
     } else {
         let hoist = g.hoist
@@ -634,18 +726,13 @@ pub fn Gen.in_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> (i32, i32
         g.hoist = hoist
     }
     if null_reg != 0 {
-        // NULL sorts first
-        g.op(.Integer, 0, null_reg, 0)
-        let a = g.op(.Rewind, cur, 0, 0)
-        g.op(.Column, cur, 0, null_reg)
-        g.p5(1)
-        g.jump_here(a)
+        g.null_flag(cur, null_reg, false)
     }
     if once >= 0 { g.jump_here(once) }
     g.op(.Return, ret, start, 1)
-    g.routines.push(Routine { e, start, ret, reg: 0, cur, null_reg, sub: g.sub_no })
+    g.routines.push(Routine { e, start, ret, reg: 0, cur, null_reg, sub: g.sub_no, filter, rough })
     if varies { g.clear_temps() }
-    (cur, null_reg)
+    InSet { cur, null_reg, filter, rough }
 }
 
 /// Goes on if `x IN (..)` is true; jumps to `no` if it is false and to `null` if it is NULL.
@@ -683,7 +770,8 @@ pub fn Gen.in_(mut g: Gen, e: u32, no: i32, null: i32) needs { Sys } fails { Sql
     if n == 1 { g.expr(x.l, regs)? }
     else if g.a.op(x.l) == .Vector { g.exprs(g.a.e(x.l).list, regs, false)? }
     else { let r = g.sub_value(x.l)?; g.op(.Copy, r, regs, n.to_i32() - 1) }
-    let (cur, null_reg) = g.in_set(e, null != no, false)?
+    let set = g.in_set(e, null != no, false)?
+    let (cur, null_reg, way) = (set.cur, set.null_reg, set.way)
     let affs: Vec<u8> = []
     for i in 0..n {
         let l = if n == 1 { x.l } else if g.a.op(x.l) == .Vector { g.a.item(g.a.e(x.l).list, i).e } else { g.a.item(g.a.sels[g.a.e(x.l).sel.to_u64()].cols, i).e }
@@ -695,7 +783,11 @@ pub fn Gen.in_(mut g: Gen, e: u32, no: i32, null: i32) needs { Sys } fails { Sql
     g.op4(.Affinity, regs, n.to_i32(), 0, k)
     if null == no {
         for i in 0..n { g.op(.IsNull, regs + i.to_i32(), no, 0) }
-        g.op4(.NotFound, cur, no, regs, n.to_i32())
+        if way == SET_ROWID { g.op(.SeekRowid, cur, no, regs) }
+        else {
+            if set.filter != 0 { g.op5(.Filter, set.filter, no, regs, n.to_i32(), set.rough) }
+            g.op4(.NotFound, cur, no, regs, n.to_i32())
+        }
         g.free_range(regs, n.to_i32())
         return
     }
@@ -703,9 +795,15 @@ pub fn Gen.in_(mut g: Gen, e: u32, no: i32, null: i32) needs { Sys } fails { Sql
         let is_null = g.label()
         let found = g.label()
         g.op(.IsNull, regs, is_null, 0)
-        g.op4(.Found, cur, found, regs, 1)
-        g.op(.IsNull, null_reg, null, 0)
-        g.goto(no)
+        if way == SET_ROWID { g.op(.SeekRowid, cur, no, regs); g.goto(found) }
+        else {
+            let miss = g.label()
+            if set.filter != 0 { g.op5(.Filter, set.filter, miss, regs, 1, set.rough) }
+            g.op4(.Found, cur, found, regs, 1)
+            g.at(miss)
+            if null_reg != 0 { g.op(.IsNull, null_reg, null, 0) }
+            g.goto(no)
+        }
         g.at(is_null)
         // NULL IN () is false
         g.op(.Rewind, cur, no, 0)
@@ -763,7 +861,7 @@ pub fn Gen.if_true(mut g: Gen, e: u32, dest: i32, null: bool) needs { Sys } fail
             g.free(fa)
             g.free(fb)
         },
-        .IsNull | .NotNull => { let (r, f) = g.temp_expr(x.l)?; g.op(if x.op == .IsNull { .IsNull } else { .NotNull }, r, dest, 0); g.free(f) },
+        .IsNull | .NotNull => { let (r, f) = g.temp_expr(x.l)?; if f != 0 { let _ = g.about_column(r, COL_NULL, r) }; g.op(if x.op == .IsNull { .IsNull } else { .NotNull }, r, dest, 0); g.free(f) },
         .Between => { let y = g.between(e)?; g.if_true(y, dest, null)? },
         .In => { let no = g.label(); let nl = if null { dest } else { no }; g.in_(e, no, nl)?; g.goto(dest); g.at(no) },
         _ => {
@@ -801,7 +899,7 @@ pub fn Gen.if_false(mut g: Gen, e: u32, dest: i32, null: bool) needs { Sys } fai
             g.free(fa)
             g.free(fb)
         },
-        .IsNull | .NotNull => { let (r, f) = g.temp_expr(x.l)?; g.op(if x.op == .IsNull { .NotNull } else { .IsNull }, r, dest, 0); g.free(f) },
+        .IsNull | .NotNull => { let (r, f) = g.temp_expr(x.l)?; if f != 0 { let _ = g.about_column(r, COL_NULL, r) }; g.op(if x.op == .IsNull { .NotNull } else { .IsNull }, r, dest, 0); g.free(f) },
         .Between => { let y = g.between(e)?; g.if_false(y, dest, null)? },
         .In => { if null { g.in_(e, dest, dest)? } else { let nl = g.label(); g.in_(e, dest, nl)?; g.at(nl) } },
         _ => {
