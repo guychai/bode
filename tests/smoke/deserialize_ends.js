@@ -23,3 +23,18 @@ for (let tag = 0; tag < 256; tag++) {
   try { at = d.readUint32(); } catch (e) { at = e.message; }
   if (first !== 'Unable to deserialize cloned data.' || at !== 1) console.log(tag.toString(16), String.fromCharCode(tag), first, at);
 }
+
+// Views on buffers that can grow, with and without the flags that came with version 14, which some data of version 13 have as well.
+const buffer = '7e081000000000000000', views = ['56570008', '5657000800', '5657000802', '5657000003', '5657000003ff', '5657000802ff', '5657000001', '5657000004', '5657'];
+for (const version of ['0d', '0e', '0f']) {
+  for (const made of [buffer + '0000', '4208' + '0000000000000000']) {
+    for (const view of views) {
+      const d = new v8.Deserializer(Buffer.from(`ff${version}${made}${view}`, 'hex'));
+      d.readHeader();
+      let first, at;
+      try { const v = d.readValue(); first = `${v.constructor.name} ${v.length} ${v.byteLength}`; } catch (e) { first = e.message; }
+      try { at = d.readRawBytes(1)[0]; } catch (e) { at = e.message; }
+      console.log(version, made.slice(0, 2), view, first, at);
+    }
+  }
+}
