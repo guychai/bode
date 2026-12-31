@@ -40,7 +40,7 @@ const playOne = (o, damage) => new Promise((done) => {
   // when nothing goes on the line any more, as something was lost, it is cut
   let quiet;
   const pass = (i, b) => {
-    clearTimeout(quiet); quiet = setTimeout(() => { cut(0); cut(1); quiet = setTimeout(left, 120); }, 100);
+    clearTimeout(quiet); quiet = setTimeout(() => { cut(0); cut(1); quiet = setTimeout(left, 150); }, 150);
     held[i] = Buffer.concat([held[i], b]);
     while (held[i].length >= 5 && held[i].length >= 5 + held[i].readUInt16BE(3)) {
       const n = 5 + held[i].readUInt16BE(3), record = Buffer.from(held[i].subarray(0, n));
@@ -93,7 +93,7 @@ function stays(source, a, b) {
   const octets = (t) => t.replace(/ERR_SSL_(FIRST_OCTET_INVALID|LAST_OCTET_INVALID|SLEN_RECOVERY_FAILED|INVALID_PADDING|DATA_TOO_LARGE_FOR_MODULUS|BAD_SIGNATURE)/g, 'RSA');
   if (octets(a) === octets(b)) return 'what is wrong first in a damaged RSA signature is up to chance';
   const [ca, sa] = both(a), [cb, sb] = both(b);
-  const asn1 = /^ERR_SSL_(ASN1_LIB|WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|TYPE_NOT_CONSTRUCTED|NOT_ENOUGH_DATA|UNEXPECTED_EOC|\w*LENGTH_MISMATCH|FIELD_MISSING|BAD_OBJECT_HEADER|\w+_PADDING|ILLEGAL_\w+|INVALID_\w+|\w+_IS_WRONG_LENGTH|MSTRING_\w+|UNSUPPORTED_\w+)$/;
+  const asn1 = /^ERR_SSL_(ASN1_LIB|WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|TYPE_NOT_CONSTRUCTED|SEQUENCE_NOT_CONSTRUCTED|NOT_ENOUGH_DATA|UNEXPECTED_EOC|\w*LENGTH_MISMATCH|FIELD_MISSING|BAD_OBJECT_HEADER|\w+_PADDING|ILLEGAL_\w+|INVALID_\w+|\w+_IS_WRONG_LENGTH|MSTRING_\w+|UNSUPPORTED_\w+)$/;
   if ((cb === 'ERR_SSL_ASN1_LIB' && asn1.test(ca) && sa === sb) || (sb === 'ERR_SSL_ASN1_LIB' && asn1.test(sa) && ca === cb)) return 'OpenSSL says what its reader of ASN.1 stumbled over in a certificate';
   if (/^ERR_SSL_(WRONG_TAG|TOO_LONG|HEADER_TOO_LONG|TYPE_NOT_PRIMITIVE|NOT_ENOUGH_DATA)$/.test(ca) && (sa === sb || /^(ERR_SSL_(PROVIDER_SIGNATURE_FAILURE|BAD_SIGNATURE|DIGEST_CHECK_FAILED))?$/.test(sb))) return 'the names of authorities in a CertificateRequest are not read, as nobody can ask for them: the error is that of what follows';
   if (cb === 'ERR_SSL_UNSOLICITED_EXTENSION') return 'an extension nobody asked for ends the connection (RFC 8446, section 4.2); OpenSSL passes over those that it does not know';

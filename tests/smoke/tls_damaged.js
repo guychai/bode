@@ -128,6 +128,16 @@ async function hellos(version, more, serverMore) {
   await play(version, (i, n, b) => { if (n === 0) { const p = parts(b); got.push(p.list.map((x) => `${x.id}:${x.end - x.at - 4}`).join(' ')); } return b; }, more, serverMore);
   return got;
 }
+/** The hello of a server that goes on with a session. */
+async function resumedHello(version) {
+  const same = { secureContext: tls.createSecureContext({ key, cert, minVersion: version, maxVersion: version, ecdhCurve: 'P-256' }) };
+  const session = await new Promise((resolve) => {
+    const [c, s] = connect(version, (i, n, b) => b, {}, same);
+    c.once('session', (x) => { resolve(x); setImmediate(() => { c.destroy(); s.destroy(); }); }).resume();
+    s.resume();
+  });
+  return (await hellos(version, { session }, same))[1];
+}
 /** Is there a ticket? Without `sessionIdContext` a server that asks for certificates gives none, as nothing would say whose policy a session was made under. */
 const ticket = (version, serverMore) => new Promise((resolve) => {
   const [c, s] = connect(version, (i, n, b) => b, {}, serverMore);
@@ -157,6 +167,7 @@ const kOwn = {
     for (const [what, change] of Object.entries(kServerHello)) await one(`server: ${what}`, 1, 0, change);
     if (short === '1.2') for (const [what, [side, record, change]] of Object.entries(kOther)) await one(what, side, record, change);
     got[`${short} hellos`] = await hellos(version);
+    got[`${short} hello for a session`] = await resumedHello(version);
     got[`${short} hellos with ALPN`] = await hellos(version, { ALPNProtocols: ['a', 'b'], requestOCSP: true }, { ALPNProtocols: ['b'] });
     for (const [what, o] of Object.entries({ 'nothing': {}, 'certificates': { requestCert: true }, 'certificates, with a context': { requestCert: true, sessionIdContext: 'x' } })) got[`${short} ticket, asks for ${what}`] = await ticket(version, o);
   }
@@ -168,6 +179,7 @@ const kOwn = {
   const change = ([side, record, f]) => (i, n, b) => (i === side && n === record ? f(b) : b);
   for (const [what, how] of Object.entries(kRetry)) got[`1.3 another hello: ${what}`] = await play('TLSv1.3', change(how), { ecdhCurve: 'X25519:P-256' });
   for (const [what, how] of Object.entries(kEmpty)) got[`1.3 ${what}`] = await play('TLSv1.3', change(how));
+  for (const [what, body] of Object.entries({ 'of another group, and cut': bytes(0, 29, 0, 9, 1), 'cut': bytes(0, 23, 0, 9, 1), 'of no length': bytes(0, 23, 0, 0) })) got[`1.3 a share of the server ${what}`] = await play('TLSv1.3', change([1, 0, instead(51, body)]));
   for (const [what, n] of Object.entries(kKey)) {
     const f = (b) => { const p = b.indexOf(spki); assert(p > 0); b[p + spki.length + n] ^= 1; return b; };
     got[`1.2 in the certificate of the server ${what}`] = await play('TLSv1.2', change([1, 1, f]), { rejectUnauthorized: false });
