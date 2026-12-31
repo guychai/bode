@@ -1,6 +1,7 @@
 // Profiles of allocations as an addon reads them: right from the memory of v8::AllocationProfile, whose layout is in the headers.
 #include <node.h>
 #include <v8-profiler.h>
+#include <algorithm>
 #include <set>
 #include <utility>
 
@@ -17,7 +18,7 @@ static void Stop(Info args) { args.GetIsolate()->GetHeapProfiler()->StopSampling
 
 static void set(Local<Context> context, Local<Object> o, const char *name, Local<Value> v) { o->Set(context, String::NewFromUtf8(Isolate::GetCurrent(), name).ToLocalChecked(), v).Check(); }
 
-/** The sizes that each node has. (How often is an estimate in V8, rounded on its own for nodes and samples.) */
+/** The sizes that each node has. (How often is an estimate in V8, rounded on its own for nodes and samples, which may be fewer: V8 can collect in between.) */
 using Sizes = std::set<std::pair<uint32_t, size_t>>;
 static Local<Object> describe(Local<Context> context, const Node *n, Sizes &sizes, std::set<uint32_t> &ids, bool &sound) {
   Isolate *isolate = Isolate::GetCurrent();
@@ -33,7 +34,7 @@ static Local<Object> describe(Local<Context> context, const Node *n, Sizes &size
   set(context, o, "children", children);
   return o;
 }
-/** [tree, whether nodes and samples say the same, how many samples], or undefined without a profile. */
+/** [tree, whether each sample is in its node too, how many samples], or undefined without a profile. */
 static void Tree(Info args) {
   Isolate *isolate = args.GetIsolate();
   Local<Context> context = isolate->GetCurrentContext();
@@ -48,7 +49,7 @@ static void Tree(Info args) {
     sampled.insert({s.node_id, s.size});
     if (ids.count(s.node_id) == 0 || s.count == 0 || !numbers.insert(s.sample_id).second) sound = false;
   }
-  Local<Value> all[] = {tree, Boolean::New(isolate, sound && sizes == sampled), Number::New(isolate, static_cast<double>(p->GetSamples().size()))};
+  Local<Value> all[] = {tree, Boolean::New(isolate, sound && std::includes(sizes.begin(), sizes.end(), sampled.begin(), sampled.end())), Number::New(isolate, static_cast<double>(p->GetSamples().size()))};
   delete p;
   args.GetReturnValue().Set(Array::New(isolate, all, 3));
 }
