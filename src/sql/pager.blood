@@ -60,6 +60,8 @@ pub struct Bt {
     temp_file: bool = false
     /// Nobody can change the file: it is neither locked nor watched.
     immutable: bool = false
+    /// The folder was seen to let us make a journal.
+    can_undo: bool = false
     /// Changed pages that left memory.
     side: Side = Side {}
     /// What PRAGMA cache_spill says.
@@ -203,12 +205,18 @@ fn Bt.load(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
     if b.memory { b.pages[i].data = Vec.zeroed_u8(b.page_size); return i }
     let ok = true
     let frame = if b.has_wal { b.wal.find(no) } else { 0u32 }
-    if frame != 0 { ok = os_read(b.wal.fd, mut b.pages[i].data, wal_offset(frame, b.page_size) + 24) >= 0 }
+    let why = IOERR | (1 << 8)
+    if frame != 0 {
+        // (a log that ends before what its index names is not the one that belongs to it)
+        let got = os_read(b.wal.fd, mut b.pages[i].data, wal_offset(frame, b.page_size) + 24)
+        ok = got == b.page_size.to_i64()
+        if got >= 0 { why = IOERR | (2 << 8) }
+    }
     else { ok = os_read(b.fd, mut b.pages[i].data, (no.to_u64() - 1) * b.page_size) >= 0 }
     if !ok {
         b.slot_of[no.to_u64()] = 0
         b.pages[i].no = 0
-        fail plain_err(IOERR | (1 << 8))
+        fail plain_err(why)
     }
     i
 }
@@ -243,9 +251,18 @@ fn Bt.place(mut b: Bt, no: u32) -> u64 {
 
 /// The place of a page that is about to be changed.
 pub fn Bt.write(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
+    if !b.can_undo { b.check_folder()? }
     let i = b.page(no)?
     b.touch(i)
     i
+}
+/// Whether there can be a journal, which is written at the end: better said now than by COMMIT.
+@cold
+fn Bt.check_folder(mut b: Bt) needs { Sys } fails { SqlErr } {
+    b.can_undo = true
+    if b.memory || b.has_wal || b.journal_mode == JM_OFF || b.journal_mode == JM_MEMORY || !os_denied(b.journal_path()) { return }
+    b.can_undo = false
+    fail plain_err(READONLY | (6 << 8))
 }
 @inline
 pub fn Bt.touch(mut b: Bt, i: u64) {
@@ -366,7 +383,10 @@ fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
     if b.has_wal && b.known && b.same { b.reading = true; return true }
     let head: Vec<u8> = Vec.zeroed_u8(100)
     let size = os_size(b.fd)
-    if b.has_wal && b.wal.find(1) != 0 { if os_read(b.wal.fd, mut head, wal_offset(b.wal.find(1), b.page_size) + 24) < 0 { b.end_try(); fail plain_err(IOERR | (1 << 8)) } }
+    if b.has_wal && b.wal.find(1) != 0 {
+        let got = os_read(b.wal.fd, mut head, wal_offset(b.wal.find(1), b.page_size) + 24)
+        if got < 100 { b.end_try(); fail plain_err(IOERR | (if got < 0 { 1 << 8 } else { 2 << 8 })) }
+    }
     else if size > 0 { if os_read(b.fd, mut head, 0) < 0 { b.end_try(); fail plain_err(IOERR | (1 << 8)) } }
     let empty = size == 0 && !(b.has_wal && b.wal.max_frame() > 0)
     let seen = head.slice(24, 40)
@@ -708,7 +728,7 @@ fn journal_sum(init: u32, data: [u8]) -> u32 {
 fn Bt.write_journal(mut b: Bt, nos: Vec<(u32, u32)>, super_name: str) needs { Sys } fails { SqlErr } {
     let path = b.journal_path()
     let fresh = !os_exists(path)
-    let fd = os_open(path, O_RDWR | O_CREAT | O_NOFOLLOW)
+    let fd = os_open_beside(path, b.fd)?
     if fd < 0 { fail plain_err(CANTOPEN) }
     let init = random_u64() & 0xFFFFFFFF
     let head: Vec<u8> = Vec.zeroed_u8(SECTOR)
@@ -918,7 +938,7 @@ pub fn drop_super(name: str) needs { Sys } {
 pub fn Bt.open_wal(mut b: Bt) needs { Sys } fails { SqlErr } {
     if b.has_wal { return }
     if !b.lock_shared() { fail plain_err(BUSY) }
-    b.wal = Wal.open(b.path, b.readonly, b.exclusive)?
+    b.wal = Wal.open(b.path, b.fd, b.readonly, b.exclusive)?
     b.has_wal = true
     b.journal_mode = JM_WAL
     b.known = false
