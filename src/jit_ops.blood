@@ -235,6 +235,11 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
         .BigInt(a) => vm.jit_big_literal(mut c, a),
         .GetEnvConst { hops, slot, .. } => vm.jit_get_const(mut c, hops, slot),
+        .ToObject => if c.guess(n - 1) == TY_OBJ && c.need(n - 1, TY_OBJ) { next } else { c.step() },
+        .DynProbe { hops, name } => vm.jit_probe(mut c, hops, name),
+        .DynGet { target, .. } => if c.is_undef(n - 1) { c.pop(); next } else { c.step_found(target, 1) },
+        .DynCallee { target, .. } => if c.is_undef(n - 1) { c.pop(); next } else { c.step_found(target, 2) },
+        .DynSet { target, .. } => if c.is_undef(n - 2) { c.drop_under(1); next } else { c.step_either(target) },
         .GetImport { cell, .. } => vm.jit_get_import(mut c, cell),
         .SetEnv { hops, slot } => { c.set_env(hops, slot, false); next },
         .SetEnvChecked { hops, slot, .. } => { c.set_env(hops, slot, true); next },
@@ -1582,6 +1587,78 @@ priv fn Vm.jit_get_env(mut vm: Vm, mut c: Jc, hops: u32, slot: u32, checked: boo
     }
     if hint is .Num(_) { c.seen = Seen { at: c.top().to_u32(), id, v: slot, var: true } }
     c.pc + 1
+}
+
+/// Whether slot `i` certainly has undefined.
+priv fn Jc.is_undef(c: Jc, i: u64) -> bool { c.slots[i].at == AT_CONST && c.slots[i].k is .Undef }
+
+/// A name inside of `with`: looks whether the object of the scope `hops` up has it. The table of places tells that, and where the value is, so what reads it
+/// (`DynGet`, which comes next) is done here too. Where the object does not have it, undefined stays on the stack, and the code goes on to look elsewhere.
+/// Proxies, getters, and objects that say what is not to be seen (`Symbol.unscopables`) are for the interpreter.
+priv fn Vm.jit_probe(mut vm: Vm, mut c: Jc, hops: u32, name: u32) -> u32 needs { Units } {
+    if !c.is_undef(c.top()) { return c.step() }
+    let at = c.at.start.to_u64() + c.pc.to_u64() + 1
+    let ahead = vm.jit_op_at(at)
+    while ahead is .DynProbe { .. } { at += 1; ahead = vm.jit_op_at(at) }
+    let (target, calls) = match ahead { .DynGet { target, .. } => (target, false), .DynCallee { target, .. } => (target, true), _ => (NONE, false) }
+    // what it has now, if the scope is there already
+    let e = c.at.env
+    let made = c.at.scopes.len().to_u32()
+    if hops < made { e = NONE }
+    for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
+    let seen = Value.Empty
+    if e != NONE && vm.prop_count(e.to_u64()) > 0 { seen = vm.env_get(e, 0) }
+    let sample = if seen is .Obj(o) { vm.jit_sample(o, .Atom(name)) } else { Value.Empty }
+    let left = c.noted(JR_SHAPE)
+    if target == NONE && left > 0 { return c.step() }
+    let hits = target != NONE && (!(sample is .Empty) || left > 0)
+    let l = c.l
+    let r = c.scope(hops)
+    let from = c.value_at(r, 0)
+    let is_with = c.value_at(r, 1)
+    let p = c.take()
+    let d = if calls { c.take() } else { p }
+    let slow = c.other_way()
+    c.fills()
+    let out = if hits { NONE } else { c.side(JR_SHAPE) }
+    c.cell_is(from, TY_OBJ)
+    c.a.jcc(CC_NE, slow)
+    // (and not that of variables which `eval` made)
+    c.cell_is(is_with, TY_BOOL)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(is_with, 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RAX, from)
+    c.a.times(RCX, RAX, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.imm(RCX, name.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    if !hits { c.a.jcc(CC_NE, out); return c.pc + 1 }
+    let absent = c.a.label()
+    c.way(absent, c.pc + 1, 0)
+    c.a.jcc(CC_E, absent)
+    c.a.mov(p, RAX)
+    c.a.load32(RAX, from)
+    c.a.imm(RCX, vm.jit_place_name(.Sym(SYM_UNSCOPABLES)).to_i64())
+    c.a.call_to(c.get_any)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    c.a.jcc(CC_NE, slow)
+    if calls { c.a.load32(d, from) }
+    c.pop()
+    c.push_cell(TY_SOME, p, 0, sample)
+    if name == A_LENGTH { let t = c.top(); c.box_up(t) }
+    if calls {
+        c.push_reg(TY_OBJ, d)
+        let t = c.top()
+        c.slots[t].hint = seen
+    }
+    target
 }
 
 /// What is known of a number in variable `slot` of the scope `id`.
