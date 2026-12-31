@@ -994,33 +994,51 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
 }
 fn quote_text(s: str) -> str { let o: Vec<u8> = []; push_quoted(mut o, text_val(s)); lossy(o.view_of()) }
 
-/// Where reading a table some rows at a time has got to. What comes next is found by the rowid of the last row. In a damaged table
-/// rowids may go back, and such a search would go round in circles: from there on the rows that have been given are counted.
+/// Where reading a table some rows at a time has got to.
 struct Pieces {
     desc: bool = false
     lo: i64 = std.i64.MIN
     hi: i64 = std.i64.MAX
     last: Option<i64> = .None
     given: i64 = 0
+    /// Nobody changes the rows meanwhile.
+    fixed: bool = false
+    /// `Conn.stamp()` after the last piece.
+    stamp: i64 = 0
+    /// The rowids of the table are not in order: it is damaged.
     astray: bool = false
     /// All rows have been read.
     end: bool = false
 }
-fn Pieces.range(p: Pieces) -> (i64, i64) {
-    if p.astray { return (p.lo, p.hi) }
-    let .Some(x) = p.last else { return (p.lo, p.hi) }
-    if p.desc { (p.lo, x - 1) } else { (x + 1, p.hi) }
+/// A number that grows with each change.
+pub fn Conn.stamp(c: Conn) -> i64 {
+    let n = c.total_changes
+    for b in c.bts { n += b.version.to_i64() + b.data_version.to_i64() }
+    n
 }
-/// How many of the next `n` rows to read, and how many to leave out before them.
-fn Pieces.part(p: Pieces, n: i64) -> (i64, i64) { if p.astray { (std.num.max(n, p.given), p.given) } else { (n, 0) } }
-fn Pieces.took(mut p: Pieces, rows: Vec<Vec<Val>>, end: bool) {
-    for r in rows {
-        let x = r[0].to_int()
-        if p.last is .Some(y) && (if p.desc { x >= y } else { x <= y }) { p.astray = true }
-        p.last = .Some(x)
+/// The next `n` rows of `query`, whose first column is the rowid `id`. They are looked for by the last row given, which has to be there still.
+/// If it is not though nothing has changed, or if rowids go back, a search may skip rows or go round in circles: from there on they are counted.
+fn Conn.piece(mut c: Conn, mut p: Pieces, query: str, id: str, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    while !p.end {
+        let (lo, hi, most, past, at) = (p.lo, p.hi, n, 0i64, p.last)
+        if p.astray { most = std.num.max(n, p.given); past = p.given; at = .None }
+        if at is .Some(x) { most += 1; if p.desc { hi = x } else { lo = x } }
+        let r = c.sql("$query WHERE $id>=?1 AND $id<=?2 ORDER BY $id ${if p.desc { "DESC" } else { "ASC" }} LIMIT ?3 OFFSET ?4", [.Int(lo), .Int(hi), .Int(most), .Int(past)])?
+        if at is .Some(x) {
+            if r.len() > 0 && r[0][0].to_int() == x { let _ = r.remove(0) }
+            else if p.fixed || c.stamp() == p.stamp { p.astray = true; continue }
+        }
+        for row in r {
+            let x = row[0].to_int()
+            if p.last is .Some(y) && (if p.desc { x >= y } else { x <= y }) { p.astray = true }
+            p.last = .Some(x)
+        }
+        p.given += r.len().to_i64()
+        p.stamp = c.stamp()
+        p.end = r.len() == 0
+        return r
     }
-    p.given += rows.len().to_i64()
-    p.end = end || (!p.astray && p.last is .Some(x) && x == (if p.desc { std.i64.MIN } else { std.i64.MAX }))
+    []
 }
 /// Is `id` something else than the number of the rows of this table, so that they cannot be read by it?
 fn Conn.no_row_numbers(c: Conn, db: str, name: str, id: str) -> bool {

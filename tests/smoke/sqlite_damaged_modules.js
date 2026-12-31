@@ -67,3 +67,29 @@ console.log('-- JSON in bytes');
     console.log(hex, '=>', [`SELECT json_valid(x'${hex}', 4), json_valid(x'${hex}', 8)`, `SELECT json(x'${hex}')`, `SELECT x'${hex}' ->> '$'`, `SELECT json_type(x'${hex}'), json_error_position(x'${hex}')`, `SELECT hex(jsonb(x'${hex}'))`].map((q) => run(db, q)).join(' || '));
   db.close();
 }
+
+console.log('-- content whose rowids go back, or that has none');
+{
+  // the leaves of the content change places: who looks for the next larger rowid after some rows goes round in circles
+  const many = (n) => `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT ${n}) INSERT INTO f SELECT 'word' || i || ' all' || printf('%.30c', '.') FROM n`;
+  for (const [kind, ids] of [['fts5', 'rowid'], ['fts4', 'docid']]) for (const n of [60, 900]) {
+    const made = new DatabaseSync(':memory:', { defensive: false });
+    made.exec(`PRAGMA page_size = 512; CREATE VIRTUAL TABLE f USING ${kind}(a); ${many(n)}`);
+    const leaves = made.prepare("SELECT pageno FROM dbstat WHERE name = 'f_content' AND pagetype = 'leaf' ORDER BY path").all().map((r) => (r.pageno - 1) * 512);
+    const image = Buffer.from(made.serialize()), copy = Buffer.from(image);
+    made.close();
+    leaves.forEach((at, i) => image.copy(copy, at, leaves[(i * 7 + 3) % leaves.length], leaves[(i * 7 + 3) % leaves.length] + 512));
+    const db = new DatabaseSync(':memory:', { defensive: false });
+    db.deserialize(copy);
+    for (const sql of ['SELECT count(*), sum(rowid) FROM f', `SELECT ${ids} FROM f`, `SELECT ${ids} FROM f ORDER BY ${ids} DESC`, "INSERT INTO f(f) VALUES('rebuild')", "SELECT count(*) FROM f WHERE f MATCH 'all'"]) console.log(kind, n, sql, '=>', run(db, sql));
+    db.close();
+  }
+  const db = new DatabaseSync(':memory:');
+  db.exec("CREATE TABLE t(name, a); INSERT INTO t VALUES ('abc', 'one two'), ('abd', 'two three'), (2.5, 'four'), (NULL, 'five'), (7, 'six'), (7, 'seven'); CREATE VIEW v AS SELECT name, a FROM t; CREATE VIEW w AS SELECT name rowid, a FROM t; CREATE TABLE u(rowid, a); INSERT INTO u SELECT * FROM t");
+  for (const made of ["fts5(a, content='t', content_rowid='name')", "fts5(a, content='v', content_rowid='name')", "fts5(a, content='u')", "fts4(a, content='w')", "fts4(a, content='u')"]) {
+    db.exec(`CREATE VIRTUAL TABLE f USING ${made}`);
+    console.log(made, '=>', ["INSERT INTO f(f) VALUES('rebuild')", 'SELECT rowid, a FROM f', 'SELECT rowid, a FROM f ORDER BY rowid DESC', 'SELECT rowid FROM f WHERE rowid > 0', "SELECT rowid FROM f WHERE f MATCH 'two'"].map((sql) => run(db, sql)).join(' || '));
+    db.exec('DROP TABLE f');
+  }
+  db.close();
+}

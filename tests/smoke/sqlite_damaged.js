@@ -1,5 +1,5 @@
 // Databases with bytes that are wrong: what is found is reported in the words and the order of SQLite, rows before the damage are still given, and an index can be made anew.
-const { DatabaseSync } = require('node:sqlite');
+const { DatabaseSync, backup } = require('node:sqlite');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 
 const SIZE = 512;
@@ -96,4 +96,14 @@ console.log('-- VACUUM leaves a database with a log as one');
   console.log(rows(again, 'PRAGMA journal_mode'), fs.readFileSync(file).subarray(18, 20).toString('hex'), rows(again, 'PRAGMA integrity_check'));
   again.close();
 }
-fs.rmSync(dir, { recursive: true });
+// a copy of what cannot be read any more is a copy all the same
+(async () => {
+  const file = path.join(dir, 'lost'), copy = path.join(dir, 'saved');
+  const image = make('CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)');
+  image[100] = 7;
+  fs.writeFileSync(file, image);
+  const db = new DatabaseSync(file);
+  console.log(rows(db, 'SELECT * FROM t'), await backup(db, copy), fs.readFileSync(copy).subarray(100).equals(image.subarray(100)));
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+})();
