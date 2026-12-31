@@ -1,4 +1,4 @@
-'use strict';
+const whole = arguments.callee.toString(); // (before anything strict)
 // Source texts, names and tags with halves of surrogate pairs in them, and replacement texts with many names that do not end.
 const vm = require('node:vm');
 const esc = (s) => typeof s === 'string' ? s.replace(/[^ -~]/g, (c) => `<${c.charCodeAt(0).toString(16)}>`) : String(s);
@@ -12,6 +12,7 @@ show('arrow', () => (0, eval)(`() => "${pair}${lone}é"`).toString());
 show('class', () => (0, eval)(`(class { a = "${lone}${lone}" })`).toString());
 show('method', () => (0, eval)(`({ m() { return "${back}${lone}" } })`).m.toString());
 show('compileFunction', () => vm.compileFunction(`return "${lone}"`, ['a', 'b']).toString());
+show('module', () => /^.*/.exec(whole)[0]);
 show('sound', () => new Function(`return "é${pair}"`).toString());
 show('template', () => (0, eval)(`((x) => x.raw[0])\`${lone}\``));
 // the columns behind such a half
