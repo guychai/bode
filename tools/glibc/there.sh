@@ -3,7 +3,8 @@ ldd --version 2>&1 | head -1
 bode -p '`bode ${process.version} starts`' || exit 1
 bad=0
 # (a test names the C library where Debian has it)
-[ -e /lib/x86_64-linux-gnu ] || ln -s ../lib64 /lib/x86_64-linux-gnu
+there=/lib/$(uname -m)-linux-gnu
+[ -e "$there" ] || ln -s ../lib64 "$there"
 # (and one counts what `yes` writes at once, which was less in old systems)
 bode tools/smoketest.mjs $(ls tests/smoke/*.js | sed 's|.*/||; s|\.js$||' | grep -vx children_as_node) --bin /usr/local/bin/bode --timeout 60000 || bad=1
 for dir in /tests/*/; do

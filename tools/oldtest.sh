@@ -14,13 +14,15 @@ readelf -W -V "$bin" | grep -q GLIBC_ABI_DT_RELR && { echo "FAIL: relocations th
 # the addons in C, without a word about the version of the library: they find what is there, as those that were built on an old system
 tests=$PWD/target/oldtest
 mkdir -p "$tests"
+# (gcc for arm64 takes atomics from a library of its own, which -nostdlib leaves out)
+atomics=; [ "$(uname -m)" != aarch64 ] || atomics=-mno-outline-atomics
 include=$(node -p 'path.join(process.execPath, "../../include/node")')
 for source in tests/addons/*/*.c; do
   name=$(basename "$(dirname "$source")")
   ls "tests/addons/$name"/*.cc > /dev/null 2>&1 && continue
   mkdir -p "$tests/$name/build"
   cp "tests/addons/$name/test.js" "$tests/$name/"
-  gcc -shared -fPIC -O1 -nostdlib "-I$include" "-DNODE_GYP_MODULE_NAME=$name" "$source" -o "$tests/$name/build/$(basename "$source" .c).node" || exit
+  gcc -shared -fPIC -O1 -nostdlib $atomics "-I$include" "-DNODE_GYP_MODULE_NAME=$name" "$source" -o "$tests/$name/build/$(basename "$source" .c).node" || exit
 done
 for dir in "$tests"/*/; do (cd "$dir" && node $(sed -n '1s|^// Flags: ||p' test.js) test.js > wanted 2>&1); done
 

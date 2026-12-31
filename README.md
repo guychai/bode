@@ -29,7 +29,7 @@ Pre-alpha: do not run anything important on it.
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
   WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
-  the web's Worker, native addons through Node-API, V8's C++ API, NAN and ffi (Linux on x86-64), single executable applications, startup
+  the web's Worker, native addons through Node-API, V8's C++ API, NAN and ffi (Linux), single executable applications, startup
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
 - **Missing:** the rarer parts of V8's C++ API for addons.
 - **Different:** each worker thread has a thread pool of its own.
@@ -44,7 +44,7 @@ Pre-alpha: do not run anything important on it.
 
 ## Build
 
-On Linux (x86-64) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
+On Linux (x86-64, or arm64 without machine code, see below) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
 older ones cannot read the profile that bode is built by, and `tools/build.sh` does without it then and says so. [mise](https://mise.jdx.dev) installs the versions of Blood and
 Node that `mise.toml` names; without it, any Blood of that version will do.
 
@@ -55,6 +55,9 @@ tools/build.sh       # produces ./bode
 ```
 
 The binary runs on Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on, and on x86-64 processors from about 2009 on (x86-64-v2: SSE4.2 and POPCNT). WebAssembly is interpreted, and much slower, on those without BMI2 and LZCNT, that is, before about 2013.
+
+On Linux with arm64, `tools/build.sh` makes a bode that does all the same, native addons included, but has no JIT yet: JavaScript is interpreted there, which makes programs that compute much slower.
+It is tried on GitHub's machines with Ubuntu 24.04, on AlmaLinux 8 there, and with pages of 64 KB in an emulator.
 
 ## test262
 
