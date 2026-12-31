@@ -20,7 +20,7 @@ const texts = ['1.5', '2', '12.5px', '-3.25', '-0', '0x10', '1_000', '1.2.3', '1
 const odd = ['', ' 12', '.5', '-.5', '+1', 'px', '-', '-x', 'Infinity', '-Infinity', 'Infinit', 'infinity', 'NaN', '1e3', '1E3x', '1ex', '1.5e-7', '1234567890123456789', '0.12345678901234567', '\ufeff3', '5\u00e9', '3\ud83d', 'e5', '1..2', '--1', '1n'];
 const one = (list) => list.map((x) => [x]);
 assert.strictEqual(check('parseFloat', (x) => parseFloat(x), one(texts), one(odd)),
-  '1.5 2 12.5 -3.25 -0 0 1 1.2 1 100 7.5 0.1 -12.75 123456789012345 1 9 10 NaN 12 0.5 -0.5 1 NaN NaN NaN Infinity -Infinity NaN NaN NaN 1000 1000 1 1.5e-7 1234567890123456800 0.12345678901234568 3 5 3 NaN 1 NaN 1');
+  '1.5 2 12.5 -3.25 -0 0 1 1.2 1 100 7.5 0.1 -12.75 123456789012345 1 9 10 NaN 12 0.5 -0.5 1 NaN NaN NaN Infinity -Infinity NaN NaN NaN 1000 1000 1 1.5e-7 1234567890123456800 0.12345678901234566 3 5 3 NaN 1 NaN 1');
 const numbers = [1, -7, 1.5, -0, 0, 1e21, 1e-7, NaN, Infinity, -Infinity, 2 ** 53, 5e-324];
 assert.strictEqual(check('parseFloat', (x) => parseFloat(x), one(numbers), one([null, undefined, true, '4', 5n, {}, [6.5], Symbol('s')])),
   '1 -7 1.5 0 0 1e+21 1e-7 NaN Infinity -Infinity 9007199254740992 5e-324 NaN NaN NaN 4 5 NaN 6.5 TypeError: Cannot convert a Symbol value to a string');
