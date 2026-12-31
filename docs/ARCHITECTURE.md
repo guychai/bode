@@ -2414,7 +2414,7 @@ afterwards. Being a constant it costs nothing: what is for the other processor i
 | `struct epoll_event` | 12 bytes, data at 4 | 16 bytes, data at 8 | `EPOLL_EVENT`, `EPOLL_DATA` |
 | `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT`, `O_TMPFILE` | | other numbers | `target.blood`, `sql/os.blood`, `lib/internal/constants.js` |
 | `pthread_mutex_t`, `pthread_attr_t` | 40, 56 bytes | 48, 64 bytes | room for the larger one everywhere; the word at `lock + 48` still lies behind |
-| Pages | 4 KB | 4, 16 or 64 KB, by the kernel | `page_size()`: protected pages, stacks, the index of SQLite's log, `lib/internal/process.js` |
+| Pages | 4 KB | 4, 16 or 64 KB, by the kernel | `page_size()`: protected pages, stacks, the index of SQLite's log, empty pages that go back to the system, `lib/internal/process.js`. `madvise` takes the whole of the last page, whatever lives there: round to `page_size()`, never to 4096. `tools/pagetest.sh` tries it |
 | The library's image | mapped where objects need it | copied unless pages have 4 KB; its sections lie at multiples of 64 KB | `Sheet.spread`, `tools/gen_image.mjs` |
 | Addresses | 47 bits | 48 bits, or 39 with some kernels | `WASM_SPAN`, `STACK_FROM` |
 | Calls of C | System V | AAPCS64 | `napi_arm64.blood`, `node_ffi.blood` |
