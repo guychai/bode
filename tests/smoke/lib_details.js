@@ -82,6 +82,10 @@ now('on(), the last listener goes first', () => { const e = new (require('events
 now('a pair the wrong way round', () => { const d = Duplex.from({ readable: new Writable() }); return [d.readable, d.writable]; });
 later('clearTimeout by a text', async () => { const ran = []; for (const f of [(n) => `${n}`, (n) => `${n}.0`, (n) => ` ${n}`]) { const t = setTimeout(() => ran.push(f(1)), 1); clearTimeout(f(+t)); } await new Promise((r) => setTimeout(r, 30)); return ran; });
 
+process.env.NODE_DEBUG = 'mine';
+now('NODE_DEBUG set by the program', () => util.debuglog('mine').enabled);
+now('_extend, the last key first', () => util._extend({ z: 1 }, { a: 1, b: 2 }));
+
 now('dgram, connect to null', () => { const s = require('dgram').createSocket('udp4'); try { s.connect(1, null); } finally { s.close(); } });
 
 // zlib
