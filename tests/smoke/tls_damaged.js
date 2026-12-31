@@ -95,7 +95,7 @@ const kClientHello = {
   'a request in plain text': () => Buffer.from('GET / HTTP/1.1\r\n\r\n'), 'the end of the line': () => null, 'a fatal end': alert(2, 0), 'an end': alert(1, 0), 'a warning': alert(1, 90), 'an alert of no level': alert(9, 40), 'an alert nobody knows': alert(2, 200),
 };
 const kServerHello = {
-  'version 3.0': at(10, 0), 'version 3.2': at(10, 2), 'compression': (b) => at(parts(b).compression, 1)(b), 'a suite nobody has': (b) => at(parts(b).suites, 0xee)(b), 'another suite': (b) => { const p = parts(b).suites; b[p] = 0; b[p + 1] = 60; return b; },
+  'version 1.3': at(9, 1), 'version 0.3': at(9, 0), 'version 2.255': (b) => at(10, 255)(at(9, 2)(b)), 'version 3.0': at(10, 0), 'version 3.1': at(10, 1), 'version 3.2': at(10, 2), 'version 3.4': at(10, 4), 'version 9.3': at(9, 9), 'compression': (b) => at(parts(b).compression, 1)(b), 'a suite nobody has': (b) => at(parts(b).suites, 0xee)(b), 'another suite': (b) => { const p = parts(b).suites; b[p] = 0; b[p + 1] = 60; return b; },
   'a session id too long': (b) => put(b, 43, 1 + b[43], Buffer.concat([bytes(33), Buffer.alloc(33)])), 'cut off': (b) => put(b, 20, b.length - 20, bytes()), 'one byte more': (b) => put(b, b.length, 0, bytes(0)),
   'an extension twice': (b) => extend(b, (list) => [...list, list[0]]), 'one nobody asked for': also(16, bytes(0, 2, 1, 97)), 'one of another place': also(45, bytes()), 'one that nobody knows': also(0x4a4a, bytes()),
   'another type of message': at(5, 11), 'an empty record before': before(22, 3, 3, 0, 0), 'a record of no kind': at(0, 99), 'a record of data': before(23, 3, 3, 0, 1, 0), 'version 3.1 of the record': at(2, 1), 'version 2 of the record': (b) => { b[1] = 2; return b; },
@@ -113,7 +113,7 @@ const kOther = {
 
 /** After a client offered a share of X25519 only, a server of P-256 asks for another hello: [side, record, change]. */
 const kRetry = {
-  'nothing': [0, 9, null], 'a record of no kind after it': [0, 1, at(0, 99)], 'an alert after it': [0, 2, alert(2, 40)], 'an empty record after it': [0, 2, before(22, 3, 3, 0, 0)], 'data after it': [0, 2, before(23, 3, 3, 0, 1, 0)],
+  'nothing': [0, 9, null], 'version 1.3 in the request': [1, 0, at(9, 1)], 'version 3.0 in it': [1, 0, at(10, 0)], 'version 3.4 in it': [1, 0, at(10, 4)], 'a record of no kind after it': [0, 1, at(0, 99)], 'an alert after it': [0, 2, alert(2, 40)], 'an empty record after it': [0, 2, before(22, 3, 3, 0, 0)], 'data after it': [0, 2, before(23, 3, 3, 0, 1, 0)],
   'another record version': [0, 2, at(2, 9)], 'the same hello without its share': [0, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 51))], 'no suites': [0, 2, suites()],
   'an old version in the second hello of the server': [1, 2, at(9, 0)], 'another one chosen': [1, 2, instead(43, bytes(3, 3))], 'none chosen': [1, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 43))],
   'another suite in it': [1, 2, (b) => { const p = parts(b).suites; b[p + 1] = b[p + 1] === 2 ? 1 : 2; return b; }], 'a suite nobody has in it': [1, 2, (b) => at(parts(b).suites, 0xee)(b)], 'no share in it': [1, 2, (b) => extend(b, (list, ids) => list.filter((x, i) => ids[i] !== 51))],
@@ -131,15 +131,17 @@ async function hellos(version, more, serverMore) {
   return got;
 }
 /** The hello of a server that goes on with a session. */
-async function resumedHello(version) {
+/** A session, and what a second connection needs to go on with it. */
+async function begun(version) {
   const same = { secureContext: tls.createSecureContext({ key, cert, minVersion: version, maxVersion: version, ecdhCurve: 'P-256' }) };
   const session = await new Promise((resolve) => {
     const [c, s] = connect(version, (i, n, b) => b, {}, same);
     c.once('session', (x) => { resolve(x); setImmediate(() => { c.destroy(); s.destroy(); }); }).resume();
     s.resume();
   });
-  return (await hellos(version, { session }, same))[1];
+  return [{ session }, same];
 }
+const resumedHello = async (version) => (await hellos(version, ...await begun(version)))[1];
 /** Is there a ticket? Without `sessionIdContext` a server that asks for certificates gives none, as nothing would say whose policy a session was made under. */
 const ticket = (version, serverMore) => new Promise((resolve) => {
   const [c, s] = connect(version, (i, n, b) => b, {}, serverMore);
@@ -174,6 +176,7 @@ const kOwn = {
     for (const [what, o] of Object.entries({ 'nothing': {}, 'certificates': { requestCert: true }, 'certificates, with a context': { requestCert: true, sessionIdContext: 'x' } })) got[`${short} ticket, asks for ${what}`] = await ticket(version, o);
   }
   const plain = { ciphers: 'AES128-GCM-SHA256' }, asks = { requestCert: true }, schemes = (list) => (b) => { const n = 10 + b[9]; return put(b, n, 2 + b.readUInt16BE(n), bytes(0, list.length, ...list)); };
+  for (const what of ['compression', 'another suite']) got[`1.2 a session goes on, with ${what}`] = await play('TLSv1.2', (i, n, b) => (i === 1 && n === 0 ? kServerHello[what](b) : b), ...await begun('TLSv1.2'));
   got['1.2 a key that decrypts, and only schemes of other keys'] = await play('TLSv1.2', (i, n, b) => (i === 0 && n === 0 ? instead(13, bytes(0, 2, 4, 3))(b) : b), plain, plain);
   for (const [what, list] of Object.entries({ 'no schemes': [], 'an odd list of schemes': [4, 1, 4], 'schemes nobody has': [0xee, 0xee] })) got[`1.2 the server asks for a certificate, with ${what}`] = await play('TLSv1.2', (i, n, b) => (i === 1 && n === 3 ? schemes(list)(b) : b), { key, cert }, asks);
   got['1.2 hello without curves'] = (await hellos('TLSv1.2', { ciphers: 'AES128-SHA' }, { ciphers: 'AES128-SHA' }))[0];
