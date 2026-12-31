@@ -18,6 +18,8 @@ if (process.permission === undefined) {
     run('url', `--allow-fs-write=${may}`);
     run('bytes', `--allow-fs-write=${may}`);
     run('folder', `--allow-fs-write=${may}`);
+    run('server');
+    run('listen', '--allow-net');
   } finally { fs.rmSync(top, { recursive: true }); }
   return;
 }
@@ -64,6 +66,25 @@ const ways = {
     show('readdirSync', () => fs.readdirSync('.'));
     show('writeFileSync', () => fs.writeFileSync('made', ''));
     show('permission', () => [process.permission.has('fs.read', 'a'), process.permission.has('fs.write', 'a')]);
+  },
+  // a server removes the file of its socket when it is closed
+  server() {
+    const server = require('net').createServer();
+    server._pipeName = path.join(not, 'a');
+    server._handle = { close() {} };
+    server.close();
+  },
+  async listen() {
+    const net = require('net'), sock = path.join(may, 's');
+    let n = 0;
+    const server = net.createServer().listen({ get path() { return ++n < 8 ? sock : path.join(not, 'a'); }, readableAll: true, writableAll: true });
+    await new Promise((done) => server.on('listening', done));
+    console.log(server.address() === sock);
+    const { BoundSocket } = net;
+    for (const s of BoundSocket ? Object.getOwnPropertySymbols(BoundSocket.prototype) : []) { const old = Object.getOwnPropertyDescriptor(BoundSocket.prototype, s).value; if (typeof old === 'function') Object.defineProperty(BoundSocket.prototype, s, { value() { return { ...old.call(this), path: path.join(not, 'a'), file: path.join(not, 'a') }; } }); }
+    try { const second = net.createServer().listen(new BoundSocket({ path: `${sock}b` })); second._pipeName = path.join(not, 'b'); second.close(); } catch { /* Node does not take what has been changed so */ }
+    server._pipeName = path.join(not, 'b');
+    server.close();
   },
 };
 ways[process.argv[2]]();
