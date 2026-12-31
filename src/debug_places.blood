@@ -22,6 +22,17 @@ priv const VAL_ARG: u32 = 1073741824
 /// What is known of the accumulator: the variables whose value it has, and whether it is really there or was only asked for.
 struct Held { names: Vec<u32> = [], made: bool = false }
 
+/// The ways through the code of a function, as far as a debugger wants to know them.
+struct Ways {
+    /// Can the instruction be reached? V8 makes no code for what cannot.
+    reached: Vec<bool>
+    /// Where instructions jump to, and where a function goes on after `await` or `yield`.
+    targets: Set<u32>
+    resumed: Set<u32>
+    /// `this` is read by an arrow function within, or may not be there yet: then it is not in a register.
+    shares_this: bool
+}
+
 /// Reads instructions as long as they only read variables.
 struct Reader {
     held: Held
@@ -46,18 +57,15 @@ pub fn Vm.exact_stops(vm: Vm, proto: u32) -> Vec<u32> {
     let stops = vm.notes_of(proto).stops
     if stops.len() == 0 { return stops }
     let p = proto.to_u64()
-    let targets: Set<u32> = Set.new()
-    for pc in 0..vm.protos[p].pos.len() {
-        let (a, b) = jump_targets(vm.plain_op(vm.protos[p].code_at + pc.to_u32()))
-        if a != NONE { let _ = targets.insert(a) }
-        if b != NONE { let _ = targets.insert(b) }
-    }
+    let ways = vm.ways_through(p)
+    let caught = vm.caught_in(proto)
     let out: Vec<u32> = []
     for i in 0..stops.len() / 2 {
         let (pc, place) = (stops[i * 2], stops[i * 2 + 1])
+        if pc.to_u64() >= ways.reached.len() || !ways.reached[pc.to_u64()] { continue }
         if place & 1 == 1 { out.push(pc); out.push(place); continue }
         let next = if i * 2 + 2 < stops.len() && stops[i * 2 + 3] & 1 == 0 { stops[i * 2 + 2] } else { NONE }
-        let at = vm.first_place(p, pc, next, targets)
+        let at = vm.first_place(p, pc, next, ways, caught)
         if at == AT_NONE { continue }
         if at != AT_FIRST { out.push(pc); out.push(at * 2) }
         else if place >> 1 != PLACE_OWN { out.push(pc); out.push(place) }
@@ -65,36 +73,126 @@ pub fn Vm.exact_stops(vm: Vm, proto: u32) -> Vec<u32> {
     out
 }
 
+priv fn Vm.ways_through(vm: Vm, p: u64) -> Ways {
+    let base = vm.protos[p].code_at
+    let n = vm.protos[p].pos.len()
+    let w = Ways { reached: Vec.filled(n, false), targets: Set.new(), resumed: Set.new(), shares_this: vm.protos[p].kind == FK_ARROW || vm.protos[p].derived || vm.shares_this(p, 0) }
+    let work: Vec<u32> = [0]
+    while work.len() > 0 {
+        let pc = work.pop() ?? NONE
+        while pc.to_u64() < n && !w.reached[pc.to_u64()] {
+            w.reached[pc.to_u64()] = true
+            let op = vm.plain_op(base + pc)
+            let known = if pc.to_u64() + 1 < n { known_way(op, vm.plain_op(base + pc + 1), pc + 2) } else { NONE }
+            if known != NONE {
+                w.reached[pc.to_u64() + 1] = true
+                if known != pc + 2 { let _ = w.targets.insert(known) }
+                pc = known
+                continue
+            }
+            let (a, b) = jump_targets(op)
+            for t in [a, b] {
+                if t == NONE { continue }
+                let _ = if op is .ResumeMode(_) { w.resumed.insert(t) } else { w.targets.insert(t) }
+                work.push(t)
+            }
+            if ends_path(op) { break }
+            pc += 1
+        }
+    }
+    w
+}
+/// Where it goes on after `op` and `then`, a jump that depends on it, if that is known: V8 makes no code for either. NONE for anything else. `on` is what comes behind.
+priv fn known_way(op: Op, then: Op, on: u32) -> u32 {
+    let (truth, nullish) = match op {
+        .True => (true, false), .False => (false, false), .Null | .Undef => (false, true),
+        .Num(x) => (x != 0.0 && x == x, false), .Str(a) => (a != A_EMPTY, false),
+        _ => return NONE,
+    }
+    match then {
+        .JmpIfFalse(t) | .JmpIfFalseKeep(t) => if truth { on } else { t },
+        .JmpIfTrue(t) | .JmpIfTrueKeep(t) => if truth { t } else { on },
+        .JmpIfNotNullishKeep(t) => if nullish { on } else { t },
+        _ => NONE,
+    }
+}
+/// Does an arrow function in this one, or in one of those, read `this`?
+priv fn Vm.shares_this(vm: Vm, p: u64, deep: u32) -> bool {
+    if vm.protos[p].code_at == NOT_COMPILED || deep > 20 { return false }
+    for pc in 0..vm.protos[p].pos.len() {
+        match vm.plain_op(vm.protos[p].code_at + pc.to_u32()) {
+            .LoadThis if deep > 0 => return true,
+            .MakeClosure(f) if vm.protos[f.to_u64()].kind == FK_ARROW => { if vm.shares_this(f.to_u64(), deep + 1) { return true } },
+            _ => {},
+        }
+    }
+    false
+}
+/// The variables of `catch`, which V8 does not keep in registers: [from, to, slot].
+priv fn Vm.caught_in(mut vm: Vm, proto: u32) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let notes = vm.notes_of(proto)
+    for s in notes.scopes {
+        if s.kind != DS_CATCH { continue }
+        for i in s.first..s.first + s.count { if !notes.vars[i.to_u64()].is_env { out.push((s.start, s.end, notes.vars[i.to_u64()].slot)) } }
+    }
+    out
+}
+priv fn is_caught(caught: Vec<(u32, u32, u32)>, pc: u32, slot: u32) -> bool {
+    for (from, to, s) in caught { if s == slot && from <= pc && pc < to { return true } }
+    false
+}
+/// The character of the program at a place (0 behind its end).
+priv fn Vm.char_at(vm: Vm, p: u64, pos: u32) -> u8 {
+    let src = vm.scripts[vm.protos[p].script.to_u64()].src.view_of()
+    if pos.to_u64() < src.len() { src[pos.to_u64()] } else { 0 }
+}
+/// Is the operator at `pos` one that assigns, as `+=`? What it does to a variable has no place of its own.
+priv fn Vm.assigns_there(vm: Vm, p: u64, pos: u32) -> bool {
+    if pos == NONE { return false }
+    for i in 1..4u32 { let ch = vm.char_at(p, pos + i); if ch == 61 { return true }; if ch != 42 && ch != 60 && ch != 62 { return false } }
+    false
+}
+
 /// The place that the first instruction of a statement has which does something, AT_FIRST if it is that of the statement, or AT_NONE if none is left for it.
 /// `next`: where the next statement begins.
-priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, targets: Set<u32>) -> u32 {
+priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, ways: Ways, caught: Vec<(u32, u32, u32)>) -> u32 {
     let base = vm.protos[p].code_at
     let n = vm.protos[p].pos.len().to_u32()
-    let r = Reader { held: vm.held_at(p, from, targets, 0) }
+    let r = Reader { held: vm.held_at(p, from, ways, 0) }
     let pc = from
     let steps: u32 = 0
     while pc < n && steps < 400 {
         steps += 1
-        if pc == next && pc != from { return if targets.contains(pc) { AT_FIRST } else { AT_NONE } }
+        if pc == next && pc != from { return if ways.targets.contains(pc) { AT_FIRST } else { AT_NONE } }
         let op = vm.plain_op(base + pc)
         let pos = vm.protos[p].pos[pc.to_u64()]
         let then = if pc + 1 < n { vm.plain_op(base + pc + 1) } else { Op.Nop }
         match op {
             .Nop | .Strictly | .Count(_) | .ThisInitCheck | .GlobalProbe(_) => {},
-            .GetLocal(s) | .GetLocalChecked { slot: s, .. } => { r.read(s, pos); r.stack.push(s) },
+            .GetLocal(s) | .GetLocalChecked { slot: s, .. } => {
+                if is_caught(caught, pc, s) { return if r.any && pos != NONE { pos } else { AT_FIRST } }
+                r.read(s, pos)
+                r.stack.push(s)
+            },
             .GetArg(s) => { r.read(VAL_ARG + s, pos); r.stack.push(VAL_ARG + s) },
             .LoadThis => {
-                if vm.protos[p].kind == FK_ARROW { return AT_FIRST }
+                if ways.shares_this { return AT_FIRST }
                 r.read(VAL_THIS, NONE)
                 r.stack.push(VAL_THIS)
             },
             .LoadArguments => { r.read(VAL_ARGUMENTS, pos); r.stack.push(VAL_ARGUMENTS) },
-            .ArgCount => return pos,
+            .ArgCount => return if r.any { AT_FIRST } else { pos },
             .ArgAt => return r.used(pos),
             .Undef => {
                 // behind a function that is called, it stands for its `this`
-                let called = pc > from && r.stack.len() > 0 && r.stack[r.stack.len() - 1] != VAL_NO_THIS && !r.stack.contains(VAL_NO_THIS) && !takes_undefined(then)
-                if !called { return AT_FIRST }
+                let called = pc > from && r.stack.len() > 0 && r.stack[r.stack.len() - 1] != VAL_NO_THIS && !takes_undefined(then)
+                if !called {
+                    let on = known_way(op, then, pc + 2)
+                    if on == NONE { return AT_FIRST }
+                    pc = on
+                    continue
+                }
                 r.stack.push(VAL_NO_THIS)
             },
             .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } => return if then is .Undef { r.taken() } else if r.any && pos != NONE { pos } else { AT_FIRST },
@@ -105,16 +203,10 @@ priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, targets: Set<u32>) 
                     if a == A_EMPTY && vm.comes_first(p, pc + 1, true) { pc += 1; continue }
                 }
                 // a condition that is known makes no code
-                let truth = match op { .True => true, .Num(x) => x != 0.0 && x == x, .Str(a) => a != A_EMPTY, _ => false }
-                match then {
-                    .JmpIfFalse(t) => { pc = if truth { pc + 2 } else { t }; continue },
-                    .JmpIfTrue(t) => { pc = if truth { t } else { pc + 2 }; continue },
-                    .JmpIfFalseKeep(_) if truth => { pc += 2; continue },
-                    .JmpIfTrueKeep(_) if !truth => { pc += 2; continue },
-                    .Pop => { pc += 2; continue },
-                    _ => {},
-                }
-                return AT_FIRST
+                let on = if then is .Pop { pc + 2 } else { known_way(op, then, pc + 2) }
+                if on == NONE { return AT_FIRST }
+                pc = on
+                continue
             },
             .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } => return if pos == NONE { AT_FIRST } else { pos },
             .GetElem | .GetElemKeep | .SetElem | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetGlobal(_) | .SetGlobalProbed(_) | .Neg | .Plus | .BitNot | .SpreadSteps { .. } => return r.used(pos),
@@ -125,21 +217,36 @@ priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, targets: Set<u32>) 
                 if !(op is .PutLocal(_)) { r.stack.push(v) }
             },
             .Pop => { let _ = r.stack.pop() ?? NONE },
+            .Dup => { r.stack.push(if r.stack.len() > 0 { r.stack[r.stack.len() - 1] } else { NONE }) },
+            // a pattern for a list, and one for an object: what it takes out first
+            .GetIter(_) => return if pc > from && vm.plain_op(base + pc - 1) is .Dup && pos != NONE { pos } else { AT_FIRST },
+            .RequireObjectCoercible => {
+                if vm.rests_after(p, pc + 1) { return AT_FIRST }
+                for at in pc + 1..n {
+                    match vm.plain_op(base + at) {
+                        .Pick(_) | .GetLocal(_) | .LoadThis => {},
+                        .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .NewObject => return vm.protos[p].pos[at.to_u64()],
+                        _ => return AT_FIRST,
+                    }
+                }
+                return AT_FIRST
+            },
             .Return | .ReturnAsync => return if r.held.made && r.stack.len() > 0 { AT_NONE } else { AT_FIRST },
             .Call(k) => return if k <= 2 && r.stack.contains(VAL_NO_THIS) && !(then is .TextDone) && pos != NONE { pos } else { AT_FIRST },
             .New(k) => {
-                if r.stack.len() <= k.to_u64() { return AT_FIRST }
-                r.read(r.stack[r.stack.len() - 1 - k.to_u64()], NONE)
+                if r.stack.len() < k.to_u64() + 2 { return AT_FIRST }
+                r.read(r.stack[r.stack.len() - 2 - k.to_u64()], NONE)
                 return r.used(pos)
             },
             .TemplateObject(_) => return if pos == NONE { AT_FIRST } else { pos },
             .NewArray(_) => {
-                if r.stack.contains(VAL_NO_THIS) || r.stack.len() > 0 && vm.is_spread_call(p, pc) { return AT_FIRST }
+                // (not the one for the arguments of a call)
+                if pos == NONE || vm.char_at(p, pos) != 91 { return AT_FIRST }
                 if !vm.comes_first(p, pc + 1, false) { return r.taken() }
             },
             .NewObject => { if !vm.comes_first(p, pc + 1, false) { return r.taken() } },
             .MakeClosure(_) | .Regex { .. } | .MakeClass { .. } => return r.taken(),
-            _ => return if is_arithmetic(op) { r.used(pos) } else { AT_FIRST },
+            _ => return if is_arithmetic(op) && !vm.assigns_there(p, pos) { r.used(pos) } else { AT_FIRST },
         }
         pc += 1
     }
@@ -149,7 +256,8 @@ priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, targets: Set<u32>) 
 priv fn is_arithmetic(op: Op) -> bool { op is .Add | .AddPart(_) | .Sub | .Mul | .Div | .Mod | .Exp | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr }
 /// Whether `undefined` before this instruction is a value of the program.
 priv fn takes_undefined(op: Op) -> bool {
-    op is .Eq | .Ne | .StrictEq | .StrictNe | .Return | .ReturnAsync | .Pop | .ArrayPush | .DefineProp(_) | .SetLocal(_) | .PutLocal(_) | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetElem | .GetElem | .JmpIfFalse(_) | .JmpIfTrue(_)
+    if op is .Call(k) | .New(k) { return k > 0 }
+    op is .JmpIfNotNullishKeep(_) | .Eq | .Ne | .StrictEq | .StrictNe | .Return | .ReturnAsync | .Pop | .ArrayPush | .DefineProp(_) | .SetLocal(_) | .PutLocal(_) | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetElem | .GetElem | .JmpIfFalse(_) | .JmpIfTrue(_)
 }
 /// Does what is spread first begin a literal, or (`text`) what has no text before it a template?
 priv fn Vm.comes_first(vm: Vm, p: u64, from: u32, text: bool) -> bool {
@@ -164,13 +272,13 @@ priv fn Vm.comes_first(vm: Vm, p: u64, from: u32, text: bool) -> bool {
     }
     false
 }
-/// Is the array at `pc` that of the arguments of `new f(...x)`?
-priv fn Vm.is_spread_call(vm: Vm, p: u64, pc: u32) -> bool {
+/// Does the pattern from `from` on have names and then a rest, which leaves those out?
+priv fn Vm.rests_after(vm: Vm, p: u64, from: u32) -> bool {
     let n = vm.protos[p].pos.len().to_u32()
-    for i in pc + 1..std.num.min(n, pc + 200) {
-        match vm.plain_op(vm.protos[p].code_at + i) {
-            .NewSpread | .CallSpread => return true,
-            .Return | .Throw | .Pop | .SetLocal(_) | .PutLocal(_) => return false,
+    for pc in from..std.num.min(n, from + 400) {
+        match vm.plain_op(vm.protos[p].code_at + pc) {
+            .CopyRestBut(k) => return k > 0,
+            .RequireObjectCoercible | .Return | .ReturnAsync | .Throw | .Jmp(_) => return false,
             _ => {},
         }
     }
@@ -178,14 +286,25 @@ priv fn Vm.is_spread_call(vm: Vm, p: u64, pc: u32) -> bool {
 }
 
 /// What the accumulator has before the instruction at `pc`: the value of a variable that was set just before.
-priv fn Vm.held_at(vm: Vm, p: u64, pc: u32, targets: Set<u32>, deep: u32) -> Held {
+priv fn Vm.held_at(vm: Vm, p: u64, pc: u32, ways: Ways, deep: u32) -> Held {
     let base = vm.protos[p].code_at
-    if pc == 0 || targets.contains(pc) || deep > 4 { return Held {} }
+    if pc == 0 || ways.targets.contains(pc) || ways.resumed.contains(pc) || deep > 8 { return Held {} }
     let at = pc - 1
     let names: Vec<u32> = []
-    if vm.plain_op(base + at) is .Pop {
-        if at == 0 || targets.contains(at) { return Held {} }
+    // (a pattern leaves what it was taken from below the last variable)
+    let pops: u32 = 0
+    while pops < 2 && vm.plain_op(base + at) is .Pop {
+        if at == 0 || ways.targets.contains(at) || ways.resumed.contains(at) { return Held {} }
         at -= 1
+        pops += 1
+    }
+    // `a;` only reads
+    if pops == 1 {
+        let read = match vm.plain_op(base + at) { .GetLocal(s) => s, .LoadThis => VAL_THIS, _ => NONE }
+        if read != NONE {
+            let before = vm.held_at(p, at, ways, deep + 1)
+            return if before.names.contains(read) { before } else { Held { names: [read], made: false } }
+        }
     }
     loop {
         match vm.plain_op(base + at) {
@@ -194,13 +313,14 @@ priv fn Vm.held_at(vm: Vm, p: u64, pc: u32, targets: Set<u32>, deep: u32) -> Hel
             _ => break,
         }
         // (where ways meet, the value is there)
-        if targets.contains(at) || at == 0 { return Held { names, made: true } }
+        if ways.resumed.contains(at) { return Held { names, made: false } }
+        if ways.targets.contains(at) || at == 0 { return Held { names, made: true } }
         at -= 1
     }
     if names.len() == 0 { return Held {} }
     match vm.plain_op(base + at) {
         .GetLocal(s) | .GetLocalChecked { slot: s, .. } => {
-            let before = vm.held_at(p, at, targets, deep + 1)
+            let before = vm.held_at(p, at, ways, deep + 1)
             let made = before.made && before.names.contains(s)
             names.push(s)
             if made { for x in before.names { if !names.contains(x) { names.push(x) } } }
