@@ -53,7 +53,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `tests/` | Baselines of both test suites, and smoke tests |
 
 Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/zone_names.blood`, `src/zone_data.blood`,
-`src/temporal_calendar_tables.blood`, `src/words.bin`, `src/collation.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
+`src/temporal_calendar_tables.blood`, `src/words.bin`, `src/collation.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/dates/`.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
 
@@ -99,6 +99,7 @@ node tools/rxfuzz.mjs                                     # random regular expre
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
 node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
+node tools/datefuzz.mjs                                   # dates, times and ranges of them in all languages and calendars, with random options, likewise; after changes of lib/internal/intl/patterns.js, datetime.js or calendar.js
 node tools/bigintfuzz.mjs                                 # random BigInts of all sizes, likewise
 node tools/sqlitefuzz.mjs --count 100                     # random programs of node:sqlite with next to no memory, and databases whose writer is killed or loses power, which both programs then open; needs strace; after changes of src/sql/
 node tools/zlibfuzz.mjs                                   # what deflate and gzip give with all settings, likewise; after changes of src/node_deflate.blood or src/node_zlib.blood
@@ -118,6 +119,7 @@ node tools/holdtest.mjs --seconds 600                     # do built-in function
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
 node tools/bench/connections.mjs --bin ./old --bin ./bode --bin node   # what connections cost at both ends: handshakes of TLS, answers over https and HTTP/2, messages of WebSockets
+node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
@@ -150,7 +152,7 @@ node tools/costfuzz.mjs --shard 1/6                       # functions that get t
 A change of its own, with all test suites. What belongs to the version, in this order:
 
 1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one).
-2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, after it `gen_intl`, and `gen_words` and `gen_collation`
+2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, after it `gen_intl`, and `gen_dates`, `gen_words` and `gen_collation`
    (all in `tools/`; the head of each says how to run it). What has not changed there comes out the same.
 3. Root certificates: `NSS` and its sum in `tools/gen_roots.mjs`, which says where to find them. It leaves out what has expired on the day that it runs, where Node's list has what was valid when that was made:
    made again later, it can have fewer. The smoke test `tls_roots` tells.

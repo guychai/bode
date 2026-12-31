@@ -70,6 +70,8 @@ pub struct Bt {
     journal_limit: i64 = -1
     mem_off: bool = false
     readonly: bool = false
+    /// The header says that only newer programs may write.
+    newer: bool = false
     page_size: u64 = 4096
     /// What a page has without the reserved bytes at its end.
     usable: u64 = 4096
@@ -89,6 +91,8 @@ pub struct Bt {
     /// Bytes 24 to 39 of the header when the pages were read: another program that writes changes them.
     seen: Vec<u8> = []
     known: bool = false
+    /// What the header says was read since this connection wrote last: with a log that nobody has changed it need not be read again.
+    same: bool = false
     /// Counts how often the pages were dropped because of someone else.
     data_version: u32 = 1
     undo: Vec<Undo> = []
@@ -114,6 +118,8 @@ pub struct Bt {
     unusable: i32 = 0
     /// Counts what `stat()` and `PRAGMA stats` might ask for, and where rows may have moved.
     version: u64 = 0
+    /// Count the changes of each tree, by the last bits of its root: for what cursors know of their place.
+    edits: [u32; 64] = [0; 64]
 }
 
 pub fn Bt.temporary() -> Bt { Bt { journal_mode: JM_DELETE } }
@@ -144,6 +150,7 @@ fn Bt.read_sizes(mut b: Bt, head: Vec<u8>) -> bool {
     if size != b.page_size && b.pages.len() > 0 { b.forget() }
     b.page_size = size
     b.usable = size - head[20].to_u64()
+    b.newer = head[18] > 2
     true
 }
 
@@ -157,6 +164,7 @@ pub fn Bt.forget(mut b: Bt) {
     b.slot_of = []
     b.dirty = []
     b.hand = 0
+    b.same = false
     b.version += 1
 }
 
@@ -349,6 +357,7 @@ fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
     if b.has_wal { changed = b.wal.begin_read(b.busy_ms)? }
     // whoever wrote meanwhile changed the header
     if changed && b.known { b.known = false; b.data_version += 1 }
+    if b.has_wal && b.known && b.same { b.reading = true; return true }
     let head: Vec<u8> = Vec.zeroed_u8(100)
     let size = os_size(b.fd)
     if b.has_wal && b.wal.find(1) != 0 { if os_read(b.wal.fd, mut head, wal_offset(b.wal.find(1), b.page_size) + 24) < 0 { b.end_try(); fail plain_err(IOERR | (1 << 8)) } }
@@ -367,7 +376,11 @@ fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
         return false
     }
     if !b.read_sizes(head) { b.end_try(); fail plain_err(NOTADB) }
-    if b.has_wal && b.wal.max_frame() > 0 { b.n_pages = b.wal.db_pages() }
+    if b.has_wal && b.wal.max_frame() > 0 {
+        b.n_pages = b.wal.db_pages()
+        // every page is in the file or in the log; more would only take memory
+        if b.n_pages.to_u64() > size / b.page_size + b.wal.max_frame().to_u64() + 2 { b.end_try(); fail plain_err(CORRUPT) }
+    }
     else {
         let of_file = ((size + b.page_size - 1) / b.page_size).to_u32()
         let of_head = be32(head, 28)
@@ -378,6 +391,7 @@ fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
     b.auto_vacuum = if be32(head, 52) == 0 { 0 } else if be32(head, 64) == 0 { 1 } else { 2 }
     b.seen = move seen
     b.known = true
+    b.same = true
     b.reading = true
     true
 }
@@ -400,6 +414,7 @@ pub fn Bt.begin_write(mut b: Bt, exclusive: bool) needs { Sys } fails { SqlErr }
     let tries: u64 = 0
     while true {
         b.begin_read()?
+        if b.newer { if fresh { b.end_read() }; fail plain_err(READONLY) }
         if b.memory { break }
         let ok = true
         if b.has_wal { b.wal.begin_write() catch { e => { if fresh { b.end_read() }; if (e.code & 0xFF) != BUSY || !fresh || !b.wait(tries) { fail e }; ok = false } } }
@@ -419,6 +434,7 @@ pub fn Bt.begin_write(mut b: Bt, exclusive: bool) needs { Sys } fails { SqlErr }
         if ok { break }
         tries += 1
     }
+    b.same = false
     b.writing = true
     b.n_before = b.n_pages
     b.undo = []
@@ -920,6 +936,8 @@ pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
             let i = b.fresh(no)?
             b.pages[i].data = n.pages[j].data.clone()
             b.pages[i].init = false
+            // the copy was made without a log, but this file stays one that has a log
+            if no == 1 { b.pages[i].data[18] = 2; b.pages[i].data[19] = 2 }
         }
         b.cut(n.n_pages)
         b.version += 1
