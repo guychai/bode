@@ -2120,6 +2120,8 @@ The interpreter honours `Frame.ret`
 as well when it does the `Return`. `jit_through` calls the native functions that machine code is left for. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
+Reflect.construct, which classes compiled by Babel call for `super(...)`, becomes what `super(...list)` is (`Vm.unwrap_construct`, `jit_reflect_construct`): machine code pushes the function,
+new.target and the list once more (`Jc.extra`, `Jc.under`) and takes the old operands away when nothing can begin the instruction again.
 
 **Calls without a call** (`jit_inline.blood`). When the function that a call will find is known, its instructions are translated in place of the call, constructors
 included. Its values get the slots they would have after a real call, and no frame is made. Only who looks from outside could miss one, so the frames are made on

@@ -1860,6 +1860,61 @@ pub fn Vm.jit_new_spread(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     vm.jit_new_with(mut c, 1, .Some(move like))
 }
 
+/// Reflect.construct: what `super(...list)` does, with the function and new.target from the operands. They are pushed once more, and the call moves down when nothing begins the instruction again.
+pub fn Vm.jit_reflect_construct(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 needs { Units } {
+    let (f, list, t) = (base + 2, base + 3, if argc == 3 { base + 4 } else { base + 2 })
+    if c.extra > 0 || c.noted(JR_TYPE) >= 3 { return NONE }
+    for i in [f, list, t] { if c.guess(i) == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() } }
+    let o = c.object(list)
+    let made = c.fact(CA_LIST, c.identity(list)) is .Some(_)
+    if !made && o == NONE && c.guess(list) == TY_OBJ && c.noted(JR_COLD) < 2 { return c.unknown() }
+    if c.guess(list) != TY_OBJ || (!made && (o == NONE || !vm.is_array(o) || !vm.all_dense(o) || vm.objs[o.to_u64()].elems.len() > 8)) { return NONE }
+    let (g, u) = (c.object(f), c.object(t))
+    if g == NONE || u == NONE || c.guess(f) != TY_OBJ || c.guess(t) != TY_OBJ || !vm.is_constructor(.Obj(g)) || !(vm.objs[g.to_u64()].kind is .Closure { .. }) || !vm.is_constructor(.Obj(u)) || !(vm.objs[u.to_u64()].kind is .Closure { .. }) { return NONE }
+    if !c.need_native(base, N_REFLECT_CONSTRUCT) { return NONE }
+    if t != f && c.slots[t].at != AT_CONST {
+        // whether new.target is a constructor: only the table of functions says so for all
+        if !c.need(t, TY_OBJ) { return NONE }
+        let l = c.l
+        let d = c.object_at(t)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.a.load32(RCX, mem(d, l.closure_proto.to_i32()))
+        c.a.shl_i(RCX, 3)
+        c.a.cmp_m(RCX, mem(R15, l.v_table + 8))
+        c.a.jcc(CC_AE, out)
+        c.a.shl_i(RCX, 3)
+        c.a.add_m(RCX, mem(R15, l.v_table))
+        c.a.load32(RAX, mem(RCX, (JT_REALM * 8 + 4).to_i32()))
+        c.a.and32_i(RAX, (JF_MAKES | JF_DERIVED).to_i32())
+        c.a.jcc(CC_E, out)
+        c.pins = 0
+    }
+    c.push_copy_of(f)
+    c.push_copy_of(t)
+    c.push_copy_of(list)
+    c.extra = 3
+    c.under = argc + 2
+    c.op = .SuperCallSpread
+    let r = vm.jit_new_spread(mut c)
+    c.extra = 0
+    c.under = 0
+    r
+}
+
+/// The call of the instruction becomes the one of what was pushed on top of its `under` operands, which go: the function, new.target and the list.
+priv fn Jc.move_call(mut c: Jc) {
+    let n = c.under
+    if n == 0 { return }
+    let base = c.slots.len() - n - 3
+    c.uproot(3)
+    for _ in 0..n { c.release(base); let _ = try c.slots.remove(base) }
+    c.seen = Seen {}
+    c.moves += 1
+    c.under = 0
+}
+
 /// The two of them: `held` slots are above the function and `this`, and if there is a `list` it is the only one.
 priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<Value>>) -> u32 needs { Units } {
     let base = c.slots.len() - held - 2
@@ -1897,7 +1952,9 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
     if any && (c.at.base != 0 || c.noted(JR_TYPE) >= 3) { return c.step() }
     // an arrow function in a constructor may call `super` for it
     let borrowed = whose != base && c.at.base != 0 && !c.at.news
-    let fun = if borrowed || any { NONE } else { vm.jit_callee(mut c, f, true) }
+    // (new.target of what goes on here is a slot that stays: with Reflect.construct only the function's own can be)
+    let same = c.under == 0 || (f == t && met == 0 && !anew && !derived)
+    let fun = if any || !same || (borrowed && c.under == 0) { NONE } else { vm.jit_callee(mut c, f, true) }
     if fun == NONE && c.at.base != 0 { return c.step() }
     let q = NONE
     let fresh = NO_SHAPE
@@ -1941,6 +1998,8 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
             c.a.bind(none)
         }
         c.extra = 0
+        base -= c.under
+        c.move_call()
         if list is .Some(like) { c.spread_out(base + 2, like, supers) }
         c.flush(c.pc)
         c.drop_facts()
@@ -1981,6 +2040,15 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
     }
     // (not earlier: a collection for the new object begins this again)
     c.extra = 0
+    let through = c.under > 0
+    if through {
+        base -= c.under
+        whose -= c.under
+        if !derived { c.hold(RSI); c.hold(RBX) }
+        c.move_call()
+        if !derived { c.let_go(RSI); c.let_go(RBX) }
+        if c.failed { return NONE }
+    }
     let i = base + 1
     if fun != NONE {
         // `spread_out` may use the registers that the new object is in
@@ -2001,7 +2069,7 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
                 c.know_root(fresh, p)
             }
         }
-        return vm.jit_go_in(mut c, fun, f, n.to_u32(), true, if whose != base { c.at.target } else { base })
+        return vm.jit_go_in(mut c, fun, f, n.to_u32(), true, if whose != base && !through { c.at.target } else { base })
     }
     if !derived {
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.obj.to_i32())
