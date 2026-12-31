@@ -400,10 +400,12 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_shared_place(mut a, table, false, false)
     vm.jit.set_any = a.here()
     vm.jit_shared_place(mut a, table, true, false)
+    vm.jit.undone_at = Native.words_at(mut vm.jit.undone, 0, 0)
     let digits = a.here()
     jit_shared_index(mut a)
     let find = a.here()
     vm.jit_shared_find(mut a, digits)
+    vm.jit_shared_take(mut a, find)
     for sets in [false, true] {
         let named = a.here()
         let array = a.label()
@@ -582,6 +584,93 @@ priv fn Vm.jit_shared_typed(vm: Vm, mut a: Asm, zero: u32) {
     a.ret()
     a.bind(none)
     a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
+    a.ret()
+}
+
+/// Takes property ecx of object eax away if that is the last one and as plain as `Vm.undo_shape` wants it: the object has the shape again that it had before. 1 in rax, or 0 with
+/// nothing done. In `take_text` ecx is a string.
+priv fn Vm.jit_shared_take(mut vm: Vm, mut a: Asm, find: u64) {
+    let l = vm.jit.layout
+    let none = a.label()
+    vm.jit.take_text = a.here()
+    a.mov(RDX, RCX)
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    let (atom, name, kept) = (a.label(), a.label(), a.label())
+    a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_NE, atom)
+    a.call_to(find)
+    a.cmp32_i(RCX, NAME_INDEX.to_i32())
+    a.jcc(CC_B, name)
+    a.jmp(kept)
+    a.bind(atom)
+    // (an index is no name)
+    a.cmp8_mi(mem(RDX, l.s_number.to_i32()), 0)
+    a.jcc(CC_NE, kept)
+    a.bind(name)
+    vm.jit.take_named = a.here()
+    a.push(RSI)
+    a.push(RDI)
+    a.times(RAX, RAX, l.obj_size.to_i32())
+    a.add(RAX, R13)
+    a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
+    a.jcc(CC_NE, none)
+    a.cmp8_mi(mem(RAX, l.o_watched.to_i32()), 0)
+    a.jcc(CC_NE, none)
+    // a name that goes often
+    a.mov32(RDX, RCX)
+    a.and32_i(RDX, (RECENT_UNDONE - 1).to_i32())
+    a.imm(RSI, vm.jit.undone_at.cast_signed())
+    a.cmp32_m(RCX, mem_x(RSI, RDX, 3, 0))
+    a.jcc(CC_NE, none)
+    // rdi: what is known of its shape
+    a.load32(RDI, mem(RAX, l.o_shape.to_i32()))
+    a.and32_i(RDI, (~DICT_BIT).cast_signed())
+    a.shl_i(RDI, 4)
+    a.add_m(RDI, mem(R15, l.v_shapes))
+    a.cmp8_mi(mem(RDI, l.shape_own.to_i32()), 0)
+    a.jcc(CC_NE, none)
+    // rsi: the place of the last property
+    a.load32(RSI, mem(RDI, 4))
+    a.cmp32_m(RSI, mem(RAX, l.o_count.to_i32()))
+    a.jcc(CC_NE, none)
+    a.sub_i(RSI, 1)
+    a.jcc(CC_B, none)
+    // rdx: the table of its keys
+    a.load32(RDX, mem(RDI, 0))
+    a.imul_i(RDX, RDX, std.mem.size_of<KeyTable>().to_i32())
+    a.add_m(RDX, mem(R15, l.v_tables))
+    a.push(RDX)
+    a.load64(RDX, mem(RDX, 0))
+    a.cmp32_m(RCX, mem_x(RDX, RSI, 3, 4))
+    a.load8(RCX, mem_x(RDX, RSI, 3, 0))
+    a.pop(RDX)
+    a.jcc(CC_NE, none)
+    a.cmp32_i(RCX, l.key_atom.to_i32())
+    a.jcc(CC_NE, none)
+    a.load64(RDX, mem(RDX, 24))
+    a.load8(RDX, mem_x(RDX, RSI, 0, 0))
+    a.and32_i(RDX, (F_CONFIGURABLE | F_ACCESSOR | F_PINNED).to_i32())
+    a.cmp32_i(RDX, F_CONFIGURABLE.to_i32())
+    a.jcc(CC_NE, none)
+    // (values that lie beside the object)
+    let near = a.label()
+    a.store32(mem(RAX, l.o_count.to_i32()), RSI)
+    a.sub_i(RSI, NEAR.to_i32())
+    a.jcc(CC_B, near)
+    a.store64(mem(RAX, l.o_elems.to_i32() + 8), RSI)
+    a.bind(near)
+    a.load32(RDX, mem(RDI, 8))
+    a.store32(mem(RAX, l.o_shape.to_i32()), RDX)
+    a.imm(RAX, 1)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(none)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.bind(kept)
+    a.imm(RAX, 0)
     a.ret()
 }
 
@@ -1908,6 +1997,34 @@ pub fn Vm.jit_set_any(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
     let k: u64 = 0
     while k < c.facts.len() { if c.facts[k].kind == CA_SHAPE { c.drop_fact(k) } else { k += 1 } }
     c.assigned(1, dropped)
+}
+
+/// `delete o.a`, or with NONE `delete o[k]`, with both on the stack. What is no more than to take back the last property is done by the shared code, for objects of any shape; the
+/// interpreter does the rest.
+pub fn Vm.jit_delete(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
+    let i = if a == NONE { c.top() - 1 } else { c.top() }
+    let k = c.top()
+    let name = if a != NONE { a } else if c.slots[k].at == AT_CONST && c.slots[k].k is .Str(s) && vm.strs[s.to_u64()].atom { s } else { NONE }
+    if vm.jit.take_named == 0 || (c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ) { return c.step() }
+    if name != NONE && !(vm.key_of_atom(name) is .Atom(_)) { return c.step() }
+    if name == NONE && c.slots[k].ty > TY_SOME && c.slots[k].ty != TY_STR { return c.step() }
+    c.settle()
+    let slow = c.other_way()
+    if name == NONE {
+        c.address_of(RDX, k, WORDS_KEY)
+        if c.slots[k].ty <= TY_SOME { c.a.cmp8_mi(mem(RDX, 0), c.l.text.to_u8()); c.a.jcc(CC_NE, slow) }
+    }
+    c.any_object(i, slow)
+    if name == NONE { c.a.load32(RCX, mem(RDX, 8)) } else { c.a.imm(RCX, name.to_i64()) }
+    c.a.call_to(if name == NONE { vm.jit.take_text } else { vm.jit.take_named })
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.wrote = true
+    // it has another shape, as has whoever is the same object
+    c.drop_facts()
+    c.pops(if a == NONE { 2 } else { 1 })
+    c.push_k(.Bool(true))
+    c.pc + 1
 }
 
 /// Whether the key in slot `k` may be `length`.
