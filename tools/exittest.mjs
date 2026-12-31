@@ -132,7 +132,7 @@ const OTHERS = {
   // templates
   'names in with': `const o = { q: 1, f() { return 2; }, L: [1, 2] }, f = new Function('o', 'g', 'i', 'let x = 0; with (o) { x = q; x += f() + L.length; x += g(i); } return x;'), g = (x) => x & 1; let s = 0; function a(i) { s += f(o, g, i); }`,
   'names in with, seldom there': `const o = [{ q: 1 }, { r: 2 }, { q: 3, r: 1 }, {}], f = new Function('o', 'q', 'r', 'with (o) { return q + r; }'); let s = 0; function a(i) { s += f(o[i & 3], 5, 6); }`,
-  'names in a callback in with': `const o = { L: [{ n: 1 }, { n: 2 }], t: 3 }, f = new Function('o', 'let x = 0; with (o) { L.forEach(function (p) { x += p.n + t; }); } return x;'); let s = 0; function a(i) { s += f(o); }`,
+  'names in a callback in with': `const o = { L: [{ n: 1 }, { n: 2 }], t: 3 }, f = new Function('o', 'let sum = 0; with (o) { L.forEach(function (p) { sum += p.n + t; }); } return sum;'); let s = 0; function a(i) { s += f(o); }`,
   'lower case': `const H = ['Content-Type', 'x-by', 'ETag'], o = { 'content-type': 1, 'x-by': 2, etag: 3 }; let s = 0; function a(i) { s += o[H[i % 3].toLowerCase()]; }`,
   'empty texts': `const T = ['', 'a', 'bc']; let s = 0; function a(i) { let x = ''; x += T[i % 3]; x += ''; x = x + T[(i + 1) % 3]; s += x.length; }`,
   'reduce without a start': `const L = [1, 2, 3, 4, 5, 6, 7, 8]; let s = 0; function a(i) { s = L.reduce((x, y) => x + y) + L.reduceRight((x, y) => x + y); }`,
