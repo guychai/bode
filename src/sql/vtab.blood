@@ -276,16 +276,24 @@ fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>
     }
     if msg != "" && max > 0 { max -= 1; out.push([text_val(msg)]) }
 }
+fn Conn.rename_parts(mut c: Conn, k: u64, d: u64, db: str, old: str, to: str) needs { Sys } fails { SqlErr } {
+    for (_, part) in c.shadow_parts(k) {
+        let had = "${old}_$part"
+        if c.dbs[d].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
+    }
+}
 fn Conn.vt_rename(mut c: Conn, t: TabRef, to: str) needs { Sys } fails { SqlErr } {
     c.connect(t)?
     let k = c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].vtab.to_u64() - 1
     c.flush_fts()?
     let old = std.mem.replace(mut c.vtabs[k].name, to.clone())
     let db = c.dbs[t.db.to_u64()].name.clone()
-    for (_, part) in c.shadow_parts(k) {
-        let had = "${old}_$part"
-        if c.dbs[t.db.to_u64()].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
-    }
+    // views and triggers that name the table are looked at when all is done, not after each of its parts
+    let legacy = c.flag(CF_LEGACY_ALTER)
+    c.set_flag(CF_LEGACY_ALTER, true)
+    let done = try c.rename_parts(k, t.db.to_u64(), db, old, to)
+    c.set_flag(CF_LEGACY_ALTER, legacy)
+    done?
     let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
     let next: Vk = match move kind { .Rtree(r) => { r.rename(db, to); .Rtree(r) }, .Fts3(f) => { let g = move f; g.rename(db, to); .Fts3(g) }, x => x }
     c.vtabs[k].kind = move next
@@ -898,7 +906,7 @@ fn Conn.dbstat(mut c: Conn, own: Vec<str>, num: i32, args: Vec<Val>) -> Vec<Vec<
     let k = d.to_u64()
     c.load(k)?
     let trees: Vec<(str, u32)> = [("sqlite_schema", 1)]
-    for (id, row) in c.schema_rows(k)? { let r = row[3].to_int(); if r != 0 { trees.push((row[1].to_text(), r.to_u32())) } }
+    for (id, row) in c.schema_rows(k)? { if row[3].to_int() != 0 { trees.push((row[1].to_text(), row[3].to_page())) } }
     if (num & 8) != 0 { trees.sort_by { a, b => a.0.cmp(b.0) } }
     let out: Vec<Vec<Val>> = []
     let bt = c.dbs[k].bt
@@ -925,6 +933,8 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
     let at = c.bts[bt].page(no)?
     let p = c.bts[bt].pages[at].data.clone()
     let size = c.bts[bt].page_size
+    // a cell of a damaged page may begin at the last bytes
+    for _ in 0..256 { p.push(0) }
     let usable = c.bts[bt].usable
     let h: u64 = if no == 1 { 100 } else { 0 }
     let flags = p[h]
@@ -937,7 +947,7 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
     let f = be16(p, h + 1).to_u64()
     let bad = false
     while f != 0 && !bad {
-        if f + 4 > size { bad = true; break }
+        if f >= size { bad = true; break }
         unused += be16(p, f + 2).to_i64()
         let next = be16(p, f).to_u64()
         if next > 0 && next < f + 4 { bad = true }
@@ -959,6 +969,7 @@ fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs
             if len > max { max = len }
             payload += q.local.to_i64()
             if q.len > q.local {
+                if q.size + o > usable || q.len > 2147483647 { bad = true; break }
                 let each = usable.to_i64() - 4
                 let m = (len - q.local.to_i64() + each - 1) / each
                 last = len - q.local.to_i64() - (m - 1) * each
