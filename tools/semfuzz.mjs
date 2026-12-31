@@ -383,7 +383,10 @@ const STAYS = [
     return other(a) === other(b);
   },
   // a variable that is read or assigned too early: where its name passes a `with` or what a sloppy `eval` has declared, V8 says that it is not defined, though it is
-  (a, b, text) => /with \(|eval\(/.test(text) && a !== b && a === b.replaceAll(/Cannot access '([^']+)' before initialization/g, '$1 is not defined'),
+  (a, b, text) => {
+    const x = entries(a), y = entries(b);
+    return /with \(|eval\(/.test(text) && x.length === y.length && x.every((e, k) => e === y[k] || e === y[k].replaceAll(/Cannot access '([^']+)' before initialization/g, '$1 is not defined'));
+  },
   // `var b` in a sloppy eval is the parameter `b`, also when that is a rest or in a pattern: a function whose parameters have no expressions has one scope (FunctionDeclarationInstantiation, step 28).
   // V8 makes a new `b` that is undefined
   (a, b, text) => {
