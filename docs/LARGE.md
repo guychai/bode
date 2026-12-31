@@ -238,7 +238,7 @@ What it consists of at the end, by `BODE_HEAP=parts`, in MB. The rest is mostly 
 | css | 144 | 19 (5) | 4 | 23 | 4 | 28 | 31 | 2 |
 | jsdom | 130 | 9 (0) | 2 | 17 | 10 | 23 | 40 | 1 |
 
-- **What helped**: a collection at rest (three tenths less for servers), the pace in containers, notes for debuggers as packed bytes, and tables of names that go when nothing is parsed any more. See "At rest" and
+- **What helped**: a collection at rest (three tenths less for servers), notes for debuggers as packed bytes, and tables of names that go when nothing is parsed any more. Containers close to their limit got faster rather than smaller. See "At rest" and
   "The limit of the heap" in `ARCHITECTURE.md`.
 - **Tried and dropped**: properties that grow by the next size of block instead of twice (2 % less memory in tsc for 1 % more time), and shorter longest steps between collections (`LONGEST_STEP`: no difference).
 - **Written down and not built**, as each brings less than 3 % or so: positions of instructions as differences (3 MB in jsdom), smaller blocks for short texts (4 to 6 MB in css and tsc), and

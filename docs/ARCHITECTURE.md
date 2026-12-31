@@ -421,8 +421,9 @@ and the next look at `check_deadline` ends the program with V8's message and SIG
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
 If a container (a control group) limits it, the system ends a program that is over that without a word. So after each collection bode asks how much the process has (`Vm.own_bytes`), and makes the next one
-due earlier if need be (`Vm.pace_to_group`): new objects may take the places of all that is dead, and garbage beyond that half of what is left up to 15/16 of the limit. Large TypeScript needs 496 MB
-without a limit, and 387 in a container of 400 for 3 % more CPU time.
+due earlier if need be (`Vm.pace_to_group`): new objects may take the places of all that is dead, and garbage beyond that half of what is left up to 15/16 of the limit. Large TypeScript takes 480 MB
+without a limit and runs in a container of 370. It did so before, too, when the limit of the heap was half of the container and nobody looked at the process, but with 11 % more CPU time (5 % with 400 MB, none from
+450 on); and a program with 60 MB of living objects gave up in one of 130 MB, where Node runs in 115 (`tests/root/limited.js`).
 
 - **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of 20 elements
   and more (`BIG_LIST`), tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
