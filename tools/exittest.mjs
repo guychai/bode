@@ -37,6 +37,8 @@ const MANY = 'Array.from({ length: 10 }, (_, k) => ({ ["p" + k]: 1,';
 const OTHERS = {
   // (`g` is a part of all of them, and what it does here was not done when their code was made)
   'part of a hundred functions': `let s = 0; const H = [${Array.from({ length: 8 }, (_, k) => `(x) => x + ${k}`)}]; function g(x) { return x >= 1000 ? H[x & 7](x) : x; } const F = [${Array.from({ length: 100 }, (_, k) => `function (x) { return g(x) + ${k}; }`)}]; for (const f of F) for (let i = 0; i < 3000; i++) f(i & 511); function a(i) { s += F[i % 100](2000); }`,
+  // (the first object after there was no more room for one is the interpreter's: the rest of the literal need not be)
+  'literal without room': "const a = (() => { let s; class E { constructor(type, o = undefined) { if (arguments.length === 0) throw 1; s = { type: `${type}`, b: !!o?.b, c: !!o?.c, d: 1, e: null, f: 2 }; } } const O = { c: 1 }; return (i) => { new E('x', i < 8000 ? undefined : O); return s; }; })();",
   'values of nine objects': "const O = { t: { y: 0, z: 0 } }; for (const k of 'abcdefgh') O[k] = { z: 1 }; let s = 0; function g(a, b, c, d, e, f, h, j, t) { t.y = 1; return a; } function a(i) { s += O.a.z + O.b.z + O.c.z + O.d.z + O.e.z + O.f.z + O.g.z + O.h.z + O.t.z; return g(O.a, O.b, O.c, O.d, O.e, O.f, O.g, O.h, O.t); }",
   'write two kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { A[i & 1][i & 7] = i; }',
   'write four kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8), new Int32Array(8), new Uint16Array(8)]; function a(i) { A[i & 3][i & 7] = i; }',
