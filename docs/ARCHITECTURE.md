@@ -527,7 +527,7 @@ that is new, so after one that freed less than an eighth twice as much has to be
 What a `WeakRef` was made for or gave out stays until the microtasks have run (`vm.kept`), as in V8. Symbols from `Symbol.for` go as well, but not while
 an addon refers to one, even weakly: it could see that.
 
-`BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
+`BODE_GC=always` makes every collection tidy, `mixed` every second one, `shapes` lets go of unused shapes in each, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
 then shows soon: run the test suites with it after changes here. With `dead` the dead are overwritten with references to nobody, so that whoever still uses one fails at once.
 `log` tells how long each part of a collection took, and the stops before it. `rest` is about sleeping programs ("At rest"), and goes with the others: `BODE_GC=rest,dead`.
 
@@ -2497,6 +2497,9 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 `AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
 When a script is gone, the numbers of its functions go to others. A number that machine code of a living script has in it (`vm.jit.known`) is withheld (`vm.jit.withheld`) and not given again until all machine code
 goes; only when `WITHHELD_MOST` wait does it go for that. `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
+Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`), and their numbers are used again. Those that machine code knows stay (`jit_keep_shapes`): numbers in its instructions are found
+by looking through all of it, at every byte, and what versions and ways expect is noted by `add_fact`. So machine code must have the number of a shape as 32 bits in one piece, and whoever keeps shapes elsewhere for
+machine code has to empty that in `trim_shapes`. `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
