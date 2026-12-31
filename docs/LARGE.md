@@ -299,6 +299,29 @@ webpack 3.3 times. More than half are in functions that are a part of others, as
 - **Other limits** make no difference beyond chance in five large programs, with eleven rounds in turns: fewer versions where paths meet (2 or 1 for 3), none beyond that in loops, 4,000 instructions of other functions instead of 12,000,
   exits that get a piece after 4 or 12 times instead of 6.
 
+## JSON.stringify by kinds of values
+
+Nanoseconds for a call, least of four rounds in turn, bode built without a profile, on GitHub's machines (`tools/count/json_kinds.js` of the branch `wip/shares`):
+
+| | bode | Node | | bode | Node |
+|---|---|---|---|---|---|
+| a number | 58 | 26 | 100 whole numbers | 1,130 | 796 |
+| `{}` | 104 | 38 | 100 doubles | 3,807 | 2,382 |
+| `{a:1}` | 119 | 52 | 100 short strings | 1,438 | 733 |
+| 5 whole numbers | 187 | 87 | 100 objects | 8,107 | 4,939 |
+| 5 objects | 310 | 232 | an order with its lines | 2,072 | 1,434 |
+| 5 strings of 40 | 276 | 311 | 1000 rows | 305,000 | 418,000 |
+| a string of 4000 | 1,135 | 1,540 | an object with `toJSON` | 1,364 | 490 |
+| 4000 units, not Latin | 1,161 | 4,597 | a dictionary of 200 names | 8,214, now a quarter less | 2,114 |
+
+- **Small texts** take 30 to 65 ns more than in Node, whatever is in them. No part of that stands out: going from machine code into the native and back is a quarter to a third, making
+  the string a fifth, `json_stringify` and `json_plain` a seventh each, the look for `toJSON` in `Object.prototype` a tenth. Large texts are level or faster.
+- **Dictionaries**, and all objects whose shape is their own, took a whole property out of the shape for each name, which was copied twice. Name, flags
+  and value are now read one after the other: 23 to 29 % less.
+- **Tried and left out**: one function for all small values in the three loops (lists of whole numbers 19 % slower, of strings 16 %), and a check of short texts with a comparison less
+  (strings 4 to 10 % slower).
+- **Doubles** are a quarter digits and a fifth the search for the shortest ones.
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
