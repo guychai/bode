@@ -32,6 +32,8 @@ pub struct VCur {
     at: u64 = 0
     head: u64 = 0
     body: u64 = 0
+    /// How long the record is; `row` is shorter where the pages with the rest are damaged.
+    size: u64 = 0
     seq: i64 = 0
     /// Rows of a sorter.
     rows: Vec<Vec<Val>> = []
@@ -87,6 +89,8 @@ pub struct Vdbe {
     rows: Vec<Val> = []
     /// What a pragma gave, and the next row of that.
     prag: Option<Vec<Vec<Val>>> = .None
+    /// What comes after the last of these rows.
+    prag_err: Option<SqlErr> = .None
     prag_at: u64 = 0
     /// Work done, for stat(): full scan steps, sorts, automatic indexes, steps, reprepares, runs.
     stat: [i64; 8] = [0; 8]
@@ -160,14 +164,14 @@ fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr 
             // the row is gone
             if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true; v.cur[i].row = move row; return }
         }
-        c.bts[b].data(mut v.cur[i].c, mut row)?
-    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) } }
+        v.cur[i].size = c.bts[b].data_part(mut v.cur[i].c, mut row)?
+    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) }; v.cur[i].size = row.len() }
     v.cur[i].types.clear()
     v.cur[i].offs.clear()
     if row.len() == 0 { v.cur[i].head = 0; v.cur[i].at = 0; v.cur[i].body = 0 }
     else {
         let (h, at) = varint(row.view_of(), 0)
-        if h > row.len() || h > 98307 { v.cur[i].row = move row; fail corrupt() }
+        if h > row.len() || h > 98307 { v.cur[i].row = move row; fail torn() }
         v.cur[i].head = h
         v.cur[i].at = at
         v.cur[i].body = h
@@ -175,11 +179,14 @@ fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr 
     v.cur[i].row = move row
     v.cur[i].fresh = true
 }
+/// Fails if a part of the record could not be read.
+fn VCur.whole(u: VCur) fails { SqlErr } { if u.row.len() < u.size { fail corrupt() } }
 /// Finds out where column `k` of the record is; false if the record is shorter.
 @inline
-fn VCur.find_col(mut u: VCur, k: u64) -> bool {
-    while u.types.len() <= k {
-        if u.at >= u.head { return false }
+fn VCur.find_col(mut u: VCur, k: u64) -> bool fails { SqlErr } {
+    if u.types.len() > k { return true }
+    if u.at >= u.head { if u.head == 1 && u.types.len() == 0 { fail torn() }; return false }
+    while u.types.len() <= k && u.at < u.head {
         let b = u.row[u.at]
         let t = b.to_u64()
         if b < 0x80 { u.at += 1 } else { let (x, next) = varint(u.row.view_of(), u.at); t = x; u.at = next }
@@ -187,7 +194,9 @@ fn VCur.find_col(mut u: VCur, k: u64) -> bool {
         u.offs.push(u.body)
         u.body = u.body.saturating_add(serial_len(t))
     }
-    true
+    // the header has to end where it says, and the columns with the record
+    if if u.at >= u.head { u.at > u.head || u.body != u.size } else { u.body > u.size } { fail torn() }
+    u.types.len() > k
 }
 fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64) -> Option<Val> needs { Sys } fails { SqlErr } {
     if v.cur[i].kind == CK_ROWS {
@@ -197,16 +206,15 @@ fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64) -> Option<Val> needs { 
     }
     if v.cur[i].null_row && !(v.cur[i].kind == CK_PSEUDO && v.cur[i].reg > 0) { return .Some(.Null) }
     if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row && v.cur[i].kind == CK_TREE { return .Some(.Null) } }
-    if !v.cur[i].find_col(k) { return .None }
+    if !v.cur[i].find_col(k)? { return .None }
+    if v.cur[i].row.len() < v.cur[i].size && v.cur[i].offs[k].saturating_add(serial_len(v.cur[i].types[k])) > v.cur[i].row.len() { fail corrupt() }
     .Some(decode(v.cur[i].row.view_of(), v.cur[i].types[k], v.cur[i].offs[k], v.cur[i].c.info.enc))
 }
 /// The rowid at the end of an index entry.
 fn Conn.index_rowid(mut c: Conn, mut v: Vdbe, i: u64) -> i64 needs { Sys } fails { SqlErr } {
     if !v.cur[i].fresh { c.load_row(mut v, i)? }
-    let _ = v.cur[i].find_col(1000000)
-    let n = v.cur[i].types.len()
-    if n == 0 { fail corrupt() }
-    match decode(v.cur[i].row.view_of(), v.cur[i].types[n - 1], v.cur[i].offs[n - 1], UTF8) { .Int(x) => x, _ => fail corrupt() }
+    v.cur[i].whole()?
+    last_rowid(v.cur[i].row.view_of()) ?? fail corrupt()
 }
 fn Conn.move_next(mut c: Conn, mut v: Vdbe, i: u64, back: bool) -> bool needs { Sys } fails { SqlErr } {
     if v.cur[i].null_row && !v.cur[i].fresh && v.cur[i].c.state == CU_INVALID { return false }
@@ -632,6 +640,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let i = v.cbase + o.p1.to_u64()
                 if v.cur[i].kind == CK_ROWS { v.r[b + o.p2.to_u64()] = .Null; continue }
                 if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                v.cur[i].whole()?
                 v.r[b + o.p2.to_u64()] = .Blob(v.cur[i].row.clone())
             },
             .Rowid => {
@@ -722,8 +731,10 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .IdxLE | .IdxGT | .IdxLT | .IdxGE => {
                 let i = v.cbase + o.p1.to_u64()
                 if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                v.cur[i].whole()?
                 let k = b + o.p3.to_u64()
                 let r = record_cmp(v.cur[i].row.view_of(), v.r[k..k + o.p4.to_u64()], v.cur[i].c.info, 0)
+                if r == CMP_BAD { fail corrupt() }
                 let yes = match o.op { .IdxLE => r <= 0, .IdxGT => r > 0, .IdxLT => r < 0, _ => r >= 0 }
                 if yes { v.pc = o.p2.to_u64() }
             },
