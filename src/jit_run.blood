@@ -16,7 +16,7 @@ pub const JT_REALM: u64 = 2
 /// How often it was called and its loops went round, by steps of `HEAT_*`; JIT_NEVER when it is not to be compiled.
 pub const JT_HEAT: u64 = 3
 pub const JIT_NEVER: u64 = 0xFFFFFFFF
-/// `FuncProto.code_at`, and above it the heat of the function in other realms than the one that its machine code is for.
+/// `FuncProto.code_at`.
 pub const JT_CODE: u64 = 4
 /// How often it was compiled anew, and above it how many more times it has to get hot first.
 pub const JT_AGAIN: u64 = 5
@@ -340,10 +340,10 @@ pub struct JitState {
     fun_of: Map<u32, u32> = Map.new()
     /// Those of `funs` that are of other realms than the program's own.
     foreign: Vec<u32> = []
-    /// By function: the realms that had its machine code (`jit_may_take`), if there was more than one.
-    holders: Map<u32, Vec<Holder>> = Map.new()
-    /// Functions that were taken over in the piece that is being made, and whose doors have to be shut before it runs.
-    taken: Vec<u32> = []
+    /// By realm, all but the one at work (`jit_switch`).
+    away: Vec<RealmCode> = []
+    /// The heat of all functions of a realm that has no table yet. Most contexts run little and have none.
+    warmth: u64 = 0
     /// Functions that were made in more than one outermost scope.
     roams: Set<u32> = Set.new()
     /// Functions that spread generators into arrays.
@@ -361,7 +361,7 @@ pub struct JitState {
     /// Bytes of code of functions that are gone.
     dead: u64 = 0
     /// By function: where machine code of a realm goes that calls it, whether there is such code, and the realm (`Vm.jit_door`).
-    doors: Map<u32, (u64, bool, u32)> = Map.new()
+    doors: Map<u32, (u64, bool)> = Map.new()
     /// Room for doors of functions that have no code yet: from here up to there.
     next_door: u64 = 0
     last_door: u64 = 0
@@ -621,6 +621,30 @@ pub fn Vm.jit_decide(mut vm: Vm, may: bool) {
     vm.jit.waits = false
 }
 
+/// Which functions have machine code in one realm, while another one is at work: `JitState.table`, `fun_of` and `doors`.
+pub struct RealmCode {
+    table: Vec<u64> = []
+    fun_of: Map<u32, u32> = Map.new()
+    doors: Map<u32, (u64, bool)> = Map.new()
+    warmth: u64 = 0
+}
+
+// Contexts that ran the same script share its functions, and machine code has objects of one realm in it: each realm has code of its own for them. Machine code finds the table by way of `vm.jit`,
+// so the one of the realm at work is there, and the others are put away.
+
+/// Realm `to` goes to work in place of `from`.
+pub fn Vm.jit_switch(mut vm: Vm, from: u64, to: u64) {
+    while vm.jit.away.len() <= std.num.max(from, to) { vm.jit.away.push(RealmCode {}) }
+    let table = std.mem.take(mut vm.jit.away[to].table)
+    vm.jit.away[from].table = std.mem.replace(mut vm.jit.table, table)
+    let fun_of = std.mem.replace(mut vm.jit.away[to].fun_of, Map.new())
+    vm.jit.away[from].fun_of = std.mem.replace(mut vm.jit.fun_of, fun_of)
+    let doors = std.mem.replace(mut vm.jit.away[to].doors, Map.new())
+    vm.jit.away[from].doors = std.mem.replace(mut vm.jit.doors, doors)
+    vm.jit.away[from].warmth = vm.jit.warmth
+    vm.jit.warmth = vm.jit.away[to].warmth
+}
+
 /// There is to be code for the function that `f` is about. Its number in `vm.jit.funs`.
 pub fn Vm.jit_has_fun(mut vm: Vm, move f: JitFun) -> u32 {
     let fun = vm.jit.funs.len().to_u32()
@@ -630,70 +654,6 @@ pub fn Vm.jit_has_fun(mut vm: Vm, move f: JitFun) -> u32 {
     fun
 }
 
-/// A realm that had the machine code of a function: how often it got that, and how often the function was hot in it since the realm that has it now was at work, which
-/// had been entered `seen` times then.
-@derive(Copy)
-pub struct Holder { realm: u32, serial: u64, times: u32, waited: u32, seen: u32 }
-/// From so many realms on it is looked which of them are gone.
-const HOLDERS_MANY: u64 = 32
-
-// Contexts that ran the same script share its functions, and a function has machine code for one realm at a time. Where it gets hot in another one, that takes it
-// over: programs that make a context for each piece of their work, as test runners do for each file, are done with the one before by then. Contexts that take turns
-// would have it compiled again and again, and each would find a part of its functions without code. So whoever had a function before only gets it back while the realm that has it rests: when it
-// got hot twice without a call into that one, the next time four times, and so on.
-
-/// Whether the present realm may have function `proto`, whose machine code is for realm `from`. `hot`: it was called so often that this counts, and is not only a part of what was.
-pub fn Vm.jit_may_take(mut vm: Vm, proto: u32, from: u32, hot: bool) -> bool {
-    let serial = vm.realms[vm.realm.to_u64()].serial
-    let seen = vm.realms[from.to_u64()].entered
-    let held = vm.jit.holders.remove(proto) ?? []
-    let may = true
-    let k: u64 = 0
-    while k < held.len() && held[k].serial != serial { k += 1 }
-    if k < held.len() {
-        may = false
-        if hot {
-            held[k].waited = if held[k].seen == seen { held[k].waited + 1 } else { 1 }
-            held[k].seen = seen
-            may = held[k].waited >= 1u32 << std.num.min(held[k].times, 30)
-            if may { held[k].times += 1; held[k].waited = 0 }
-        }
-    } else { held.push(Holder { realm: vm.realm, serial, times: 1, waited: 0, seen }) }
-    vm.jit.holders.insert(proto, move held)
-    may
-}
-
-/// The present realm takes over function `proto`, whose machine code `was` is for another one: nobody enters that any more, and frames that are in it stay there, as after
-/// `jit_forget`. The function's new number in `vm.jit.funs`. `jit_shut_taken` has to follow before machine code runs.
-pub fn Vm.jit_take(mut vm: Vm, proto: u32, was: u32) -> u32 {
-    let .Some(f) = vm.jit_scan(proto) else { return NONE }
-    let from = vm.jit.funs[was.to_u64()].realm
-    let serial = vm.realms[from.to_u64()].serial
-    let held = vm.jit.holders.remove(proto) ?? []
-    if held.len() >= HOLDERS_MANY { held.retain { h => !vm.realms[h.realm.to_u64()].free && vm.realms[h.realm.to_u64()].serial == h.serial } }
-    let known = false
-    for h in held { if h.serial == serial { known = true } }
-    if !known { held.push(Holder { realm: from, serial, times: 1, waited: 0, seen: 0 }) }
-    vm.jit.holders.insert(proto, move held)
-    let t = proto.to_u64() * JT_WORDS
-    vm.jit.table[t + JT_ENTRY] = 0
-    vm.jit.table[t + JT_ARRIVE] = 0
-    vm.jit.table[t + JT_BEGIN] = 0
-    vm.jit.table[t + JT_HEAT] = vm.jit.table[t + JT_CODE] >> 32
-    vm.jit.table[t + JT_CODE] = vm.jit.table[t + JT_CODE] & 0xFFFFFFFF
-    vm.jit_is_gone(was.to_u64())
-    vm.jit.taken.push(proto)
-    vm.jit_has_fun(f)
-}
-
-/// Callers in the realm that had them before find the functions in the interpreter from now on.
-pub fn Vm.jit_shut_taken(mut vm: Vm) needs { Io } {
-    while vm.jit.taken.try_pop() is .Some(proto) {
-        if vm.jit.log { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto goes to realm ${vm.realm}\n") }
-        vm.jit_shut_door(proto)
-    }
-}
-
 /// Realm `id` is gone, and its number may be given to another one: code for it, which knows its objects, must not be entered again.
 pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) needs { Io } {
     let k: u64 = 0
@@ -701,17 +661,9 @@ pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) needs { Io } {
         let i = vm.jit.foreign[k].to_u64()
         if vm.jit.funs[i].realm != id { k += 1; continue }
         if vm.jit.foreign.try_pop() is .Some(last) && k < vm.jit.foreign.len() { vm.jit.foreign[k] = last }
-        let proto = vm.jit.funs[i].proto
         vm.jit_is_gone(i)
-        // (another realm may have it by now, with code of its own)
-        if (vm.jit.fun_of.lookup(proto) ?? NONE) != i.to_u32() { continue }
-        vm.jit.fun_of.remove(proto)
-        vm.jit_shut_door(proto)
-        vm.jit.table[proto.to_u64() * JT_WORDS + JT_ENTRY] = 0
-        vm.jit.table[proto.to_u64() * JT_WORDS + JT_ARRIVE] = 0
-        vm.jit.table[proto.to_u64() * JT_WORDS + JT_BEGIN] = 0
-        vm.jit.table[proto.to_u64() * JT_WORDS + JT_HEAT] = 0
     }
+    if id.to_u64() < vm.jit.away.len() { vm.jit.away[id.to_u64()] = RealmCode {} }
     vm.jit_drops_dead()
 }
 
@@ -723,22 +675,47 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
     if dead.len() > 0 && vm.jit.went.len() > 0 { vm.jit.went = Set.new() }
     if dead.len() > 0 && vm.jit.looks.len() > 0 { vm.jit.looks = Map.new() }
     if dead.len() > 0 && vm.jit.makes.len() > 0 { vm.jit.makes = Set.new() }
+    let own = vm.realm.to_u64()
+    vm.jit_forget_here(dead)
+    for r in 0..vm.jit.away.len() {
+        if vm.jit.away[r].table.len() == 0 || dead.len() == 0 { continue }
+        vm.jit_switch(own, r)
+        vm.jit_forget_here(dead)
+        vm.jit_switch(r, own)
+    }
     for p in dead {
-        let t = p.to_u64() * JT_WORDS
-        if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
-        if vm.jit.fun_of.remove(p) is .Some(fun) { vm.jit_is_gone(fun.to_u64()) }
-        vm.jit_shut_door(p)
-        let _ = vm.jit.doors.remove(p)
         let _ = vm.jit.grown.remove(p)
         let _ = vm.jit.regrown.remove(p)
         let _ = vm.jit.mended.remove(p)
-        let _ = vm.jit.holders.remove(p)
         if vm.jit.known.len() == 0 { continue }
         let .Some(by) = vm.jit.known.remove(p) else { continue }
         if by == NONE || !vm.scripts[by.to_u64()].dead { let _ = vm.jit.withheld.insert(p) }
     }
     if vm.jit.withheld.len() > WITHHELD_MOST { vm.jit_outdate("functions that are gone") }
     vm.jit_drops_dead()
+}
+
+/// The part of that which each realm has for itself.
+priv fn Vm.jit_forget_here(mut vm: Vm, dead: Vec<u32>) needs { Io } {
+    for p in dead {
+        let t = p.to_u64() * JT_WORDS
+        if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
+        if vm.jit.fun_of.remove(p) is .Some(fun) { vm.jit_is_gone(fun.to_u64()) }
+        vm.jit_shut_door(p)
+        let _ = vm.jit.doors.remove(p)
+    }
+}
+
+/// All functions of a table are without machine code, and cold.
+priv fn no_code(mut table: Vec<u64>) {
+    let i = JT_ENTRY
+    while i < table.len() {
+        table[i] = 0
+        table[i + JT_ARRIVE] = 0
+        table[i + JT_BEGIN] = 0
+        if table[i + JT_HEAT] != JIT_NEVER { table[i + JT_HEAT] = 0 }
+        i += JT_WORDS
+    }
 }
 const WITHHELD_MOST: u64 = 2000
 /// So many bytes of code that nobody can enter again are worth it to drop all, when they are most of it.
@@ -1018,14 +995,11 @@ pub fn Vm.jit_outdate(mut vm: Vm, why: str) {
     vm.jit.turn += 1
     for i in 0..vm.frames.len() { vm.frames[i].ret = 0 }
     for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0; vm.gens.data[i].ended = vm.gens.data[i].ended & (AS_RESULT | AS_STAR) }
-    let i = JT_ENTRY
-    while i < vm.jit.table.len() {
-        vm.jit.table[i] = 0
-        vm.jit.table[i + JT_ARRIVE] = 0
-        vm.jit.table[i + JT_BEGIN] = 0
-        if vm.jit.table[i + JT_HEAT] != JIT_NEVER { vm.jit.table[i + JT_HEAT] = 0 }
-        vm.jit.table[i + JT_CODE] = vm.jit.table[i + JT_CODE] & 0xFFFFFFFF
-        i += JT_WORDS
+    no_code(mut vm.jit.table)
+    for r in 0..vm.jit.away.len() {
+        no_code(mut vm.jit.away[r].table)
+        vm.jit.away[r].fun_of = Map.new()
+        vm.jit.away[r].doors = Map.new()
     }
     vm.jit.links.clear()
     vm.jit.checks.clear()
@@ -1098,8 +1072,7 @@ priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
 // table of functions, and for the processor, which has to guess where one jump goes that all calls share. Machine code that has seen which closure is called
 // goes straight to the code of the function instead, to its door, once it has compared the closure's number. When the function gets other code, or none, a jump
 // is written over the door, so callers need not know.
-// Nothing looks at the realm there, so a door is for the code of one realm only: contexts share the functions of a script. Where a function gets code for another
-// one, that has another door, and the old one leads to the interpreter for good.
+// Nothing looks at the realm there, so a door is for the code of one realm only: contexts share the functions of a script, and each has doors of its own for them.
 
 /// Bytes of a door before there is code: a jump.
 priv const DOOR_BYTES: u64 = 8
@@ -1119,15 +1092,14 @@ pub fn Vm.jit_more_doors(mut vm: Vm) needs { Io } {
 /// Where a call of function `proto` may go, with the closure's address in rdi, the number of its scope in r8, and all else as for `jit_arrive`. 0 if there is no such place.
 pub fn Vm.jit_door(mut vm: Vm, proto: u32) -> u64 {
     if vm.jit.writer == 0 { return 0 }
-    if vm.jit.doors.lookup(proto) is .Some((at, used, realm)) {
-        if realm != vm.realm { return 0 }
-        if !used { let _ = vm.jit.doors.insert(proto, (at, true, realm)) }
+    if vm.jit.doors.lookup(proto) is .Some((at, used)) {
+        if !used { let _ = vm.jit.doors.insert(proto, (at, true)) }
         return at
     }
     let at = vm.jit.next_door
     if at == vm.jit.last_door { return 0 }
     vm.jit.next_door = at + DOOR_BYTES
-    let _ = vm.jit.doors.insert(proto, (at, true, vm.realm))
+    let _ = vm.jit.doors.insert(proto, (at, true))
     at
 }
 
@@ -1135,16 +1107,16 @@ pub fn Vm.jit_door(mut vm: Vm, proto: u32) -> u64 {
 pub fn Vm.jit_open_door(mut vm: Vm, proto: u32, to: u64) needs { Io } {
     if vm.jit.writer == 0 { return }
     let was = false
-    if vm.jit.doors.lookup(proto) is .Some((at, used, realm)) {
-        was = used && realm == vm.realm
-        if used { vm.jit_turn_door(at, if was { to } else { vm.jit.missed }) }
+    if vm.jit.doors.lookup(proto) is .Some((at, used)) {
+        was = used
+        if used { vm.jit_turn_door(at, to) }
     }
-    let _ = vm.jit.doors.insert(proto, (to, was, vm.realm))
+    let _ = vm.jit.doors.insert(proto, (to, was))
 }
 
 /// The code of the function must not be entered any more. Calls are for the interpreter until there is other code.
 pub fn Vm.jit_shut_door(mut vm: Vm, proto: u32) needs { Io } {
-    let .Some((at, used, _)) = vm.jit.doors.lookup(proto) else { return }
+    let .Some((at, used)) = vm.jit.doors.lookup(proto) else { return }
     if used { vm.jit_turn_door(at, vm.jit.missed) } else { let _ = vm.jit.doors.remove(proto) }
 }
 
@@ -2074,10 +2046,9 @@ pub fn Vm.jit_start(mut vm: Vm, fi: u64) -> u64 needs { Io } {
     if t < vm.jit.table.len() {
         if vm.deadline > 0.0 && !vm.jit.counted { return vm.jit_warm(fi, vm.frames[fi].pc, true) }
         let begin = vm.jit.table[t + JT_BEGIN]
-        if begin != 0 && (vm.jit.table[t + JT_REALM] & 0xFFFFFFFF) == vm.realm.to_u64() { return begin }
+        if begin != 0 { return if (vm.jit.table[t + JT_REALM] & 0xFFFFFFFF) == vm.realm.to_u64() { begin } else { 0 } }
         let heat = vm.jit.table[t + JT_HEAT]
-        if begin != 0 { if heat == JIT_NEVER || vm.jit_cold_here(t, HEAT_CALL) { return 0 } }
-        else if vm.jit_cold(heat) { vm.jit.table[t + JT_HEAT] = heat + HEAT_CALL; return 0 }
+        if vm.jit_cold(heat) { vm.jit.table[t + JT_HEAT] = heat + HEAT_CALL; return 0 }
         if heat == JIT_NEVER { return 0 }
     }
     vm.jit_warm(fi, vm.frames[fi].pc, true)
@@ -2099,14 +2070,6 @@ pub fn Vm.jit_turn(mut vm: Vm) needs { Io } {
 priv fn Vm.jit_cold(vm: Vm, heat: u64) -> bool needs { Io } {
     if heat >= HEAT_LIMIT || vm.jit.always { return heat < vm.jit.heat && !vm.jit.always }
     heat < vm.jit.heat || (vm.jit.turn_from != 0 && std.perf.now_ns() - vm.jit.turn_from > vm.jit.long)
-}
-
-/// The same for a function whose machine code is for another realm, with its heat in all but that one, to which `more` comes.
-@inline(never)
-priv fn Vm.jit_cold_here(mut vm: Vm, t: u64, more: u64) -> bool needs { Io } {
-    let cold = vm.jit_cold(vm.jit.table[t + JT_CODE] >> 32)
-    if cold { vm.jit.table[t + JT_CODE] += more << 32 }
-    cold
 }
 
 /// Whether machine code may be made now, or the interpreter shall go on and ask again.
@@ -2163,15 +2126,12 @@ pub fn Vm.jit_loop(mut vm: Vm, fi: u64) -> u64 needs { Io } {
     if t < vm.jit.table.len() && (vm.deadline <= 0.0 || vm.jit.counted) {
         let heat = vm.jit.table[t + JT_HEAT]
         if heat == JIT_NEVER { return 0 }
-        let other = false
         if vm.jit.fun_of.lookup(vm.frames[fi].proto) is .Some(f) {
-            other = vm.jit.funs[f.to_u64()].realm != vm.realm
-            let at = if other { 0 } else { vm.jit.funs[f.to_u64()].entry_at(pc) }
+            let at = vm.jit.funs[f.to_u64()].entry_at(pc)
             if at != 0 { return at }
         }
         if looks { return 0 }
-        if other { if vm.jit_cold_here(t, HEAT_LOOP) { return 0 } }
-        else if vm.jit_cold(heat) { vm.jit.table[t + JT_HEAT] = heat + HEAT_LOOP; return 0 }
+        if vm.jit_cold(heat) { vm.jit.table[t + JT_HEAT] = heat + HEAT_LOOP; return 0 }
     }
     if looks { return 0 }
     vm.jit_warm(fi, pc, false)
@@ -2201,10 +2161,10 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { I
     if own < vm.jit.table.len() && vm.jit.table[own + JT_AGAIN] >> 32 != 0 && !vm.jit.always {
         vm.jit.table[own + JT_AGAIN] -= 1u64 << 32
         vm.jit.table[own + JT_HEAT] = 0
-        vm.jit.table[own + JT_CODE] = vm.jit.table[own + JT_CODE] & 0xFFFFFFFF
         return 0
     }
     if vm.jit.table.len() == 0 {
+        if vm.realm != 0 && !vm.jit.always && vm.jit.warmth < HEAT_LIMIT { vm.jit.warmth += if begins { HEAT_CALL } else { HEAT_LOOP }; return 0 }
         let need = vm.protos.len() * JT_WORDS
         vm.jit.table = zeros(need, need + need / 2)
         if !vm.jit.always { return 0 }
@@ -2212,7 +2172,6 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { I
     if vm.jit_table_grows() && !vm.jit.always { return 0 }
     if !vm.jit.ready { vm.jit_setup() }
     if !vm.jit.on { return 0 }
-    vm.jit_drops_dead()
     if vm.jit.outdated || vm.jit.full || vm.jit_space() < 0x100000 { let t = vm.jit_clock(); vm.jit_drop(); vm.jit_made(t, 0, 0, 4) }
     let t = vm.jit_clock()
     let proto = vm.frames[fi].proto

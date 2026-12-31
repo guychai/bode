@@ -135,6 +135,7 @@ node tools/bench/apps.mjs --bin ./old --bin ./bode --bin node   # the same for w
 node tools/bench/apps.mjs nest --layers 30 --bin ./bode --bin node   # whose time a request takes, seen from outside: packages, library, engine and system calls, own code or shared. For names of the engine's functions build with `tools/build.sh ./bode-symbols --symbols`; with `--bin ./bode,BODE_JIT=ops` also by instruction
 node tools/bench/connections.mjs --bin ./old --bin ./bode --bin node   # what connections cost at both ends: handshakes of TLS, answers over https and HTTP/2, messages of WebSockets
 node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
+node tools/bench/contexts.mjs --bin ./old --bin ./bode --bin node   # how fast functions of one script run in several contexts of node:vm, one after the other and by turns
 node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a request waits for the collector where many objects live, at work and at rest
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
