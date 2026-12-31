@@ -133,6 +133,13 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   each part. The compiler marks such additions (`Op.AddPart`: `SUM_OURS` for one whose left operand is a sum itself, `SUM_GOES_ON` for one whose result is), and
   `WORDS_LAST_JOIN` names the string that such a join made last, if only the one who asked for it has it. A string that somebody else may get (a remembered join, an operand that is the result as
   the other one is empty) must never be noted there. `tests/smoke/join_chains.js` holds on to what goes between in all ways there are.
+- **So does the text in a variable.** With `r += x` or `r = r + x + y` as statements, where no other function sees `r` and `x` does not read it, the text in `r` stays the same string and
+  grows: how programs escape HTML, for one. The compiler marks these additions (`SUM_STAYS`, with the number of the variable), and `Compiler.sums_up` says which they are. That nobody else has the
+  string is known only while machine code runs: `WORDS_SUMS` names the strings that such an addition made. Every other read of the variable (`JitFun.shares`) forgets them, unless it only looks at the
+  length or compares, and so do the way into machine code, `Vm.concat` and collections; then the next addition makes a new string. So **whatever new way reads a local without `Op.GetLocal` has to call
+  `Jc.shares_text`**. The interpreter never writes behind a text and needs to know nothing. Where the variable is not read again (`return r + x`, `SUM_LEAVES`), the last piece goes in there as well.
+- **Pieces without a string.** `slice`, `substring` and `substr` whose result is the second operand of a sum are done together with it (`jit_shared_sum_piece`): the units go from where they are right behind the sum,
+  or with a short first operand into the new string. `tests/smoke/growing_texts.js` and pattern 166 of `jitfuzz` have both, with others that hold on to what was there before.
 - **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
   new string with the same buffer (`tests/smoke/pieces_added.js`).
 - Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). There are
@@ -1944,8 +1951,8 @@ the two share a register, and what is known of the one is known of the other.
 property, a prototype's, none, a getter or setter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
 A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
 call gives would stand in its place.
-It is a cache of 4,096 places without chains, where an entry may also lie one place further on: Number.prototype and Boolean.prototype once had the same place for every name, and `value?.then` threw
-one out for the other each time. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
+It is a cache of 4,096 places without chains, where an entry may also lie one place further on: two with the same place
+would throw each other out again and again. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
 (`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.

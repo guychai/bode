@@ -138,6 +138,7 @@ const OTHERS = {
   // (nobody but the loop at the beginning does something here)
   ...Object.fromEntries(Object.entries({ object: 'O', 'new object': '({ x })', array: '[x]', 'bare object': 'B' }).map(([k, v]) => [`async function gives ${k}`,
     `const O = { x: 1 }, B = Object.create(null); async function g(x) { return ${v}; } async function h(x) { await 1; return ${v}; } (async () => { for (let i = 0; i < 30000; i++) await g(i); })(); (async () => { for (let i = 0; i < 30000; i++) await h(i); })(); function a() {}`])),
+  'await of an object': 'const O = { x: 1 }; let s = 0; async function m() { for (let i = 0; i < 1000; i++) { const r = await O; s += r.x; } } (async () => { for (let i = 0; i < 30; i++) await m(); })(); function a() {}',
   'for…of as TypeScript writes it': 'let s = 0; const V = [1, 2]; function values(o) { const m = typeof Symbol === "function" && o[Symbol.iterator]; if (m) return m.call(o); } function a(i) { for (let f = values(V), g = f.next(); !g.done; g = f.next()) s += g.value; }',
   // small callbacks
   ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
