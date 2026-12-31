@@ -31,6 +31,14 @@ b.run('outer', () => {
   assert.strictEqual(a.getStore(), 'own');
 });
 a.disable();
+// one that was disabled inside of another stays so
+twice(() => {
+  a.run(1, () => {
+    b.run(2, () => { a.disable(); assert.deepStrictEqual(all(), [undefined, 2, 'default']); });
+    assert.deepStrictEqual(all(), [undefined, undefined, 'default']);
+  });
+  assert.deepStrictEqual(all(), [undefined, undefined, 'default']);
+});
 // functions bound to a context: `this`, the arguments, and a method of the resource that somebody replaced
 const kept = a.run('kept', () => AsyncLocalStorage.snapshot());
 twice((i) => assert.deepStrictEqual(kept((...rest) => [a.getStore(), ...rest], i, 2, 3), ['kept', i, 2, 3]));
