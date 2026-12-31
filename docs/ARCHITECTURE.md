@@ -1710,6 +1710,9 @@ share a register (`part_held`), as they may differ on another path. Every store 
 property has to go through `store_prop` or `store_heap`, which see to it. A store to one property number says nothing about the others, as two objects never share a place, so
 only what is known of the same number ends.
 Variables of scopes have the same two facts, `CA_VAR_NUM` and `CA_VAR_DBL` (`store_var`): one scope may be known by several names, so a store ends what is known of all variables with that number.
+A small function that is made part of its caller names its scopes from there, by levels of calls (`Jc.scope_id`). If its closure was made in a scope of the caller (`CA_FROM`: just made there, or
+compared before the call, `jit_find_scope`), both use the caller's name, so `const add = (x) => { sum += x; }` in a loop keeps `sum` in a register over all rounds. That look is only made in loops, and
+only for functions that read or write such variables (`JitFun.vars`). A sum of 32 bits that goes into a variable is compared there, once, so that the next round finds an integer of 32 bits.
 
 **Objects in properties** (`CA_HAS`). `this._writableState` is read again in each function that a chunk goes through. That property number `v` of an object is the object with
 identity `is` stays known like an integer does, and what is known of that object (its shape, its integers) holds for the property without another look. Where paths meet, such names are lost last.
