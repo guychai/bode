@@ -195,6 +195,7 @@ export const SUITES = {
   reusify: { version: '1.1.0', repo: 'mcollina/reusify', commit: 'b2b16eef390ac330068c1ccea4fdec233f4d0f6a', run: [['tape', 'test.js']] },
   'secure-json-parse': { version: '4.1.1', repo: 'fastify/secure-json-parse', commit: 'b5fc694ae2f1407667da651ec8765335994dbd2a', run: [['tape', 'test/*.test.js']] },
   tinyglobby: { version: '0.2.17', repo: 'SuperchupuDev/tinyglobby', commit: 'f80cb8448dc5058f38bc25642375c1934112c7ba', prepare: [['npm', 'run', 'build']], run: [['test', 'test/**/*.ts']] },
+  // (its version of mock-fs does not start with Node 26)
   fdir: { off: true, version: '6.5.0', repo: 'thecodrr/fdir', commit: '14c678e70e714f32e511cdf24c8d2392ac25ba0f', install: [['npm', 'install'], ['npm', 'install', '--no-save', 'vite@5']], prepare: [['npm', 'run', 'build']], run: [['vitest', '__tests__/']] },
   'fast-glob': { version: '3.3.3', repo: 'mrmlnc/fast-glob', commit: '48687898dd26d4e935a0e5ecf6720e7c5aeac15d', install: MOCHA_11, prepare: [['sh', '-c', 'npx tsc; true']], run: [['mocha', 'out/**/*.spec.js', '-s', '0'], ['mocha', 'out/**/*.e2e.js', '-s', '0']] },
   picomatch: { version: '4.0.7', repo: 'micromatch/picomatch', commit: '6bb40679c218cefba5d4e9662408c5fdf699a8bb', install: MOCHA_11, run: [['mocha']] },
