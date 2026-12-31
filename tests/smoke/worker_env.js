@@ -51,8 +51,9 @@ if (isMainThread) {
     parentPort.postMessage(`outer sees ${list()}`);
   });
 } else {
-  parentPort.postMessage(`inner: ${list()}`);
+  const before = list();
   process.env.W_INNER = 'inner';
   process.env['W_G=H'] = 'another';
   delete process.env.W_OWN;
+  parentPort.postMessage(`inner: ${before}`); // when all is changed: the one outside looks at once
 }
