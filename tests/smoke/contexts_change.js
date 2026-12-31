@@ -116,6 +116,25 @@ for (let k = 0; k < 60; k++) {
   }
 }
 
+// for…in with names of prototypes: the list that hot loops share is of the realm at work, whoever changes the prototype and wherever the object is from.
+{
+  const names = '(o) => { let s = ""; for (const k in o) s += k + " "; return s; }', near = eval(names);
+  const c = vm.createContext({}), far = vm.runInContext(names, c), make = (run) => run('(() => { function Old(i) { this.i = i; } Old.prototype.up = function () {}; return Old; })()');
+  for (const Old of [make(eval), make((t) => vm.runInContext(t, c))]) {
+    const some = Array.from({ length: 20 }, (_, i) => new Old(i)), change = vm.runInContext('(o, k, v) => { o[k] = v; }', c), take = vm.runInContext('(o, k) => delete o[k]', c);
+    const both = (want) => { for (let i = 0; i < 400; i++) for (const loop of [near, far]) strictEqual(loop(some[i % 20]), want); };
+    both('i up ');
+    Old.prototype.more = 1; both('i up more ');
+    change(Old.prototype, 'last', 1); both('i up more last ');
+    take(Old.prototype, 'more'); both('i up last ');
+    delete Old.prototype.up; both('i last ');
+    // (what another context does to its own Object.prototype is nothing to these; what this object's realm does is)
+    vm.runInNewContext('Object.prototype.strange = 1; let s = ""; for (const k in {}) s += k; s'); both('i last ');
+    const root = Object.getPrototypeOf(Old.prototype);
+    root.rooted = 1; both('i last rooted '); take(root, 'rooted'); both('i last ');
+  }
+}
+
 // promises: one context changes its own `then`, or that of the program
 (async () => {
   const a = dress(realm()), log = [];
