@@ -879,6 +879,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
     Texts and messages go further (`can_spare`): they ask from 64 KB on and leave 16 MB for all that does not ask. What goes on taking memory in pieces, as when texts are put
     together for a message or for JSON, counts them and asks once for 8 MB (`take_spare`), since asking takes 4 µs. `postMessage`, `structuredClone`, `v8.serialize`,
     `v8.deserialize`, `JSON.stringify` and `buffer.toString()` (from 1 MB on) then throw, where Node ends. Objects, arrays, and texts joined elsewhere still end the process.
+    A collection may be what comes next then, so the addresses that its lists need are taken beforehand and given back while it runs (`Vm.spare_take`); nobody writes there, so they take no memory.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
   - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
@@ -1147,6 +1148,8 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
   operation, input and room for output, and answers with what is left of both. Asynchronous writes are
   jobs of the thread pool, one at a time for each stream.
+  - A decoder keeps a copy of its input and gives back what it has not read when the room for output is used up. So a write hands it 32 KB at a time: with all of a
+    large input, each of the many calls of `gunzipSync()` would copy what is left of it (npm unpacks packages that way).
   - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
     dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
     of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
@@ -1329,6 +1332,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
   A commit first waits until nobody reads any of the files. If that takes too long nothing has happened yet, and `COMMIT` can be tried again;
   if a write fails later, what was written goes back into each file, from its journal or from memory. So several attached files change together or not at all, except with a log, as in SQLite.
+- **Files beside a database** (log, its index, journal) hold what is in it, so they get its permissions and, made by root, its owner (`os_open_beside`). A log that belongs to somebody else can be
+  read without writing anything: through the index of a program that is at work with it (`Wal.shm_ro`), else through one of our own in memory, made anew when the log has grown (`Wal.aside`).
 - **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
   (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). A `Vdbe` lies in a list of one, so that only a handle moves. One call of a native binds, runs and gives the result.
 - **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
@@ -1609,7 +1614,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
 
 `tools/addontest.mjs` runs our own addons in `tests/addons` and compares with Node: one of them counts what it makes and frees in many workers that end in all possible ways.
-`tools/threadstress.mjs` uses it, too.
+`tools/threadstress.mjs` uses it, too. `leaks` makes and drops one thing after the other, of nearly 70 kinds, and looks whether the process grows; with names of kinds, as
+`./bode tests/addons/leaks/test.js napi.wrap`, it says by how much. What is new in Node-API or V8's API gets a kind there.
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
@@ -1664,6 +1670,9 @@ Rules:
 - **Samples come with a signal.** While an addon takes a profile, the engine sends SIGPROF to its own thread for each sample, as V8's sampler does: such addons put a handler of
   theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample. The event loop sends one when it has slept.
   pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
+- **Samples of allocations live as long as what was allocated**, as in V8, whoever asked for them. One object or string stands for each sample (`Allocated` in `profile.blood`), and a
+  collection that finds it dead drops the sample. Otherwise the samples of a program that is watched all day would never end, and tell nothing about what fills its memory. While
+  the profile itself is made nothing is sampled, and what that leaves behind is collected at once if it is much (`v8_profile_made`).
 - A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
   (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
