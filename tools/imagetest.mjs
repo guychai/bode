@@ -10,6 +10,7 @@
 //   path, and no name of the user or the machine is in it. Binaries are public.
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -144,7 +145,9 @@ const make = (name, env, options) => {
   assert.strictEqual(r.status, 0, r.stderr);
   return fs.readFileSync(out);
 };
-const here = make('here', { ...process.env });
+// (long and random values: a short one, such as the number of a process, can be there by chance. What bode itself is told stays as it is)
+const around = Object.fromEntries(Object.entries(process.env).map(([name, value]) => [name, /^(NODE_|BODE_|LD_)/.test(name) ? value : `${name.toLowerCase()}-${randomBytes(16).toString('hex')}`]));
+const here = make('here', around);
 const there = make('there', canary, { cwd: strange, program: elsewhere });
 if (!here.equals(there)) {
   let at = 0;
@@ -160,7 +163,7 @@ for (let n = 0; n < 16; n++) {
 }
 const secret = { 'the name of the host': os.hostname(), 'the name of the user': os.userInfo().username, 'the home directory': os.homedir(), 'the directory': process.cwd(), 'the directory of the binary': path.dirname(bin), 'the directory for the image': dir };
 for (const name in canary) { if (name.startsWith('CANARY')) secret[`the name of ${name}`] = name; secret[`${name} of the second one`] = canary[name]; }
-for (const name in process.env) secret[`the variable ${name}`] = process.env[name];
+for (const name in around) secret[`the variable ${name}`] = around[name];
 const texts = [here.toString('latin1'), here.toString('utf16le'), here.subarray(1).toString('utf16le')];
 // (what is a word of the library, too, tells nothing; that is so for short values such as a number, and for some names)
 const lib = path.resolve(import.meta.dirname, '../lib'), words = fs.readdirSync(lib, { recursive: true }).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(lib, f), 'utf8')).join('\n');
