@@ -49,3 +49,18 @@ for (const [op, wanted] of Object.entries(operators)) {
   for (let i = 0; i < 5000; i++) { const s = list[i % 5]; if (at(list, i % 5)) hits++; sum += (t = s) * 1 || 0; if (t !== s) assert.fail(); let n = s; n -= 1; n++; if (s !== list[i % 5]) assert.fail(); if (n === n) sum -= n; }
   assert.deepStrictEqual([hits, sum], [2000, 0]);
 }
+// signs, points and digits of all lengths, against the numbers that JSON reads
+{
+  const f = { times: (t) => t * 1, number: (t) => Number(t), plus: (t) => +t, whole: (t) => parseInt(t, 10), minus: (t) => t - 0 };
+  let seed = 7; const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 2147483648 * n); };
+  const digits = (n) => { let t = ''; for (let i = 0; i < n; i++) t += rnd(10); return t; };
+  for (let i = 0; i < 30000; i++) {
+    const a = String(rnd(4) ? rnd(9) + 1 + digits(rnd(rnd(3) ? 6 : 16)) : 0), b = digits(rnd(rnd(3) ? 5 : 17)), sign = rnd(3) ? '' : '-', t = sign + a + (b && rnd(4) ? `.${b}` : ''), n = JSON.parse(t);
+    for (const k of ['times', 'number', 'plus']) if (!Object.is(f[k](t), n)) assert.fail(`${k} ${t}: ${f[k](t)}, not ${n}`);
+    if (!Object.is(f.minus(t), n - 0)) assert.fail(`minus ${t}`);
+    if (!Object.is(f.whole(t), Math.trunc(n)) && a.length < 16) assert.fail(`parseInt ${t}: ${f.whole(t)}`);
+  }
+  const odd = [['1.', 1], ['-1.', -1], ['.5', 0.5], ['-.5', -0.5], ['1.2.3', NaN], ['-', NaN], ['--1', NaN], ['-a', NaN], ['1-', NaN], ['1.5e3', 1500], ['-0', -0], ['-0.0', -0], ['0.0', 0], ['+5', 5], ['- 5', NaN], ['5 ', 5], ['1_0', NaN], ['-0x1', NaN], ['0.1', 0.1], ['1.x', NaN], ['.', NaN], ['-.', NaN], ['1..', NaN], ['-Infinity', -Infinity], ['\u0661', NaN], ['12345678901234.5', 12345678901234.5]];
+  for (let k = 0; k < 40; k++) for (const [t, n] of odd) for (const g of [f.times, f.number, f.plus]) if (!Object.is(g(t), n)) assert.fail(`${JSON.stringify(t)}: ${g(t)}, not ${n}`);
+  for (const [t, n] of [['-12px', -12], ['1.5', 1], ['-1.5', -1], ['-', NaN], ['-x', NaN], ['-0', -0], ['12.', 12], ['.5', NaN], ['-7.9.1', -7]]) if (!Object.is(f.whole(t), n)) assert.fail(`parseInt ${JSON.stringify(t)}: ${f.whole(t)}`);
+}

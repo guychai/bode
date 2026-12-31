@@ -99,6 +99,7 @@ const OTHERS = {
   'toString.call': 'let s = 0; const V = [1, 2]; function a(i) { if (Object.prototype.toString.call(V) === "[object Array]") s++; }',
   'getTime': 'let s = 0; const D = new Date(5); function a(i) { s += D.getTime(); }',
   'date - date': 'let s = 0; const D = new Date(5), E = new Date(9); function a(i) { s += E - D; if (E > D) s++; }',
+  'splice in': 'const V = [1, 2, 3, 4]; function a(i) { V.splice(1, 0, i); V.pop(); }',
   'filter(Boolean)': 'let s = 0; const V = ["a", "", {}, 0]; function a(i) { s = V.filter(Boolean).length; }',
   'parseInt of a number': 'let s = 0; function a(i) { s = parseInt(i / 3 + 1, 10); }',
   'Math.random': 'let s = 0; function a(i) { s = Math.random(); }',

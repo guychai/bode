@@ -1,4 +1,4 @@
-// splice that only takes out: with and without its result, at all places, of arrays of all kinds
+// splice that only takes out, with and without its result, and splice that puts one value in: at all places, of arrays of all kinds
 'use strict';
 const assert = require('node:assert');
 const same = (a, b, why) => assert.deepStrictEqual(a, b, why);
@@ -55,4 +55,26 @@ for (let i = 0; i < 2000; i++) { f.drops([1, 2, 3], 1, 1); f.uses([1, 2, 3], 1, 
     for (let i = l.length - 1; i >= 0; i--) if (i % 2) { out.push(l.splice(i, 1)[0]); if (i === 31) gc(); } else if (i % 3 === 0) l.splice(i, 1);
     assert.strictEqual(out.map((o) => o.i).join(), Array.from({ length: 30 }, (_, i) => 59 - 2 * i).join()); assert.strictEqual(l.map((o) => o.i).join(), Array.from({ length: 60 }, (_, i) => i).filter((i) => i % 2 === 0 && i % 3).join());
   }
+}
+// one value put in
+{
+  const make2 = () => ({ put: (l, at, x) => { l.splice(at, 0, x); return l; }, puts: (l, at, x) => l.splice(at, 0, x), first: (l, x) => { l.splice(0, 0, x); return l; } });
+  const items = ['new', 1.5, undefined, null, { i: 1 }, 7, true];
+  for (const size of [0, 1, 2, 3, 4, 7, 8, 9, 99, 100, 101, 130, 300]) {
+    const g = make2(), base = Array.from({ length: size }, (_, i) => (i % 3 ? i : `v${i}`));
+    for (let round = 0; round < 12; round++) for (const at of [0, 1, 2, -1, -2, size - 1, size, size + 3, -size, -size - 2, size >> 1]) {
+      const x = items[(round + at + 900) % items.length], from = at < 0 ? Math.max(size + at, 0) : Math.min(at, size), wanted = [...base.slice(0, from), x, ...base.slice(from)];
+      const l = g.put([...base], at, x), r = g.puts([...base], at, x);
+      assert.strictEqual(l.length, size + 1); assert.strictEqual(l[from], x); assert.strictEqual(r.length, 0); assert.strictEqual(l[size], wanted[size]);
+      if (round % 3 === 0) { same(l, wanted, `${size} ${at}`); same(g.first([...base], x), [x, ...base]); }
+    }
+    const grown = []; for (let i = 0; i < 250; i++) g.put(grown, i >> 1, i); // the same array longer and longer
+    const model2 = []; for (let i = 0; i < 250; i++) model2.splice(i >> 1, 0, ...[i]); same(grown, model2);
+  }
+  const g = make2(); for (let i = 0; i < 2000; i++) g.put([1, 2, 3], 1, i);
+  const h = g.put([1, , 3], 0, 0); same(h, [0, 1, , 3]); assert.ok(!(2 in h));
+  assert.throws(() => g.put(Object.freeze([1, 2, 3]), 0, 1), TypeError); assert.throws(() => g.put(Object.preventExtensions([1, 2, 3]), 1, 1), TypeError);
+  class L extends Array {} assert.ok(g.put(L.from([1]), 0, 2) instanceof L);
+  Object.defineProperty(Array.prototype, 3, { set() { throw new RangeError('set'); }, configurable: true }); try { assert.throws(() => g.put([1, 2, 3], 1, 1), RangeError); } finally { delete Array.prototype[3]; }
+  assert.strictEqual(g.put([1, 2, 3], 0, 1).length, 4);
 }
