@@ -1,7 +1,7 @@
 'use strict';
 // Details of several modules that no test of Node looks at. lib_details.txt is what Node prints.
 const assert = require('assert'), dns = require('dns'), http = require('http'), net = require('net'), util = require('util'), zlib = require('zlib');
-const { Console } = require('console'), { getDiffieHellman } = require('crypto'), { postMessageToThread } = require('worker_threads'), { Readable, Writable } = require('stream');
+const { Console } = require('console'), { getDiffieHellman } = require('crypto'), { postMessageToThread } = require('worker_threads'), { Duplex, Readable, Writable } = require('stream');
 const lines = [], waiting = [];
 const show = (v) => (v instanceof Error ? `${v.name} [${v.code}] ${v.message}` : util.inspect(v, { breakLength: Infinity }));
 const now = (name, f) => { let r; try { r = show(f()); } catch (e) { r = `throws ${show(e)}`; } lines.push(`${name}: ${r}`); };
@@ -67,6 +67,20 @@ later('options for a connection of ones own', () => new Promise((resolve) => {
 
 later('blob.stream(), a chunk for each part', async () => { const sizes = []; for await (const chunk of new Blob(['a', 'b'.repeat(70_000)]).stream()) sizes.push(chunk.length); return sizes; });
 now('a blob of a symbol', () => new Blob(['a', Symbol('b')]));
+
+// streams, events, timers
+for (const v of ['utf-8', 'UTF-8', '', 0, null]) {
+  now(`Writable, defaultEncoding ${show(v)}`, () => { let seen; const w = new Writable({ defaultEncoding: v, decodeStrings: false, write(c, e, done) { seen = e; done(); } }); w.write('a'); return [seen, w._writableState.defaultEncoding]; });
+  now(`Readable, defaultEncoding ${show(v)}`, () => new Readable({ defaultEncoding: v })._readableState.defaultEncoding);
+}
+now('setDefaultEncoding', () => new Writable().setDefaultEncoding('utf-8')._writableState.defaultEncoding);
+later('destroy, a stream of the old kind', async () => { const s = new (require('events'))(), seen = []; s.pipe = () => {}; s.on('error', () => seen.push('error')).on('close', () => seen.push('close')); require('stream').destroy(s, new Error('a')); await new Promise(setImmediate); return seen; });
+later('next(), a listener throws', async () => { const r = Readable.from(['a']); const all = r[Symbol.asyncIterator](); r.on('data', () => { throw new Error('in the listener'); }); r.pause(); await new Promise(setImmediate); let how = 'at once'; try { const p = all.next(); how = 'later'; await p; } catch (err) { return [how, err.message]; } });
+later('once(), another listener stops the event', () => { const { once } = require('events'), t = new EventTarget(); t.addEventListener('x', (e) => e.stopImmediatePropagation()); const told = once(t, 'x').then(() => 'told'); t.dispatchEvent(new Event('x')); return Promise.race([told, new Promise((r) => setTimeout(r, 50, 'not told'))]); });
+now('on(), without pause()', () => { const e = new (require('events'))(); require('events').on(e, 'x', { highWaterMark: 1 }); e.emit('x'); e.emit('x'); });
+now('on(), the last listener goes first', () => { const e = new (require('events'))(), seen = []; const all = require('events').on(e, 'x', { close: ['c'] }); e.on('removeListener', (n) => seen.push(n)); all.return(); return seen; });
+now('a pair the wrong way round', () => { const d = Duplex.from({ readable: new Writable() }); return [d.readable, d.writable]; });
+later('clearTimeout by a text', async () => { const ran = []; for (const f of [(n) => `${n}`, (n) => `${n}.0`, (n) => ` ${n}`]) { const t = setTimeout(() => ran.push(f(1)), 1); clearTimeout(f(+t)); } await new Promise((r) => setTimeout(r, 30)); return ran; });
 
 now('dgram, connect to null', () => { const s = require('dgram').createSocket('udp4'); try { s.connect(1, null); } finally { s.close(); } });
 
