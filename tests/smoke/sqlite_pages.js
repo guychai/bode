@@ -5,17 +5,18 @@ const { DatabaseSync } = require('node:sqlite');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-pages-')), one = (db, sql) => Object.values(db.prepare(sql).get());
 
 // the database was made shorter: what a savepoint, or the start of the transaction, goes back to has those pages again
-for (const name of [':memory:', path.join(dir, 'short.db')]) for (const back of ['ROLLBACK TO s', 'ROLLBACK']) {
+for (const name of [':memory:', path.join(dir, 'short.db')]) for (const [mark, back] of [['SAVEPOINT s', 'ROLLBACK TO s'], ['COMMIT; BEGIN; SAVEPOINT s', 'ROLLBACK TO s'], ['COMMIT; BEGIN', 'ROLLBACK']]) for (const grow of ['', 'INSERT INTO a SELECT x FROM b LIMIT 100']) {
   fs.rmSync(name, { force: true });
   const db = new DatabaseSync(name);
   db.exec('PRAGMA auto_vacuum = 2; CREATE TABLE a(x); CREATE TABLE b(x); BEGIN');
   const a = db.prepare('INSERT INTO a VALUES (?)'), b = db.prepare('INSERT INTO b VALUES (?)');
   for (let i = 0; i < 300; i++) { a.run(`a${i}${'x'.repeat(900)}`); b.run(`b${i}${'y'.repeat(900)}`); }
   db.exec('DELETE FROM a WHERE rowid % 3 < 2 OR rowid < 200');
-  db.exec(back === 'ROLLBACK' ? 'COMMIT; BEGIN' : 'SAVEPOINT s');
+  db.exec(mark);
   const [pages] = one(db, 'PRAGMA page_count');
   db.exec('PRAGMA incremental_vacuum');
   assert(one(db, 'PRAGMA page_count')[0] < pages);
+  db.exec(grow); // for something else, and in a statement that has a savepoint of its own
   db.exec(back);
   assert.deepStrictEqual([one(db, 'PRAGMA page_count')[0], one(db, 'PRAGMA integrity_check')[0], ...one(db, 'SELECT count(*), sum(length(x)) FROM b')], [pages, 'ok', 300, 271090]);
   if (back !== 'ROLLBACK') db.exec('COMMIT');
