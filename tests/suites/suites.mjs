@@ -74,7 +74,7 @@ export const SUITES = {
   cheerio: { version: '1.2.0', repo: 'cheeriojs/cheerio', commit: 'e3c7aaf9ed64fe3cb9a181e58a41c0fdd6dbfbfc', run: [['vitest']] },
   qs: { version: '6.17.2', repo: 'ljharb/qs', commit: '4250edaae73315825c221b700f372ec7f086855e', run: [['tape', 'test/**/*.js']] },
   'iconv-lite': { version: '1.1.0', repo: 'pillarjs/iconv-lite', commit: '13f4eec7abbabe0a8112e1fd2aac276729636fb4', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'node']] },
-  execa: { off: true, version: '10.2.1', repo: 'sindresorhus/execa', commit: '247faa0ff0641020e8790475989cee72df85d62b', run: [['test', '--test-concurrency=2', '--test-timeout=60000', 'test/!(fixtures|helpers)/*.js']], limit: 1200 },
+  execa: { limit: 900, version: '10.2.1', repo: 'sindresorhus/execa', commit: '247faa0ff0641020e8790475989cee72df85d62b', run: [['test', '--test-concurrency=2', '--test-timeout=60000', 'test/!(fixtures|helpers)/*.js']], limit: 1200 },
   'cross-spawn': { version: '8.0.0', repo: 'moxystudio/node-cross-spawn', commit: '58a1219a934a2089545a5be7d900d1a3260377b5', run: [['test', 'test/*.test.js', 'src/**/*.test.js']] },
   'path-to-regexp': { version: '9.0.1', repo: 'pillarjs/path-to-regexp', commit: 'fa86f5718a587553ac87bf293ef553fc41b8c7c5', install: VITE, run: [['vitest']] },
   sinon: { version: '22.1.0', repo: 'sinonjs/sinon', commit: 'ab289e92cdd76caf8cec2b0a8c9a391283e6c9df', prepare: [['npm', 'run', 'build-artifacts']], run: [['mocha', '--recursive', 'test/{src,issues,scripts}/**/*-test.js']] },
@@ -387,7 +387,7 @@ export const SUITES = {
   nest: { version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   // (its part in Rust is the one that npm has)
   // (two minutes with each)
-  rollup: { off: true, version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
+  rollup: { version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
     prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']], random: /(?<=> generates )\w+(?= from the cache)/ },
   // (the program in Go is the one that npm has)
   esbuild: { version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
