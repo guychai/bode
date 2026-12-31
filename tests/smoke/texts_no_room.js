@@ -3,6 +3,9 @@
 const { spawnSync } = require('node:child_process'), fs = require('node:fs'), v8 = require('node:v8'), { MessageChannel, receiveMessageOnPort } = require('node:worker_threads');
 v8.setFlagsFromString('--expose-gc');
 const gc = require('node:vm').runInNewContext('gc'), MB = 1 << 20;
+// The memory for machine code is there from here on. If it came between looking at the size of the process and the limit, there would be nothing left from the start.
+const same0 = (x) => x;
+for (let i = 0; i < 3e5; i++) same0(i);
 /** From now on the process gets so many bytes more. */
 function limit(more) {
   spawnSync('true'); gc(); gc();
