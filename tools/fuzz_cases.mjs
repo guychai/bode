@@ -97,8 +97,10 @@ process.on('unhandledRejection', (e) => { say('unhandled', e); });
 
 
 /** `sources(seed, cases)` gives the texts of the cases. `head` comes before them, after HEAD. `env` is for both programs. `stays(source, node, bode)` says why a difference is
- * to be as it is, or nothing: those are counted apart, and are no failure. */
-export async function compare({ name, sources: make, head = '', flags = [], env: more = {}, about = '', stays }) {
+ * to be as it is, or nothing: those are counted apart, and are no failure. `again`: there is
+ * chance in the cases themselves, so one that differs is done as many times again, and is only a finding when it differs each time.
+ * `serious(node, bode)`: what is a finding if it was so once, whatever `stays` says. */
+export async function compare({ name, sources: make, head = '', flags = [], env: more = {}, about = '', stays, again = 0, serious }) {
   const first = Number(option('--seed', 1)), count = Number(option('--count', 10)), cases = Number(option('--cases', 1000)), bode = path.resolve(option('--bin', path.join(root, 'bode'))), node = option('--node', process.execPath);
   const gc = option('--gc', ''), jit = option('--jit', ''), most = Number(option('--show', 40)), one = option('--case', ''), jobs = Number(option('--jobs', 2)), each = Number(option('--each', 1)), textsToo = args.includes('--texts');
   const sources = (seed) => make(seed, cases);
@@ -156,12 +158,27 @@ const work = async (seed) => {
   const list = sources(seed), file = path.join(dir, `${seed}.json`);
   fs.writeFileSync(file, JSON.stringify(list));
   const [a, b] = [await lines(node, file, list.length), await lines(bode, file, list.length)];
+  const grave = (x, y) => y?.startsWith('ENDED') || isWrong(y) || (serious?.(x ?? '', y ?? '') ?? false);
+  const reason = (i, x, y) => (grave(x, y) ? undefined : stays?.(list[i], x ?? '', y ?? '')), same = (i, x, y) => x === y || x?.startsWith('ENDED') || reason(i, x, y);
+  const keep = (why, i) => { const k = kept.get(why) ?? { times: 0, first: `${seed}:${i}` }; k.times++; kept.set(why, k); };
+  let left = again > 0 ? list.map((_, i) => i).filter((i) => !same(i, a[i], b[i])) : [];
+  for (let round = 0; round < again && left.length > 0; round++) {
+    fs.writeFileSync(file, JSON.stringify(left.map((i) => list[i])));
+    const [c, d] = [await lines(node, file, left.length), await lines(bode, file, left.length)];
+    left = left.filter((i, k) => {
+      if (grave(c[k], d[k])) { a[i] = c[k]; b[i] = d[k]; }
+      if (grave(a[i], b[i]) || !same(i, c[k], d[k])) return true;
+      keep('not each time', i);
+      a[i] = b[i];
+      return false;
+    });
+  }
   for (let i = 0; i < list.length; i++) {
     done++;
     if (/^("source"|"!!")/.test(a[i] ?? '') && /ReferenceError|SyntaxError/.test(a[i])) broken++;
     if (a[i] === b[i] || a[i]?.startsWith('ENDED')) continue;
-    const why = b[i]?.startsWith('ENDED') ? undefined : stays?.(list[i], a[i] ?? '', b[i] ?? '');
-    if (why) { const k = kept.get(why) ?? { times: 0, first: `${seed}:${i}` }; k.times++; kept.set(why, k); continue; }
+    const why = reason(i, a[i], b[i]);
+    if (why) { keep(why, i); continue; }
     different++;
     const x = (a[i] ?? '').split(' ; '), y = (b[i] ?? '').split(' ; '), at = x.findIndex((t, k) => t !== y[k]), k = at < 0 ? x.length : at;
     const end = b[i]?.startsWith('ENDED') || (isWrong(b[i]) && !isWrong(a[i])), mild = !end && textOnly(x, y);
