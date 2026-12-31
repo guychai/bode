@@ -181,6 +181,8 @@ pub struct JsonCache {
     names: Vec<u32> = []
     /// Room to write in.
     out: JsonText = JsonText {}
+    /// What texts may take before the system is asked again (`take_spare`).
+    left: u64 = NOT_ASKED
 }
 
 priv const JSON_NAMES: u64 = 256
@@ -654,7 +656,7 @@ priv const JS_WRITTEN: u8 = 1
 priv const JS_OPENED: u8 = 2
 
 priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Value) -> Value needs { Io } fails { Throw } {
-    let st = JsonOut { out: [], gap: [], indent: [], replacer: .Undef, list: [], has_list: false, stack: [], path: [], levels: [], far: Set.new(), most: vm.objs.len() + 1000 }
+    let st = JsonOut { out: [], gap: [], indent: [], replacer: .Undef, list: [], has_list: false, stack: [], path: [], levels: [], far: Set.new(), most: vm.objs.len() + 1000, left: vm.json.left }
     if replacer is .Obj(ro) {
         if vm.is_callable(replacer) {
             st.replacer = replacer
@@ -707,6 +709,7 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
         let text: Vec<u16> = []
         if done && t.n <= 16384 { text = t.u[..t.n].to_vec() } else if done { text = std.mem.take(mut t.u); text.truncate(t.n) }
         if t.u.len() <= 65536 { vm.json.out = t }
+        vm.json.left = st.left
         if st.lost || done && text.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
         if done { return vm.new_str(move text) }
     }
@@ -719,6 +722,7 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
         if st.out.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
     }
     if st.out.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
+    vm.json.left = st.left
     let out = std.mem.replace(mut st.out, [])
     vm.new_str(move out)
 }
@@ -909,7 +913,7 @@ priv const PLAIN_DEPTH: u64 = 32
 /// Appends the text of a value if that takes no function of the program and nothing unusual. False when it does; `out` then has a part of it.
 /// `around` are the objects it lies in, `tame` prototypes known to have no toJSON.
 priv fn Vm.json_plain(vm: Vm, mut out: JsonText, v: Value, gap: [u16], outside: u64, mut around: Vec<u32>, mut tame: Vec<Value>) -> bool needs { Units, Libc } {
-    if out.n > MAX_STRING || out.lost { return false }
+    if out.n > MAX_STRING { return false }
     match v {
         .Str(s) => {
             if vm.is_link(s) && !take_spare(mut out.left, vm.str_len(s) * 2) { out.lost = true; return false }
@@ -924,7 +928,7 @@ priv fn Vm.json_plain(vm: Vm, mut out: JsonText, v: Value, gap: [u16], outside: 
     }
     let o = v.obj_id()
     let i = o.to_u64()
-    if around.len() >= PLAIN_DEPTH { return false }
+    if around.len() >= PLAIN_DEPTH || out.lost { return false }
     for x in around { if x == o { return false } }
     let is_array = match vm.objs[i].kind {
         .Ordinary => { if vm.objs[i].class != CLASS_OBJECT { return false }; false },
@@ -1014,8 +1018,10 @@ priv fn Vm.json_try_plain(vm: Vm, mut st: JsonOut, mut t: JsonText, v: Value) ->
     let tame: Vec<Value> = []
     for k in 0..t.heads.len() { t.heads[k].shape = NONE; t.heads[k].ready = false } // the number of a shape may be another's by now
     t.lost = false
-    t.left = NOT_ASKED
-    if vm.json_plain(mut t, v, st.gap.view_of(), st.levels.len(), mut around, mut tame) && !t.lost { return true }
+    t.left = st.left
+    let done = vm.json_plain(mut t, v, st.gap.view_of(), st.levels.len(), mut around, mut tame)
+    st.left = t.left
+    if done && !t.lost { return true }
     if t.lost { st.lost = true; t.u = []; return false }
     st.wasted += t.n + 16
     false
@@ -1066,7 +1072,7 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
             let t = std.mem.take(mut vm.json.out)
             t.n = 0
             let done = vm.json_try_plain(mut st, mut t, value)
-            if st.lost { fail vm.throw_range("Invalid string length") }
+            if st.lost { vm.json.left = 0; fail vm.throw_range("Invalid string length") }
             if done { vm.json_room(mut st, t.n)?; append_units(mut st.out, t.u[..t.n]) }
             if t.u.len() <= 65536 { vm.json.out = t }
             if done { return JS_WRITTEN }
@@ -1176,20 +1182,25 @@ priv fn push_hex4(mut out: Vec<u16>, c: u16) {
 @inline
 priv fn Vm.json_room(mut vm: Vm, mut st: JsonOut, n: u64) needs { Io } fails { Throw } {
     let (had, cap) = (st.out.len(), st.out.cap())
-    if had + n > cap && !take_spare(mut st.left, std.num.max(had + n, cap * 2) * 2) { fail vm.throw_range("Invalid string length") }
+    if had + n > cap && !take_spare(mut st.left, std.num.max(had + n, cap * 2) * 2) { vm.json.left = 0; fail vm.throw_range("Invalid string length") }
 }
 /// The same for putting string `s` together.
 priv fn Vm.json_join(mut vm: Vm, mut st: JsonOut, s: u32) needs { Io } fails { Throw } {
-    if vm.is_link(s) && !take_spare(mut st.left, vm.str_len(s) * 2) { fail vm.throw_range("Invalid string length") }
+    if vm.is_link(s) && !take_spare(mut st.left, vm.str_len(s) * 2) { vm.json.left = 0; fail vm.throw_range("Invalid string length") }
 }
 /// `json_quote` of string `s`.
+@inline
 priv fn Vm.json_quote_str(mut vm: Vm, mut st: JsonOut, s: u32) needs { Io } fails { Throw } {
+    if st.out.len() + vm.str_len(s) * 6 + 2 > st.out.cap() || vm.is_link(s) { vm.json_quote_room(mut st, s)? }
+    json_quote(mut st.out, vm.chars(s))
+}
+@inline(never)
+priv fn Vm.json_quote_room(mut vm: Vm, mut st: JsonOut, s: u32) needs { Io } fails { Throw } {
     vm.json_join(mut st, s)?
     // (six units for one at most; what is long is counted)
     let size = vm.str_len(s) * 6 + 2
     if size > LONG_PIECE { size = 2; for c in vm.chars(s) { size += if as_it_is(c) { 1u64 } else { 6u64 } } }
     vm.json_room(mut st, size)?
-    json_quote(mut st.out, vm.chars(s))
 }
 
 /// QuoteJSONString

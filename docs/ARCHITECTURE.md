@@ -1012,10 +1012,11 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `signedBits()`, which knows the hash inside RSA-PSS; what it does not know has no strength. A revocation list counts only
   for certificates that it covers (`Crl.covers()`: issuer, key, kind, place), and one that is limited in ways not known here for none.
 - **A name of a key agreed on elsewhere is a text.** Tickets come in the same field; bytes that are no text never reach `pskCallback`.
-- **bode has no list of root certificates.** Node carries Mozilla's; bode reads the system's: the file of
-  `SSL_CERT_FILE` and the folders of `SSL_CERT_DIR`, else `/etc/ssl/certs/ca-certificates.crt` and the other usual places, plus
-  `NODE_EXTRA_CA_CERTS`. So `tls.rootCertificates` and the lists `bundled` and `system` are the same here, and
-  on a system without such a file nothing is trusted until `ca` is given.
+- **The root certificates are Mozilla's**, as in Node, and not the system's: `root_certs.js` has those that Mozilla trusts for servers, in the order and the version of NSS that Node
+  has. `tools/gen_roots.mjs` makes it, and has to be run with the new version when Node takes one. The file is only read when something asks for the roots, so it costs a start nothing. What else
+  counts is in `roots.js`: `--use-system-ca` adds the file of `SSL_CERT_FILE` and all files of the folder `SSL_CERT_DIR` (else `/etc/ssl/cert.pem` and `/etc/ssl/certs`), `--use-openssl-ca` takes what OpenSSL finds
+  there *instead* of Mozilla's, `NODE_EXTRA_CA_CERTS` always comes on top, and `tls.setDefaultCACertificates()` replaces all. A file is read up to its first damaged certificate.
+  Mozilla distrusts some roots only for certificates made after a certain day; like Node, bode knows nothing of these days. `tests/smoke/tls_roots.js` has the rules, with what Node prints.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
 - **Certificates are read once** (`certOf()`, and `Recent` for the texts of `ca`): the same ones come with every connection, and in a short program
@@ -1116,8 +1117,13 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   generator then starts again without them.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
-  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, without the
-  dictionaries that split Chinese, Japanese and Thai into words.
+  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
+  as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
+- **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
+  unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
+  dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
+  `tools/gen_image.mjs` adds the file to the binary as a section `.bode_words`, beside the library's image. It is mapped when a text first needs it, so other programs read
+  nothing of it. (As a literal in Blood, 2 MB took a gigabyte of memory to compile.)
 - `Date.prototype.toString` names the local zone from a table in the engine; for zones that are not in it, and if the
   environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
 
@@ -1597,7 +1603,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
-  one works the same and starts slower.
+  one works the same and starts slower. The dictionaries of words get in the same way; a binary without those takes a run of one script for a word.
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
