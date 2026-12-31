@@ -1,5 +1,5 @@
 #!/bin/sh
-# Does bode start and work on systems with an old C library? In containers of them: all smoke tests, native addons, and children with a folder of
+# Does bode start and work on systems with an old C library? In containers of them: the smoke tests, native addons, and children with a folder of
 # their own. It needs docker, and takes the containers from the network.
 #
 #   tools/oldtest.sh [IMAGE...]       (BIN=./bode; almalinux:8 has the oldest glibc that Node starts with, 2.28)
@@ -26,6 +26,6 @@ for dir in "$tests"/*/; do (cd "$dir" && node $(sed -n '1s|^// Flags: ||p' test.
 
 for image; do
   echo "== $image"
-  docker run --rm --network none -v "$PWD:/bode:ro" -v "$tests:/tests:ro" -v "$bin:/usr/local/bin/bode:ro" -w /bode --tmpfs /tmp:exec "$image" sh /bode/tools/glibc/there.sh 2>&1 || { echo "FAIL: $image"; bad=1; }
+  docker run --rm -v "$PWD:/bode:ro" -v "$tests:/tests:ro" -v "$bin:/usr/local/bin/bode:ro" -w /bode --tmpfs /tmp:exec "$image" sh /bode/tools/glibc/there.sh 2>&1 || { echo "FAIL: $image"; bad=1; }
 done
 exit $bad
