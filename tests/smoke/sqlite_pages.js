@@ -39,5 +39,18 @@ for (let seed = 1; seed <= 12; seed++) {
   assert.deepStrictEqual(db.prepare('SELECT k, v FROM u').all().map((r) => [r.k, r.v]), [...known].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
   db.close();
 }
+
+// a log that is all in the database, and a statement that still reads while the first change is written to it
+for (const cache of [10, -2000]) {
+  const file = path.join(dir, `log${cache}.db`), fill = new DatabaseSync(file);
+  fill.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = 0; CREATE TABLE t(id INTEGER PRIMARY KEY, x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 5000) INSERT INTO t SELECT i, 'old' || hex(zeroblob(400)) FROM n");
+  fill.close();
+  const db = new DatabaseSync(file), change = db.prepare("UPDATE t SET x = 'new' WHERE id = ?");
+  db.exec(`PRAGMA cache_size = ${cache}`);
+  for (const { id } of db.prepare('SELECT id FROM t').iterate()) if (id === 1) change.run(1); else if (id > 1 && id % 1000 === 0) assert.deepStrictEqual(one(db, 'SELECT x FROM t WHERE id = 1'), ['new'], `at ${id}`);
+  db.exec("UPDATE t SET x = x || 'er' WHERE id < 3");
+  assert.deepStrictEqual(one(db, 'SELECT x FROM t WHERE id = 1'), ['newer']);
+  db.close();
+}
 fs.rmSync(dir, { recursive: true });
 console.log('ok');
