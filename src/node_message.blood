@@ -34,6 +34,8 @@ struct MessageWriter {
     moved: u64
     /// Library function that tells whether an object with an unusual prototype is one of the library's.
     is_host: Value
+    /// How many of `from` are held, as the library was asked since.
+    held: u64 = 0
     /// The system has no room for more.
     full: bool = false
     /// See `take_spare`.
@@ -151,6 +153,21 @@ fn Vm.write_bytes(vm: Vm, mut w: MessageWriter, slot: u32, at: u64, n: u64) need
 /// Whether the library has to be asked about an object with this prototype: only then can it be one of its own.
 fn Vm.write_asks(vm: Vm, proto: Value) -> bool needs { Units } { !vm.same_value(proto, vm.proto_of(I_OBJECT_PROTO)) && !(proto is .Null) }
 
+/// Whether an object with prototype `proto` is one of the library's, or cannot be told here. A proxy above it is left to the library, which looks without running
+/// its traps. The library's code can run code of the program after all, where that has replaced methods of a WeakMap: so what was written is held, for its numbers.
+fn Vm.write_foreign(mut vm: Vm, mut w: MessageWriter, v: Value, proto: Value) -> bool needs { Io } fails { Throw } {
+    if w.is_host is .Undef { return true }
+    let up = proto
+    while up is .Obj(p) {
+        if vm.objs[p.to_u64()].kind is .Proxy { .. } { return true }
+        up = vm.proto_at(p.to_u64())
+    }
+    for i in w.held..w.from.len() { vm.handles.push(.Obj(w.from[i])) }
+    w.held = w.from.len()
+    let r = vm.call(w.is_host, .Undef, [v])?
+    vm.to_boolean(r)
+}
+
 /// Writes a value; false when it is not for here.
 fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> bool needs { Io } fails { Throw } {
     if w.full || w.out.len() + 64 > w.out.cap() && !w.room(64) { return false }
@@ -179,10 +196,7 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
     match vm.objs[i].kind {
         .Ordinary => {
             if vm.objs[i].class != CLASS_OBJECT { return false }
-            if vm.write_asks(proto) {
-                if w.is_host is .Undef { return false }
-                if vm.to_boolean(vm.call(w.is_host, .Undef, [v])?) { return false }
-            }
+            if vm.write_asks(proto) && vm.write_foreign(mut w, v, proto)? { return false }
             let indexed: Vec<u32> = []
             for k_ in 0..vm.prop_count(i) { let p = vm.prop_at(i, k_)
                 if p.flags & F_ACCESSOR != 0 { return false }
@@ -195,16 +209,19 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
                 indexed.sort()
                 for x in indexed {
                     let at = vm.find_prop(o, .Idx(x))
-                    if at == NONE { return false }
+                    if at == NONE || vm.prop_at(i, at.to_u64()).flags & F_ACCESSOR != 0 { return false }
                     w.number(x.to_f64())
                     if !vm.write_value(mut w, vm.prop_value(i, at.to_u64()), depth + 1)? { return false }
                     count += 1
                 }
             }
             for k in 0..vm.prop_count(i) {
+                // (see write_foreign: there can be fewer by now, or others)
+                if k >= vm.prop_count(i) { return false }
                 let p = vm.prop_at(i, k)
                 let .Atom(a) = p.key else { continue }
                 if p.flags & F_ENUMERABLE == 0 { continue }
+                if p.flags & F_ACCESSOR != 0 { return false }
                 vm.write_text(mut w, a)
                 if !vm.write_value(mut w, p.value, depth + 1)? { return false }
                 count += 1
@@ -216,13 +233,11 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
             let n = len.to_u64()
             if vm.prop_count(i) != 0 || n != vm.objs[i].elems.len() { return false }
             // (an array of a class of the program is still an array)
-            if !vm.same_value(proto, vm.proto_of(I_ARRAY_PROTO)) {
-                if w.is_host is .Undef { return false }
-                if vm.to_boolean(vm.call(w.is_host, .Undef, [v])?) { return false }
-            }
+            if !vm.same_value(proto, vm.proto_of(I_ARRAY_PROTO)) && vm.write_foreign(mut w, v, proto)? { return false }
             w.byte(0x41)
             w.varint(n)
             for k in 0..n {
+                if k >= vm.objs[i].elems.len() { return false }
                 let x = vm.objs[i].elems[k].get()
                 if x is .Empty || !vm.write_value(mut w, x, depth + 1)? { return false }
             }
