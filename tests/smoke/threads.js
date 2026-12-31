@@ -114,7 +114,7 @@ if (process.env.KEEP !== 'main') {
   assert.strictEqual(process.env.KEEP, 'main');
   assert.strictEqual(process.env.NEW, undefined);
 
-  const { got: [no] } = await run('refused', { addon: '/lib/x86_64-linux-gnu/libm.so.6' });
+  const { got: [no] } = await run('refused', { addon: `/lib/${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-linux-gnu/libm.so.6` });
   assert.match(no[0], /^ERR_DLOPEN_FAILED: Module did not self-register: '.*libm\.so\.6'\.$/); // as in the main thread
   assert.strictEqual(no[1], 'no error');
   assert.match(no[2], /^ERR_WORKER_UNSUPPORTED_OPERATION/);
