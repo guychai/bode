@@ -26,6 +26,14 @@ for (const [before, back] of [['BEGIN', 'ROLLBACK'], ['SAVEPOINT s', 'ROLLBACK T
   assert.strictEqual(count, change.startsWith('CREATE') ? 100 : 300);
   db.close();
 }
+// other changes after which SQLite compiles statements anew: a loop goes on with the tables that it has open, and ends with an error where it would open another
+for (const [before, change] of [['BEGIN; CREATE TABLE z(x)', 'ROLLBACK'], ['SAVEPOINT s; CREATE TABLE z(x)', 'ROLLBACK TO s'], ['', 'CREATE TEMP TABLE z(x)'], ['', 'ANALYZE'], ['', 'PRAGMA foreign_keys = 0'], ["ATTACH ':memory:' AS o", 'DETACH o'], ['', 'CREATE TABLE z(x)'], ['', 'CREATE INDEX i ON u(a)'], ['CREATE TABLE z(x)', 'DROP TABLE z']]) {
+  const db = new DatabaseSync(':memory:'), seen = [];
+  db.exec(`CREATE TABLE t(a); CREATE TABLE u(a); INSERT INTO t VALUES (1), (2); INSERT INTO u VALUES (3), (4); ${before}`);
+  const run = () => { for (const { a } of db.prepare('SELECT a FROM t UNION ALL SELECT a FROM u').iterate()) { seen.push(a); if (a !== 1) continue; if (change.startsWith('DROP')) assert.throws(() => db.exec(change), { message: 'database table is locked' }); else db.exec(change); } };
+  if (/^(CREATE (TABLE|INDEX)|DROP)/.test(change)) { run(); assert.deepStrictEqual(seen, [1, 2, 3, 4]); } else { assert.throws(run, { message: 'abort due to ROLLBACK', errcode: 516 }, change); assert.deepStrictEqual(seen, change.startsWith('ROLLBACK') ? [1] : [1, 2]); }
+  db.close();
+}
 // a statement that fails outside of a transaction leaves the others alone, also if it is one that changes the schema
 {
   const db = new DatabaseSync(':memory:');
