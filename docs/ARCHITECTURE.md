@@ -673,8 +673,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **What logs show**: programs log sockets, contexts and handles whole. Keys and secrets are therefore in private fields, to which
   no getter of the object leads (`SecureContext`, `TLSWrap`, ECDH and DH), and a handle leads back to its socket by the symbol
   `kOwner` only, or `JSON.stringify(socket)` would go round in circles.
-- **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
-  answers travel over the control channels of workers, and a thread that ends loses its locks.
+- **Web Locks** (`internal/locks.js`, `src/web_locks.blood`): the process has one list of who holds and who wants which lock, under a mutex. Each thread asks for itself; whoever gives a lock
+  back, or ends, hands it on and wakes the loop of the next one, so nobody waits for the main thread.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
   `--experimental-stream-iter`): iterables of batches of chunks. `from.js` makes any input such an
   iterable, `pull.js` runs transforms and `pipeTo`, `push.js` has the queue with its back-pressure
@@ -854,8 +854,10 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
-- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
-  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments, the place of the stack, and the descriptors it opened.
+- **Variables of the environment** (`src/thread_env.blood`). Each engine has a block of them with a mutex; that of the main thread stands for those of the C library, which a thread must
+  never read past the mutex (`Vm.env_var`). With `env: SHARE_ENV` a worker uses the block of its parent, so a change is seen at once, whatever the other thread is doing. `process.env` works on
+  a copy in JavaScript and, only while it is shared, compares the number of changes before each use.
 - **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
   time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
   such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.
@@ -893,7 +895,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | Block of the process, idle threads, their next engine, pools (`thread.blood`, `pool.blood`) | Under its mutex |
   | The library's image | Read-only, and mapped before the first thread starts |
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
-  | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | TZ | Changed under the mutex of the main thread's variables; all read the address of a new text that is never freed |
+  | Variables of the environment (`thread_env.blood`) | The mutex of each block; the last engine that has it frees it |
+  | Who holds and who wants which lock (`web_locks.blood`) | One mutex for all, as for channels (`locks_end`) |
   | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
   | Who listens to which channel, and the inboxes (`broadcast.blood`) | One mutex for all. An engine leaves the list before its inbox is freed (`hub_end`) |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
@@ -901,8 +905,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
   | The event counter in `mirror` and `ids`, the word of `terminate()` | Shared memory with one writer, or `Atomics` |
 
-  Of the C library's functions that work on the whole process: `setenv`, `unsetenv`, `tzset`, `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. A worker never calls
-  `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
+  Of the C library's functions that work on the whole process: `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. `setenv`, `unsetenv`, `tzset` and `getenv`
+  need the mutex of the main thread's variables (`Vm.env_bytes`, `Vm.env_change`). A worker calls nothing else that reads them (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
   without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
 
   What is made for all at first use (the block and the libraries of addons) is made with the lock held from the look to the end. ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
