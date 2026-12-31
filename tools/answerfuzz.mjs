@@ -151,4 +151,17 @@ function sources(seed, cases) {
     return `const plan = ${JSON.stringify(plan)}; for (const n of ${JSON.stringify(hasty)}) plan[n].hasty = true;\nreturn play(${JSON.stringify({ name, sockets: r.of([1, 1, 2, 8]), loose: r.chance(0.1), scheduling: r.of(['lifo', 'fifo']) })}, plan, ${JSON.stringify(early)}, ${JSON.stringify(asks)}, ${together});`;
   });
 }
-await compare({ name: 'answerfuzz', sources, head: HEAD, again: 3 });
+/** Where each request that got something else has one of these reasons. What the server saw must be the same. */
+const stays = (source, node, bode) => {
+  const a = node.split('\n'), b = bode.split('\n'), whys = new Set();
+  if (a.length !== b.length) return undefined;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (/ERR_ASSERTION<[^]*assert\(upgrade\)/.test(a[i]) && b[i].includes('UND_ERR_SOCKET<bad upgrade>')) whys.add('undici fails at a 101 by an assertion of its own');
+    else if (a[i].replace(/(\d: (?:\(\d+\))*\d{3}) \S*/, '$1') === b[i].replace(/(\d: (?:\(\d+\))*\d{3}) \S*/, '$1')) whys.add('undici keeps only the last piece of a reason that came in several');
+    else if (a[i].includes('UND_ERR_RES_CONTENT_LENGTH_MISMATCH') && /content-length: (?: \d+|\d+ )/i.test(source) && !b[i].includes(' error ')) whys.add('undici compares the length with the spaces around it');
+    else return undefined;
+  }
+  return [...whys].join(', ') || undefined;
+};
+await compare({ name: 'answerfuzz', sources, head: HEAD, again: 3, stays });
