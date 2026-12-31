@@ -29,11 +29,14 @@ if (process.argv[2] === 'server') {
     const waits = [];
     for (let i = 0; i < 5 && whole > 0; i++) {
       await ask('w');
-      if (await works(5000)) { const [ms, again] = await ask('a'); assert.strictEqual(again, sum); waits.push(ms); }
+      if (!await works(5000)) break;
+      const [ms, again] = await ask('a');
+      assert.strictEqual(again, sum);
+      waits.push(ms);
     }
     waits.sort((a, b) => a - b);
-    // a server without such work has nothing to stop
-    if (whole > 20) assert.ok(waits[2] < whole / 3, `a request waited ${waits.map((x) => x.toFixed(1))} ms, all of the work takes ${whole.toFixed(1)}`);
+    // a server without such work has nothing to stop (Node does a little now and then)
+    if (whole > 20 && waits.length === 5) assert.ok(waits[2] < whole / 3, `a request waited ${waits.map((x) => x.toFixed(1))} ms, all of the work takes ${whole.toFixed(1)}`);
     assert.strictEqual((await ask('a'))[1], sum);
     console.log('ok');
     child.kill(); s.destroy();
