@@ -40,10 +40,20 @@ static void find_vdso(pid_t p) {
   while (f && fgets(l, sizeof l, f)) if (strstr(l, "[vdso]")) sscanf(l, "%llx-%llx", &vdso, &vdso_end);
   if (f) fclose(f);
 }
+static int run_on(pid_t p) { /* from the middle of it: on for a moment, until it is elsewhere */
+  int st;
+  for (;;) {
+    if (ptrace(PTRACE_CONT, p, 0, 0) != 0) return -1;
+    usleep(20);
+    if (ptrace(PTRACE_INTERRUPT, p, 0, 0) != 0 || waitpid(p, &st, 0) < 0 || !WIFSTOPPED(st)) return -1;
+    unsigned long long at = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rip), 0);
+    if (at < vdso || at >= vdso_end) return 0;
+  }
+}
 static int run_through(pid_t p) {
   int st;
   unsigned long long sp = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rsp), 0), back = ptrace(PTRACE_PEEKDATA, p, sp, 0);
-  if (ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[0]), back) != 0 || ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[7]), 1) != 0) { perror("steps: breakpoint"); return -1; }
+  if (ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[0]), back) != 0 || ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[7]), 1) != 0) return run_on(p);
   int sig = 0;
   for (;;) {
     if (ptrace(PTRACE_CONT, p, 0, sig) != 0 || waitpid(p, &st, 0) < 0 || !WIFSTOPPED(st)) return -1;
@@ -79,7 +89,7 @@ int main(int argc, char **argv) {
     unsigned long long at = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rip), 0);
     if (at >= vdso && at < vdso_end) {
       fwrite(&at, 8, 1, f);
-      if (run_through(p) != 0) { fprintf(stderr, "steps: lost in the clock\n"); return 7; }
+      if ((i == 0 ? run_on(p) : run_through(p)) != 0) { fprintf(stderr, "steps: lost in the clock\n"); return 7; }
       at = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rip), 0);
     }
     if (at != last) fwrite(&at, 8, 1, f);
