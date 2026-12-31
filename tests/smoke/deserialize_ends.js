@@ -12,3 +12,14 @@ for (const hex of ['ff0f2700', 'ff0f27', 'ff0f3b00', 'ff0f3b0000', 'ff0f6f00', '
   }
   console.log(line.join(' | '));
 }
+
+// Each tag there may be, before bytes that mean something in turn: what it takes from them before it is refused, or what it gives.
+for (let tag = 0; tag < 256; tag++) {
+  const d = new v8.Deserializer(Buffer.from([0xff, 0x0f, tag, 1, 0x5f, 2, 0x5f, 3, 0x5f, 4, 0x5f, 5, 0x5f, 6, 0x5f, 7, 0x5f, 8, 0x5f, 9, 0x5f, 10]));
+  d.readHeader();
+  let first;
+  try { first = typeof d.readValue(); } catch (e) { first = e.message; }
+  let at;
+  try { at = d.readUint32(); } catch (e) { at = e.message; }
+  if (first !== 'Unable to deserialize cloned data.' || at !== 1) console.log(tag.toString(16), String.fromCharCode(tag), first, at);
+}
