@@ -6,17 +6,22 @@ class A extends Error {}
 class B extends A {}
 const has = (v, C) => v instanceof C, tag = (v) => Object.prototype.toString.call(v), HOT = 20000;
 class Row { constructor(n) { this.n = n; } }
+// (these rely on where properties are that the object has, whatever else it gets)
+const Table = { a: 1, b: 2, get c() { return this.a; } }, look = () => Table.b + Table.c, trace = (o) => { Error.captureStackTrace(o); return 'stack' in o; };
+const base = () => Error.prototype === Object.getPrototypeOf(A.prototype), absent = () => Table.d === undefined;
 const settle = async (o) => (await o).n;
 const warm = async () => {
   let n = 0;
   const vs = [{}, new B('x')];
   for (let i = 0; i < HOT; i++) { if (has(vs[i % 2], B)) n++; if (tag(i) === '[object Number]') n++; }
+  for (let i = 0; i < HOT; i++) { if (base()) n++; if (trace({})) n++; n += look(); }
   for (let i = 0; i < HOT; i++) n += await settle(new Row(1));
   return n;
 };
 (async () => {
   if (process.argv[2] === 'child') {
     await warm();
+    Table.x = 1;
     if (!Error.types) Object.defineProperty(Error, 'types', { value: {}, configurable: true });
     if (!Row.prototype.extra) Row.prototype.extra = () => 1;
     if (!Number.prototype.extra) Number.prototype.extra = () => 1;
@@ -52,6 +57,20 @@ const warm = async () => {
     }
     console.log(await warm());
   }
+  // properties that move, change and go
+  const all = () => [look(), absent(), base(), trace({})].join(' ');
+  for (let i = 0; i < HOT; i++) absent();
+  console.log(all());
+  Table.d = 5; console.log(all());
+  delete Table.x; delete Table.a; console.log(all());
+  Table.a = 10; delete Table.d; console.log(all());
+  Object.defineProperty(Table, 'b', { get: () => 100 }); console.log(all());
+  Object.defineProperty(Table, 'c', { value: 1000 }); console.log(all());
+  const { captureStackTrace, stackTraceLimit } = Error;
+  delete Error.stackTraceLimit; Error.stackTraceLimit = stackTraceLimit; console.log(all());
+  Error.captureStackTrace = () => {}; console.log(all());
+  delete Error.captureStackTrace; try { all(); } catch (e) { console.log(e.name, e.message); }
+  Error.captureStackTrace = captureStackTrace; console.log(all());
   // an object that has `then` from its prototype, which gets other things and then another `then`
   class Later { then(done) { done(new Row(2)); } }
   let n = 0;
