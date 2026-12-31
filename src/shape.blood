@@ -180,6 +180,8 @@ const MAX_TABLED: u64 = 4000000
 const DICTS_TABLED: u64 = 200000
 /// So many realms leave shapes behind that are worth a look: those of the global object and of what is built in take some 2.5 KB each time.
 const DEAD_REALMS: u64 = 500
+/// So many numbers may stand for nothing (20 bytes each) before they are used again.
+const WASTED_MOST: u64 = 400000
 
 pub struct Shapes {
     /// By shape. The first two are no shapes.
@@ -201,6 +203,8 @@ pub struct Shapes {
     trim_dicts: u64 = DICTS_TABLED
     /// Realms that went since the last look for unused shapes: `DEAD_REALMS`.
     realms_gone: u64 = 0
+    /// Numbers that no object will ever have again and that are not `free` either, as machine code may know them: `Vm.trim_gone`.
+    wasted: u64 = 0
     /// The next shape after adding a property.
     steps: Map<ShapeStep, u32> = Map.new()
     /// Those that the library's image had: a hash table that stays as it is (NO_SHAPE: vacant).
@@ -390,7 +394,7 @@ pub fn Vm.plain_key(vm: Vm, o: u32, a: u32) -> bool needs { Units } {
 }
 
 priv fn Vm.new_shape(mut vm: Vm) -> u32 {
-    if vm.shapes.last >= MAX_SHAPES && vm.shapes.free.len() == 0 { return DICT_SHAPE }
+    if vm.shapes.last.to_u64() >= MAX_SHAPES.to_u64() + vm.shapes.wasted && vm.shapes.free.len() == 0 { return DICT_SHAPE }
     vm.shape_number(false)
 }
 
@@ -1130,6 +1134,54 @@ priv fn Vm.trim_dicts(mut vm: Vm) {
     }
 }
 
+/// Lets go of the shapes that no object can ever have again: those that begin with a prototype that is gone, as contexts leave them behind by the hundred, and those of
+/// single objects that are gone. Their numbers are not used again, so whoever knows one goes on comparing it with others in vain, and machine code stays as it is.
+priv fn Vm.trim_gone(mut vm: Vm) {
+    vm.shapes.realms_gone = 0
+    let n = vm.shapes.info.len()
+    // what becomes of each: 1 stays, 2 goes, 0 is not known yet
+    let fate: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..vm.objs.len() {
+        if !vm.is_marked(i) || vm.objs[i].kind is .Free { continue }
+        let s = place(vm.objs[i].shape)
+        while fate[s] == 0 { fate[s] = 1; s = place(vm.shapes.info[s].from) }
+    }
+    for (key, to) in vm.shapes.roots.entries() {
+        let (p, s) = (key & 0xFFFFFFFF, place(to))
+        if fate[s] == 0 && p != NONE.to_u64() && !(vm.is_marked(p) && !(vm.objs[p].kind is .Free)) { fate[s] = 2 }
+    }
+    let tables: Vec<bool> = Vec.filled(vm.shapes.tables.len(), false)
+    for s in 2..n {
+        let f = vm.shapes.info[s]
+        // (one of the free, or one that went before)
+        if f.from == NO_SHAPE { continue }
+        if fate[s] == 0 {
+            if f.own { fate[s] = if f.from & DICT_BIT != 0 { 1 } else { 2 } } else {
+                let r = s
+                while fate[r] == 0 && place(vm.shapes.info[r].from) != r { r = place(vm.shapes.info[r].from) }
+                let end = if fate[r] == 2 { 2u8 } else { 1u8 }
+                r = s
+                while fate[r] == 0 { fate[r] = end; r = place(vm.shapes.info[r].from) }
+            }
+        }
+        if fate[s] == 1 { if f.table != NONE { tables[f.table.to_u64()] = true }; continue }
+        vm.shapes.info[s] = ShapeInfo { table: NONE, count: 0, from: NO_SHAPE }
+        vm.shapes.wasted += 1
+    }
+    vm.shapes.free_tables.clear()
+    vm.shapes.tabled = 0
+    for t in 0..tables.len() {
+        if tables[t] { vm.shapes.tabled += vm.shapes.tables[t].keys.len() }
+        else { vm.shapes.tables[t] = no_keys(); vm.shapes.free_tables.push(t.to_u32()) }
+    }
+    vm.shapes.steps.retain { step, to => fate[place(step.from)] != 2 && fate[place(to)] != 2 }
+    vm.shapes.roots.retain { _, to => fate[place(to)] != 2 }
+    vm.shapes.recent = Vec.filled(ROOT_WORDS, NO_ROOT)
+    vm.shapes.recent_steps = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
+    vm.shapes.moves = Vec.filled(RECENT_MOVES, NO_MOVE)
+    vm.shapes.alike = Vec.filled(KNOWN_KINDS, KnownShape { from: 0, to: 0 })
+}
+
 /// Lets go of the shapes that no object has any more, and that none of these came from, when there are very many. Their numbers are used again.
 pub fn Vm.trim_shapes(mut vm: Vm) {
     vm.count_tabled()
@@ -1139,9 +1191,13 @@ pub fn Vm.trim_shapes(mut vm: Vm) {
         vm.trim_dicts()
         vm.shapes.trim_dicts = std.num.max(DICTS_TABLED, vm.shapes.tabled * 2)
     }
-    let used = vm.shapes.last.to_u64() - vm.shapes.free.len()
-    if used < vm.shapes.trim_at && vm.shapes.tabled < vm.shapes.trim_tabled && vm.shapes.realms_gone < DEAD_REALMS { return }
+    let used = vm.shapes.last.to_u64() - vm.shapes.free.len() - vm.shapes.wasted
+    let many = used >= vm.shapes.trim_at || vm.shapes.tabled >= vm.shapes.trim_tabled
+    if !many && vm.shapes.realms_gone < DEAD_REALMS { return }
+    // (when that is not enough, all is done at the next collection)
+    if vm.shapes.realms_gone >= DEAD_REALMS / 4 && vm.shapes.wasted < WASTED_MOST { vm.trim_gone(); return }
     vm.shapes.realms_gone = 0
+    vm.shapes.wasted = 0
     let live: Vec<bool> = Vec.filled(vm.shapes.info.len(), false)
     live[0] = true
     live[1] = true
