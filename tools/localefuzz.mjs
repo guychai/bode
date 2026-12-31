@@ -21,12 +21,12 @@ export function shared() {
 const allLocales = () => shared().locales.split('|').flatMap((line) => { const [language, ...rest] = line.split(' '); return [language, ...rest.map((r) => `${language}-${r}`)]; });
 
 /**
- * Compares for the options of the command line, and ends the process. `file` is the script itself, `usual` how many formats each locale has before the random
+ * Compares for the options of the command line, and ends the process; a side that prints less than it should has failed. `file` is the script itself, `usual` how many formats each locale has before the random
  * ones, and `child(locales, seed, count, from)` prints the lines from the one numbered `from`.
  */
 export async function compare(file, usual, child) {
   const args = process.argv.slice(2);
-  if (args[0] === '--child') { child(args[4].split(','), +args[1], +args[2], +args[3]); process.exit(0); }
+  if (args[0] === '--child') { child(args[4].split(','), +args[1], +args[2], +args[3]); return; } // (process.exit would lose what a busy reader has not taken yet)
 
   const o = { count: 20000, seed: 1, bin: './bode', node: process.execPath, jobs: 2, show: 20 }, wanted = [];
   for (let i = 0; i < args.length; i++) {
@@ -50,6 +50,7 @@ export async function compare(file, usual, child) {
       while (theirs.length < total) {
         const { lines, failed } = await run(o.node, block, seed, count, theirs.length);
         theirs.push(...lines);
+        if (failed === undefined && theirs.length !== total) throw new Error(`Node printed ${theirs.length} lines of ${total}`);
         if (failed === undefined) break;
         if (!failed.startsWith('SIG')) throw new Error(`Node failed: ${failed}`);
         theirs.push(undefined);
@@ -57,6 +58,7 @@ export async function compare(file, usual, child) {
       }
       tried += theirs.length;
       if (ours.failed !== undefined) { different++; console.log(`bode failed: ${ours.failed}, after ${ours.lines.at(-1)}`); }
+      else if (ours.lines.length !== total) { different++; console.log(`bode printed ${ours.lines.length} lines of ${total}`); }
       for (let i = 0; i < ours.lines.length; i++) {
         if (theirs[i] === undefined || theirs[i] === ours.lines[i]) continue;
         if (different++ >= o.show) continue;
