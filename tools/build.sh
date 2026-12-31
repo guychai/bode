@@ -17,9 +17,11 @@ case " $* " in
     else slow="tools/build.sh: bode is built without its profile and slower for it: Clang ${major:-of an unknown version} cannot read tools/bode.profdata, Clang 19 or newer can"; echo "$slow" >&2; fi ;;
 esac
 # with the oldest names of the C library that will do, so that bode starts on old systems too (tools/glibc.sh)
-if [ "$(uname -sm)" = 'Linux x86_64' ]; then
+case "$(uname -sm)" in 'Linux x86_64' | 'Linux aarch64')
   tools/glibc.sh target/glibc
-  export BLOOD_CC="$PWD/target/glibc/clang" BLOOD_NO_RELR=1
+  export BLOOD_CC="$PWD/target/glibc/clang" BLOOD_NO_RELR=1 ;;
+esac
+if [ "$(uname -sm)" = 'Linux x86_64' ]; then
   # for all processors with x86-64-v2, where Blood would take v3. By this name and not `x86-64-v2`, for which LLVM makes rotations of slow instructions
   # ("Old processors" in docs/ARCHITECTURE.md)
   export BLOOD_CPU="${BLOOD_CPU:-nehalem}"
