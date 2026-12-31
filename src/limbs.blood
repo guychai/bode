@@ -1,0 +1,485 @@
+/// Numbers without a sign as words of 64 bits, the lowest first: what `big.blood` and machine code calculate BigInts with.
+///
+/// The functions write to memory that they are given, never to what they read, and ask for none but where it says so. None of them takes the same time for all
+/// numbers: cryptography has its own (`crypto_bn.blood`).
+namespace bode
+
+/// a * b + c + d, which always has two words.
+@inline(always) @overflow(wrap)
+fn mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(a, b)
+    let (x, k) = std.u64.add_carry(p.lo, c, 0)
+    let (y, l) = std.u64.add_carry(x, d, 0);
+    (y, p.hi + k + l)
+}
+
+/// How many words are left without zeros on top.
+@inline
+pub fn words_len(x: [u64]) -> u64 {
+    let n = x.len
+    while n > 0 && x[n - 1] == 0 { n -= 1 }
+    n
+}
+
+/// -1, 0 or 1. Neither has a zero on top.
+pub fn words_cmp(a: [u64], b: [u64]) -> i32 {
+    if a.len != b.len { return if a.len < b.len { -1 } else { 1 } }
+    let n = a.len
+    assert b.len == n
+    while n > 0 {
+        n -= 1
+        if a[n] != b[n] { return if a[n] < b[n] { -1 } else { 1 } }
+    }
+    0
+}
+
+/// out = a + b, one word longer than `a`, which is not the shorter one.
+@overflow(wrap)
+pub fn words_add(mut out: [u64], a: [u64], b: [u64]) {
+    let (n, m) = (a.len, b.len)
+    assert m <= n && out.len > n && a.len == n && b.len == m
+    let c = false
+    for i in 0..m { let (x, k) = a[i].carrying_add(b[i], c); out[i] = x; c = k }
+    for i in m..n { let (x, k) = a[i].carrying_add(0, c); out[i] = x; c = k }
+    out[n] = if c { 1 } else { 0 }
+}
+
+/// out = a - b, as long as `a`, which is not less than `b` and not shorter.
+@overflow(wrap)
+pub fn words_sub(mut out: [u64], a: [u64], b: [u64]) {
+    let (n, m) = (a.len, b.len)
+    assert m <= n && out.len >= n && a.len == n && b.len == m
+    let c = false
+    for i in 0..m { let (x, k) = a[i].borrowing_sub(b[i], c); out[i] = x; c = k }
+    for i in m..n { let (x, k) = a[i].borrowing_sub(0, c); out[i] = x; c = k }
+}
+
+/// out += a from word `at` on, as far up as the carry goes.
+@overflow(wrap)
+fn words_add_at(mut out: [u64], at: u64, a: [u64]) {
+    let n = a.len
+    assert at <= out.len && n <= out.len - at && a.len == n
+    let c = false
+    for i in 0..n { let (x, k) = out[at + i].carrying_add(a[i], c); out[at + i] = x; c = k }
+    let i = at + n
+    while c && i < out.len { let (x, k) = out[i].carrying_add(0, true); out[i] = x; c = k; i += 1 }
+}
+
+/// x -= a, which is not larger than x.
+@overflow(wrap)
+fn words_take(mut x: [u64], a: [u64]) {
+    let n = a.len
+    assert n <= x.len && a.len == n
+    let c = false
+    for i in 0..n { let (y, k) = x[i].borrowing_sub(a[i], c); x[i] = y; c = k }
+    let i = n
+    while c && i < x.len { let (y, k) = x[i].borrowing_sub(0, true); x[i] = y; c = k; i += 1 }
+}
+
+/// From so many words on products are made of three halves (Karatsuba), and squares.
+const HALVES_FROM: u64 = 32
+const SQUARE_HALVES_FROM: u64 = 48
+
+/// out[at..] = a * b, word by word. All words of the product are written.
+@overflow(wrap)
+fn words_mul_plain(mut out: [u64], at: u64, a: [u64], b: [u64]) {
+    let (n, m) = (a.len, b.len)
+    assert at <= out.len && n + m <= out.len - at && a.len == n && b.len == m && n > 0
+    let y = b[0]
+    let c: u64 = 0
+    for i in 0..n { let (lo, hi) = mac(a[i], y, c, 0); out[at + i] = lo; c = hi }
+    out[at + n] = c
+    for j in 1..m {
+        let y = b[j]
+        let to = at + j
+        let c: u64 = 0
+        for i in 0..n { let (lo, hi) = mac(a[i], y, out[to + i], c); out[to + i] = lo; c = hi }
+        out[to + n] = c
+    }
+}
+
+/// out[at..] = a * a, where what comes twice is multiplied once.
+@overflow(wrap)
+fn words_square_plain(mut out: [u64], at: u64, a: [u64]) {
+    let n = a.len
+    assert at <= out.len && 2 * n <= out.len - at && a.len == n && n > 0
+    out[at] = 0
+    out[at + 2 * n - 1] = 0
+    if n > 1 {
+        let y = a[0]
+        let c: u64 = 0
+        for i in 1..n { let (lo, hi) = mac(a[i], y, c, 0); out[at + i] = lo; c = hi }
+        out[at + n] = c
+        for j in 1..n - 1 {
+            let y = a[j]
+            let c: u64 = 0
+            let to = at + j
+            for i in j + 1..n { let (lo, hi) = mac(a[i], y, out[to + i], c); out[to + i] = lo; c = hi }
+            out[to + n] = c
+        }
+    }
+    let top: u64 = 0
+    let c = false
+    for i in 0..n {
+        let p = std.u64.mul_wide(a[i], a[i])
+        let (lo, hi) = (out[at + 2 * i], out[at + 2 * i + 1])
+        let (x, k) = ((lo << 1) | top).carrying_add(p.lo, c)
+        let (y, l) = ((hi << 1) | (lo >> 63)).carrying_add(p.hi, k)
+        top = hi >> 63
+        c = l
+        out[at + 2 * i] = x
+        out[at + 2 * i + 1] = y
+    }
+}
+
+/// d = the difference of the two halves of x without its sign, and whether it is negative. The lower half has `h` words, the upper one at most.
+fn halves_apart(mut d: [u64], x: [u64], h: u64) -> bool {
+    let low = x[..h]
+    let high = x[h..]
+    if words_cmp(low[..words_len(low)], high[..words_len(high)]) >= 0 { words_sub(mut d, low, high); return false }
+    // (the upper half is larger, so what the lower one has beyond its words is zero)
+    for i in high.len..h { d[i] = 0 }
+    words_sub(mut d, high, low[..high.len])
+    true
+}
+
+/// out[at..] = a * b. Asks for memory from HALVES_FROM words on.
+pub fn words_mul(mut out: [u64], at: u64, a: [u64], b: [u64]) {
+    if a.len < b.len { words_mul(mut out, at, b, a); return }
+    let (n, m) = (a.len, b.len)
+    if m < HALVES_FROM {
+        if m == 0 { for i in 0..n { out[at + i] = 0 } } else { words_mul_plain(mut out, at, a, b) }
+        return
+    }
+    let h = (n + 1) / 2
+    if m <= h {
+        // pieces as long as the shorter one
+        for i in 0..n + m { out[at + i] = 0 }
+        let part: Vec<u64> = Vec.filled(2 * m, 0)
+        let from: u64 = 0
+        while from < n {
+            let l = std.num.min(m, n - from)
+            words_mul(mut part, 0, b, a[from..from + l])
+            words_add_at(mut out, at + from, part[..l + m])
+            from += l
+        }
+        return
+    }
+    words_mul(mut out, at, a[..h], b[..h])
+    words_mul(mut out, at + 2 * h, a[h..], b[h..])
+    let d: Vec<u64> = Vec.filled(2 * h, 0)
+    let x = halves_apart(mut d[..h], a, h)
+    let y = halves_apart(mut d[h..], b, h)
+    let mid: Vec<u64> = Vec.filled(2 * h, 0)
+    words_mul(mut mid, 0, d[..h], d[h..])
+    words_middle(mut out, at, h, n + m, mid, x == y)
+}
+
+/// Adds low + high - mid, or low + high + mid, in the middle of a product of `all` words whose halves are there.
+@overflow(wrap)
+fn words_middle(mut out: [u64], at: u64, h: u64, all: u64, mid: [u64], less: bool) {
+    let sum: Vec<u64> = Vec.filled(2 * h + 1, 0)
+    words_add(mut sum, out[at..at + 2 * h], out[at + 2 * h..at + all])
+    if less { words_take(mut sum, mid) } else { words_add_at(mut sum, 0, mid) }
+    let n = words_len(sum)
+    words_add_at(mut out[..at + all], at + h, sum[..n])
+}
+
+/// out[at..] = a * a.
+pub fn words_square(mut out: [u64], at: u64, a: [u64]) {
+    let n = a.len
+    if n == 0 { return }
+    if n < SQUARE_HALVES_FROM { words_square_plain(mut out, at, a); return }
+    let h = (n + 1) / 2
+    words_square(mut out, at, a[..h])
+    words_square(mut out, at + 2 * h, a[h..])
+    let d: Vec<u64> = Vec.filled(h, 0)
+    let _ = halves_apart(mut d, a, h)
+    let mid: Vec<u64> = Vec.filled(2 * h, 0)
+    words_square(mut mid, 0, d)
+    words_middle(mut out, at, h, 2 * n, mid, true)
+}
+
+/// x = x * m + c, whose highest word comes back.
+@overflow(wrap)
+pub fn words_mul_small(mut x: [u64], m: u64, c: u64) -> u64 {
+    let k = c
+    for i in 0..x.len { let (lo, hi) = mac(x[i], m, k, 0); x[i] = lo; k = hi }
+    k
+}
+
+/// out = a * 2^s for s below 64, one word longer than `a`.
+@overflow(wrap)
+fn words_up(mut out: [u64], a: [u64], s: u64) {
+    let n = a.len
+    assert out.len > n && a.len == n
+    if s == 0 {
+        for i in 0..n { out[i] = a[i] }
+        out[n] = 0
+        return
+    }
+    let last: u64 = 0
+    for i in 0..n { let w = a[i]; out[i] = (w << s) | (last >> (64 - s)); last = w }
+    out[n] = last >> (64 - s)
+}
+
+/// out = the words of a from word `from` on, by s bits less, for s below 64.
+@overflow(wrap)
+fn words_down(mut out: [u64], a: [u64], from: u64, s: u64) {
+    let n = a.len - from
+    assert out.len >= n && from + n == a.len
+    if s == 0 { for i in 0..n { out[i] = a[from + i] }; return }
+    if n == 0 { return }
+    for i in 0..n - 1 { out[i] = (a[from + i] >> s) | (a[from + i + 1] << (64 - s)) }
+    out[n - 1] = a[from + n - 1] >> s
+}
+
+// ---------------------------------------------------------------- Division by multiplying: Möller and Granlund, "Improved division by invariant integers" (2011)
+
+/// floor((2^128 - 1) / d) - 2^64, where the highest bit of d is set: (2^128 - 1 - d * 2^64) / d, by digits of 32 bits.
+@overflow(wrap)
+fn inverse_of(d: u64) -> u64 {
+    let (d1, d0) = (d >> 32, d & 0xFFFFFFFF)
+    let (q1, r1) = half_digit(~d, 0xFFFFFFFF, d, d1, d0)
+    let (q0, _) = half_digit(r1, 0xFFFFFFFF, d, d1, d0);
+    (q1 << 32) | q0
+}
+/// (u * 2^32 + low) / d for u < d: a quotient of 32 bits, and the remainder.
+@inline(always) @overflow(wrap)
+fn half_digit(u: u64, low: u64, d: u64, d1: u64, d0: u64) -> (u64, u64) {
+    let q = std.num.min(u / d1, 0xFFFFFFFF)
+    // what is left by the upper half of d, which has more than 32 bits only where q is right
+    let r = u - q * d1
+    while r <= 0xFFFFFFFF && q * d0 > ((r << 32) | low) { q -= 1; r += d1 }
+    (q, ((u << 32) | low) - q * d)
+}
+
+/// The same for the two highest words of a divisor, for quotients of three words by two.
+@overflow(wrap)
+fn inverse_of_two(d1: u64, d0: u64) -> u64 {
+    let v = inverse_of(d1)
+    let p = d1 * v + d0
+    if p < d0 {
+        v -= 1
+        if p >= d1 { v -= 1; p -= d1 }
+        p -= d1
+    }
+    let t = std.u64.mul_wide(v, d0)
+    p += t.hi
+    if p < t.hi {
+        v -= 1
+        if p > d1 || (p == d1 && t.lo >= d0) { v -= 1 }
+    }
+    v
+}
+
+/// All bits, or none.
+@inline(always) @overflow(wrap)
+fn mask(yes: bool) -> u64 { let one: u64 = if yes { 1 } else { 0 }; 0 - one }
+
+/// (u1, u0) / d for u1 < d: quotient and remainder.
+@inline(always) @overflow(wrap)
+fn two_by_one(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(v, u1)
+    let (q0, c) = std.u64.add_carry(p.lo, u0, 0)
+    let q = p.hi + u1 + c + 1
+    let r = u0 - q * d
+    // (a guess by the processor would be wrong half the time)
+    let less = mask(r > q0)
+    q += less
+    r += d & less
+    if r >= d { q += 1; r -= d }
+    (q, r)
+}
+
+/// (u2, u1, u0) / (d1, d0) for (u2, u1) < (d1, d0): quotient, and remainder with its upper word first.
+@inline(always) @overflow(wrap)
+fn three_by_two(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+    let p = std.u64.mul_wide(v, u2)
+    let (q0, c) = std.u64.add_carry(p.lo, u1, 0)
+    let q = p.hi + u2 + c
+    let r1 = u1 - q * d1
+    let t = std.u64.mul_wide(d0, q)
+    // (r1, u0) - t - d
+    let (x0, b0) = u0.borrowing_sub(t.lo, false)
+    let (x1, _) = r1.borrowing_sub(t.hi, b0)
+    let (y0, b1) = x0.borrowing_sub(d0, false)
+    let (y1, _) = x1.borrowing_sub(d1, b1)
+    let less = mask(y1 >= q0)
+    q += 1 + less
+    let (z0, k) = y0.carrying_add(d0 & less, false)
+    let (z1, _) = y1.carrying_add(d1 & less, k)
+    y0 = z0
+    y1 = z1
+    if y1 > d1 || (y1 == d1 && y0 >= d0) {
+        q += 1
+        let (z0, k) = y0.borrowing_sub(d0, false)
+        let (z1, _) = y1.borrowing_sub(d1, k)
+        y0 = z0
+        y1 = z1
+    }
+    (q, y1, y0)
+}
+
+/// x = x / d for a divisor of one word, and the remainder.
+@overflow(wrap)
+pub fn words_div_small(mut x: [u64], d: u64) -> u64 {
+    let s = d.leading_zeros()
+    words_div_known(mut x, d << s, s, inverse_of(d << s))
+}
+/// The same where the inverse of d * 2^s is known, whose highest bit is set.
+@overflow(wrap)
+fn words_div_known(mut x: [u64], d: u64, s: u64, v: u64) -> u64 {
+    let n = x.len
+    if n == 0 { return 0 }
+    let r: u64 = if s == 0 { 0 } else { x[n - 1] >> (64 - s) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let low = if s == 0 { x[i] } else { (x[i] << s) | (if i > 0 { x[i - 1] >> (64 - s) } else { 0 }) }
+        let (q, rest) = two_by_one(r, low, d, v)
+        x[i] = q
+        r = rest
+    }
+    r >> s
+}
+/// a % d, likewise.
+@overflow(wrap)
+fn words_rest_small(a: [u64], d: u64, s: u64, v: u64) -> u64 {
+    let n = a.len
+    if n == 0 { return 0 }
+    let r: u64 = if s == 0 { 0 } else { a[n - 1] >> (64 - s) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let low = if s == 0 { a[i] } else { (a[i] << s) | (if i > 0 { a[i - 1] >> (64 - s) } else { 0 }) }
+        let (_, rest) = two_by_one(r, low, d, v)
+        r = rest
+    }
+    r >> s
+}
+
+/// u -= d * q from word `at` on, as many words as d has: what is then missing.
+@inline(always) @overflow(wrap)
+fn words_take_times(mut u: [u64], at: u64, d: [u64], q: u64) -> u64 {
+    let n = d.len
+    assert at <= u.len && n <= u.len - at && d.len == n
+    let c: u64 = 0
+    for i in 0..n {
+        // (the same as adding d * q to the bits turned round)
+        let (lo, hi) = mac(d[i], q, ~u[at + i], c)
+        u[at + i] = ~lo
+        c = hi
+    }
+    c
+}
+
+/// What the division by a number needs to know: how far its highest bit is from the top, and the inverse of its two highest words, or its only one.
+@derive(Copy)
+pub struct Inverse { shift: u64, v: u64 }
+
+@overflow(wrap)
+pub fn inverse_words(d: [u64]) -> Inverse {
+    let n = d.len
+    let s = d[n - 1].leading_zeros()
+    if n == 1 { return Inverse { shift: s, v: inverse_of(d[0] << s) } }
+    let under = if n > 2 { d[n - 3] } else { 0 }
+    let d1 = if s == 0 { d[n - 1] } else { (d[n - 1] << s) | (d[n - 2] >> (64 - s)) }
+    let d0 = if s == 0 { d[n - 2] } else { (d[n - 2] << s) | (under >> (64 - s)) }
+    Inverse { shift: s, v: inverse_of_two(d1, d0) }
+}
+
+/// Quotient and remainder. `d` has two words at least and its highest bit is set. `u` has the dividend, one word longer than it needs to be, so that its upper
+/// words are less than d; what is left of it is in its lowest words afterwards. With `q`, which has the words of u less those of d, the quotient goes there.
+@overflow(wrap)
+fn words_div(mut q: [u64], mut u: [u64], d: [u64], v: u64) {
+    let n = d.len
+    let m = u.len - n
+    let keep = q.len > 0
+    assert n >= 2 && u.len == m + n && (!keep || q.len == m)
+    let (d1, d0) = (d[n - 1], d[n - 2])
+    let below = d[..n - 2]
+    let (r1, r0) = (u[m + n - 1], u[m + n - 2])
+    let j = m
+    // the highest digit is often zero, above all where d was not shifted
+    if r1 == 0 && r0 < d1 {
+        j -= 1
+        if keep { q[j] = 0 }
+        r1 = r0
+        r0 = u[j + n - 2]
+    }
+    while j > 0 {
+        j -= 1
+        // (r1, r0) are the words j + n and j + n - 1 of the dividend, and in registers
+        let x: u64 = 0
+        if r1 == d1 && r0 == d0 {
+            x = 0xFFFFFFFFFFFFFFFF
+            u[j + n - 1] = r0
+            // (the highest word is zero afterwards)
+            let _ = words_take_times(mut u, j, d, x)
+            r1 = u[j + n - 1]
+            r0 = u[j + n - 2]
+        } else {
+            let (y, a, b) = three_by_two(r1, r0, u[j + n - 2], d1, d0, v)
+            x = y
+            let c = words_take_times(mut u, j, below, x)
+            let (b2, k) = b.borrowing_sub(c, false)
+            let (a2, k2) = a.borrowing_sub(0, k)
+            r1 = a2
+            r0 = b2
+            if k2 {
+                // one too many
+                x -= 1
+                let c = false
+                for i in 0..n - 2 { let (z, l) = u[j + i].carrying_add(below[i], c); u[j + i] = z; c = l }
+                let (z0, l0) = r0.carrying_add(d0, c)
+                let (z1, _) = r1.carrying_add(d1, l0)
+                r0 = z0
+                r1 = z1
+            }
+        }
+        if keep { q[j] = x }
+    }
+    u[n - 1] = r1
+    u[n - 2] = r0
+}
+
+/// How many words a dividend and a divisor may have for a division that asks for no memory.
+pub const DIV_WORDS: u64 = 130
+pub const DIV_BY_WORDS: u64 = 66
+
+/// q = a / b, or r = a % b, or both, whichever has words: a.len - b.len + 1 and b.len of them. Neither a nor b has a zero on top, and a is not shorter.
+pub fn words_div_rem(mut q: [u64], mut r: [u64], a: [u64], b: [u64], inv: Inverse) {
+    let (n, m) = (a.len, b.len)
+    if m == 1 {
+        let (s, d) = (inv.shift, b[0] << inv.shift)
+        if q.len > 0 {
+            for i in 0..n { q[i] = a[i] }
+            let rest = words_div_known(mut q[..n], d, s, inv.v)
+            if r.len > 0 { r[0] = rest }
+        } else { r[0] = words_rest_small(a, d, s, inv.v) }
+        return
+    }
+    // (memory on the stack is cleared first, so little is taken for little)
+    if n <= 17 && m <= 9 {
+        let u: [u64; 18] = [0; 18]
+        let d: [u64; 10] = [0; 10]
+        words_div_in(mut q, mut r, a, b, inv, mut u, mut d)
+    } else if n <= DIV_WORDS && m <= DIV_BY_WORDS {
+        let u: [u64; 131] = [0; 131]
+        let d: [u64; 67] = [0; 67]
+        words_div_in(mut q, mut r, a, b, inv, mut u, mut d)
+    } else {
+        let u: Vec<u64> = Vec.filled(n + 1, 0)
+        let d: Vec<u64> = Vec.filled(m + 1, 0)
+        words_div_in(mut q, mut r, a, b, inv, mut u, mut d)
+    }
+}
+fn words_div_in(mut q: [u64], mut r: [u64], a: [u64], b: [u64], inv: Inverse, mut u: [u64], mut d: [u64]) {
+    let (n, m) = (a.len, b.len)
+    words_up(mut u, a, inv.shift)
+    words_up(mut d, b, inv.shift)
+    words_div(mut q, mut u[..n + 1], d[..m], inv.v)
+    // (the lowest bits of what is left are zero)
+    if r.len > 0 { words_down(mut r, u[..m], 0, inv.shift) }
+}
