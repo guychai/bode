@@ -97,7 +97,6 @@ node tools/jitfuzz.mjs --every --count 100                # the same, where mach
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
-node tools/withfuzz.mjs --count 200                       # random programs with names inside of `with`, likewise; after any change of scope_dynamic.blood or `jit_probe`
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
