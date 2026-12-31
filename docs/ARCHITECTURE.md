@@ -1808,6 +1808,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx_ahead` | What a pattern looks at before it tries anything: alternations by table, searches that pass over places, characters in a row |
+| `jit_piece` | The short texts that searches cut out, for the two others below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
@@ -2385,7 +2386,8 @@ it knows for each of the next three units which ones a way can go on with. An al
 first one that is possible; if another one is possible too, an entry on the stack has the bits of those that are left. A search uses the same sets as two tables of 16 bytes for each unit
 (`sift`), or goes one by one when so many places are worth a try that skipping would not pay (`cost_of`; how often units come up is a guess, `RX_OFTEN`). Units from 128 on count as one:
 the tables only ever let through too much, never too little. A pattern that always ends with the text and has no loops, like `\.[jt]s$`, is searched only where so little is left of it
-(`farthest_start`). A test in `jit_regexp` runs patterns over texts that lie against a page without access, before and behind. What the
+(`farthest_start`). A search that has failed 20,000 times looks a little at each pause whether the text has units for all that a match cannot do without (`regexp_needs`), in the interpreter, too: `(a+)+b` would try
+twice as many ways for each `a` more in a text without `b`. It looks no sooner, so that others pay nothing for it. A test in `jit_regexp` runs patterns over texts that lie against a page without access, before and behind. What the
 compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
 2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
 A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match`, `matchAll` and `search`: no result objects, no properties looked up.
