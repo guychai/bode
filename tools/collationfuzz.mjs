@@ -32,11 +32,12 @@ const SETS = [
 const MARKS = [range(0x300, 0x362), ['\u0301', '\u0300', '\u0308', '\u030a', '\u0327', '\u0323', '\u031b', '\u0302', '\u0306', '\u030c', '\u0328', '\u0338'], ['\u0f71', '\u0f72', '\u0f74', '\u0f80', '\u0f39'], ['\u3099', '\u309a'], ['\u0345', '\u0342', '\u0313', '\u0314'], ['\u20dd', '\u20d0', '\u0483', '\u05b0', '\u0651', '\u093c', '\u09bc', '\u0e48']];
 
 /**
- * Where ICU contradicts itself, in Japanese: two texts begin alike up to a voicing mark, and an iteration mark which is voiced in one character (ヾ, ゞ) follows in one of them.
- * It then looks back for the character before, over the mark, and goes on from a wrong place: "\u309aヾb" is before "\u309aヾa" when the latter is taken apart, and not when both are.
- * Left out is only a pair with these characters where bode says what Node itself says of both texts taken apart.
+ * Where ICU contradicts itself, in Japanese: two texts begin alike up to a voicing mark, and an iteration mark follows in one of them. It then looks back for the character before,
+ * over the mark, and goes on from a wrong place: "\u309aヾb" is before "\u309aヾa" when the latter is taken apart, and not when both are.
+ * Left out is only a pair with these characters where bode's answers are an order and Node's are none, or where bode says what Node itself says of both texts taken apart,
+ * or without the mark that it stumbles over.
  */
-const SLIP = /[\u3099\u309a][\u309e\u30fe]/;
+const SLIP = /[\u3099\u309a](?=[\u309d\u309e\u30fd\u30fe])/;
 
 function dice(seed) {
   let s = seed | 0;
@@ -95,7 +96,7 @@ function child(locale, seed, count, one) {
       const again = at % 4 === 0 ? sign(x.localeCompare(y, locale, o)) : r;
       h = [r, s, t, wrong ? 1 : 0, again].reduce(mixed, h);
       if (one === undefined) continue;
-      const apart = (p, q) => (SLIP.test(x + '|' + y + '|' + z) ? `\t${sign(compare(p.normalize('NFD'), q.normalize('NFD')))}` : '');
+      const apart = (p, q) => (SLIP.test(x + '|' + y + '|' + z) ? '\t' + [(t) => t.normalize('NFD'), (t) => t.replace(SLIP, '')].map((f) => sign(compare(f(p), f(q)))) : '');
       for (const [p, q, n] of [[x, y, r], [y, z, s], [x, z, t]]) console.log(`${JSON.stringify(o)} ${show(p)} | ${show(q)}\t${n}${wrong ? ' and no order' : ''}${apart(p, q)}`);
       if (at % 4 === 0) console.log(`localeCompare with ${JSON.stringify(o)} ${show(x)} | ${show(y)}\t${again}${apart(x, y)}`);
     }
@@ -140,7 +141,7 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
         for (let i = 0; i < y.length && shown < o.show; i++) {
           if (x[i] === y[i]) continue;
           const [[what, a], [, b, apart]] = [(x[i] ?? '\t').split('\t'), y[i].split('\t')];
-          if (kind === 'pairs' && apart !== undefined && a === apart) { slips++; continue; }
+          if (kind === 'pairs' && apart !== undefined && (apart.split(',').includes(a) || (b.endsWith('no order') && !a.endsWith('no order')))) { slips++; continue; }
           real = true;
           if (kind === 'place' && a.split(', after ')[1] === b.split(', after ')[1]) continue;
           shown++;
