@@ -132,8 +132,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   the other one is empty) must never be noted there. `tests/smoke/join_chains.js` holds on to what goes between in all ways there are.
 - **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
   new string with the same buffer (`tests/smoke/pieces_added.js`).
-- Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
-  no such code yet (`vm.jit.flat == 0`), no links and parts are made.
+- Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). There are
+  links and parts before there is any machine code, so a JIT that cannot read them (`vm.jit.flat == 0` after `jit_setup`) turns itself off.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
 - The first 256 characters have one string each (`Vm.new_char`), which machine code finds in `vm.jit.words`.
 - Who needs all characters at once, as `[...text]`, `Array.from(text)` and `new Set(text)`, gets them as a list from `Vm.plain_values`, which does the same for arrays, sets, maps
@@ -143,6 +143,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
   memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
   A few looks into the middle of one go down to the piece that has the characters (`Vm.look_inside`); only who looks often has it put together.
+  When something short comes to its end afterwards, `realloc` moves its pages (`Vm.resize_buf`) and copies nothing. What stays is the size of a character: always two bytes, where V8 takes one
+  if all of a text are below 256. So `'x'.repeat(2 ** 28) + 1` takes 540 MB once it is read, and 300 MB in Node; until then neither takes any (`tests/smoke/long_texts.js`).
 - What lies on the native stack is taken for texts in use (`pin_stack`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
   live on until such an instruction runs again: with texts of 100 MB that shows.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
