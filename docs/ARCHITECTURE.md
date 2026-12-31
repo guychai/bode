@@ -1009,10 +1009,11 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `signedBits()`, which knows the hash inside RSA-PSS; what it does not know has no strength. A revocation list counts only
   for certificates that it covers (`Crl.covers()`: issuer, key, kind, place), and one that is limited in ways not known here for none.
 - **A name of a key agreed on elsewhere is a text.** Tickets come in the same field; bytes that are no text never reach `pskCallback`.
-- **bode has no list of root certificates.** Node carries Mozilla's; bode reads the system's: the file of
-  `SSL_CERT_FILE` and the folders of `SSL_CERT_DIR`, else `/etc/ssl/certs/ca-certificates.crt` and the other usual places, plus
-  `NODE_EXTRA_CA_CERTS`. So `tls.rootCertificates` and the lists `bundled` and `system` are the same here, and
-  on a system without such a file nothing is trusted until `ca` is given.
+- **The root certificates are Mozilla's**, as in Node, and not the system's: `root_certs.js` has those that Mozilla trusts for servers, in the order and the version of NSS that Node
+  has. `tools/gen_roots.mjs` makes it, and has to be run with the new version when Node takes one. The file is only read when something asks for the roots, so it costs a start nothing. What else
+  counts is in `roots.js`: `--use-system-ca` adds the file of `SSL_CERT_FILE` and all files of the folder `SSL_CERT_DIR` (else `/etc/ssl/cert.pem` and `/etc/ssl/certs`), `--use-openssl-ca` takes what OpenSSL finds
+  there *instead* of Mozilla's, `NODE_EXTRA_CA_CERTS` always comes on top, and `tls.setDefaultCACertificates()` replaces all. A file is read up to its first damaged certificate.
+  Mozilla distrusts some roots only for certificates made after a certain day; like Node, bode knows nothing of these days. `tests/smoke/tls_roots.js` has the rules, with what Node prints.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
 - **Certificates are read once** (`certOf()`, and `Recent` for the texts of `ca`): the same ones come with every connection, and in a short program
