@@ -215,6 +215,10 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   file sixteen at a time, so that the processor fetches them together (0.1 %).
 - **Loading files** costs more in the loader's own JavaScript than in the system: `node_paths.blood` normalizes paths and turns them into file URLs, and what is there is asked once while
   the outermost `require` runs (`known` in `cjs/loader.js`), as in Node. All system calls of loading jsdom's 1100 files take 2 % of its time.
+  Tried, and dropped: a thread that finds and parses files before the program comes to them (the parser notes what a text asks for, the thread takes that in the order of loading and stays 2 MB of
+  source ahead). Programs of many files started 5 to 15 % sooner by the clock, but took 9 to 20 % more processor time (jsdom, css and misc of tests/packages) and up to 16 % more memory. On two
+  halves of one core it was 37 % more processor time and nothing gained. Finding the files a second time is only a part of that; the rest is the work of two threads on one memory. With 512 KB
+  ahead memory grew by 2 to 5 %, but css gained nothing any more.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
   Buffers in one system call). Each does the usual case and otherwise says that it did not: the
