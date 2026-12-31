@@ -70,7 +70,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
 node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
 node tools/cachetest.mjs                                  # byte code in the compile cache: used, refused when damaged; after changes of the byte code, the compiler or src/code_cache.blood
 node tools/asmtest.mjs                                    # what each method of the assembler does, against what x86-64 made of the same (tests/asm); after changes of src/jit_asm*.blood; on arm64 too (docs/ARM64.md)
-node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
+node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees; with --gc rest,dead after changes of what a sleeping program does (Vm.rest)
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
@@ -123,6 +123,7 @@ node tools/holdtest.mjs --seconds 600                     # do built-in function
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
 node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
+node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a request waits for the collector where many objects live, at work and at rest
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system

@@ -2,6 +2,7 @@
 'use strict';
 const assert = require('node:assert'), fs = require('node:fs');
 const mb = () => Number(/Pss_Anon:\s+(\d+)/.exec(fs.readFileSync('/proc/self/smaps_rollup', 'latin1'))[1]) / 1024;
+const again = process.argv[2] !== 'again';
 const kept = [], start = mb();
 function work() {
   let n = 0;
@@ -18,6 +19,8 @@ setTimeout(() => {
     assert.strictEqual(kept.length, 150);
     kept.forEach((o, k) => assert.deepStrictEqual(o, { id: k * 1000, name: `name ${k * 1000}`, list: [k * 1000, k * 1000 + 1], more: { a: k * 1000, b: `${k * 1000}` } }));
     assert.strictEqual(work(), work());
+    // the same where nothing is machine code
+    if (again) assert.strictEqual(require('node:child_process').execFileSync(process.execPath, [__filename, 'again'], { encoding: 'utf8', env: { ...process.env, BODE_JIT: 'off' } }), 'ok\n');
     console.log('ok');
   }, 2500);
 }, 10);

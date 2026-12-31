@@ -79,10 +79,18 @@ pub struct Heap {
     /// When it was over by the clock of the system, and how much time of the thread it took, in ns (`Vm.may_rest`).
     ended: u64 = 0
     took: u64 = 0
-    /// The program sleeps while the running one is at work: everything that is dead is freed now.
-    resting: bool = false
-    /// `rounds` after the last time.
+    /// `rounds` after the last time that the program was at rest; and whether not all was given back then.
     rested: u64 = 0
+    unfreed: bool = false
+    /// The running collection stops marking when somebody waits (`Vm.asked`): when one of these files can be read, or it is `ask_until`, in ns, if that is not 0. And it did.
+    yields: bool = false
+    gave_up: bool = false
+    asks: Vec<PollFd> = []
+    ask_until: u64 = 0
+    /// Where the `Vm` has the address of the object table, counted from `vm.jit.words`; 0 while nobody has asked, -1 if that cannot be found (`Vm.objs_address`).
+    table: i32 = 0
+    /// BODE_GC=rest: the program is at rest whenever it sleeps, and somebody seems to come at any moment. How often it was asked, if not 0.
+    naps: u64 = 0
     /// What the last count of the bytes in use found in lists, maps and texts, and when that was (`Vm.heap_used_about`).
     sized: Sized = Sized {}
     /// A program asked for the running collection: only what it can reach lives on (`Vm.pin_objects`).
@@ -571,9 +579,13 @@ priv fn Vm.texts_swept(mut vm: Vm) needs { Io } {
 
 // ---------------------------------------------------------------- at rest
 
-/// A program that waits so long, in ms, is at rest; one with a large heap when it waits for this many times as long as its last collection took, since who comes meanwhile waits for that.
+/// A program that waits so long, in ms, is at rest; one with a large heap when it waits for this many times as long as its last collection took: if somebody
+/// comes before all is marked, that was for nothing.
 const REST_AFTER: i64 = 1000
 const REST_TIMES: u64 = 20
+/// So many strings and groups of objects are seen to until it looks whether somebody waits: 0.1 to 1 ms.
+pub const REST_TEXTS: u64 = 20000
+const REST_GROUPS: u64 = 256
 /// Fewer allocations than this are not worth a collection then, nor less than a part in so many of what lives.
 const REST_LEAST: u64 = 20000
 const REST_SHARE: u64 = 4
@@ -587,42 +599,84 @@ const PAGES_LEAST: u64 = 0x8000
 @inline
 pub fn Vm.rest_after(vm: Vm) -> i64 { std.num.max(REST_AFTER, (vm.heap.took / 1000000 * REST_TIMES).to_i64()) }
 
-/// Whether so much was made since the last time that the memory of the dead is worth a collection while the program sleeps.
+/// Whether so much was made since the last time that the memory of the dead is worth a collection while the program sleeps, or not all of it was given back then.
 @inline
-pub fn Vm.may_rest(vm: Vm) -> bool { vm.heap.rounds != vm.heap.rested || (vm.allocs >= REST_LEAST && vm.allocs >= vm.heap.lived / REST_SHARE) }
+pub fn Vm.may_rest(vm: Vm) -> bool { vm.heap.unfreed || vm.rest_marks() || vm.heap.naps != 0 }
+@inline
+priv fn Vm.rest_marks(vm: Vm) -> bool { vm.heap.rounds != vm.heap.rested || (vm.allocs >= REST_LEAST && vm.allocs >= vm.heap.lived / REST_SHARE) }
 
 /// Whether it is time for that although the program never sleeps for long: it does little, so that the next collection is far away.
 pub fn Vm.is_quiet(vm: Vm) -> bool needs { Io } {
+    if vm.heap.naps != 0 { return true }
     if vm.heap.ended == 0 { return false }
     let since = std.perf.now_ns() - vm.heap.ended
     since >= QUIET_AFTER && vm.heap.took * QUIET_COST < since && (thread_ns() - vm.heap.last_end) * QUIET_WORK < since
 }
 
-/// The program sleeps: what is dead is freed, and the system gets the memory back that nobody uses. (Otherwise a server keeps what a burst of requests took until the next one.)
-@inline(never)
-pub fn Vm.rest(mut vm: Vm) needs { Io } {
-    vm.heap.resting = true
-    vm.heap.exact = true
-    vm.collect(GC_AUTOMATIC)
-    vm.heap.resting = false
-    vm.heap.rested = vm.heap.rounds
-    let start = vm.gc_clock()
-    vm.jit_drop_blocks()
-    let empty = vm.release_pages()
-    let trim = Native.dlsym(0, c"malloc_trim")
-    if trim != 0 { let _ = Native.call1(trim, 0) }
-    if vm.heap.log { write_stderr("gc: at rest: ${empty >> 10} KB of the table of objects are empty; ${vm.gc_clock() - start} us\n") }
+/// Whether what the program sleeps for has come: one of `vm.heap.asks` can be read, or it is time.
+pub fn Vm.asked(mut vm: Vm) -> bool needs { Io } {
+    if vm.heap.naps != 0 { vm.heap.naps += 1; if (vm.heap.naps.wrapping_mul(0x9E3779B97F4A7C15) >> 61) == 0 { return true } }
+    if vm.heap.ask_until != 0 && std.perf.now_ns() >= vm.heap.ask_until { return true }
+    match try Libc.poll(mut vm.heap.asks, 0) { .Ok(n) => n > 0, .Err(_) => true }
 }
 
-/// The pages of the table where nothing lives. The dead have given back what they had, and a place that is all zero is one of those: a plain object without properties
+/// The program sleeps: what is dead is freed, and the system gets the memory back that nobody uses. (Otherwise a server keeps what a burst of requests took until the next one.)
+/// All of it is done in small steps, and as soon as somebody asks for something (`Vm.asked`) the rest of it waits until the program sleeps again. Marking then begins anew.
+@inline(never)
+pub fn Vm.rest(mut vm: Vm) needs { Io } {
+    let start = vm.gc_clock()
+    let left = vm.rest_some()
+    if left && vm.heap.log { write_stderr("gc: somebody waits, rest ended after ${vm.gc_clock() - start} us\n") }
+}
+
+/// Whether it had to stop.
+priv fn Vm.rest_some(mut vm: Vm) -> bool needs { Io } {
+    if vm.rest_marks() || (vm.heap.naps != 0 && !vm.heap.unfreed) {
+        while vm.heap.text_at < vm.heap.text_end { if vm.asked() { return true }; vm.sweep_texts(REST_TEXTS) }
+        vm.heap.exact = true
+        vm.heap.yields = true
+        vm.collect(GC_AUTOMATIC)
+        if vm.heap.gave_up { vm.heap.gave_up = false; return true }
+        vm.heap.rested = vm.heap.rounds
+        vm.heap.unfreed = true
+    }
+    let start = vm.gc_clock()
+    // (allocation has gone through the groups before this one since)
+    let next = vm.jit.words[WORDS_GROUP].wrapping_add(GROUP) / GROUP
+    while vm.heap.ahead > next {
+        if vm.asked() { return true }
+        let from = std.num.max(vm.heap.ahead.saturating_sub(REST_GROUPS), next)
+        vm.release_groups(from, vm.heap.ahead)
+        vm.heap.ahead = from
+    }
+    while vm.heap.text_at < vm.heap.text_end { if vm.asked() { return true }; vm.sweep_texts(REST_TEXTS) }
+    vm.cool_maps()
+    vm.jit_drop_blocks()
+    let freed = vm.gc_clock()
+    let (g, empty) = (next, 0u64)
+    while g < vm.heap.marks.len() {
+        if vm.asked() { return true }
+        empty += vm.release_pages(g, std.num.min(g + REST_GROUPS, vm.heap.marks.len()))
+        g += REST_GROUPS
+    }
+    let cut = vm.gc_clock()
+    if vm.asked() { return true }
+    let trim = Native.dlsym(0, c"malloc_trim")
+    if trim != 0 { let _ = Native.call1(trim, 0) }
+    vm.heap.unfreed = false
+    if vm.heap.log { write_stderr("gc: at rest: ${empty >> 10} KB of the table of objects are empty; freed ${freed - start}, pages ${cut - freed}, malloc ${vm.gc_clock() - cut} us\n") }
+    false
+}
+
+/// The pages of these groups where nothing lives. The dead have given back what they had, and a place that is all zero is one of those: a plain object without properties
 /// that nobody refers to. How many bytes there were.
-priv fn Vm.release_pages(mut vm: Vm) -> u64 needs { Io } {
-    let l = vm.jit.layout
-    if l.packed == 0 || vm.heap.overwrite { return 0 }
-    let table = peek64((Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + l.v_objs.to_i64()).cast_unsigned())
+priv fn Vm.release_pages(mut vm: Vm, from: u64, to: u64) -> u64 needs { Io } {
+    if vm.heap.overwrite { return 0 }
+    let table = vm.objs_address()
+    if table == 0 { return 0 }
     // (what is under the first pages is the library's image)
     let first = ((table + 4095) & ~4095) + vm.pages.lent
-    let (g, n, bytes) = (0u64, std.num.min(vm.heap.marks.len(), vm.objs.len() / GROUP), 0u64)
+    let (g, n, bytes) = (from, std.num.min(to, vm.objs.len() / GROUP), 0u64)
     while g < n {
         if vm.heap.marks[g] != 0 { g += 1; continue }
         let from = g
@@ -635,6 +689,17 @@ priv fn Vm.release_pages(mut vm: Vm) -> u64 needs { Io } {
         bytes += end - at
     }
     bytes
+}
+
+/// Where the table of objects is, or 0 if a place in it that is all zero would not be free. What machine code knows of the engine's data tells that. Where there is no machine
+/// code, or none yet, only this is looked up (a tenth of a millisecond, once).
+priv fn Vm.objs_address(mut vm: Vm) -> u64 needs { Io } {
+    if vm.heap.table == 0 {
+        let l = if vm.jit.ready { vm.jit.layout } else { vm.jit_layout() ?? JitLayout {} }
+        vm.heap.table = if l.packed == 0 { -1 } else { l.v_objs }
+    }
+    if vm.heap.table == -1 { return 0 }
+    peek64((Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + vm.heap.table.to_i64()).cast_unsigned())
 }
 
 // ---------------------------------------------------------------- for others

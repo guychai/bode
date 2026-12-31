@@ -96,6 +96,8 @@ pub struct RxRoom {
     /// Searches that wait outside of machine code, which has to stay until they go on.
     busy: u64 = 0
     off: bool = false
+    /// For tests: alternations go by tables even where that does not pay.
+    tables: bool = false
     words: Vec<u64> = []
     stack: Vec<u64> = []
     /// For the code that enters patterns from machine code (jit_rx.blood), RX_ROW words by program: the address of its code, or 0, and what is to be known of it.
@@ -158,9 +160,13 @@ priv const RC_STAR: u8 = 3
 /// Puts a slot back.
 priv const RC_SLOT: u8 = 4
 priv const RC_PAUSE: u8 = 5
+// Of jit_rx_ahead.blood: the next way of an alternation, a look at units near the end of the text, and at one from 128 on.
+pub const RC_WAYS: u8 = 6
+pub const RC_NEAR: u8 = 7
+pub const RC_WIDE: u8 = 8
 
 /// Code that goes behind the rest because it is needed less often.
-priv struct RxLate {
+pub struct RxLate {
     kind: u8
     label: u32
     /// Where to go on, by kind.
@@ -170,8 +176,10 @@ priv struct RxLate {
     set: Vec<u32> = []
 }
 
-priv struct Rc {
+pub struct Rc {
     a: Asm
+    /// `RxRoom.tables`.
+    by_table: bool = false
     /// By instruction: its code, what it takes, and what the ways of a choice, or what comes after a repetition, begin with.
     at: Vec<u32> = []
     taken: Vec<Vec<u32>> = []
@@ -209,6 +217,13 @@ priv struct Rc {
     none: u32 = 0
     unicode: bool = false
     halves: bool = false
+    /// By instruction: how many go there, the alternation in `chains` that begins there, and whether it is a choice of one.
+    comes: Vec<u32> = []
+    chain_at: Vec<u32> = []
+    chained: Vec<bool> = []
+    chains: Vec<RxChain> = []
+    /// Tables of 16 bytes for searches.
+    halves_of: Vec<(Vec<u8>, u32)> = []
 }
 
 @inline
@@ -221,7 +236,7 @@ priv fn unit(by: i32) -> Mem { mem_x(RSI, RDX, 1, by * 2) }
 
 priv fn Rc.is_below(c: Rc, pc: u64, bit: u64) -> bool { (c.below[pc * c.wide + bit / 64] >> (bit % 64).to_u32()) & 1 != 0 }
 priv fn Rc.may_fail_back(c: Rc, pc: u64) -> bool { c.is_below(pc, c.nslots) }
-priv fn Rc.failing(c: Rc, pc: u64) -> u32 { if c.may_fail_back(pc) { c.fail } else { c.next } }
+pub fn Rc.failing(c: Rc, pc: u64) -> u32 { if c.may_fail_back(pc) { c.fail } else { c.next } }
 
 /// Where ways from `pc` on can begin. Gives up after a number of instructions.
 priv fn Rc.firsts(c: Rc, p: RxProg, pc: u64) -> RxFirst {
@@ -300,11 +315,13 @@ priv fn Rc.study(mut c: Rc, p: RxProg, t: RxTables) -> bool {
             c.empties[ins.a.to_u64()] = takes_nothing(p, ins.b.to_u64() + 1, ins.c.to_u64() - 1)
         }
     }
+    c.study_chains(p)
     // which choices are left for later
     for pc in 0..n {
         let ins = p.code[pc]
         match ins.op {
             RO_SPLIT | RO_REP_LOOP => {
+                if c.chained[pc] { continue }
                 let greedy = ins.op == RO_SPLIT || ins.flag & RIF_GREEDY != 0
                 let (x, y) = if ins.op == RO_SPLIT { (ins.a, ins.b) } else if greedy { (ins.b, ins.c) } else { (ins.c, ins.b) }
                 c.one[pc] = c.firsts(p, x.to_u64())
@@ -447,7 +464,7 @@ priv fn Rc.study_below(mut c: Rc, p: RxProg) {
 // ---------------------------------------------------------------- parts
 
 /// Jumps to `to` if (rax is in the set) == `when`; rax is from `bottom` to `top`. Changes r9.
-priv fn Rc.member(mut c: Rc, all: [u32], bottom: u32, top: u32, to: u32, when: bool) {
+pub fn Rc.member(mut c: Rc, all: [u32], bottom: u32, top: u32, to: u32, when: bool) {
     let s = set_intersect(all, [bottom, top])
     let w = when
     if s.len() == 0 { if !w { c.a.jmp(to) }; return }
@@ -535,7 +552,7 @@ priv fn Rc.tree(mut c: Rc, s: [u32], from: u64, to: u64, bottom: u32, top: u32, 
 }
 
 /// Only characters of one unit that is no half of a pair.
-priv fn is_narrow(c: Rc, set: [u32]) -> bool {
+pub fn is_narrow(c: Rc, set: [u32]) -> bool {
     !c.unicode || (set_intersect(set, [0xD800, 0xDFFF]).len() == 0 && set_intersect(set, [0x10000, RX_MAXCP]).len() == 0)
 }
 
@@ -607,7 +624,7 @@ priv fn Rc.take(mut c: Rc, set: [u32], back: bool, no: u32) {
 }
 
 /// Makes sure that a few entries can be pushed. Changes nothing.
-priv fn Rc.room(mut c: Rc) {
+pub fn Rc.room(mut c: Rc) {
     let l = c.a.label()
     let back = c.a.label()
     c.a.cmp_m(R8, word(RW_LIMIT))
@@ -617,7 +634,7 @@ priv fn Rc.room(mut c: Rc) {
 }
 
 /// Pushes the address of `to` after `n` words that were written there. Changes rax.
-priv fn Rc.push_way(mut c: Rc, n: i32, to: u32) {
+pub fn Rc.push_way(mut c: Rc, n: i32, to: u32) {
     c.a.address(RAX, to)
     c.a.store64(mem(R8, n * 8), RAX)
     c.a.add_i(R8, n * 8 + 8)
@@ -650,7 +667,7 @@ priv fn Rc.burn(mut c: Rc, from: Mem, down: bool) {
 }
 
 /// 16 bytes of a unit.
-priv fn Rc.splat(mut c: Rc, u: u32) -> u32 {
+pub fn Rc.splat(mut c: Rc, u: u32) -> u32 {
     for (v, l) in c.splats { if v == u { return l } }
     let l = c.a.label()
     c.splats.push((u, l))
@@ -995,32 +1012,17 @@ priv fn Rc.run_from(c: Rc, p: RxProg, pc: u64) -> u64 {
 priv fn Rc.instruction(mut c: Rc, p: RxProg, pc: u64, help: u64) -> u64 {
     let ins = p.code[pc]
     let no = c.failing(pc)
+    if ins.op == RO_CHAR || ins.op == RO_SET || ins.op == RO_STAR {
+        let (n, sets) = c.row_from(p, pc)
+        if sets.len() > 1 { c.take_row(sets, no); return pc + n }
+    }
     match ins.op {
         RO_CHAR | RO_SET => {
-            let run = c.run_from(p, pc)
-            if run > 1 {
-                c.a.lea(RAX, mem(RDX, run.to_i32()))
-                c.a.cmp(RAX, RCX)
-                c.a.jcc(CC_A, no)
-                let i: u64 = 0
-                while i < run {
-                    let left = run - i
-                    let v: u64 = 0
-                    let k: u64 = if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-                    for j in 0..k { v = v | (c.taken[pc + i + j][0].to_u64() << (16 * j).to_u32()) }
-                    if k == 4 { c.a.imm(RAX, v.cast_signed()); c.a.cmp_m(RAX, unit(i.to_i32())) }
-                    else if k == 2 { c.a.cmp32_mi(unit(i.to_i32()), v.to_u32().cast_signed()) }
-                    else { c.a.load16(RAX, unit(i.to_i32())); c.a.cmp32_i(RAX, v.to_i32()) }
-                    c.a.jcc(CC_NE, no)
-                    i += k
-                }
-                c.a.add_i(RDX, run.to_i32())
-                return pc + run
-            }
             let set = c.taken[pc].clone()
             c.take(set.view_of(), ins.flag & RIF_BACK != 0, no)
         },
-        RO_SPLIT => c.choice(pc, ins.a, ins.b),
+        // (choices of an alternation after the first one are no code of their own)
+        RO_SPLIT => if c.chain_at[pc] != NONE { c.dispatch(pc) } else if !c.chained[pc] { c.choice(pc, ins.a, ins.b) },
         RO_JMP => c.go(pc, ins.a),
         RO_SAVE => {
             c.keep(pc, ins.a.to_u64())
@@ -1245,6 +1247,9 @@ priv fn Rc.make_late(mut c: Rc, p: RxProg, grow: u64, pause: u64) {
                 c.a.jmp(c.pop)
             },
             RC_PAUSE => { c.a.call_to(pause); c.a.jmp(l.x) },
+            RC_WAYS => c.next_way(l.x.to_u64()),
+            RC_NEAR => c.look_near(l.x.to_u64(), l.y),
+            RC_WIDE => { c.a.imm(RAX, 128); c.a.jmp(l.x) },
             _ => {
                 let pc = l.x.to_u64()
                 let ins = p.code[pc]
@@ -1257,7 +1262,7 @@ priv fn Rc.make_late(mut c: Rc, p: RxProg, grow: u64, pause: u64) {
 
 /// Machine code for a program that goes to `base`: its bytes, the distance to its entry and how many slots it has. No bytes if it is not for that.
 priv fn rx_translate(p: RxProg, t: RxTables, room: RxRoom, base: u64) -> (Vec<u8>, u32) {
-    let c = Rc { a: Asm.at(base) }
+    let c = Rc { a: Asm.at(base), by_table: room.tables }
     if !c.study(p, t) { return ([], 0) }
     let n = p.code.len()
     for _ in 0..n + 1 { c.at.push(c.a.label()) }
@@ -1284,12 +1289,24 @@ priv fn rx_translate(p: RxProg, t: RxTables, room: RxRoom, base: u64) -> (Vec<u8
     if anchored { c.a.test(RDX, RDX); c.a.jcc(CC_NE, c.none) } else {
         c.a.cmp64_mi(word(RW_STICKY), 0)
         c.a.jcc(CC_NE, attempt)
+        // what ends with the text begins near its end
+        let far = farthest_start(p)
+        if far != RX_INF {
+            c.a.lea(RAX, mem(RCX, -(far.to_i32())))
+            c.a.cmp(RAX, RDX)
+            c.a.cmov(CC_G, RDX, RAX)
+        }
         // on to a place where a match can start
         c.a.bind(search)
         // the second half of a pair is no place to start: the first one has to be seen, so that both are passed over
         if c.unicode && set_intersect(first.set.view_of(), [0xDC00, 0xDFFF]).len() > 0 { first.set = set_union(first.set.view_of(), [0xD800, 0xDBFF]) }
+        let torn = first.any || set_intersect(first.set.view_of(), [0xD800, 0xDFFF]).len() > 0
+        let (sieve, begins) = c.find_sieve(p, if first.any { 0 } else { few_units(first.set.view_of()).len() }, torn)
+        // (`firsts` gives up earlier)
+        if first.any && !begins.any { first = RxFirst { any: false, end: false, set: first_ranges(begins) } }
+        if sieve.deep > 0 { c.sift(sieve, attempt) }
         if !first.any {
-            let units = few_units(first.set.view_of())
+            let units = if sieve.deep > 0 { [] } else { few_units(first.set.view_of()) }
             if units.len() > 0 {
                 let run = c.run_from(p, q)
                 let ahead: i32 = if units.len() == 1 && run > 1 { run.to_i32() - 1 } else { 0 }
@@ -1365,6 +1382,7 @@ priv fn rx_translate(p: RxProg, t: RxTables, room: RxRoom, base: u64) -> (Vec<u8
         c.a.bind(l)
         for _ in 0..8 { c.a.data((v & 255).to_u8()); c.a.data((v >> 8).to_u8()) }
     }
+    c.write_chains()
     for t in 0..c.tables.len() {
         c.a.bind(c.tables[t])
         for u in 0..256u32 {
@@ -1417,6 +1435,7 @@ priv fn Vm.rx_room(mut vm: Vm) -> bool needs { Io } {
     if vm.rx.room.used > 0 { return true }
     let a = Asm.at(vm.rx.room.base)
     // enter(block, address)
+    vm.rx.room.tables = vm.jit.always
     vm.rx.room.enter = a.here()
     a.enter_c()
     a.mov(RAX, RSI)
@@ -1466,8 +1485,11 @@ priv fn Vm.rx_room(mut vm: Vm) -> bool needs { Io } {
     a.jcc(CC_NE, end)
     a.load64(R9, word(RW_PER))
     a.bind(copy)
-    a.load128(0, mem_x(RDI, R9, 0, (RW_SLOTS * 8).to_i32() - 16))
-    a.store128(mem_x(RBP, R9, 0, -16), 0)
+    // (in halves, as they were written a moment ago: the processor would wait for both)
+    a.load64(RAX, mem_x(RDI, R9, 0, (RW_SLOTS * 8).to_i32() - 16))
+    a.load64(R10, mem_x(RDI, R9, 0, (RW_SLOTS * 8).to_i32() - 8))
+    a.store64(mem_x(RBP, R9, 0, -16), RAX)
+    a.store64(mem_x(RBP, R9, 0, -8), R10)
     a.sub_i(R9, 16)
     a.jcc(CC_NE, copy)
     a.add_m(RBP, word(RW_PER))
@@ -1706,4 +1728,78 @@ priv fn Vm.rx_wait(mut vm: Vm, r: u32, s: u32) needs { Io } fails { Throw } {
     vm.rx.room.stack = move stack
     done?
     vm.rx.room.words[(RW_FUEL / 8).to_u64()] = vm.rx_fuel()
+}
+
+/// Texts of all lengths up to 40 units that begin or end where memory begins or ends: who reads one unit before or behind them ends the program.
+test "patterns read nothing beside a text" {
+    let page: u64 = 4096
+    provide { std.Unsafe } { provide { Stack } { provide { Libc } { provide { Native } {
+        // no access, the text, no access, code
+        let base = Libc.mmap_at(0, page * 68, 0, 0x4022, -1, 0)
+        assert base != 0xFFFFFFFFFFFFFFFF
+        assert Native.mprotect(base + page, page, 3) == 0
+        let code_at = base + page * 3
+        assert Native.mprotect(code_at, page * 65, 3) == 0
+        let a = Asm.at(code_at)
+        a.mov(R9, RSI)
+        a.load64(RSI, word(RW_INPUT))
+        a.load64(RCX, word(RW_LEN))
+        a.load64(RDX, word(RW_POS))
+        a.load64(R8, word(RW_STACK))
+        a.load64(R11, word(RW_FUEL))
+        a.call_reg(R9)
+        a.ret()
+        let lost = a.here()
+        a.imm(RAX, 99)
+        a.ret()
+        assert a.finish()
+        let _ = Native.copy_in(code_at, a.code, a.code.len())
+        let room = RxRoom { grow: lost, pause: lost, backref: lost, tables: true }
+        let sources: [str] = ["one|two|three|four", "\\b(?:one|two|three|four|five|six|on|t)\\b", "(one)|(two)|(three)|([a-z]+)|(\\s)", "on(?=e)", "three", "[oO][nN][eE] [tT]", "e\\s*$",
+            "\\.[jt]s$", "(?:one|three)$", "\\s+$", "[a-z]{3}", "(\\w+) (\\w+)", "\\bt", "\\w\\b.", ".*?e", "[^o]+", "ee\\b", "(?<=o)n", "(?<!t)h?re*", "^(?:one|two|three|four)", "[\\u2028x]", "o|t|f|\\u00e9"]
+        let pieces: [str] = ["one", "two", "three", "four", " ", ".", "js", ".ts", "ONE", "on", "e", "t", "x"]
+        let seed: u64 = 7
+        let words: Vec<u64> = Vec.filled(400, 0u64)
+        let stack: Vec<u64> = Vec.filled(4096, 0u64)
+        for source in sources {
+            let pattern: Vec<u16> = []
+            let bytes: [u8] = source
+            for b in bytes { pattern.push(b.to_u16()) }
+            let t = RxTables {}
+            let p = match try rx_compile(pattern.view_of(), 0, t, 0) { .Ok(p) => p, .Err(_) => { assert false; continue } }
+            let at = code_at + page
+            let (code, _) = rx_translate(p, t, room, at)
+            assert code.len() > 0 && code.len() < page * 64
+            assert Native.mprotect(code_at, page * 65, 3) == 0
+            let _ = Native.copy_in(at, code, code.len())
+            assert Native.mprotect(code_at, page * 65, 5) == 0
+            for round in 0..41 * 12u64 {
+                let len = round % 41
+                let text: Vec<u16> = []
+                while text.len() < len {
+                    seed = (seed * 1103515245 + 12345) % 0x80000000
+                    let piece: [u8] = pieces[(seed >> 8) % pieces.len()]
+                    for b in piece { if text.len() < len { text.push(b.to_u16()) } }
+                }
+                let m = RxMatcher {}
+                let found = rx_search(p, t, text.view_of(), 0, false, mut m)
+                for place in [base + page, base + page * 2 - len * 2] {
+                    if len > 0 { let _ = Native.copy_units_in(place, text, len * 2) }
+                    words[(RW_INPUT / 8).to_u64()] = place
+                    words[(RW_LEN / 8).to_u64()] = len
+                    words[(RW_POS / 8).to_u64()] = 0
+                    words[(RW_STICKY / 8).to_u64()] = 0
+                    words[(RW_FUEL / 8).to_u64()] = 1 << 60
+                    let entries = Native.words_at(mut stack, 0, 0)
+                    words[(RW_STACK / 8).to_u64()] = entries
+                    words[(RW_LIMIT / 8).to_u64()] = entries + (stack.len() - RX_SPARE) * 8
+                    let block = Native.words_at(mut words, 0, 0)
+                    let status = Native.call2(code_at, block, at)
+                    assert status == (if found { RS_FOUND } else { RS_NONE })
+                    if found { for i in 0..m.caps.len() { assert words[RW_SLOTS + i].cast_signed() == m.caps[i] } }
+                }
+            }
+        }
+        let _ = Libc.munmap_at(base, page * 68)
+    } } } }
 }
