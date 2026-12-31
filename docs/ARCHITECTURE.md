@@ -221,7 +221,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   wait, `never` none; the suites have to pass with both.
   The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
   parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
-  still finds its tree. What the
+  still finds its tree. The compiler of a script in which nothing was parsed since the last collection also gives up what finds names in it (`Compiler.rest`), and makes it anew when it is needed
+  (`StrPool.find_again`). What the
   body needs from around it has to be in `FuncNode` (`note_body`). A function whose parameters hold functions or classes does not wait, and neither
   does one that takes names for traces from around it. Programs in TypeScript, whose text changes after parsing, keep their trees; `BODE_DEFER=keep` does it for all.
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
@@ -417,11 +418,15 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 ### The limit of the heap
 
 `--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
-group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
+group allows counts, `lib/internal/memory_limits.js`, and there it is three quarters, since objects are larger than in V8) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
 `ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
+If a container (a control group) limits it, the system ends a program that is over that without a word. So after each collection bode asks how much the process has (`Vm.own_bytes`), and makes the next one
+due earlier if need be (`Vm.pace_to_group`): new objects may take the places of all that is dead, and garbage beyond that half of what is left up to 15/16 of the limit. Large TypeScript takes 480 MB
+without a limit and runs in a container of 370. It did so before, too, when the limit of the heap was half of the container and nobody looked at the process, but with 11 % more CPU time (5 % with 400 MB, none from
+450 on); and a program with 60 MB of living objects gave up in one of 130 MB, where Node runs in 115 (`tests/root/limited.js`).
 
 - **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of 20 elements
   and more (`BIG_LIST`), tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
@@ -429,6 +434,14 @@ If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may 
 - There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
 - `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
   notes into performance entries, `v8.GCProfiler` and trace events.
+
+### At rest
+
+A server that has done its work, or a program that waits for a second, holds the garbage since the last collection, and the places of all the garbage before: nothing asks for a collection when nothing is
+allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took: a request that comes meanwhile waits), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
+the last rest. It frees all that is dead at once instead of when its place is taken, drops the lists of blocks that machine code keeps, gives pages of the object table on which nothing lives back to the
+system (`release_pages`; never those of the library's image, which other threads share), and then what `malloc` has free. A small server that had 35 MB of its own has 14 after that, for 9 ms once; those of
+`tools/bench/memory.mjs` have a fifth to a third less.
 
 ### Large pages
 
@@ -1383,8 +1396,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 - **Without a client nothing is slower.** The interpreter's loop has no check for the debugger. `exec_debug` in
   `src/debug.blood` is a second loop that looks at each instruction before it runs. What leads there is `Op.Trap`,
   which is put over an instruction of `vm.code`: at a breakpoint, or, for a step, where the frames on the stack go on.
-  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes in tables beside the code of
-  programs; it adds no instructions.
+  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes beside the code of
+  programs, as packed bytes (`Notes`), since hardly anybody ever asks; it adds no instructions.
 - **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
   `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
   into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
@@ -2344,7 +2357,9 @@ children and threads (`last` 2).
   `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
 - **`BODE_HEAP=census`** (`heap_census.blood`) tells what lives at the end, before and after a full collection: objects by kind, their values, texts and code.
 - **`BODE_HEAP=parts`** (`heap_report.blood`) says at the end what the memory of the process went to: objects, properties, texts, tables of keys, syntax trees, records of
-  machine code. *Room* is what the tables have beyond that, most of which was never touched.
+  machine code. *Room* is what the tables have beyond that, most of which was never touched. It begins with what the system says: *own* is what counts for the limit of a container (no files, and machine code once, though it is mapped twice).
+  **`BODE_HEAP=peak`** says the same after each collection that finds 5 % more than ever before, where *dead* is what that collection is about to free.
+- **`tools/bench/memory.mjs`** measures programs and servers from outside: the most memory and that at the end, or ten seconds after a burst.
 - **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
 
 ## Testing
