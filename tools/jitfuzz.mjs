@@ -198,12 +198,11 @@ class Maker {
     const r = this.r, kinds = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'Uint8Array', 'Float16Array'];
     const at = () => r.of(['i', 'i', 'i', 'i - 1', 'i + 1', 'v.length', 'v.length - 1', '-1', 'i / 2', 'i * 2', '-i', '~i', 'i & 7', '"" + i', 'i + 0.5', 'NaN']), num = () => r.of(['i', 'i * 77', '-i', 'i / 3', 'x', '2 ** 31 + i', 't', 'v[i]', 'NaN']);
     const use = () => r.of([() => `t = (t * 3 + (v[${at()}] | 0)) | 0;`, () => `if (v[${at()}] === undefined) gone++;`, () => `u = v[${at()}]; if (u !== undefined) t = (t + u) | 0;`, () => `v[${at()}] = ${num()};`, () => `gone += +(${at()} in v);`, () => `t ^= (v[${at()}] ?? ${r.int(9)}) + (v[${at()}] ?? 1);`, () => `v[${at()}] = v[${at()}];`, () => `sum += v[${at()}];`, () => `if (v[${at()}] > v[${at()}]) gone--;`,
-      () => `if (i === ${r.int(12)} && j % 13 === 12) resize(${r.of([0, 9, 24, 40])});`, () => `if (i === 3 && j % 17 === 16) resize(24);`])();
+      () => `if (i === ${r.int(12)} && j % 13 === 12) { room.resize(${r.of([0, 9, 24, 40])}); }`, () => `if (i === 3 && j % 17 === 16) room.resize(24);`])();
+    // (no two kinds see a NaN of each other: which bits it has is up to the engine)
+    const buffer = (k) => (k.startsWith('Float') ? `(apart.${k} ??= new ArrayBuffer(24, { maxByteLength: 40 }))` : 'room');
     const views = r.chance(0.4) ? [r.of(kinds)] : Array.from({ length: 2 + r.int(4) }, () => r.of(kinds));
-    // (each kind of floats has bytes of its own: which of the many NaNs `undefined` becomes there is open, and V8 has one for that alone, which integers on the same bytes would show)
-    const bytes = (k) => (k.startsWith('Float') ? `far.${k}` : 'room');
-    return `${pad}{ const buffer = () => new ArrayBuffer(24, { maxByteLength: 40 }), room = buffer(), far = { Float16Array: buffer(), Float32Array: buffer(), Float64Array: buffer() }, resize = (n) => { room.resize(n); for (const b of Object.values(far)) b.resize(n & ~7); };\n`
-      + `${pad}  const views = [${views.map((k) => r.of([`new ${k}(${r.of([0, 5, 8, 16])}).fill(${r.int(300) - 90})`, `new ${k}(${bytes(k)}, 8, 1)`, `new ${k}(${bytes(k)})`, `${k}.from([1.5, -2, 300, 7e9])`])).join(', ')}${r.of(['', '', ', [1, , 3]', ', "text"', ', { 1: 5, "-1": 6 }'])}];\n`
+    return `${pad}{ const room = new ArrayBuffer(24, { maxByteLength: 40 }), apart = {}, views = [${views.map((k) => r.of([`new ${k}(${r.of([0, 5, 8, 16])}).fill(${r.int(300) - 90})`, `new ${k}(${buffer(k)}, 8, 1)`, `new ${k}(${buffer(k)})`, `${k}.from([1.5, -2, 300, 7e9])`])).join(', ')}${r.of(['', '', ', [1, , 3]', ', "text"', ', { 1: 5, "-1": 6 }'])}];\n`
       + `${pad}  const go = (v, j) => { let t = 0, u, gone = 0, sum = 0; try { for (let i = ${r.of(['0', '0', '-2'])}; i < ${r.of(['v.length + 2', 'v.length + 1', '12', 'v.length'])}; i++) { ${Array.from({ length: 1 + r.int(4) }, use).join(' ')} } } catch (e) { gone = e.name; } return [t, String(u), gone, sum]; };\n`
       + `${pad}  for (let j = 0; j < ${r.of([40, 120, 400])}; j++) { const v = views[j % views.length], a = go(v, j); if (j % 19 < 2) log(a.join(), typeof v === "object" ? Object.values(v).join() : v); } }\n`;
   }
