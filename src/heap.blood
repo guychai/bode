@@ -71,9 +71,18 @@ pub struct Heap {
     rounds: u64 = 0
     /// How many objects the last one left, and when it was over, by the clock of the thread.
     lived: u64 = 0
+    /// How many allocations there had been before it.
+    since: u64 = 0
     last_end: u64 = 0
     /// The last one was due since large blocks were made (`Vm.large_waits`).
     new_large: bool = false
+    /// When it was over by the clock of the system, and how much time of the thread it took, in ns (`Vm.may_rest`).
+    ended: u64 = 0
+    took: u64 = 0
+    /// The program sleeps while the running one is at work: everything that is dead is freed now.
+    resting: bool = false
+    /// `rounds` after the last time.
+    rested: u64 = 0
     /// What the last count of the bytes in use found in lists, maps and texts, and when that was (`Vm.heap_used_about`).
     sized: Sized = Sized {}
     /// A program asked for the running collection: only what it can reach lives on (`Vm.pin_objects`).
@@ -84,6 +93,9 @@ pub struct Heap {
     log: bool = false
     stops: u64 = 0
     longest: u64 = 0
+    /// BODE_HEAP=peak: the most memory that a collection found so far, in KB.
+    peaks: bool = false
+    peak: u64 = 0
 }
 
 /// The part of the bytes in use that takes a look at every object and text, and where the program stood: collections and 1, or 0 before the first count, objects, texts, and what else was allocated.
@@ -555,6 +567,74 @@ priv fn Vm.texts_swept(mut vm: Vm) needs { Io } {
     }
     vm.heap.bufs.clear()
     vm.heap.text_bytes = units * 2
+}
+
+// ---------------------------------------------------------------- at rest
+
+/// A program that waits so long, in ms, is at rest; one with a large heap when it waits for this many times as long as its last collection took, since who comes meanwhile waits for that.
+const REST_AFTER: i64 = 1000
+const REST_TIMES: u64 = 20
+/// Fewer allocations than this are not worth a collection then, nor less than a part in so many of what lives.
+const REST_LEAST: u64 = 20000
+const REST_SHARE: u64 = 4
+/// One that is called up all the time, but does next to nothing, is so after this many ns, if it worked for less than one part in so many of them and the last collection for one in so many.
+const QUIET_AFTER: u64 = 10000000000
+const QUIET_WORK: u64 = 20
+const QUIET_COST: u64 = 200
+/// Fewer bytes in a row are not given back.
+const PAGES_LEAST: u64 = 0x8000
+
+@inline
+pub fn Vm.rest_after(vm: Vm) -> i64 { std.num.max(REST_AFTER, (vm.heap.took / 1000000 * REST_TIMES).to_i64()) }
+
+/// Whether so much was made since the last time that the memory of the dead is worth a collection while the program sleeps.
+@inline
+pub fn Vm.may_rest(vm: Vm) -> bool { vm.heap.rounds != vm.heap.rested || (vm.allocs >= REST_LEAST && vm.allocs >= vm.heap.lived / REST_SHARE) }
+
+/// Whether it is time for that although the program never sleeps for long: it does little, so that the next collection is far away.
+pub fn Vm.is_quiet(vm: Vm) -> bool needs { Io } {
+    if vm.heap.ended == 0 { return false }
+    let since = std.perf.now_ns() - vm.heap.ended
+    since >= QUIET_AFTER && vm.heap.took * QUIET_COST < since && (thread_ns() - vm.heap.last_end) * QUIET_WORK < since
+}
+
+/// The program sleeps: what is dead is freed, and the system gets the memory back that nobody uses. (Otherwise a server keeps what a burst of requests took until the next one.)
+@inline(never)
+pub fn Vm.rest(mut vm: Vm) needs { Io } {
+    vm.heap.resting = true
+    vm.heap.exact = true
+    vm.collect(GC_AUTOMATIC)
+    vm.heap.resting = false
+    vm.heap.rested = vm.heap.rounds
+    let start = vm.gc_clock()
+    vm.jit_drop_blocks()
+    let empty = vm.release_pages()
+    let trim = Native.dlsym(0, c"malloc_trim")
+    if trim != 0 { let _ = Native.call1(trim, 0) }
+    if vm.heap.log { write_stderr("gc: at rest: ${empty >> 10} KB of the table of objects are empty; ${vm.gc_clock() - start} us\n") }
+}
+
+/// The pages of the table where nothing lives. The dead have given back what they had, and a place that is all zero is one of those: a plain object without properties
+/// that nobody refers to. How many bytes there were.
+priv fn Vm.release_pages(mut vm: Vm) -> u64 needs { Io } {
+    let l = vm.jit.layout
+    if l.packed == 0 || vm.heap.overwrite { return 0 }
+    let table = peek64((Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + l.v_objs.to_i64()).cast_unsigned())
+    // (what is under the first pages is the library's image)
+    let first = ((table + 4095) & ~4095) + vm.pages.lent
+    let (g, n, bytes) = (0u64, std.num.min(vm.heap.marks.len(), vm.objs.len() / GROUP), 0u64)
+    while g < n {
+        if vm.heap.marks[g] != 0 { g += 1; continue }
+        let from = g
+        while g < n && vm.heap.marks[g] == 0 { g += 1 }
+        let at = std.num.max((table + from * GROUP * OBJ_BYTES + 4095) & ~4095, first)
+        let end = (table + g * GROUP * OBJ_BYTES) & ~4095
+        if end < at + PAGES_LEAST { continue }
+        // MADV_DONTNEED
+        let _ = Native.madvise(at, end - at, 4)
+        bytes += end - at
+    }
+    bytes
 }
 
 // ---------------------------------------------------------------- for others
