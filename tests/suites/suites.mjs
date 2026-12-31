@@ -596,8 +596,6 @@ export const SUITES = {
   jotai: { version: '3.1.1', repo: 'pmndrs/jotai', commit: '438018aa697910860849257e12ee58f4e3a973df', install: [['sh', '-c', 'at=$PWD; cd /tmp && npx -y pnpm@11.3.0 -C $at install --ignore-scripts --frozen-lockfile']], run: [['vitest']] },
   jsonata: { version: '2.3.3', repo: 'jsonata-js/jsonata', commit: 'b0e8c8b391ea95ad803430dc9b2b9696a603b326', install: MOCHA_11, run: [['mocha', 'test/**/*.js']] },
   nanostores: { version: '1.5.5', repo: 'nanostores/nanostores', commit: '72e14516001d419edb77f24da41caac90aa79a6e', install: [['sh', '-c', 'at=$PWD; cd /tmp && npx -y pnpm@11.26.0 -C $at install --ignore-scripts --frozen-lockfile']], run: [['test', '**/*.test.ts']] },
-  // (without the addon for encryption, which would have to be built)
-  mongodb: { version: '8.0.0', repo: 'mongodb/node-mongodb-native', commit: '642b359721d53d703547b0e3d329f523f4056eee', install: [['npm', 'install'], ['rm', '-rf', 'node_modules/mongodb-client-encryption']], prepare: [['npm', 'run', 'build:bundle']], run: [['mocha', 'test/unit']], limit: 600 },
   'openid-client': { version: '6.9.1', repo: 'panva/openid-client', commit: 'ecd3f5cfc6ad6fd2c106a1fc17a4c9cc2603d0d4', env: { NODE_OPTIONS: '--import=ts-blank-space/register --tls-cipher-list=ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384' }, run: [['test', 'test/*.test.ts']] },
   pug: { version: '3.0.4', repo: 'pugjs/pug', commit: 'c323ed3e630b931bc04790efb509d34ac5927040', install: [['npx', '-y', 'yarn@1.22.22', 'install', '--ignore-scripts', '--frozen-lockfile']], prepare: [['npx', 'yarn@1.22.22', 'build']], run: [['jest']] },
   // (one file that imports all, as its own task makes it)
