@@ -80,7 +80,7 @@ for s,x in zip(S,XS):
         cat[g]+=1; det[g][n0]+=1; continue
     ns=[n0]+[name(w) for w in x if lo<=w<hi]
     # system calls: what lies on the stack is partly old, so only the nearest names say whose they are. The lines that BODE_JIT=map writes do not count
-    if n0.startswith('SYSCALL') or re.search('sem_trywait|alloca_cutoff',n0):
+    if n0.startswith('SYSCALL') or re.search('sem_trywait|alloca_cutoff|MALLOC b48',n0):
         near=' '.join(ns[1:4])
         if 'write_err' in near or 'jit_' in near and 'write' in near: cat['(own)']+=1; continue
         cat['kernel']+=1; det['kernel'][' < '.join(re.sub('_[0-9a-f]{16,}.*','',q) for q in ns[1:3])]+=1; continue
