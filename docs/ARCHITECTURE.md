@@ -675,8 +675,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **What logs show**: programs log sockets, contexts and handles whole. Keys and secrets are therefore in private fields, to which
   no getter of the object leads (`SecureContext`, `TLSWrap`, ECDH and DH), and a handle leads back to its socket by the symbol
   `kOwner` only, or `JSON.stringify(socket)` would go round in circles.
-- **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
-  answers travel over the control channels of workers, and a thread that ends loses its locks.
+- **Web Locks** (`internal/locks.js`, `src/web_locks.blood`): the process has one list of who holds and who wants which lock, under a mutex. Each thread asks for itself; whoever gives a lock
+  back, or ends, hands it on and wakes the loop of the next one, so nobody waits for the main thread.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
   `--experimental-stream-iter`): iterables of batches of chunks. `from.js` makes any input such an
   iterable, `pull.js` runs transforms and `pipeTo`, `push.js` has the queue with its back-pressure
@@ -856,8 +856,10 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
-- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
-  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments, the place of the stack, and the descriptors it opened.
+- **Variables of the environment** (`src/thread_env.blood`). Each engine has a block of them with a mutex; that of the main thread stands for those of the C library, which a thread must
+  never read past the mutex (`Vm.env_var`). With `env: SHARE_ENV` a worker uses the block of its parent, so a change is seen at once, whatever the other thread is doing. `process.env` works on
+  a copy in JavaScript and, only while it is shared, compares the number of changes before each use.
 - **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
   time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
   such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.
@@ -895,7 +897,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | Block of the process, idle threads, their next engine, pools (`thread.blood`, `pool.blood`) | Under its mutex |
   | The library's image | Read-only, and mapped before the first thread starts |
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
-  | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | TZ | Changed under the mutex of the main thread's variables; all read the address of a new text that is never freed |
+  | Variables of the environment (`thread_env.blood`) | The mutex of each block; the last engine that has it frees it |
+  | Who holds and who wants which lock (`web_locks.blood`) | One mutex for all, as for channels (`locks_end`) |
   | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
   | Who listens to which channel, and the inboxes (`broadcast.blood`) | One mutex for all. An engine leaves the list before its inbox is freed (`hub_end`) |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
@@ -903,8 +907,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
   | The event counter in `mirror` and `ids`, the word of `terminate()` | Shared memory with one writer, or `Atomics` |
 
-  Of the C library's functions that work on the whole process: `setenv`, `unsetenv`, `tzset`, `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. A worker never calls
-  `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
+  Of the C library's functions that work on the whole process: `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. `setenv`, `unsetenv`, `tzset` and `getenv`
+  need the mutex of the main thread's variables (`Vm.env_bytes`, `Vm.env_change`). A worker calls nothing else that reads them (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
   without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
 
   What is made for all at first use (the block and the libraries of addons) is made with the lock held from the look to the end. ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
@@ -1227,7 +1231,8 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   the same results. `Intl.DateTimeFormat` in Node.js uses ICU's own astronomy for Chinese and Korean dates, which gives
   other days than its Temporal for some dates, mostly far away; here both use Temporal's, as test262 wants.
 - **Strings:** V8 takes text after the brackets of a month and day or a year and month (`0127[UTC]x`), and refuses times
-  with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
+  with an offset that begin like a month (`0809+05`). It takes any last character in the name of a zone, where only the zone of the text is not needed (`[Asia/Calcutta ]`, `[A/]`), a digit after its `/`,
+  and refuses notes whose key or value has a single character (`[x=yy]`). A duration may have a part twice there (`P1Y2M3M`). We follow the standard. Error messages are V8's, also for the texts that only bode refuses.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
 `lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`, of which only those that changed are compiled again.
@@ -1667,6 +1672,8 @@ CPU time, one large file loads in half of the time, and what then runs for long 
   that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
 - **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
   is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is not V8's format.** `bytenode`, which ships programs as the cached data of V8 without their text, writes into the head of such data at places that it knows, and so does not work: bode's needs the text,
+  for functions that nobody had called yet and for `toString`.
 - **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
   only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
   read and write the same ones at the same time.
@@ -2087,6 +2094,8 @@ bits in a floating point register; `store_cell` writes one, `unpack_value` and `
 
 **One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
 (typed arrays, `DataView`, messages, addons, `node:ffi`, WebAssembly) and through `Jc.one_nan` in machine code. A new source of doubles has to do the same: without it a program can make up references.
+So the bytes of a NaN that a program writes into a buffer and reads as something else can differ from Node's, where they depend on how the NaN was made: `undefined` as a number has a sign there, `0 / 0` in a
+constant has none, `5 % 0` has one again. The standard leaves them open; `tools/apifuzz.mjs` finds it now and then.
 
 **Values on the stack** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).
