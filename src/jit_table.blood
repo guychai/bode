@@ -3,13 +3,16 @@
 /// An instruction that has met several shapes stops checking for each of them. It asks one table that all share, `vm.jit.places`:
 /// by shape and name it tells where the property is, on which prototype, that there is none, or for an assignment what shape
 /// the object gets with it. What is not there is done by the interpreter, and entered then (`jit_enter_place`). The table is only a
-/// cache: each place holds one entry, and the last one wins.
+/// cache: an entry is at its place or at the next one, and what is found again without the interpreter goes first (`jit_place_for`).
 ///
 /// An entry is four words: shape and name (with NAME_SET for assignments); holder and PL_*; distance of the value from the start of
 /// the object, or with BESIDE added from that of its `elems`, and `vm.epoch`; the shape after adding.
 namespace bode
 
 const PLACES: u64 = 4096
+/// Bytes of an entry, and what one begins with that is empty.
+const PLACE_SIZE: i32 = 32
+const NO_PLACE: u64 = 0xFFFFFFFFFFFFFFFF
 /// Marks names in entries for assignments; atoms never have so high a number.
 const NAME_SET: u32 = 0x80000000
 /// Marks names that are numbers.
@@ -137,8 +140,18 @@ pub fn Vm.has_typed_length(mut vm: Vm, o: u32) -> bool needs { Units } {
 /// Empties the table. Its memory stays where it is: machine code knows the address.
 pub fn Vm.jit_clear_places(mut vm: Vm) {
     vm.jit.words[WORDS_ARRAY.to_u64()] = NO_ARRAY
-    if vm.jit.places.len() == 0 { vm.jit.places = Vec.filled(PLACES * 4, 0xFFFFFFFFFFFFFFFFu64); return }
-    for i in 0..PLACES { vm.jit.places[i * 4] = 0xFFFFFFFFFFFFFFFF }
+    if vm.jit.places.len() == 0 { vm.jit.places = Vec.filled((PLACES + 1) * 4, NO_PLACE); return }
+    for i in 0..PLACES + 1 { vm.jit.places[i * 4] = NO_PLACE }
+}
+
+/// Where the entry `key` is to be, whose place is `i`: there or behind it. Two that have the same place would otherwise throw each other out for good, as Number.prototype and
+/// Boolean.prototype did with every name.
+priv fn Vm.jit_place_for(vm: Vm, i: u64, key: u64) -> u64 {
+    let j = i + 4
+    for at in [i, j] { if vm.jit.places[at] == key { return at } }
+    for at in [i, j] { if vm.jit.places[at] == NO_PLACE { return at } }
+    // (what an object has itself is found again by a search)
+    if vm.jit.places[i + 1] >> 32 == PL_OWN.to_u64() || vm.jit.places[i + 2] >> 32 != vm.epoch.to_u64() { i } else { j }
 }
 
 /// Notes where property `a` of `v`, a name for the table, is, or for `sets` goes. False if that is nothing for the table.
@@ -214,7 +227,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if (kind == PL_OWN || kind == PL_OWN_YET) && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
     if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER) { holder = home.to_u32() }
     let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if (kind == PL_OWN || kind == PL_OWN_YET) || kind == PL_LIST { home } else { 0 })
-    let i = place_of(shape, name)
+    let i = vm.jit_place_for(place_of(shape, name), shape.to_u64() | (name.to_u64() << 32))
     vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
     vm.jit.places[i + 1] = holder.to_u64() | (kind.to_u64() << 32)
     vm.jit.places[i + 2] = place | (vm.epoch.to_u64() << 32)
@@ -809,8 +822,9 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     a.imm(RSI, table.cast_signed())
     a.add(RDX, RSI)
     a.cmp_m(RCX, mem(RDX, 0))
-    let search = a.label()
+    let (search, hit) = (a.label(), a.label())
     a.jcc(CC_NE, search)
+    a.bind(hit)
     a.cmp32_mi(mem(RDX, 12), PL_OWN.to_i32())
     a.jcc(CC_NE, other)
     a.load32(RDX, mem(RDX, 16))
@@ -1016,6 +1030,13 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         a.ret()
     }
     a.bind(search)
+    // the entry behind it has what there was no room for
+    let lost = a.label()
+    a.cmp_m(RCX, mem(RDX, PLACE_SIZE))
+    a.jcc(CC_NE, lost)
+    a.add_i(RDX, PLACE_SIZE)
+    a.jmp(hit)
+    a.bind(lost)
     let shaped = a.label()
     a.cmp32_mi(mem(RAX, l.o_shape.to_i32()), NO_SHAPE.to_i32())
     a.jcc(CC_NE, shaped)
@@ -1037,7 +1058,7 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     }
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_NE, miss)
-    if keys && !sets { vm.jit_shared_enter(mut a) }
+    if !sets { vm.jit_shared_enter(mut a) }
     if sets { vm.jit_shared_search(mut a, LOOK_SET) } else { a.pop(RSI); a.jmp_to(vm.jit.look_up) }
     a.bind(miss)
     a.store64_i(mem(R15, WORDS_GETTER * 8), 0)
@@ -1163,8 +1184,24 @@ priv fn Vm.jit_shared_enter(vm: Vm, mut a: Asm) {
     a.load8(RDI, mem_x(RDI, RSI, 0, 0))
     a.and32_i(RDI, F_ACCESSOR.to_i32())
     a.jcc(CC_NE, back)
-    // as `Vm.jit_enter_place` does for PL_OWN
+    // as `Vm.jit_enter_place` does for PL_OWN. It takes the place of nothing that only the interpreter finds
     a.pop(RDI)
+    let (free, second) = (a.label(), a.label())
+    for empty in [true, false] {
+        for at in [0, PLACE_SIZE] {
+            if empty { a.cmp64_mi(mem(RDI, at), -1) } else { a.cmp32_mi(mem(RDI, at + 12), PL_OWN.to_i32()) }
+            a.jcc(CC_E, if at == 0 { free } else { second })
+        }
+    }
+    // (nor of what is still true)
+    a.load32(RDX, mem(R15, l.v_epoch))
+    a.cmp32_m(RDX, mem(RDI, 20))
+    a.jcc(CC_NE, free)
+    a.push(RDI)
+    a.jmp(back)
+    a.bind(second)
+    a.add_i(RDI, PLACE_SIZE)
+    a.bind(free)
     a.mov(RDX, RSI)
     a.shl_i(RDX, 3)
     a.add_i(RDX, (BESIDE - NEAR * 8).to_i32())
