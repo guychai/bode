@@ -451,6 +451,8 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   group whose code asked, and a change of the object is a new number for those only. So who watches an object must do so while the realm of its code is at work, and who
   answers from something noted earlier must have found the present number there. Test runners make a context for each file, and these change built-ins of theirs all the time (`Function.prototype.toString`,
   polyfills): with one number for all, each of them outdated the machine code of the runner. `tests/smoke/contexts_change.js`, `worldfuzz --realms` and `jitfuzz --contexts` are about this.
+- **What a context costs.** The built-ins of a context get shapes of their own from the fourth property on (`settle`), as steps in the table that all share would only pile up there; those that are written in
+  JavaScript (`I_JS_BUILTINS`) are compiled once, and each other realm gets a closure of the same function. Whoever adds something to `init_realm` pays for it with each context: count with a tracer, not with a clock.
 - **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do, and what looks for `Symbol.hasInstance`, a tag or a `then` that is not there: then a property whose name nobody
   asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
   all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
@@ -2493,6 +2495,8 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 
 **When to start over.** Code that relies on `vm.epoch` (`JitFun.relies`) is forgotten when it finds that this has advanced; other code stays. A function is never given up for that: after
 `AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
+When a script is gone, the numbers of its functions go to others. A number that machine code of a living script has in it (`vm.jit.known`) is withheld (`vm.jit.withheld`) and not given again until all machine code
+goes; only when `WITHHELD_MOST` wait does it go for that. `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
