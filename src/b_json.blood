@@ -181,6 +181,11 @@ pub struct JsonCache {
     names: Vec<u32> = []
     /// Room to write in.
     out: JsonText = JsonText {}
+    /// The numbers of the shapes in `out.heads` still mean what they did (`Vm.trim_shapes`).
+    known: bool = false
+    /// Empty lists for `json_plain`, with their room.
+    around: Vec<u32> = []
+    tame: Vec<Value> = []
 }
 
 priv const JSON_NAMES: u64 = 256
@@ -650,7 +655,13 @@ priv const JS_WRITTEN: u8 = 1
 priv const JS_OPENED: u8 = 2
 
 priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Value) -> Value needs { Io } fails { Throw } {
-    let st = JsonOut { out: [], gap: [], indent: [], replacer: .Undef, list: [], has_list: false, stack: [], path: [], levels: [], far: Set.new(), most: vm.objs.len() + 1000 }
+    let wasted: u64 = 0
+    if !(replacer is .Obj(_)) && space0 is .Undef | .Null && !vm.is_callable(value) {
+        // as nearly all calls are: for a small value, all the rest here would take longer than its text
+        let r = vm.json_text_of(value, [], mut wasted)?
+        if !(r is .Empty) { return r }
+    }
+    let st = JsonOut { out: [], gap: [], indent: [], replacer: .Undef, list: [], has_list: false, stack: [], path: [], levels: [], far: Set.new(), wasted, most: vm.objs.len() + 1000 }
     if replacer is .Obj(ro) {
         if vm.is_callable(replacer) {
             st.replacer = replacer
@@ -696,15 +707,10 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
         let m = if u.len() > 10 { 10 } else { u.len() }
         for i in 0..m { st.gap.push(u[i]) }
     }
-    if !(vm.is_callable(value)) {
-        let t = std.mem.take(mut vm.json.out)
-        t.n = 0
-        let done = vm.json_try_plain(mut st, mut t, value)
-        let text: Vec<u16> = []
-        if done && t.n <= 16384 { text = t.u[..t.n].to_vec() } else if done { text = std.mem.take(mut t.u); text.truncate(t.n) }
-        if t.u.len() <= 65536 { vm.json.out = t }
-        if done && text.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
-        if done { return vm.new_str(move text) }
+    if wasted == 0 && st.replacer is .Undef && !st.has_list && !vm.is_callable(value) {
+        let r = vm.json_text_of(value, st.gap.view_of(), mut wasted)?
+        if !(r is .Empty) { return r }
+        st.wasted = wasted
     }
     let wrapper = vm.new_object()
     vm.handles.push(.Obj(wrapper))
@@ -717,6 +723,36 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
     if st.out.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
     let out = std.mem.replace(mut st.out, [])
     vm.new_str(move out)
+}
+
+/// The text of `value` if `json_plain` can write all of it. Otherwise .Empty, and `wasted` is how much that was in vain, never 0.
+priv fn Vm.json_text_of(mut vm: Vm, value: Value, gap: [u16], mut wasted: u64) -> Value needs { Io } fails { Throw } {
+    let t = std.mem.take(mut vm.json.out)
+    let done = vm.json_all_plain(mut t, value, gap, 0)
+    let text: Vec<u16> = []
+    if !done { wasted = t.n + 16 }
+    if done && t.n <= 16384 { text = t.u[..t.n].to_vec() } else if done { text = std.mem.take(mut t.u); text.truncate(t.n) }
+    if t.u.len() <= 65536 { vm.json.out = t }
+    if !done { return .Empty }
+    if text.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
+    vm.new_str(move text)
+}
+
+/// `json_plain` for a whole text, or for a part of one that has `outside` objects around it.
+priv fn Vm.json_all_plain(mut vm: Vm, mut t: JsonText, v: Value, gap: [u16], outside: u64) -> bool needs { Units } {
+    t.n = 0
+    if !vm.json.known || t.loose {
+        for k in 0..t.heads.len() { t.heads[k].shape = NONE; t.heads[k].ready = false }
+        t.loose = false
+        vm.json.known = true
+    }
+    let (around, tame) = (std.mem.take(mut vm.json.around), std.mem.take(mut vm.json.tame))
+    let done = vm.json_plain(mut t, v, gap, outside, mut around, mut tame)
+    around.clear()
+    tame.clear()
+    vm.json.around = around
+    vm.json.tame = tame
+    done
 }
 
 priv fn Vm.circle_class(mut vm: Vm, o: u32) -> str needs { Units } { let n = vm.peek_ctor_name(o); if n == "" { "Object" } else { n } }
@@ -742,7 +778,14 @@ priv fn Vm.circle_text(mut vm: Vm, st: JsonOut, start: u64, key: PropKey) -> str
 
 /// Text that is being written: what there is ends at `n`, and `u` is longer, so that whole runs are stored without a look at how much room there is for each piece.
 @derive(std.Default)
-pub struct JsonText { u: Vec<u16> = [], n: u64 = 0, heads: Vec<JsonHeads> = [] }
+pub struct JsonText {
+    u: Vec<u16> = []
+    n: u64 = 0
+    /// They stay from one text to the next.
+    heads: Vec<JsonHeads> = []
+    /// One of them is of a shape of one object only, which can get other keys without another number.
+    loose: bool = false
+}
 
 /// What comes before the values of objects of one shape, `,"key":` for each: the rows of a list are alike. Nothing for a key that is left out.
 @derive(std.Default)
@@ -754,7 +797,12 @@ priv const HEADS: u64 = 8
 priv fn Vm.json_heads(vm: Vm, mut out: JsonText, i: u64, slot: u64) needs { Units } {
     let shape = vm.objs[i].shape
     if out.heads.len() == 0 { for _ in 0..HEADS { out.heads.push(JsonHeads {}) } }
-    if out.heads[slot].shape != shape { out.heads[slot].shape = shape; out.heads[slot].ready = false; return }
+    if out.heads[slot].shape != shape {
+        out.heads[slot].shape = shape
+        out.heads[slot].ready = false
+        if vm.is_own_shape(shape) { out.loose = true }
+        return
+    }
     let t = JsonText { u: std.mem.take(mut out.heads[slot].text), n: 0, heads: [] }
     let ends: Vec<u32> = []
     let fits = true
@@ -937,11 +985,17 @@ priv fn Vm.json_plain(vm: Vm, mut out: JsonText, v: Value, gap: [u16], outside: 
                 let from: u64 = if k == 0 { 0 } else { out.heads[slot].ends[k - 1].to_u64() }
                 let to = out.heads[slot].ends[k].to_u64()
                 let value = vm.prop_value(i, k)
-                if from == to || value is .Undef | .Sym(_) || vm.is_callable(value) { continue }
+                if from == to { continue }
+                if value is .Num(n) && n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n {
+                    out.head(slot, if any { from } else { from + 1 }, to)
+                    any = true
+                    out.whole(n.to_u32())
+                    continue
+                }
+                if value is .Undef | .Sym(_) || vm.is_callable(value) { continue }
                 out.head(slot, if any { from } else { from + 1 }, to)
                 any = true
-                if value is .Num(n) && n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { out.whole(n.to_u32()) }
-                else if !vm.json_plain(mut out, value, gap, outside, mut around, mut tame) { return false }
+                if !vm.json_plain(mut out, value, gap, outside, mut around, mut tame) { return false }
                 continue
             }
             let p = vm.prop_at(i, k)
@@ -982,12 +1036,9 @@ priv fn new_json_line(mut out: JsonText, gap: [u16], depth: u64) {
 }
 
 /// `json_plain` for all of `v`, which is the text or a part of it. When that does not work it was in vain; that must not happen too often.
-priv fn Vm.json_try_plain(vm: Vm, mut st: JsonOut, mut t: JsonText, v: Value) -> bool needs { Units } {
+priv fn Vm.json_try_plain(mut vm: Vm, mut st: JsonOut, mut t: JsonText, v: Value) -> bool needs { Units } {
     if !(st.replacer is .Undef) || st.has_list || st.wasted > st.out.len() / 2 + 4000 || st.out.len() > MAX_STRING { return false }
-    let around: Vec<u32> = []
-    let tame: Vec<Value> = []
-    for k in 0..t.heads.len() { t.heads[k].shape = NONE; t.heads[k].ready = false } // the number of a shape may be another's by now
-    if vm.json_plain(mut t, v, st.gap.view_of(), st.levels.len(), mut around, mut tame) { return true }
+    if vm.json_all_plain(mut t, v, st.gap.view_of(), st.levels.len()) { return true }
     st.wasted += t.n + 16
     false
 }
