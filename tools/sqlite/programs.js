@@ -268,7 +268,8 @@ const kinds = {
         case 17: run(`DELETE FROM u; INSERT INTO u SELECT ${any}, ${of(c)} FROM t; ${of(['REINDEX', 'ANALYZE', 'SELECT 1'])}`); break;
         case 18: run('VACUUM'); break;
         case 19: run(rnd(2) ? `DROP TRIGGER IF EXISTS r; CREATE TRIGGER r AFTER ${of(['UPDATE', 'DELETE'])} ON t BEGIN INSERT INTO log VALUES (old.${any}, old.${of(c)}); END` : 'DROP TRIGGER IF EXISTS r'); break;
-        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { r = Buffer.from(g.changeset()).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
+        // (without rowids SQLite can change the rows in the order of an index, and the changes are in another order then: there only the bytes are compared, not where they are)
+        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { const b = Buffer.from(g.changeset()); r = (flat ? b.sort() : b).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
         default: run(`CREATE TABLE copy AS SELECT * FROM t; ${of(['DROP TABLE copy', `DROP TABLE t; ALTER TABLE copy RENAME TO t`])}`);
       }
       for (const name of ['t', 'log', 'u']) s.say(db, `SELECT * FROM ${name}`); s.whole(db);

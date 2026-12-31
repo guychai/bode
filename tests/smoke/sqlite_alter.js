@@ -1,10 +1,10 @@
-// ALTER TABLE: columns that are added and dropped again, while rows from before are shorter than the table. After each step the file has to have the bytes that Node writes (or, where there are indexes, its records).
+// ALTER TABLE: columns that are added and dropped again, while rows from before are shorter than the table. After each step the file has to have the bytes that Node writes (or its records, where there are indexes or rows get longer).
 const { DatabaseSync } = require('node:sqlite'), fs = require('node:fs'), os = require('node:os'), path = require('node:path'), crypto = require('node:crypto');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-alter-')), file = path.join(dir, 'a.db'), copy = path.join(dir, 'b.db');
 const text = (v) => (v === null ? '-' : v instanceof Uint8Array ? `x${Buffer.from(v).toString('hex')}` : typeof v === 'string' && v.length > 20 ? `${v.slice(0, 5)}*${v.length}` : v);
 const ask = (db, q) => { try { const s = db.prepare(q); s.setReadBigInts(true); return s.all().map((r) => Object.values(r).map(text).join()).join(' ') || 'nothing'; } catch (e) { return e.message; } };
 const sha = (what) => crypto.createHash('sha1').update(what).digest('hex').slice(0, 10);
-/** The records of all trees, without the places where they lie: how pages are divided and what is in their free bytes is not always as in Node where there are indexes. */
+/** The records of all trees, without the places where they lie: how pages are divided and where their free bytes are is not always as in Node there. */
 function records(db, b) {
   const size = b.readUInt16BE(16), out = [];
   const varint = (at) => { let v = 0; for (let i = 0; i < 9; i++) { v = v * 128 + (b[at + i] & 127); if (b[at + i] < 128) return [v, at + i + 1]; } };
@@ -33,9 +33,10 @@ const cases = {
   'a key': ['CREATE TABLE t(a, id INTEGER PRIMARY KEY, b)', "INSERT INTO t VALUES (1, 7, 2), ('x', 9, 'y')", "ALTER TABLE t ADD COLUMN c DEFAULT 'c'", 'ALTER TABLE t DROP COLUMN a', 'ALTER TABLE t DROP COLUMN b', 'INSERT INTO t(c) VALUES (3)', 'ALTER TABLE t DROP COLUMN c', 'ALTER TABLE t DROP COLUMN id'],
   'computed columns': ['CREATE TABLE t(a, v AS (length(b)), b, s AS (b || 1) STORED)', "INSERT INTO t(a, b) VALUES (1, 'two'), (3, 4)", "ALTER TABLE t ADD COLUMN c DEFAULT 'c'", "ALTER TABLE t ADD COLUMN w AS (c || 'w')", 'ALTER TABLE t DROP COLUMN a', "INSERT INTO t(b, c) VALUES (5, 'six')", 'ALTER TABLE t DROP COLUMN w', 'ALTER TABLE t DROP COLUMN v', 'ALTER TABLE t DROP COLUMN s', 'ALTER TABLE t DROP COLUMN b'],
   'computed from what is added': ['CREATE TABLE t(a)', 'INSERT INTO t VALUES (1), (2)', 'ALTER TABLE t ADD COLUMN b DEFAULT 5', 'ALTER TABLE t ADD COLUMN v AS (b * 2)', 'ALTER TABLE t DROP COLUMN a', 'INSERT INTO t VALUES (6)', 'ALTER TABLE t DROP COLUMN b'],
-  'without rowid': ['CREATE TABLE t(a, k TEXT, b, j INT, PRIMARY KEY(j, k DESC)) WITHOUT ROWID', "INSERT INTO t VALUES (1, 'x', 2, 5), (3, 'y', 4, 5), (5, 'z', 6, 1)", "ALTER TABLE t ADD COLUMN c DEFAULT 'c'", 'ALTER TABLE t ADD COLUMN d REAL DEFAULT 4', 'ALTER TABLE t DROP COLUMN a', "INSERT INTO t(k, j) VALUES ('new', 3)", 'ALTER TABLE t DROP COLUMN b', 'ALTER TABLE t DROP COLUMN c', 'ALTER TABLE t DROP COLUMN d', 'ALTER TABLE t DROP COLUMN k'],
+  'without rowid': ['CREATE TABLE t(a, k TEXT, b, j INT, PRIMARY KEY(j, k DESC)) WITHOUT ROWID', "INSERT INTO t VALUES (1, 'x', 2, 5), (3, 'y', 4, 5), (5, 'z', 6, 1)", "ALTER TABLE t ADD COLUMN c DEFAULT 'c'", 'ALTER TABLE t ADD COLUMN d REAL DEFAULT 4.5', 'ALTER TABLE t DROP COLUMN a', "INSERT INTO t(k, j) VALUES ('new', 3)", 'ALTER TABLE t DROP COLUMN b', 'ALTER TABLE t DROP COLUMN c', 'ALTER TABLE t DROP COLUMN d', 'ALTER TABLE t DROP COLUMN k'],
   'without rowid, many': ['CREATE TABLE t(k TEXT PRIMARY KEY, a) WITHOUT ROWID', `${MANY} INSERT INTO t SELECT 'key ' || (i * 7919 % 1009), i FROM n`, "ALTER TABLE t ADD COLUMN b DEFAULT 'a value that takes room'", 'ALTER TABLE t DROP COLUMN a', 'ALTER TABLE t DROP COLUMN b'],
   'indexes': ['CREATE TABLE t(a, b UNIQUE)', "INSERT INTO t VALUES (1, 'x'), (2, 'y')", "ALTER TABLE t ADD COLUMN c DEFAULT 'c'", 'CREATE INDEX i ON t(c, b)', 'CREATE INDEX p ON t(length(c)) WHERE c IS NOT NULL', 'ALTER TABLE t DROP COLUMN a', "INSERT INTO t VALUES ('z', 'zz')", 'ALTER TABLE t DROP COLUMN c', 'DROP INDEX i', 'DROP INDEX p', "UPDATE t SET b = b || '!' WHERE rowid = 1", 'ALTER TABLE t DROP COLUMN c'],
+  'what no longer fits': ["CREATE TABLE t(x, y, g AS (x || 'g'))", "INSERT INTO t(x, y) VALUES (1, 2)", 'CREATE INDEX i ON t(g)', 'ALTER TABLE t DROP COLUMN x', 'CREATE INDEX j ON t("x")', 'ALTER TABLE t DROP COLUMN x', 'DROP INDEX i', 'CREATE INDEX a ON t(y) WHERE length(x) > 1', 'ALTER TABLE t DROP COLUMN x', 'ALTER TABLE t DROP COLUMN g', 'ALTER TABLE t DROP COLUMN x', 'DROP INDEX j', 'ALTER TABLE t DROP COLUMN x', 'DROP INDEX a', 'CREATE TRIGGER r AFTER DELETE ON t BEGIN SELECT old.x; END', 'ALTER TABLE t DROP COLUMN x', 'CREATE INDEX i ON t(x, y)', 'ALTER TABLE t DROP COLUMN y'],
   'added, dropped, renamed in turn': ['CREATE TABLE t(a)', 'INSERT INTO t VALUES (1)', 'ALTER TABLE t ADD COLUMN b DEFAULT 2', 'INSERT INTO t VALUES (3, 4)', 'ALTER TABLE t RENAME COLUMN b TO a2', 'ALTER TABLE t DROP COLUMN a', 'INSERT INTO t VALUES (5)', "ALTER TABLE t ADD COLUMN a DEFAULT 'again'", 'ALTER TABLE t RENAME COLUMN a2 TO b', 'ALTER TABLE t DROP COLUMN b', 'INSERT INTO t VALUES (6)', 'ALTER TABLE t ADD COLUMN c', 'ALTER TABLE t DROP COLUMN a', "INSERT INTO t VALUES ('end')", 'ALTER TABLE t RENAME TO u', 'ALTER TABLE u RENAME TO t'],
   'a transaction that is undone': ['CREATE TABLE t(a)', 'INSERT INTO t VALUES (1), (2)', 'ALTER TABLE t ADD COLUMN b DEFAULT 5', 'BEGIN; ALTER TABLE t DROP COLUMN a; INSERT INTO t VALUES (6); ROLLBACK', 'INSERT INTO t VALUES (3, 4)', 'BEGIN; ALTER TABLE t ADD COLUMN c DEFAULT 7; SAVEPOINT s; ALTER TABLE t DROP COLUMN a; ALTER TABLE t DROP COLUMN b; ROLLBACK TO s; ALTER TABLE t DROP COLUMN b; COMMIT', 'BEGIN; ALTER TABLE t DROP COLUMN a; INSERT INTO t VALUES (8); COMMIT'],
   // what else writes a row anew that is shorter than the table
@@ -54,7 +55,7 @@ for (const [name, steps] of Object.entries(cases)) {
     try { db.exec(sql); } catch (e) { r = e.message; }
     fs.copyFileSync(file, copy); // as another program sees it
     const c = new DatabaseSync(copy), rows = ask(c, name.includes('many') ? 'SELECT count(*), min(rowid), max(rowid), total(length(quote(t.a))) FROM t'.replaceAll(name.startsWith('without') ? 'rowid' : 'none', 'k').replace('t.a', '1') : 'SELECT * FROM t');
-    console.log(`${sql.length > 100 ? `${sql.slice(0, 100)}...` : sql}: ${r}; ${rows}; ${ask(c, 'PRAGMA integrity_check')}; ${sha(/UNIQUE|TEXT PRIMARY/.test(steps[0]) ? records(c, fs.readFileSync(copy)) : fs.readFileSync(file))}`);
+    console.log(`${sql.length > 100 ? `${sql.slice(0, 100)}...` : sql}: ${r}; ${rows}; ${ask(c, 'PRAGMA integrity_check')}; ${sha(/^(indexes|REPLACE and|what no longer|many|long|without)/.test(name) ? records(c, fs.readFileSync(copy)) : fs.readFileSync(file))}`);
     c.close();
   }
   db.close();
@@ -70,4 +71,33 @@ for (const [head, rows] of [['CREATE TABLE t(id INTEGER PRIMARY KEY, a)', '(1, 2
   db.exec(`VACUUM INTO '${path.join(dir, `v${head.length}.db`)}'`); const v = new DatabaseSync(path.join(dir, `v${head.length}.db`));
   console.log(ask(v, 'SELECT * FROM t'), ask(v, 'PRAGMA integrity_check')); v.exec('ALTER TABLE t DROP COLUMN a'); console.log(ask(v, 'SELECT * FROM t'), ask(v, 'PRAGMA integrity_check')); v.close();
 }
+// what an old row has for each way to write a default: as a value, in a session, and in the record that DROP COLUMN writes
+for (const type of ['REAL', 'TEXT', 'INT', 'NUMERIC', 'BLOB', '']) {
+  console.log(`-- ${type}`);
+  for (const given of ['5', '1', '0', '-0.0', '1.0', '140737488355327', '140737488355328', '-140737488355328', '-140737488355329', '0x800000000001', '900719925474099', '9007199254740993', '1e3', '1e18', '-1.50', '+1e3', '1_000.5', "'1e3'", "' 7 '", "'x'", "x'35'", 'word', 'true', '9223372036854775807', '-9223372036854775808', '-9223372036854775809', '09223372036854775808', '-09223372036854775808', '000005000000000', "-'5'", "-'x'", "-x'35'", '(-1e3)', '(-(-5))', '(- - -5)', '-NULL', '(-true)', '(CAST(5 AS TEXT))', "(CAST('5x' AS INT))", '(-CAST(1.5 AS TEXT))', '(1 + 1)', '(~5)', '(word)']) {
+    fs.rmSync(file, { force: true });
+    const db = new DatabaseSync(file); let r;
+    try {
+      db.exec(`CREATE TABLE t(id INTEGER PRIMARY KEY, a); INSERT INTO t VALUES (1, 2); ALTER TABLE t ADD COLUMN b ${type} DEFAULT ${given}`);
+      const s = db.createSession(); r = ask(db, 'SELECT typeof(b), quote(b) FROM t'); db.exec('BEGIN; DELETE FROM t'); r += ` ${Buffer.from(s.changeset()).toString('hex').slice(56)}`; s.close();
+      db.exec('ROLLBACK; ALTER TABLE t DROP COLUMN a; INSERT INTO t(id) VALUES (2)'); r += ` ${ask(db, 'SELECT quote(b) FROM t')}`; db.close(); const b = fs.readFileSync(file).subarray(4096); r += ` ${b.toString('hex', b.readUInt16BE(5), 4096)}`;
+    } catch (e) { r = e.message; }
+    console.log(`${given}: ${r}`);
+  }
+}
+// which error comes first when several things need the column
+const needs = ['CREATE INDEX i ON t(x)', 'CREATE INDEX i ON t(y, "x")', 'CREATE INDEX i ON t(y) WHERE x > 1', 'CREATE TRIGGER r AFTER DELETE ON t BEGIN SELECT old.x; END', 'CREATE VIEW v AS SELECT x FROM t', 'CREATE TRIGGER r2 AFTER DELETE ON o BEGIN SELECT x FROM t; END'];
+for (const more of ['', ', g AS (length(x))', ', g AS (length(y))', ', CHECK(x > 0)']) for (const a of needs) for (const b of needs) if (a !== b) {
+  const db = new DatabaseSync(':memory:'); let r = 'ok'; db.exec(`CREATE TABLE t(x, y${more}); CREATE TABLE o(z); ${a}; ${b.replace(' i ', ' j ')}`);
+  try { db.exec('ALTER TABLE t DROP COLUMN x'); } catch (e) { r = e.message; } console.log(`${more} ${a} ${b}: ${r}`);
+}
+for (const a of [...needs, 'CREATE TABLE more(z CHECK (z > 0))']) for (const b of ['DROP COLUMN x', 'RENAME COLUMN x TO n', 'DROP COLUMN z']) {
+  const db = new DatabaseSync(':memory:'); let r = 'ok'; db.exec(`PRAGMA legacy_alter_table = 1; CREATE TABLE t(x, y, z, CHECK(z > 0)); CREATE TABLE o(z); ${a}`);
+  try { db.exec(`ALTER TABLE t ${b}`); } catch (e) { r = e.message; } console.log(`legacy, ${a}, ${b}: ${r}; ${db.prepare('SELECT sql FROM sqlite_schema').all().map((o) => o.sql).join('; ')}`);
+}
+for (const [table, change] of [['t(x, y)', 'RENAME COLUMN x TO y'], ['t(x, y, UNIQUE(x, y))', 'DROP COLUMN x'], ['t(x, y, PRIMARY KEY(y, x))', 'DROP COLUMN x'], ['t(x, y, FOREIGN KEY(x) REFERENCES o)', 'DROP COLUMN x']]) for (const more of ['CREATE INDEX i ON t(y)', 'CREATE INDEX i ON t(x)', 'CREATE VIEW v AS SELECT x FROM t']) {
+  const db = new DatabaseSync(':memory:'); let r = 'ok'; db.exec(`CREATE TABLE ${table}; CREATE TABLE o(z); ${more}`);
+  try { db.exec(`ALTER TABLE t ${change}`); } catch (e) { r = e.message; } console.log(`${table}, ${more}, ${change}: ${r}`);
+}
+{ const db = new DatabaseSync(':memory:'); console.log(ask(db, 'SELECT typeof(-9223372036854775809), typeof(-9223372036854775808), typeof(-09223372036854775808), typeof(- 9223372036854775808), typeof(9223372036854775808), typeof(-(9223372036854775808))')); }
 fs.rmSync(dir, { recursive: true });
