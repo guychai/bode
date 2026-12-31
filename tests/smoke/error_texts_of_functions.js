@@ -35,7 +35,7 @@ for (const s of [
  "[[a] = this.x] = []", "let [z] = f.g()", "[a] = f.g()", "[a] = f.y", "[a] = [[b] = f.y]", "try { throw [] } catch ([[c] = f.y]) {}", "try { throw { x: 1 } } catch ({ x: [c] = f.y }) {}",
 ]) {
   try { (0, eval)(`"use strict"; (function (f, u, id) { let a, b, x; const y = () => 1;\n${s}\n})`).call({}, { y: undefined, g() {}, h: { y: 1 } }, undefined, (v) => v); console.log(s.padEnd(60), 'fine'); } catch (e) {
-    console.log(s.padEnd(60), e.message, !/\?\.|u\+\+|[!~+-]u|void|delete|let \[z\]/.test(s) ? /<anonymous>:(\d+:\d+)\)/.exec(e.stack)?.[1] : '');
+    console.log(s.padEnd(60), e.message, !/\?\.|u\+\+|[!~+-]u|void|delete| \? |\[b\]|let \[z\]/.test(s) ? /<anonymous>:(\d+:\d+)\)/.exec(e.stack)?.[1] : '');
   }
 }
 // a key of undefined is named, unless it is an object that V8 cannot name by its constructor
@@ -51,7 +51,7 @@ const g = (s) => { try { console.log(s.padEnd(80), new Function('f', 'u', `let a
 for (const s of [
  "class A { [u()]() {} }", "class A { [[...3]] = 1 }", "class A { [f.g()()] = 1 }", "class A { static [new u] = 1 }", "class A { get [f.y.z()]() {} }", "class A { [(() => u())()]() {} }",
  "class A { [(() => { const [a] = u })()] = 1 }", "class A extends u() {}", "class A { x = u() } new A", "class A { [([[a] = u] = [], 1)]() {} }", "class A { [({ a } = null)]() {} }", "class A { [({ } = u)] = 1 }",
- "class A { [u`x`]() {} }", "class A { [f.g``()] = 1 }", "class A { [u ()()] = 1 }", "({ [u()]: 1 })", "({ [u()]() {} })", "({ get [u()]() {} })", "({ [[...3]]: 1 })", "({ [f.g(...3)]: 1 })", "class A { [f.g(...u)] = 1 }",
+ "class A { [u`x`]() {} }", "class A { [f.g``()] = 1 }", "class A { [u ()()] = 1 }", "({ [u()]: 1 })", "({ [u()]() {} })", "({ get [u()]() {} })", "({ [[...3]]: 1 })", "({ [f.g(...3)]: 1 })", "({ [f.g(...null)]: 1 })", "({ [f.g(1, ...3)]: 1 })", "({ [f.g(...{ [Symbol.iterator]() { return {}; } })]: 1 })", "({ [f.y]: b } = u)", "({ [f.y]: b } = f.y)", "({ [(({ [f.y]: b } = u))]: 1 })", "class A { [f.g(...u)] = 1 }",
  "({ [u()]: a } = {})", "const { [u()]: q } = {}", "(({ [u()]: q }) => 1)({})", "class A { [(([z]) => 1)()] = 1 }", "class A { [(({ z }) => 1)()] = 1 }", "x = { a: u() }", "x = { a: u(), [1]: 2 }", "x = { [1]: u() }",
  "x = { a: { [u()]: 1 } }", "x = { ...u() }", "for (const x of class { [u()] = 1 });",
 ]) g(s);
@@ -62,3 +62,9 @@ for (const f of ['function () { 1; 2 }', 'async function () { 1; 2 }', 'function
     try { new Function(s); } catch { continue; }
     g(s);
   }
+// `yield*` in an async generator, in a key too
+(async () => {
+  for (const k of ['yield* 3', '{ x: 1, [yield* 3]: 0 }', 'class { [yield* 3] = 1 }', '[yield* 3]', '{ x: yield* u }', '{ [yield* u]: 1 }']) {
+    try { await new (async function* () {}).constructor('u', `const x = ${k}`)().next(); console.log(k, 'fine'); } catch (e) { console.log(k, e.message); }
+  }
+})();

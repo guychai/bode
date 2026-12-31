@@ -384,6 +384,12 @@ const STAYS = [
   },
   // a variable that is read or assigned too early: where its name passes a `with` or what a sloppy `eval` has declared, V8 says that it is not defined, though it is
   (a, b, text) => /with \(|eval\(/.test(text) && a !== b && a === b.replaceAll(/Cannot access '([^']+)' before initialization/g, '$1 is not defined'),
+  // `var b` in a sloppy eval is the parameter `b`, also when that is a rest or in a pattern: a function whose parameters have no expressions has one scope (FunctionDeclarationInstantiation, step 28).
+  // V8 makes a new `b` that is undefined
+  (a, b, text) => {
+    const name = /^\((?:async )?function\*? ?\([^)]*\.\.\.(\w+)\)/.exec(text)?.[1];
+    return name !== undefined && new RegExp(`eval\\(.*var ${name}\\b`).test(text) && entries(a).length === entries(b).length;
+  },
   // `yield*` of something that cannot be iterated, in what a call gets: V8 says of the function that is called that it cannot be iterated, or is no function
   (a, b, text) => {
     const but = (line) => line.replaceAll(/TypeError:[^=]+? is not (a function|iterable( \(cannot read property Symbol\(Symbol\.iterator\)\))?)/g, '');
