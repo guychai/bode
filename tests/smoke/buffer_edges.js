@@ -38,3 +38,4 @@ run('fill order', () => Buffer.alloc(4).fill('zz', 0, 4, 'hex'));
 run('fill order', () => Buffer.alloc(4).fill('a', 0.5, 4, 'nope'));
 for (const s of ['soft\u00adhyphen', 'a\u200bb\u2060', '\ufffd\ufeff', 'a\u{e0001}😀', '\udc00\u200b']) for (const to of ['latin1', 'ascii', 'utf16le']) run(`transcode ${escape(s)} ${to}`, () => transcode(Buffer.from(s, 'utf16le'), 'ucs2', to));
 for (const bytes of ['00d861', '616200', '00d8', '6100d8']) run(`transcode ${bytes}`, () => transcode(Buffer.from(bytes, 'hex'), 'ucs2', 'ucs2'));
+for (const enc of ['', 'nope', 'UTF-8', 'Ucs-2', null, undefined]) run(`stringLength ${enc}`, () => Buffer.stringLength(Buffer.from('abcd'), enc));
