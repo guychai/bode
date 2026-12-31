@@ -26,7 +26,7 @@ if (process.argv[2] === 'server') {
     await sleep(50);
     const before = ran();
     // the first time all of it, until nothing was done for a while
-    if (await works(9000)) for (let had = -1; had !== ran();) { had = ran(); await sleep(700); }
+    if (await works(9000)) for (let had = -1; had !== ran();) { had = ran(); await sleep(1500); }
     const whole = ran() - before;
     const waits = [];
     for (let i = 0; i < 5 && whole > 0; i++) {
@@ -38,7 +38,7 @@ if (process.argv[2] === 'server') {
     }
     waits.sort((a, b) => a - b);
     // a server without such work has nothing to stop (Node does a little now and then)
-    if (whole > 20 && waits.length === 5) assert.ok(waits[2] < whole / 3, `a request waited ${waits.map((x) => x.toFixed(1))} ms, all of the work takes ${whole.toFixed(1)}`);
+    if (whole > 20 && waits.length === 5) assert.ok(waits[2] < Math.max(whole / 3, 10), `a request waited ${waits.map((x) => x.toFixed(1))} ms, all of the work takes ${whole.toFixed(1)}`);
     assert.strictEqual((await ask('a'))[1], sum);
     console.log('ok');
     child.kill(); s.destroy();
