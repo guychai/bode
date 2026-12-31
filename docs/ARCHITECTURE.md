@@ -1758,7 +1758,8 @@ nobody knows what comes, and then it is the register that was used longest ago. 
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
 share it. Who reads just 32 bits asks `Jc.low` or `Jc.int32` instead, and must not use the result for addresses, comparisons or arithmetic of 64 bits, for calls, or for what others read later. A new place that
-matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers. The words
+matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers: that a sum
+of 32 bits goes round a loop as a half was tried and gained nothing in 16 positions of the code, where one position alone had shown half the time. The words
 of `AT_RAW` follow the same rule by their type: of a value of up to 31 bits the lower half counts alone (`Slot.is_wide`). A value of 31 bits always fits 32 bits with its sign; a result that can be 2^31
 has 32 of them (`up_to`). The assembler
 looks at this too: it knows which registers hold halves (`Asm.halves`), and one that is used as a whole or in an address makes the code unfit (`Asm.misused`), whether that path is ever
@@ -1783,6 +1784,10 @@ the length of a typed array, is left to its getter (`not_typed_length`).
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
 ajv's compiler about a quarter faster, and its whole test suite takes half the time. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
+
+**Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is
+room. The shared code answers all of it for each element (`jit_shared_key`). Where a place adds elements, the code for it asks once (`jit_append_at`, the fact `CA_GROWS`), and after that only
+whether the index is the number of elements and whether there is room, until something is called.
 
 **Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
 After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
@@ -2160,6 +2165,10 @@ than there are registers. So `put_beside` writes both into `vm.jit.words` when t
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
 What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+Programs read past the end of typed arrays, as parsers do that look at the next byte. Such a read left machine code, and after three of them that place never came back to it. Where it happened twice,
+the code now makes undefined itself (`jit_get_outside`), a store outside goes past the store, and the shared code for places that meet many kinds of objects reads every kind of typed array
+(`jit_shared_typed`). Keys that are no indexes at all, as -1 or 1.5, are never looked up on prototypes there.
 
 **Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
 it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is
