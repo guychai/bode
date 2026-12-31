@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Compares whole server applications (tools/bench/apps: Express, Koa, NestJS, Fastify, Apollo, socket.io, http-proxy, React, Hono with SQLite), each with a mix of requests.
 //
-//   node tools/bench/apps.mjs [NAME...] [--bin PATH[,VARIABLE=VALUE...]]... [--seconds N] [--rounds N] [--starts N] [--idle SECONDS] [--share N]
+//   node tools/bench/apps.mjs [NAME...] [--bin PATH[,VARIABLE=VALUE...]]... [--seconds N] [--rounds N] [--starts N] [--idle SECONDS] [--share N] [--each] [--profile ROWS]
 //
 // --bin      a binary to measure, with variables for its environment; `node` to see the target. The last is what the others are compared with
 // --seconds  how long each round takes, at full speed and under steady load (default 2)
 // --share    the steady load, as a part of what the slowest of the binaries can do (default 0.5). It is the same for all
+// --each     instead of all that: the processor time of each kind of request in the mix, alone
+// --profile  instead of all that: the functions in which most time goes, each binary beside the others, in microseconds of a request
 //
 // First each application is started a few times, up to its first answer. Then all binaries stay up and take turns: requests over 16 connections as fast as answers come, for the
 // processor time of a request (the least of the rounds, of the process with all its threads) and the requests in a second (the most); and requests at fixed moments, over 64 connections, for the time to an
@@ -22,9 +24,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Client, get, post } from './client.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..'), FROM = path.join(ROOT, 'tools/bench/apps'), DIR = path.join(ROOT, 'third_party/apps');
-const names = [], bins = [], o = { seconds: 2, rounds: 4, starts: 5, idle: 10, share: 0.5 };
+const names = [], bins = [], o = { seconds: 2, rounds: 4, starts: 5, idle: 10, share: 0.5, profile: 0 };
+let each = false;
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
-  if (a[i] === '--bin') bins.push(a[++i]); else if (a[i].startsWith('--') && a[i].slice(2) in o) o[a[i].slice(2)] = Number(a[++i]); else names.push(a[i]);
+  if (a[i] === '--bin') bins.push(a[++i]); else if (a[i] === '--each') each = true; else if (a[i].startsWith('--') && a[i].slice(2) in o) o[a[i].slice(2)] = Number(a[++i]); else names.push(a[i]);
 }
 if (bins.length === 0) bins.push(path.join(ROOT, 'bode'), 'node');
 
@@ -74,10 +77,12 @@ const now = () => performance.now(), read = (pid, what) => { try { return fs.rea
 const cpu = (pid) => { const f = read(pid, 'stat').replace(/^.*\) /, '').split(' '); return (Number(f[11]) + Number(f[12])) * 10; };
 const own = (pid) => ['Pss_Anon', 'Pss_Shmem'].reduce((sum, k) => sum + Number(new RegExp(`^${k}:\\s+(\\d+) kB`, 'm').exec(read(pid, 'smaps_rollup'))?.[1] ?? 0) / 1024, 0);
 
-async function start(bin, name) {
+let quiet = false;
+async function start(bin, name, options = []) {
   const [exe, ...vars] = bin.split(','), env = { ...process.env, NODE_ENV: 'production' };
   for (const v of vars) { const at = v.indexOf('='); env[v.slice(0, at)] = v.slice(at + 1); }
-  const from = now(), child = spawn(exe.includes('/') ? path.resolve(exe) : exe, ['--require', path.join(DIR, 'keep.js'), path.join(DIR, `${name}.js`), String(behind).trim()], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+  const from = now(), child = spawn(exe.includes('/') ? path.resolve(exe) : exe, [...options, '--require', path.join(DIR, 'keep.js'), path.join(DIR, `${name}.js`), String(behind).trim()], { env, stdio: ['ignore', 'pipe', quiet ? 'ignore' : 'inherit'] });
+  quiet = true; // what it warns of, it does each time
   const [port] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw new Error(`${bin} ${name}: it ended`); })]);
   return { bin, name, child, port: Number(port), from, users: [] };
 }
@@ -94,10 +99,10 @@ async function enter(s, count) {
 }
 const leave = async (s) => { s.child.kill('SIGKILL'); for (const u of s.users) { u.fail = undefined; if (APPS[s.name].chat) u.socket.disconnect(); else u.socket.destroy(); } await once(s.child, 'exit'); };
 /** As fast as answers come. */
-async function rush(s, seconds) {
+async function rush(s, seconds, only) {
   const from = now(), had = cpu(s.child.pid);
   let n = 0;
-  await Promise.all(s.users.slice(0, 16).map(async (u, k) => { for (let i = k; now() - from < seconds * 1000; i++) { await u.do(i); n++; } }));
+  await Promise.all(s.users.slice(0, 16).map(async (u, k) => { for (let i = k; now() - from < seconds * 1000; i++) { await u.do(only ?? i); n++; } }));
   return { cpu: (cpu(s.child.pid) - had) * 1000 / n, rate: n * 1000 / (now() - from) };
 }
 /** `rate` requests a second, at fixed moments. */
@@ -116,13 +121,66 @@ async function steady(s, seconds, rate, times) {
     await new Promise(setImmediate);
   }
 }
+/** Where the time goes: the functions of both binaries by name and file, with the time in them but not in what they call. */
+async function profiles(name) {
+  const all = new Map(), files = new Map(), sums = bins.map(() => 0);
+  for (const [b, bin] of bins.entries()) {
+    const dir = fs.mkdtempSync(path.join(DIR, '.profile-'));
+    const s = await start(bin, name, ['--cpu-prof', `--cpu-prof-dir=${dir}`, '--cpu-prof-interval', '500']);
+    await enter(s, 16);
+    const from = now();
+    let n = 0;
+    await Promise.all(s.users.map(async (u, k) => { for (let i = k; now() - from < o.seconds * 4000; i++) { await u.do(i); n++; } }));
+    for (const u of s.users) u.fail = undefined;
+    s.child.kill('SIGTERM');
+    await once(s.child, 'exit');
+    for (const u of s.users) if (APPS[name].chat) u.socket.disconnect(); else u.socket.destroy();
+    const p = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8')), nodes = new Map(p.nodes.map((f) => [f.id, f.callFrame]));
+    fs.rmSync(dir, { recursive: true });
+    // (the second half, when all is warm; a request then costs what one costs over the whole time, or a bit less)
+    const half = (p.startTime + p.endTime) / 2;
+    let at = p.startTime, busy = 0;
+    const add = (map, key, us) => { let l = map.get(key); if (l === undefined) map.set(key, l = bins.map(() => 0)); l[b] += us; };
+    const share = 2 / n;
+    p.samples.forEach((id, i) => {
+      at += p.timeDeltas[i];
+      const f = nodes.get(id);
+      if (at < half || f.functionName === '(idle)') return;
+      const us = p.timeDeltas[i] * share, file = f.url.replace(/^.*node_modules\//, '').replace(/^file:.*\//, './') || '(engine)';
+      busy += us;
+      add(files, /^node:|^\(/.test(file) ? file : file.split('/').slice(0, file.startsWith('@') ? 2 : 1).join('/'), us);
+      add(all, `${f.functionName || '(anonymous)'} ${file}`, us);
+    });
+    sums[b] = busy;
+  }
+  const print = (map, rows) => { for (const [k, l] of [...map].sort((x, y) => Math.max(...y[1]) - Math.max(...x[1])).slice(0, rows)) console.log(`${k.slice(-70).padEnd(72)}${l.map((v) => v.toFixed(2).padStart(10)).join('')}`); };
+  console.log(`\n${name}: `.padEnd(73) + sums.map((v) => v.toFixed(1).padStart(10)).join(''));
+  print(files, o.profile >> 1);
+  console.log('');
+  print(all, o.profile);
+}
 const body = (b) => b.subarray(b.indexOf('\r\n\r\n') + 4).toString('latin1'), middle = (l) => l.toSorted((a, b) => a - b)[l.length >> 1];
 const shown = (x) => (x < 10 ? x.toFixed(2) : x < 100 ? x.toFixed(1) : x.toFixed(0));
 
 console.log(`${''.padEnd(34)}${bins.map((b) => b.replace(/^.*\/(?=[^/,]*\/[^/,]*(,|$))/, '').slice(-14).padStart(16)).join('')}   against the last`);
 let wrong = 0;
 for (const name of Object.keys(APPS).filter((n) => names.length === 0 || names.includes(n))) {
+  quiet = false;
   const app = APPS[name], row = (what, values) => console.log(`${`${name}: ${what}`.padEnd(34)}${values.map((v) => shown(v).padStart(16)).join('')}   ${values.slice(0, -1).map((v) => (v / values.at(-1)).toFixed(2)).join(' ')}`);
+  if (o.profile > 0) { await profiles(name); continue; }
+  if (each) {
+    const servers = [];
+    for (const bin of bins) { const s = await start(bin, name); servers.push(s); await enter(s, 16); await rush(s, o.seconds * 2); }
+    const kinds = app.mix?.(servers[0].users[0]).map((r) => (typeof r === 'string' ? r : r.toString('latin1', 0, 60))) ?? Array(8).fill('say').with(7, 'history');
+    for (const [i, kind] of kinds.entries()) {
+      if (kinds.indexOf(kind) !== i) continue;
+      const least = servers.map(() => Infinity);
+      for (let r = 0; r < o.rounds; r++) for (const [b, s] of servers.entries()) least[b] = Math.min(least[b], (await rush(s, o.seconds / 2, i)).cpu);
+      row(kind.slice(0, kind.indexOf(' HTTP') >>> 0).slice(0, 24), least);
+    }
+    for (const s of servers) await leave(s);
+    continue;
+  }
   const starts = bins.map(() => []);
   for (let k = 0; k <= o.starts; k++) for (const [b, bin] of bins.entries()) {
     const s = await start(bin, name);
