@@ -179,10 +179,10 @@ async function sampled(name) {
     await rush(s, Math.max(process.env.STEPS ? 12 : 6, o.seconds));
     s.child.kill('SIGUSR1');
     const from = now();
-    let n = 0, ended = false;
+    let n = 0, ended = false, began = !process.env.STEPS;
     s.child.once('exit', (...why) => { ended = true; if (process.env.STEPS) console.log('it ended:', ...why, fs.readFileSync(`${at}.log`, 'latin1').split('\n').filter((l) => !l.startsWith('jit: ')).slice(-12).join('\n')); });
     if (process.env.STEPS) for (const u of s.users) u.socket.on('error', () => { ended = true; });
-    const watch = setInterval(() => { ended ||= fs.existsSync(`${at}.maps`); }, 5);
+    const watch = setInterval(() => { if (!began && fs.existsSync(`${at}.began`)) { began = true; n = 0; } ended ||= fs.existsSync(`${at}.maps`); }, 5);
     await Promise.all(s.users.map(async (u, k) => { for (let i = k; !ended; i++) { await u.do(i); n++; } }));
     clearInterval(watch);
     const us = (now() - from) * 1000 / n;

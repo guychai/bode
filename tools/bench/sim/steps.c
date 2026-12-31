@@ -31,6 +31,29 @@ static void copy(const char *from, const char *out, const char *end) {
   fclose(b);
 }
 
+/* The kernel's clock starts over when a tick falls into it, which it does each time when stepped: it runs to its return, where a breakpoint of the processor waits. */
+static unsigned long long vdso, vdso_end;
+static void find_vdso(pid_t p) {
+  char l[512];
+  snprintf(l, sizeof l, "/proc/%d/maps", p);
+  FILE *f = fopen(l, "r");
+  while (f && fgets(l, sizeof l, f)) if (strstr(l, "[vdso]")) sscanf(l, "%llx-%llx", &vdso, &vdso_end);
+  if (f) fclose(f);
+}
+static int run_through(pid_t p) {
+  int st;
+  unsigned long long sp = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rsp), 0), back = ptrace(PTRACE_PEEKDATA, p, sp, 0);
+  if (ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[0]), back) != 0 || ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[7]), 1) != 0) { perror("steps: breakpoint"); return -1; }
+  int sig = 0;
+  for (;;) {
+    if (ptrace(PTRACE_CONT, p, 0, sig) != 0 || waitpid(p, &st, 0) < 0 || !WIFSTOPPED(st)) return -1;
+    if (WSTOPSIG(st) == SIGTRAP) break;
+    sig = WSTOPSIG(st);
+  }
+  ptrace(PTRACE_POKEUSER, p, offsetof(struct user, u_debugreg[7]), 0);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) { fprintf(stderr, "sample COUNT OUT PROGRAM ARGUMENTS...\n"); return 2; }
   long count = atol(argv[1]);
@@ -47,11 +70,18 @@ int main(int argc, char **argv) {
   ptrace(PTRACE_INTERRUPT, p, 0, 0);
   waitpid(p, &st, 0);
   unsigned long long last = 0;
+  find_vdso(p);
+  { char n[4096]; snprintf(n, sizeof n, "%s.began", out); FILE *g = fopen(n, "w"); if (g) fclose(g); }
   int sig = 0;
   for (long i = 0; i < count; i++) {
     if (ptrace(PTRACE_SINGLESTEP, p, 0, sig) != 0 || waitpid(p, &st, 0) < 0 || !WIFSTOPPED(st)) { fprintf(stderr, "steps: the program ended after %ld\n", i); return 6; }
     sig = WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st);
     unsigned long long at = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rip), 0);
+    if (at >= vdso && at < vdso_end) {
+      fwrite(&at, 8, 1, f);
+      if (run_through(p) != 0) { fprintf(stderr, "steps: lost in the clock\n"); return 7; }
+      at = ptrace(PTRACE_PEEKUSER, p, offsetof(struct user_regs_struct, rip), 0);
+    }
     if (at != last) fwrite(&at, 8, 1, f);
     last = at;
   }
