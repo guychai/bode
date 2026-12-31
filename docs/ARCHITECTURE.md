@@ -2275,6 +2275,9 @@ and TextEncoder and TextDecoder do not leave machine code while the texts are AS
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
+The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`).
+What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
+`isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
 **Places in typed arrays.** To find where the elements of a typed array are takes a dozen checks. What they gave is a fact, `CA_BYTES`, in two registers, and hash functions have more numbers
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
