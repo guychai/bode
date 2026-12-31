@@ -1888,8 +1888,9 @@ What would be in the frame has another place until then. A scope that such a fun
 frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
 How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
-compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
+compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
@@ -1907,7 +1908,7 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A budget for the whole function* too (`GROWN_WHOLE`, `JitFun.spent`): what goes on after an exit is a piece of its own, with room of its own. A large `switch` that is left in dozens of ways
   would have dozens of large pieces; when the budget is spent each gets the usual room only.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
-  run eight times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
+  run three times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
 
 Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
