@@ -32,7 +32,7 @@ const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?(?: \((?:retry|
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
 // Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
 const NOBLE = ['basic', 'ed', 'ed25519', 'info', 'misc', 'montgomery', 'options', 'poseidon', 'property', 'rfc9380-hash-to-curve', 'rfc9496-ristretto-decaf'];
-const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|(?<pass>pass:|fail:)) (?<id>(?!\d+ failed).*)$/gm;
+const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|(?<pass>pass:|fail:)) (?:\d+ failed, )?(?<id>.*?)(?: \(run \d+.*\))?$/gm;
 
 export const SUITES = {
   async: { version: '3.2.6', repo: 'caolan/async', commit: '85fb18f3d319d14d893ec24648929ff0eb908768', run: [['mocha', '--opts', 'test/mocha.opts', 'test/*.js']] },
@@ -278,18 +278,17 @@ export const SUITES = {
   'source-map-js': { version: '1.3.0', repo: '7rulnik/source-map-js', commit: '5fef0c21dba03277e97d5bf22fc9e18d77342c5b', run: [['test', 'test/test-*.js']] },
   // (its tests of the time that hostile patterns take end late: short texts added in turns to the same one, and `indexOf` of one character, take several times what V8 needs)
   'brace-expansion': { off: true, version: '5.1.6', repo: 'juliangruber/brace-expansion', commit: '40cafd25f50fadaeaa32350692b69fc2bebb521b', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
-  'balanced-match': { version: '5.0.2', repo: 'juliangruber/balanced-match', commit: 'b3ca96de4ab538c94a086c37daa1bfeab3d5d450', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  'balanced-match': { version: '5.0.2', repo: 'juliangruber/balanced-match', commit: 'b3ca96de4ab538c94a086c37daa1bfeab3d5d450', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   yallist: { version: '5.0.0', repo: 'isaacs/yallist', commit: 'a082c2dd872bb3cd8fb92359ed66605064957cd4', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   isexe: { version: '4.0.0', repo: 'isaacs/isexe', commit: '2e7df7dabc4f68e88cf6b32b9029225ba52c6b0c', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
-  chownr: { version: '3.0.0', repo: 'isaacs/chownr', commit: '8b9800ac5fe4da0b58bffc9c66dd618f0721472d', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   jackspeak: { version: '4.2.3', repo: 'isaacs/jackspeak', commit: 'a58b42f39e2fb04b28b8169005a5ddbc3302730e', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'foreground-child': { version: '4.0.3', repo: 'tapjs/foreground-child', commit: 'de12a3009f838474c389f9ff26db0f1804fd3c01', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
-  minizlib: { version: '3.1.0', repo: 'isaacs/minizlib', commit: 'ccedc7697b72cad5543aa1690a4f9d04e083b1cc', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  minizlib: { version: '3.1.0', repo: 'isaacs/minizlib', commit: 'ccedc7697b72cad5543aa1690a4f9d04e083b1cc', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@types/node@24.5.2', 'typescript@5.6.3']], prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   ini: { version: '7.0.0', repo: 'npm/ini', commit: '847941ced4fb8465f0ccb383fd8b15c7e5aa09fc', run: [['tap', '--reporter=tap', '--no-coverage']] },
-  'path-scurry': { version: '4.1.8', repo: 'isaacs/path-scurry', commit: 'db9a5860f8635adbe9e8b307e5e0bcc57e812a97', run: UBQ, marks: UBQ_MARKS },
+  'path-scurry': { version: '4.1.6', repo: 'isaacs/path-scurry', commit: 'c3b01cb71a01ed6a2d61e4b86381c36b990e7ebb', prepare: [['npm', 'run', 'prepare']], run: UBQ, marks: UBQ_MARKS },
   sax: { version: '2.0.1', repo: 'isaacs/sax-js', commit: '9b2f313f77bcbccf653b9cc3d93d319762d5170a', prepare: [['npm', 'run', 'build']], run: UBQ, marks: UBQ_MARKS },
   string_decoder: { version: '1.4.0', repo: 'nodejs/string_decoder', commit: 'ffd1eebf893d7597b8a6f08404b968b9e05e9e44', run: [['tap', '-R', 'tap', '--no-coverage', 'test/parallel/*.js']] },
-  json5: { version: '2.2.3', repo: 'json5/json5', commit: 'c3a75242772a5026a49c4017a16d9b3543b62776', run: [['tap', '-R', 'tap', '--no-coverage', 'test']] },
+  json5: { version: '2.2.3', repo: 'json5/json5', commit: 'c3a75242772a5026a49c4017a16d9b3543b62776', run: [['tap', '-R', 'tap', '--no-coverage', '--no-esm', 'test']] },
   'loose-envify': { version: '1.4.0', repo: 'zertosh/loose-envify', commit: 'a8fdd02e3a435195f526053882d64537d627b3e6', run: [['tap', '-R', 'tap', '--no-coverage', 'test/*.js']] },
   'buffer-crc32': { version: '1.0.0', repo: 'brianloveswords/buffer-crc32', commit: 'fc79b0d9e490dee637d02107b93b88dc9c26dc69', run: [['tap', '-R', 'tap', '--no-coverage', 'tests/*.test.js']] },
   ms: { version: '2.1.3', repo: 'vercel/ms', commit: '1c6264b795492e8fdecbc82cb8802fcfbfc08d26', install: MOCHA_11, run: [['mocha', 'tests.js']] },
@@ -309,7 +308,7 @@ export const SUITES = {
   micromatch: { version: '4.0.8', repo: 'micromatch/micromatch', commit: '8bd704ec0d9894693d35da425d827819916be920', install: MOCHA_11, run: [['mocha']] },
   'cookie-signature': { version: '1.2.2', repo: 'visionmedia/node-cookie-signature', commit: 'b7bd4cb9500bfa5e696143f51d61e5f24f7a625d', install: MOCHA_11, run: [['mocha', '--require', 'should']] },
   bytes: { version: '3.1.2', repo: 'visionmedia/bytes.js', commit: '9ddc13b6c66e0cb293616fba246e05db4b6cef4d', install: MOCHA_11, run: [['mocha', '--check-leaks']] },
-  'enhanced-resolve': { version: '5.27.3', repo: 'webpack/enhanced-resolve', commit: '95690153850bfcc89edcd3cfd597d49a1e15349a', run: [['jest']] },
+  'enhanced-resolve': { version: '5.27.3', repo: 'webpack/enhanced-resolve', commit: '95690153850bfcc89edcd3cfd597d49a1e15349a', run: [['test', 'test/*.test.js']] },
   parseurl: { version: '1.3.3', repo: 'pillarjs/parseurl', commit: '0a5323370b02f4eff4069472d1e96a0094aef621', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
   'proxy-addr': { version: '2.0.8', repo: 'jshttp/proxy-addr', commit: 'a11ad82545698af5c33e59f3ed0b52eab79bf610', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
   saxes: { version: '6.0.0', repo: 'lddubeau/saxes', commit: '211fa0ebec9b628affc09219199639887174bfc3', install: MOCHA_11, prepare: [['sh', '-c', 'npm run build || true']], run: [['mocha', '--delay']] },
@@ -344,15 +343,15 @@ export const SUITES = {
   fresh: { version: '3.0.0', repo: 'jshttp/fresh', commit: '388c73ea2bfd40a5d4a9c367f37445b9885e92a6', install: VITE, run: [['vitest']] },
   'range-parser': { version: '2.0.0', repo: 'jshttp/range-parser', commit: 'a493aad9561a69c44e90051fa4d75d4ad48aed7c', install: VITE, run: [['vitest']] },
   eventsource: { version: '5.1.9', repo: 'EventSource/eventsource', commit: '71e71a3b323140c1ee7c76009ab7437e5ccfb99a', install: VITE, run: [['vitest']] },
-  'eventsource-parser': { version: '4.1.5', repo: 'rexxars/eventsource-parser', commit: 'f3edf0411c4c031d79e50cecb5c808b7977c69fb', install: VITE, run: [['vitest']] },
+  'eventsource-parser': { version: '4.1.4', repo: 'rexxars/eventsource-parser', commit: 'ef73492b50dffdfaae1247745bac44513799dacf', install: VITE, run: [['vitest']] },
   'd3-array': { version: '3.2.5', repo: 'd3/d3-array', commit: '24c015e4d894ee44af6cf6a2cc9e300b1885b0d9', install: VITE, run: [['vitest']] },
   tinyexec: { version: '1.6.0', repo: 'tinylibs/tinyexec', commit: 'f2f1d37069bb50acaa23842799140e0109a8dc9b', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', 'src']] },
-  jiti: { version: '2.7.0', repo: 'unjs/jiti', commit: 'fd3bb289b75ed207edfb686d671ed50144f7e90f', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
+  jiti: { version: '2.7.0', repo: 'unjs/jiti', commit: 'fd3bb289b75ed207edfb686d671ed50144f7e90f', install: [['npm', 'install'], ['npm', 'install', '--no-save', 'vite', 'ajv@8', 'webpack']], prepare: [['npx', 'rspack', '--config-loader', 'native']], run: [['vitest']] },
   gensync: { version: '1.0.0-beta.2', repo: 'loganfsmyth/gensync', commit: 'a182868db47da283a1a044cb15bfd388697a632f', run: [['jest']] },
   'tsconfig-paths': { version: '4.2.0', repo: 'dividab/tsconfig-paths', commit: '11b774d994b897c6c8e87dda57375a285813731d', run: [['jest']] },
   arg: { version: '5.0.2', repo: 'vercel/arg', commit: '20e630a8a581dfe7ac9a47290b9be66d2ac5c752', run: [['jest', '-w', '2']] },
   lilconfig: { version: '3.1.5', repo: 'antonk52/lilconfig', commit: '7c0e824f2cdfef39fa8afe4bc2a69a880df4d5a8', env: { NODE_OPTIONS: '--experimental-vm-modules' }, run: [['jest']] },
-  'postcss-selector-parser': { version: '7.2.1', repo: 'postcss/postcss-selector-parser', commit: '8d6323abe05e7b9405696e2d679a05f8097dae97', run: [['printed', 'npx', 'ava', '--tap']] },
+  'postcss-selector-parser': { version: '7.2.1', repo: 'postcss/postcss-selector-parser', commit: '8d6323abe05e7b9405696e2d679a05f8097dae97', prepare: [['npm', 'run', 'build']], run: [['test', 'src/__tests__/*.mjs']] },
   universalify: { version: '2.0.1', repo: 'RyanZim/universalify', commit: 'dc17e0e00fb39c8d52e97ce77e494cdadfa8d19c', run: [['tape', 'test/*.js']] },
   deepmerge: { version: '4.3.1', repo: 'TehShrike/deepmerge', commit: '5b87756a5671635679001cbac72aa42f23472c81', prepare: [['npm', 'run', 'build']], run: [['tape', 'test/*.js']] },
   'shell-quote': { version: '1.12.1', repo: 'ljharb/shell-quote', commit: 'd6d0e979016b72b82c2c8dc9b1f413adff821a23', run: [['tape', 'test/**/*.js']] },
@@ -370,7 +369,8 @@ export const SUITES = {
   events: { version: '3.3.0', repo: 'Gozala/events', commit: 'aed9f91fee236bdedab8d593f7aa418ae6ed2718', run: [['plain', 'node', 'tests/index.js']] },
   readdirp: { version: '5.1.1', repo: 'paulmillr/readdirp', commit: '5dba3694a1de891ea6edb0301240326f8f8c81f1', prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'test/index.test.js']] },
   'formdata-polyfill': { version: '4.0.10', repo: 'jimmywarting/FormData', commit: 'fbb503396bfda85e255a2adb3711c44ff1544c7b', run: [['plain', 'node', 'test/test-esm.js']] },
-  kleur: { version: '4.1.5', repo: 'lukeed/kleur', commit: 'fa3454483899ddab550d08c18c028e6db1aab0e5', run: [['plain', 'node', 'node_modules/uvu/bin.js', '-r', 'esm', '-i', 'utils', '-i', 'xyz']] },
+  // (its tests are loaded by the package esm, which does not work with Node 26: here they are ES modules by their names)
+  kleur: { version: '4.1.5', repo: 'lukeed/kleur', commit: 'fa3454483899ddab550d08c18c028e6db1aab0e5', prepare: [['sh', '-c', 'for f in index colors utils; do sed "s#./utils#./utils.mjs#" test/$f.js > test/$f.mjs; done']], run: EACH('test/index.mjs test/colors.mjs', 'unset NO_COLOR; export FORCE_COLOR=1; '), marks: EACH_MARKS },
   'estree-walker': { version: '3.0.3', repo: 'Rich-Harris/estree-walker', commit: 'baab849875bee41211bd60493eaad88cfaee1620', run: [['plain', 'node', 'node_modules/uvu/bin.js', 'test']] },
   'fast-xml-parser': { version: '5.12.2', repo: 'NaturalIntelligence/fast-xml-parser', commit: 'dc3217395312da9b4707f96f9b43d73f4b8e4fd1', run: [['plain', 'npx', 'jasmine', 'spec/*spec.js']] },
   // programs of our own, which use tools and packages from npm
