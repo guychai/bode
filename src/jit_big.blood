@@ -1,14 +1,18 @@
-/// Machine code for BigInts of less than 64 bits, which most are.
+/// Machine code for BigInts.
+///
+/// Most have less than 64 bits: the shared code calculates with these itself. For larger ones, and results that do not fit, it calls `words_op` (big.blood), which writes the result to
+/// the memory of a free cell.
 ///
 /// A BigInt has no type of its own here: its slot is one of type SOME whose hint is a BigInt, and what is calculated is a cell in a floating point register
-/// (AT_PACK), as if it had been read from an object. The shared code takes the numbers of two BigInts and gives the cell of the result. For larger ones, results
-/// that do not fit, and when no place for one is free (`Vm.more_bigints`), the interpreter does the instruction.
+/// (AT_PACK), as if it had been read from an object. The shared code takes the numbers of two BigInts and gives the cell of the result. When no place
+/// for one is free (`Vm.more_bigints`, `Vm.more_wide`), and for numbers of more than 12,288 bits, the interpreter does the instruction.
 namespace bode
 
 // Places in `vm.jit.big_ops`.
 /// The values of the BigInts with the numbers in rdx and rcx, there, with the flag of zero if one of them is not small.
 pub const BIG_VALUES: u64 = 0
 // what calculates with them, whose cell comes in rax, or 0
+// (the numbers of `words_op`)
 const BIG_ADD: u64 = 1
 const BIG_SUB: u64 = 2
 const BIG_MUL: u64 = 3
@@ -17,8 +21,15 @@ const BIG_OR: u64 = 5
 const BIG_XOR: u64 = 6
 const BIG_SHL: u64 = 7
 const BIG_SAR: u64 = 8
+const BIG_DIV: u64 = 9
+const BIG_MOD: u64 = 10
+/// `BigInt.asUintN` and `asIntN`, where rcx has the number of bits.
+const BIG_UINT: u64 = 11
+const BIG_INT: u64 = 12
 /// The same for the value in rdx.
-pub const BIG_MAKE: u64 = 9
+pub const BIG_MAKE: u64 = 13
+/// The operands are the values themselves.
+const BIG_BARE: u64 = 64
 
 /// Whether slot `i` was a BigInt when this was compiled.
 pub fn Jc.maybe_big(c: Jc, i: u64) -> bool {
@@ -54,7 +65,7 @@ pub fn Jc.big_result(mut c: Jc, d: u8, code: u64, slow: u32, hint: Value, pops: 
 
 /// An operator on two slots that `both_big` says yes to.
 pub fn Jc.big_arith(mut c: Jc, a: u64, b: u64) -> u32 {
-    let code = match c.op { .Add => BIG_ADD, .Sub => BIG_SUB, .Mul => BIG_MUL, .BitAnd => BIG_AND, .BitOr => BIG_OR, .BitXor => BIG_XOR, .Shl => BIG_SHL, _ => BIG_SAR }
+    let code = match c.op { .Add => BIG_ADD, .Sub => BIG_SUB, .Mul => BIG_MUL, .BitAnd => BIG_AND, .BitOr => BIG_OR, .BitXor => BIG_XOR, .Shl => BIG_SHL, .Sar => BIG_SAR, .Div => BIG_DIV, _ => BIG_MOD }
     let hint = c.slots[a].hint
     let d = c.take_x()
     let slow = c.other_way()
@@ -77,28 +88,17 @@ pub fn Vm.jit_big_one(mut vm: Vm, mut c: Jc) -> u32 {
 }
 
 /// BigInt.asIntN and asUintN with a number of bits that is known. NONE, with nothing done but checks, if they are to be called.
-pub fn Jc.big_cut(mut c: Jc, base: u64, id: u32) -> u32 {
+pub fn Vm.jit_big_cut(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let x = base + 3
     let .Some(bits) = c.const_int(base + 2) else { return NONE }
-    if bits < 1 || bits > 64 || !c.both_big(x, x) || !c.need_native(base, id) { return NONE }
+    if bits < 1 || bits > 0x3000 || !c.both_big(x, x) || !c.need_native(base, id) { return NONE }
     let hint = c.slots[x].hint
+    let many = vm.baked_small(bits)
     let d = c.take_x()
     let slow = c.other_way()
     c.big_number(RDX, x, slow)
-    c.a.mov32(RCX, RDX)
-    c.a.call_to(c.big_ops[BIG_VALUES])
-    c.a.jcc(CC_E, slow)
-    let signed = id == N_BIGINT + 1
-    if bits < 64 {
-        let off = (64 - bits).to_u8()
-        c.a.shl_i(RDX, off)
-        if signed { c.a.sar_i(RDX, off) } else { c.a.shr_i(RDX, off) }
-    } else if !signed {
-        // a negative one takes all 64 bits
-        c.a.test(RDX, RDX)
-        c.a.jcc(CC_S, slow)
-    }
-    c.big_result(d, BIG_MAKE, slow, hint, 4)
+    c.a.imm(RCX, many.to_i64())
+    c.big_result(d, if id == N_BIGINT + 1 { BIG_INT } else { BIG_UINT }, slow, hint, 4)
 }
 
 /// BigInt(number). NONE, with nothing done but checks, if it is to be called.
@@ -129,15 +129,12 @@ pub fn Jc.big_compare(mut c: Jc, a: u64, b: u64) {
     let slow = c.other_way()
     c.big_number(RDX, a, slow)
     c.big_number(RCX, b, slow)
-    c.a.call_to(c.big_ops[BIG_VALUES])
-    c.a.jcc(CC_E, slow)
-    c.a.cmp(RDX, RCX)
+    c.a.call_to(c.big_order)
 }
 
 /// A literal: the cell for it always exists.
 pub fn Vm.jit_big_literal(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
     let b = vm.baked_bigint(a)
-    if b == NONE { return c.step() }
     let d = c.take_x()
     c.a.imm(RAX, Cell.of(.BigInt(b)).bits.cast_signed())
     c.a.from_bits(d, RAX)
@@ -145,60 +142,93 @@ pub fn Vm.jit_big_literal(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } 
     c.pc + 1
 }
 
-/// They change rax, rcx and rdx, and nothing else.
+/// How many bits of the number are kept with a sign, or without one, by `BigInt.asIntN` and `asUintN`.
+/// All of these change rax, rcx and rdx, and nothing else.
 pub fn Vm.jit_shared_big(mut vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
     let values = a.label()
     vm.jit.big_ops[BIG_VALUES] = a.here()
     a.bind(values)
     let no = a.label()
-    for r in [RDX, RCX] {
-        a.imul_i(r, r, l.big_size.to_i32())
-        a.add_m(r, mem(R15, l.v_bigs))
-        a.cmp8_mi(mem(r, l.b_small.to_i32()), 0)
-        a.jcc(CC_E, no)
-        a.load64(r, mem(r, l.b_n.to_i32()))
-    }
+    // (if one is not small, rdx and rcx are the addresses of the cells)
+    for r in [RDX, RCX] { a.imul_i(r, r, l.big_size.to_i32()); a.add_m(r, mem(R15, l.v_bigs)) }
+    for r in [RDX, RCX] { a.cmp8_mi(mem(r, l.b_small.to_i32()), 0); a.jcc(CC_E, no) }
+    for r in [RDX, RCX] { a.load64(r, mem(r, l.b_n.to_i32())) }
     // (the stack is not at 0)
     a.test(RSP, RSP)
     a.bind(no)
     a.ret()
+    vm.jit_big_order(mut a, values)
     let make = a.label()
     let none = a.label()
+    let wide = a.label()
     for k in BIG_ADD..BIG_MAKE {
         vm.jit.big_ops[k] = a.here()
+        let large = a.label()
+        let over = a.label()
         a.call(values)
-        a.jcc(CC_E, none)
+        a.jcc(CC_E, large)
         match k {
-            BIG_ADD => { a.add(RDX, RCX); a.jcc(CC_O, none) },
-            BIG_SUB => { a.sub(RDX, RCX); a.jcc(CC_O, none) },
-            BIG_MUL => { a.imul(RDX, RCX); a.jcc(CC_O, none) },
+            BIG_ADD => { a.add(RDX, RCX); a.jcc(CC_O, over) },
+            BIG_SUB => { a.sub(RDX, RCX); a.jcc(CC_O, over) },
+            BIG_MUL => { a.mov(RAX, RDX); a.imul(RDX, RCX); a.jcc(CC_O, over) },
             BIG_AND => a.and64(RDX, RCX),
             BIG_OR => a.or64(RDX, RCX),
             BIG_XOR => a.xor64(RDX, RCX),
             BIG_SHL => {
-                // a count that is negative or large is for the interpreter; bits that go lost do not come back
+                // bits that go lost do not come back
                 a.cmp_i(RCX, 63)
-                a.jcc(CC_A, none)
+                a.jcc(CC_A, over)
                 a.mov(RAX, RDX)
                 a.shl_c(RAX)
                 a.sar_c(RAX)
                 a.cmp(RAX, RDX)
-                a.jcc(CC_NE, none)
+                a.jcc(CC_NE, over)
                 a.shl_c(RDX)
             },
-            _ => {
+            BIG_SAR => {
                 let near = a.label()
                 a.cmp_i(RCX, 63)
                 a.jcc(CC_BE, near)
                 a.test(RCX, RCX)
-                a.jcc(CC_S, none)
+                a.jcc(CC_S, over)
                 a.imm(RCX, 63)
                 a.bind(near)
                 a.sar_c(RDX)
             },
+            BIG_DIV | BIG_MOD => {
+                a.test(RCX, RCX)
+                a.jcc(CC_E, none)
+                a.mov(RAX, RDX)
+                a.divide(RCX)
+                if k == BIG_DIV { a.mov(RDX, RAX) }
+            },
+            _ => {
+                // (1 to 64 bits, or more than a small one has)
+                a.neg(RCX)
+                a.add_i(RCX, 64)
+                a.jcc(CC_S, over)
+                a.mov(RAX, RDX)
+                a.shl_c(RAX)
+                if k == BIG_INT { a.sar_c(RAX) } else { a.shr_c(RAX); a.test(RAX, RAX); a.jcc(CC_S, over) }
+                a.mov(RDX, RAX)
+            },
         }
         a.jmp(make)
+        a.bind(over)
+        // the numbers as they were
+        match k {
+            BIG_ADD => a.sub(RDX, RCX),
+            BIG_SUB => a.add(RDX, RCX),
+            BIG_MUL => a.mov(RDX, RAX),
+            BIG_UINT | BIG_INT => { a.neg(RCX); a.add_i(RCX, 64) },
+            _ => {},
+        }
+        a.imm(RAX, (k + BIG_BARE).to_i64())
+        a.jmp(wide)
+        a.bind(large)
+        a.imm(RAX, k.to_i64())
+        a.jmp(wide)
     }
     // a new BigInt of the value rdx. The least one of 64 bits is none of the small ones
     vm.jit.big_ops[BIG_MAKE] = a.here()
@@ -228,4 +258,343 @@ pub fn Vm.jit_shared_big(mut vm: Vm, mut a: Asm) {
     a.bind(none)
     a.imm(RAX, 0)
     a.ret()
+    vm.jit_big_wide(mut a, wide, make)
+}
+
+/// The order of the BigInts with the numbers in rdx and rcx: the flags are those of the difference of signed numbers.
+priv fn Vm.jit_big_order(mut vm: Vm, mut a: Asm, values: u32) {
+    let l = vm.jit.layout
+    let (small, neg, len, w) = (l.b_small.to_i32(), l.b_neg.to_i32(), l.b_len.to_i32(), l.b_w.to_i32())
+    let wide = a.label()
+    let (more, less, by_sign, first_small) = (a.label(), a.label(), a.label(), a.label())
+    vm.jit.big_order = a.here()
+    a.call(values)
+    a.jcc(CC_E, wide)
+    a.cmp(RDX, RCX)
+    a.ret()
+    a.bind(wide)
+    // one of 64 bits or more is further from zero
+    a.cmp8_mi(mem(RDX, small), 0)
+    a.jcc(CC_NE, first_small)
+    a.cmp8_mi(mem(RCX, small), 0)
+    a.jcc(CC_NE, by_sign)
+    a.load8(RAX, mem(RDX, neg))
+    a.cmp_byte(RAX, mem(RCX, neg))
+    a.jcc(CC_NE, by_sign)
+    a.push(RSI)
+    let (upper, lower, again, out) = (a.label(), a.label(), a.label(), a.label())
+    a.load32(RSI, mem(RDX, len))
+    a.cmp32_m(RSI, mem(RCX, len))
+    a.jcc(CC_A, upper)
+    a.jcc(CC_B, lower)
+    a.load64(RDX, mem(RDX, w))
+    a.load64(RCX, mem(RCX, w))
+    a.push(RDI)
+    a.bind(again)
+    a.load64(RDI, mem_x(RDX, RSI, 3, -8))
+    a.cmp_m(RDI, mem_x(RCX, RSI, 3, -8))
+    a.jcc(CC_NE, out)
+    a.sub_i(RSI, 1)
+    a.jcc(CC_NE, again)
+    a.bind(out)
+    a.pop(RDI)
+    a.jcc(CC_A, upper)
+    a.jcc(CC_B, lower)
+    a.pop(RSI)
+    a.cmp(RAX, RAX)
+    a.ret()
+    // the first one has more without the sign, which is in rax
+    a.bind(upper)
+    a.pop(RSI)
+    a.test32(RAX, RAX)
+    a.jcc(CC_E, more)
+    a.jmp(less)
+    a.bind(lower)
+    a.pop(RSI)
+    a.test32(RAX, RAX)
+    a.jcc(CC_E, less)
+    a.jmp(more)
+    a.bind(by_sign)
+    a.cmp8_mi(mem(RDX, neg), 0)
+    a.jcc(CC_E, more)
+    a.jmp(less)
+    a.bind(first_small)
+    a.cmp8_mi(mem(RCX, neg), 0)
+    a.jcc(CC_E, less)
+    a.bind(more)
+    a.imm(RAX, 1)
+    a.cmp_i(RAX, 0)
+    a.ret()
+    a.bind(less)
+    a.imm(RAX, 0)
+    a.cmp_i(RAX, 1)
+    a.ret()
+}
+
+// What `big_from_c` gets besides the numbers, in one word.
+const HOW_A_NEG: i32 = 0x100
+const HOW_B_NEG: i32 = 0x200
+/// Where the first free cell of each class is noted, one more than its number, or 0. Free cells of a class have the next one in `n`, likewise.
+pub const WORDS_WIDE: i32 = 586
+/// The addresses of `big_from_c` and `big_inverse_from_c`.
+pub const WORDS_BIG_OP: i32 = 593
+pub const WORDS_BIG_INVERSE: i32 = 594
+
+/// Operator `how` for numbers of any size, for machine code: it only calculates. How many words of `out` the result has, and 2^32 more if it is negative.
+@c_fn("bode_big_op")
+pub fn big_from_c(mut out: [u64], a: [u64], b: [u64], how: u32, v: u64) -> u64 {
+    let r = words_op(mut out, a, b, how & 0xFF, how & 0x100 != 0, how & 0x200 != 0, v)
+    r.len | (if r.neg { 0x100000000 } else { 0 })
+}
+/// What the division by `b` needs (`inverse_words`).
+@c_fn("bode_big_inverse")
+pub fn big_inverse_from_c(b: [u64]) -> u64 { if b.len == 0 { 0 } else { inverse_words(b).v } }
+
+// The stack of the code below: what C gets there, the operands if they are small, the cell of the divisor, words of memory, the result's cell and its number and class,
+// registers for a while, and the floating point registers.
+const BS_HOW: i32 = 0
+const BS_INVERSE: i32 = 8
+const BS_ONE: i32 = 16
+const BS_TWO: i32 = 24
+const BS_BY: i32 = 32
+const BS_ROOM: i32 = 40
+const BS_CELL: i32 = 48
+const BS_NUMBER: i32 = 56
+const BS_CLASS: i32 = 64
+const BS_KEEP: i32 = 72
+const BS_FLOATS: i32 = 112
+const BS_SIZE: i32 = 336
+
+/// Operator rax on the cells at rdx and rcx, or with BIG_BARE more, on the values in rdx and rcx, for numbers of any size: the cell of the result in rax, or 0 if the interpreter has to do it.
+priv fn Vm.jit_big_wide(mut vm: Vm, mut a: Asm, wide: u32, make: u32) {
+    let l = vm.jit.layout
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    let leave = a.label()
+    let fail = a.label()
+    a.bind(wide)
+    a.push(RBP)
+    a.mov(RBP, RSP)
+    for r in saved { a.push(r) }
+    a.sub_i(RSP, BS_SIZE)
+    a.and_i(RSP, -16)
+    for f in 2u8..16 { a.store128(mem(RSP, BS_FLOATS + (f.to_i32() - 2) * 16), f) }
+    a.mov(RBX, RAX)
+    a.load64(RAX, mem(R15, l.v_allocs))
+    a.cmp_m(RAX, mem(R15, l.v_threshold))
+    a.jcc(CC_AE, fail)
+    a.mov(R10, RDX)
+    a.mov(R11, RCX)
+    a.store64_i(mem(RSP, BS_BY), 0)
+    // the words of both: rdx and r8, how many: rcx and r9
+    for (x, to, count, at, sign) in [(R10, RDX, RCX, BS_ONE, HOW_A_NEG), (R11, R8, R9, BS_TWO, HOW_B_NEG)] {
+        let bare = a.label()
+        let small = a.label()
+        let plus = a.label()
+        let done = a.label()
+        a.test_bit(RBX, 6)
+        a.jcc(CC_B, bare)
+        a.cmp8_mi(mem(x, l.b_small.to_i32()), 0)
+        a.jcc(CC_NE, small)
+        a.load64(to, mem(x, l.b_w.to_i32()))
+        a.load32(count, mem(x, l.b_len.to_i32()))
+        if at == BS_TWO { a.store64(mem(RSP, BS_BY), x) }
+        a.cmp8_mi(mem(x, l.b_neg.to_i32()), 0)
+        a.jcc(CC_E, done)
+        a.or32_i(RBX, sign)
+        a.jmp(done)
+        a.bind(small)
+        a.load64(x, mem(x, l.b_n.to_i32()))
+        a.bind(bare)
+        a.imm(count, 0)
+        a.lea(to, mem(RSP, at))
+        a.test(x, x)
+        a.jcc(CC_NS, plus)
+        a.neg(x)
+        a.or32_i(RBX, sign)
+        a.bind(plus)
+        a.store64(mem(RSP, at), x)
+        // (zero has no words)
+        a.test(x, x)
+        a.setcc(CC_NE, count)
+        a.bind(done)
+    }
+    // the words that the result may need, in rax
+    let sized = a.label()
+    let sum = a.label()
+    let shift = a.label()
+    let cut = a.label()
+    let quotient = a.label()
+    a.mov(RAX, RBX)
+    a.and_i(RAX, 63)
+    a.cmp_i(RAX, BIG_MUL.to_i32())
+    a.jcc(CC_B, sum)
+    let other = a.label()
+    a.jcc(CC_NE, other)
+    a.lea(RAX, mem_x(RCX, R9, 0, 0))
+    a.jmp(sized)
+    a.bind(other)
+    a.cmp_i(RAX, BIG_SHL.to_i32())
+    a.jcc(CC_B, sum)
+    a.cmp_i(RAX, BIG_SAR.to_i32())
+    a.jcc(CC_BE, shift)
+    a.cmp_i(RAX, BIG_UINT.to_i32())
+    a.jcc(CC_AE, cut)
+    // a quotient or what is left. The interpreter says what is wrong with zero
+    a.test(R9, R9)
+    a.jcc(CC_E, fail)
+    a.cmp_i(RAX, BIG_DIV.to_i32())
+    a.mov(RAX, R9)
+    a.jcc(CC_NE, sized)
+    a.bind(quotient)
+    a.mov(RAX, RCX)
+    a.sub(RAX, R9)
+    a.lea(RAX, mem(RAX, 1))
+    a.jcc(CC_AE, sized)
+    a.imm(RAX, 1)
+    a.jmp(sized)
+    a.bind(sum)
+    a.mov(RAX, RCX)
+    a.cmp(R9, RAX)
+    a.cmov(CC_A, RAX, R9)
+    a.add_i(RAX, 1)
+    a.jmp(sized)
+    // by so many words up or down
+    a.bind(shift)
+    let down = a.label()
+    a.cmp64_mi(mem(RSP, BS_BY), 0)
+    a.jcc(CC_NE, fail)
+    a.load64(R10, mem(RSP, BS_TWO))
+    a.cmp_i(R10, 0x100000)
+    a.jcc(CC_AE, fail)
+    a.shr_i(R10, 6)
+    a.mov(R11, RBX)
+    a.shr_i(R11, 9)
+    a.xor32(R11, RBX)
+    // (BIG_SHL is odd, BIG_SAR even)
+    a.test_bit(R11, 0)
+    a.jcc(CC_AE, down)
+    a.lea(RAX, mem_x(RCX, R10, 0, 1))
+    a.jmp(sized)
+    a.bind(down)
+    a.mov(RAX, RCX)
+    a.sub(RAX, R10)
+    a.lea(RAX, mem(RAX, 1))
+    a.jcc(CC_AE, sized)
+    a.imm(RAX, 1)
+    a.jmp(sized)
+    // as many as the bits take, or less for a number that has less
+    a.bind(cut)
+    a.load64(RAX, mem(RSP, BS_TWO))
+    a.add_i(RAX, 63)
+    a.shr_i(RAX, 6)
+    a.bind(sized)
+    a.test(RAX, RAX)
+    a.imm(R10, 1)
+    a.cmov(CC_E, RAX, R10)
+    a.store64(mem(RSP, BS_ROOM), RAX)
+    // a free cell with that much
+    let class = a.label()
+    for c in 1..7u64 {
+        if c > 1 { a.imm(R10, c.to_i64()) }
+        a.cmp_i(RAX, WIDE_ROOM[c].to_i32())
+        a.jcc(CC_BE, class)
+    }
+    a.jmp(fail)
+    a.bind(class)
+    a.store64(mem(RSP, BS_CLASS), R10)
+    a.load64(R11, mem_x(R15, R10, 3, WORDS_WIDE * 8))
+    a.sub_i(R11, 1)
+    a.jcc(CC_B, fail)
+    a.store64(mem(RSP, BS_NUMBER), R11)
+    a.imul_i(R11, R11, l.big_size.to_i32())
+    a.add_m(R11, mem(R15, l.v_bigs))
+    a.store64(mem(RSP, BS_CELL), R11)
+    // what a division needs to know of the divisor, which its cell remembers
+    let go = a.label()
+    let have = a.label()
+    a.mov(RAX, RBX)
+    a.and_i(RAX, 63)
+    a.sub_i(RAX, BIG_DIV.to_i32())
+    a.cmp_i(RAX, (BIG_MOD - BIG_DIV).to_i32())
+    a.jcc(CC_A, go)
+    let ask = a.label()
+    a.load64(R10, mem(RSP, BS_BY))
+    a.test(R10, R10)
+    a.jcc(CC_E, ask)
+    a.load64(RAX, mem(R10, l.b_n.to_i32()))
+    a.test(RAX, RAX)
+    a.jcc(CC_NE, have)
+    a.bind(ask)
+    let kept = [RDX, RCX, R8, R9]
+    for i in 0..4 { a.store64(mem(RSP, BS_KEEP + i.to_i32() * 8), kept[i]) }
+    a.mov(RDI, R8)
+    a.mov(RSI, R9)
+    a.load64(RAX, mem(R15, WORDS_BIG_INVERSE * 8))
+    a.call_reg(RAX)
+    for i in 0..4 { a.load64(kept[i], mem(RSP, BS_KEEP + i.to_i32() * 8)) }
+    a.load64(R10, mem(RSP, BS_BY))
+    a.test(R10, R10)
+    a.jcc(CC_E, have)
+    a.store64(mem(R10, l.b_n.to_i32()), RAX)
+    a.bind(have)
+    a.store64(mem(RSP, BS_INVERSE), RAX)
+    a.bind(go)
+    a.load64(RSI, mem(RSP, BS_ROOM))
+    a.load64(RDI, mem(RSP, BS_CELL))
+    a.load64(RDI, mem(RDI, l.b_w.to_i32()))
+    a.and32_i(RBX, 0xFF3F)
+    a.store64(mem(RSP, BS_HOW), RBX)
+    a.load64(RAX, mem(R15, WORDS_BIG_OP * 8))
+    a.call_reg(RAX)
+    a.load64(R10, mem(RSP, BS_CELL))
+    a.mov32(RCX, RAX)
+    let keep = a.label()
+    let little = a.label()
+    a.imm(RDX, 0)
+    a.cmp32_i(RCX, 1)
+    a.jcc(CC_A, keep)
+    a.jcc(CC_B, little)
+    a.load64(RDX, mem(R10, l.b_w.to_i32()))
+    a.load64(RDX, mem(RDX, 0))
+    a.test(RDX, RDX)
+    a.jcc(CC_S, keep)
+    a.bind(little)
+    // less than 64 bits: a small one, and the cell stays where it is
+    let plus = a.label()
+    a.shr_i(RAX, 32)
+    a.jcc(CC_E, plus)
+    a.neg(RDX)
+    a.bind(plus)
+    vm.jit_big_back(mut a, saved)
+    a.jmp(make)
+    a.bind(keep)
+    a.store32(mem(R10, l.b_len.to_i32()), RAX)
+    a.shr_i(RAX, 32)
+    a.store8(mem(R10, l.b_neg.to_i32()), RAX)
+    a.load64(RCX, mem(R10, l.b_n.to_i32()))
+    a.load64(RAX, mem(RSP, BS_CLASS))
+    a.store64(mem_x(R15, RAX, 3, WORDS_WIDE * 8), RCX)
+    a.store64_i(mem(R10, l.b_n.to_i32()), 0)
+    for at in [l.b_small, l.b_mark, l.b_free] { a.store8_i(mem(R10, at.to_i32()), 0) }
+    a.load64(RAX, mem(RSP, BS_ROOM))
+    a.shr_i(RAX, 5)
+    a.add_i(RAX, 1)
+    a.add_to(mem(R15, l.v_allocs), RAX)
+    a.load64(RAX, mem(RSP, BS_NUMBER))
+    a.imm(RCX, Cell.of(.BigInt(0)).bits.cast_signed())
+    a.or64(RAX, RCX)
+    a.bind(leave)
+    vm.jit_big_back(mut a, saved)
+    a.ret()
+    a.bind(fail)
+    a.imm(RAX, 0)
+    a.jmp(leave)
+}
+
+/// The registers as they were.
+priv fn Vm.jit_big_back(vm: Vm, mut a: Asm, saved: [u8; 7]) {
+    for f in 2u8..16 { a.load128(f, mem(RSP, BS_FLOATS + (f.to_i32() - 2) * 16)) }
+    a.lea(RSP, mem(RBP, -(saved.len().to_i32() * 8)))
+    for i in 0..7u64 { a.pop(saved[6 - i]) }
+    a.pop(RBP)
 }
