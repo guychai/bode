@@ -78,6 +78,20 @@ for (const name of bundles) {
   if (!languages.has(language)) languages.set(language, {}); // what stands behind others ("no")
   languages.get(language)[name] = all;
 }
+// A language in a script and a region whose symbols of currencies ICU takes from the region's usual script, as it has none for this one (Serbian in Cyrillic letters
+// in Montenegro): what a program sees in Node.js decides.
+for (const key of table.keys()) {
+  const [, language, script, region] = /^([a-z]{2,3})_([A-Z][a-z]{3})_(\w+)\.res$/.exec(key) ?? [], other = read(`${language}_${region}`, "curr/")["%%ALIAS"], name = key.slice(0, -4);
+  if (language === undefined || table.has(`curr/${key}`) || other === undefined || other.split("_")[1] === script) continue;
+  const all = languages.get(language), first = (chain, kind) => Object.assign({}, ...[...chain].reverse().map((bundle) => all[bundle]?.[kind]));
+  for (const [kind, currencyDisplay] of [["money", "symbol"], ["narrow", "narrowSymbol"]]) {
+    const own = first([name, ...behind(name)], kind), theirs = first([other, ...behind(other)], kind);
+    const unlike = Object.entries(theirs).filter(([code, symbol]) => own[code] !== symbol), shown = (currency) => new Intl.NumberFormat(name.replaceAll("_", "-"), { style: "currency", currency, currencyDisplay }).formatToParts(1).find((p) => p.type === "currency").value;
+    if (unlike.length === 0 || !unlike.every(([code, symbol]) => shown(code) === symbol)) continue;
+    console.log(`${name} has the symbols of ${other}: ${unlike.join(" ")}`);
+    all[name] = { ...all[name], [kind]: { ...all[name]?.[kind], ...Object.fromEntries(unlike) } };
+  }
+}
 // (a bundle that says nothing but that a currency has nothing of its own is needed only if one behind it says otherwise)
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out);

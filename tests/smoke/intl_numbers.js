@@ -38,3 +38,4 @@ for (const locale of ['en', 'tr', 'es', 'fr', 'pt', 'pl', 'ru', 'ar', 'lv', 'mk'
     console.log(locale, JSON.stringify(options), rules.resolvedOptions().pluralCategories.join(), [0, 1, 1.5, 2, 3, 5, 8, 11, 21, 101, 1e6, 1234567].map((n) => rules.select(n)).join(' '), rules.selectRange(0, 1), rules.selectRange(1, 2));
   }
 }
+for (const locale of ['sr', 'sr-Latn', 'sr-Cyrl-ME', 'sr-Cyrl-BA']) for (const [currency, currencyDisplay] of [['BAM', 'symbol'], ['BYN', 'narrowSymbol'], ['BAM', 'name']]) console.log(locale, currency, new Intl.NumberFormat(locale, { style: 'currency', currency, currencyDisplay }).format(-5.5));

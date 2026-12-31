@@ -15,3 +15,5 @@ for (const [language, TZ] of [['de_DE.UTF-8', 'America/New_York'], ['fr_FR.UTF-8
 // Britain and Ireland had one time all year then, which has no name
 for (const zone of ['Europe/London', 'Europe/Dublin']) for (const style of ['long', 'longGeneric']) console.log(zone, new Intl.DateTimeFormat('en', { timeZone: zone, timeZoneName: style }).format(Date.UTC(1970, 5, 1)));
 for (const [locale, zone, t] of [['ps-AF', 'America/Dawson', 126822000000], ['ms-ID', 'Asia/Barnaul', 796356000000], ['en', 'Europe/Warsaw', 213033000000]]) for (const style of ['long', 'longGeneric']) console.log(locale, zone, new Intl.DateTimeFormat(locale, { timeZone: zone, timeZoneName: style }).format(t));
+// the hour before the clocks go back comes twice; Montenegro has its names and symbols from Serbian in Latin letters
+for (const zone of ['Europe/Tirane', 'Europe/Paris', 'America/Detroit']) for (const m of [-61, -60, -1, 0]) console.log(zone, m, new Intl.DateTimeFormat('en', { timeZone: zone, timeZoneName: 'longGeneric' }).format((zone[0] === 'E' ? Date.UTC(2043, 9, 25, 1) : Date.UTC(2024, 10, 3, 6)) + m * 6e4));
