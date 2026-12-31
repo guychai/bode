@@ -16,7 +16,14 @@ static void closed(uv_handle_t *h) { printf("closed %s\n", uv_handle_type_name(h
 static int idles;
 static void ticked(uv_timer_t *t) { say("timer", (long)(size_t)t->data); }
 static void repeated(uv_timer_t *t) { say("again", (long)(size_t)t->data); t->data = (void *)((size_t)t->data + 1); if ((size_t)t->data == 3) uv_close((uv_handle_t *)t, closed); }
-static void idled(uv_idle_t *h) { if (++idles == 5) { say("idle", idles); uv_idle_stop(h); } }
+static uv_timer_t b, c;
+static void idled(uv_idle_t *h) {
+  if (++idles < 5) return;
+  say("idle", idles);
+  uv_idle_stop(h);
+  uv_timer_start(&b, ticked, 2, 0);
+  uv_timer_start(&c, repeated, 4, 4);
+}
 static void stops(uv_timer_t *t) { say("stops", 0); uv_stop(t->loop); }
 static void awake(uv_async_t *a) { say("awake", (long)(size_t)a->data); uv_close((uv_handle_t *)a, closed); }
 static void sends(void *a) { uv_sleep(5); uv_async_send(a); }
@@ -33,7 +40,7 @@ static napi_value timers(napi_env env, napi_callback_info info) {
   uv_async_init(thread, &outer, awake);
   outer.data = (void *)1;
   uv_async_send(&outer);
-  uv_timer_t a, b, c;
+  uv_timer_t a;
   uv_idle_t idle;
   uv_timer_init(&loop, &a); uv_timer_init(&loop, &b); uv_timer_init(&loop, &c);
   a.data = (void *)20; b.data = (void *)10; c.data = 0;
@@ -42,7 +49,6 @@ static napi_value timers(napi_env env, napi_callback_info info) {
   uv_idle_init(&loop, &idle);
   uv_idle_start(&idle, idled);
   say("nowait", uv_run(&loop, UV_RUN_NOWAIT));
-  uv_timer_start(&b, ticked, 2, 0); uv_timer_start(&c, repeated, 4, 4);
   say("default", uv_run(&loop, UV_RUN_DEFAULT));
   uv_timer_start(&a, stops, 1, 0); uv_timer_start(&b, ticked, 300, 0);
   say("stopped", uv_run(&loop, UV_RUN_DEFAULT));

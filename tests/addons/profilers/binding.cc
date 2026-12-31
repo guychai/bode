@@ -191,7 +191,8 @@ static void Empty(const FunctionCallbackInfo<Value> &args) {
   static char none;
   Local<Object> b = node::Buffer::New(isolate, &none, 0, [](char *, void *) {}, nullptr).ToLocalChecked();
   Local<ArrayBuffer> a = ArrayBuffer::New(isolate, ArrayBuffer::NewBackingStore(&none, 0, [](void *, size_t, void *) {}, nullptr));
-  args.GetReturnValue().Set(node::Buffer::Data(b) == &none && b.As<Uint8Array>()->Buffer()->Data() == &none && a->Data() == &none && a->GetBackingStore()->Data() == &none);
+  args.GetReturnValue().Set(node::Buffer::Data(b) == &none && b.As<Uint8Array>()->Buffer()->Data() == &none && a->Data() == &none && a->GetBackingStore()->Data() == &none &&
+    ArrayBuffer::NewBackingStore(isolate, 0)->Data() == nullptr);
 }
 
 static int64_t reported;
