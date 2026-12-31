@@ -13,8 +13,9 @@ const show = (what, nodes) => {
   for (const { callFrame: { functionName, url, lineNumber, columnNumber } } of nodes) if (/^test/.test(functionName) || (functionName === '' && lineNumber === 0 && columnNumber === 19)) seen.add(`  ${functionName} "${url.replace(place, 'HERE/')}" ${lineNumber}:${columnNumber}`);
   console.log(`${what}\n${[...seen].sort().join('\n')}`);
 };
-/** Until each function had a sample. */
-const often = () => { for (const f of functions) for (const end = performance.now() + 40; performance.now() < end;) f(lists[0] = []); };
+/** Until each function had a sample. Where a collection is forced after every so many objects, 98 % of the time is the collector's, as are the samples: a function has about two
+ * in 100 ms there, and at times none in 200. */
+const often = () => { for (const f of functions) for (const end = performance.now() + (process.env.BODE_GC ? 1000 : 40); performance.now() < end;) f(lists[0] = []); };
 
 if (process.argv[2] === 'log') { often(); return; }
 const s = new Session();
