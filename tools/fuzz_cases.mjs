@@ -96,8 +96,9 @@ process.on('unhandledRejection', (e) => { say('unhandled', e); });
 `;
 
 
-/** `sources(seed, cases)` gives the texts of the cases. `head` comes before them, after HEAD. `env` is for both programs. */
-export async function compare({ name, sources: make, head = '', flags = [], env: more = {}, about = '' }) {
+/** `sources(seed, cases)` gives the texts of the cases. `head` comes before them, after HEAD. `env` is for both programs. `stays(source, node, bode)` says why a difference is
+ * to be as it is, or nothing: those are counted apart, and are no failure. */
+export async function compare({ name, sources: make, head = '', flags = [], env: more = {}, about = '', stays }) {
   const first = Number(option('--seed', 1)), count = Number(option('--count', 10)), cases = Number(option('--cases', 1000)), bode = path.resolve(option('--bin', path.join(root, 'bode'))), node = option('--node', process.execPath);
   const gc = option('--gc', ''), jit = option('--jit', ''), most = Number(option('--show', 40)), one = option('--case', ''), jobs = Number(option('--jobs', 2)), each = Number(option('--each', 1)), textsToo = args.includes('--texts');
   const sources = (seed) => make(seed, cases);
@@ -149,6 +150,7 @@ const isWrong = (t) => /\bWRONG\b/.test(t ?? '');
 const mask = (t) => t.replace(/-?\d+(\.\d+)?(e[+-]?\d+)?n?/g, '0').replace(/"(?:[^"\\]|\\.)*"(?!!)/g, (q) => (q === '"!"' || q === '"!!"' ? q : '""')).slice(0, 220);
 const endsOnly = args.includes('--ends'), groups = new Map();
 const ended = [];
+const kept = new Map();
 let different = 0, done = 0, texts = 0, broken = 0;
 const work = async (seed) => {
   const list = sources(seed), file = path.join(dir, `${seed}.json`);
@@ -158,6 +160,8 @@ const work = async (seed) => {
     done++;
     if (/^("source"|"!!")/.test(a[i] ?? '') && /ReferenceError|SyntaxError/.test(a[i])) broken++;
     if (a[i] === b[i] || a[i]?.startsWith('ENDED')) continue;
+    const why = b[i]?.startsWith('ENDED') ? undefined : stays?.(list[i], a[i] ?? '', b[i] ?? '');
+    if (why) { const k = kept.get(why) ?? { times: 0, first: `${seed}:${i}` }; k.times++; kept.set(why, k); continue; }
     different++;
     const x = (a[i] ?? '').split(' ; '), y = (b[i] ?? '').split(' ; '), at = x.findIndex((t, k) => t !== y[k]), k = at < 0 ? x.length : at;
     const end = b[i]?.startsWith('ENDED') || (isWrong(b[i]) && !isWrong(a[i])), mild = !end && textOnly(x, y);
@@ -181,6 +185,7 @@ for (const [name, g] of sorted) {
   if (shown++ === most) break;
   console.log(`\n=== ${g.times} times: ${name}\n${g.list.slice(0, each).join('\n')}`);
 }
+for (const [why, k] of [...kept].sort(([, a], [, b]) => b.times - a.times)) console.log(`${k.times} times, as in ${k.first}, on purpose: ${why}`);
 console.log(`${done} cases${about}, ${different} differ in ${groups.size} ways: ${ended.length} end the process, ${texts} only in the texts of errors${ended.length ? `; ended by ${ended.slice(0, 20).join(' ')}` : ''}`);
 if (broken > done / 10) console.log(`${broken} cases do nothing in Node, as names in them mean nothing: this run says little`);
 process.exitCode = (endsOnly ? ended.length : different) > 0 || broken > done / 10 ? 1 : 0;

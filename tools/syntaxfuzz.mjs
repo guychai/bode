@@ -122,4 +122,15 @@ function sources(seed, cases) {
   }
   return list;
 }
-await compare({ name: 'syntaxfuzz', sources, head: HEAD, flags: ['--experimental-vm-modules'] });
+/** Where bode keeps to the standard, or to test262, and V8 does not. */
+const STRICT = /^parse\("(module|eval strict|eval field|eval constructor)"|use strict|\bclass\b/;
+const OK = '"ok"', STAYS = [
+  ['`import defer` is there, which V8 does not have yet', (s, a, b) => b === OK && /\bdefer\b/.test(s) && /^SyntaxError<Unexpected (identifier 'defer'|token '\*')/.test(a)],
+  ['a call is no target of an assignment in strict code (test262: assignmenttargettype/direct-callexpression)', (s, a, b) => a === OK && STRICT.test(s) && /\)|`/.test(s) && /^SyntaxError<Invalid left-hand side/.test(b)],
+  ['`new import(…)` is an error also with a property behind it (test262: no-new-call-expression-prop-access)', (s, a, b) => a === OK && /\bnew\s+import\b/.test(s) && b.startsWith('SyntaxError<Cannot use new with import')],
+  ['no `return` in a static block, also behind a field (test262: static-init-invalid-return)', (s, a, b) => a === OK && /\bstatic\b[^]*\breturn\b/.test(s) && b.startsWith('SyntaxError<Illegal return statement')],
+  ['`arguments` may be a label in a class (test262: static-init-arguments-label)', (s, a, b) => b === OK && /\barguments\s*:/.test(s) && a.startsWith("SyntaxError<'arguments' is not allowed in class field")],
+  ['`eval` in a parameter declares no `arguments`, also in a block or as an async function (test262: eval-code/direct/func-decl-no-pre-existing-arguments-bindings-are-present)', (s, a, b) => a === OK && s.startsWith('parse("eval params"') && b.startsWith("SyntaxError<Identifier 'arguments' has already been declared")],
+];
+const stays = (source, node, bode) => STAYS.find(([, is]) => is(source, node, bode))?.[0];
+await compare({ name: 'syntaxfuzz', sources, head: HEAD, flags: ['--experimental-vm-modules'], stays });

@@ -295,5 +295,7 @@ for (const [k,t] of [
   ["module", "import a from \"b\" with { type: \"json\", type: \"json\" }"],
   ["module", "import a from \"b\" with { \"type\": \"json\", type: \"json\" }"],
   ["module", "import a from \"b\" assert { type: \"json\" }"],
+  ["module", "import source a from \"b\" with { type: \"json\" }"],
+  ["module", "import source a from \"b\"\nwith ({}) ;"],
 ]) if (k === 'module') modules.push(t); else p(t, k);
 (async () => { for (const t of modules) { try { await import(`data:text/javascript,${encodeURIComponent(t)}`); console.log('m', JSON.stringify(t), 'ok'); } catch (e) { console.log('m', JSON.stringify(t), `${e.name}: ${e.message}`); } } })();
