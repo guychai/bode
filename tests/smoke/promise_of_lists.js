@@ -28,3 +28,19 @@ const thenable = (name) => function(resolve) { log.push(name); resolve(name); };
   vm.runInContext('Array.prototype.then = function(f) { f("there"); }', c); say(await make(1), await kinds.array(5));
   try { await (async () => { throw [1]; })(); } catch (e) { say(e); }
 })();
+
+// Promise.all and its like with objects among the promises and values: which are asked for `then`, when, and in which order all comes
+(async () => {
+  await new Promise((r) => setTimeout(r, 50));
+  const log = [], O = { a: 1 }, tell = (name) => ({ get then() { log.push('asked ' + name); return undefined; } }), own = (name) => ({ then(f) { log.push('then ' + name); f(name); } }), bad = { get then() { throw 'bad'; } };
+  class Kept extends Promise { } const late = (v) => new Promise((r) => setTimeout(r, 0, v)), text = (v) => (typeof v === 'object' && v !== null ? (Array.isArray(v) ? `[${v.map(text)}]` : `{${Object.keys(v).map((k) => k + ':' + text(v[k]))}}`) : String(v));
+  const lists = [() => [O, O, O], () => [1, O, [2], () => 1, new Map(), null], () => [O, tell('x'), 1, own('y'), O], () => [Promise.resolve(O), O, late(3), O], () => [Kept.resolve(4), O], () => [O, bad, O], () => [O, Promise.reject('no'), O], () => [O, , O],
+    () => [new Proxy({}, { get(t, k) { log.push('proxy ' + String(k)); } }), O], () => new Set([O, 1]), () => [Object.create(null), Object.create({ then: 1 }), O]];
+  for (const how of ['all', 'allSettled', 'any', 'race']) for (const make of lists) {
+    let r; for (let i = 0; i < 40; i++) { log.length = 0; const order = []; const p = Promise[how](make()).then((v) => { order.push('done'); return text(v); }, (e) => { order.push('failed'); return 'failed ' + text(e?.errors ?? e); });
+      Promise.resolve().then(() => order.push(1)).then(() => order.push(2)).then(() => order.push(3)).then(() => order.push(4)); r = await p; await null; r += ' ' + order + ' ' + log; }
+    console.log(how, r);
+  }
+  // Object.prototype gets a then, and loses it
+  const all = async () => text(await Promise.all([{ q: 1 }, 2])); console.log(await all()); Object.prototype.then = function(f) { delete Object.prototype.then; f('from above'); }; console.log(await Promise.all([{ q: 1 }, 2]).then(text)); console.log(await all());
+})();
