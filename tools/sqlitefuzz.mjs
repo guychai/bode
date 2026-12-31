@@ -8,6 +8,7 @@
 //   statements   triggers, foreign keys, conflicts, indexes on expressions, a second database
 //   connections  two connections to one file with a log, open iterators, checkpoints and changes of the schema
 //   loops        several open iterators on one connection, which changes everything around them
+//   schemas      tables, indexes, views, triggers and tables of modules that are made, renamed, changed and dropped, in files whose pages move: the whole schema and all contents after each step
 // Kinds that need `strace` (tools/sqlite/crash.js). Afterwards both programs open the files, in turns: all has to be whole and as after the last commit:
 //   kill         the writer is killed exactly at its Nth write, sync, truncation or removal of a file
 //   power        what was not synced before a random moment is there or not, in pieces of 512 bytes, as after a loss of power. The writes are taken from a run of the writer
@@ -18,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'kill', 'power'];
+const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'kill', 'power'];
 const option = (name, or) => { const i = args.indexOf(name); return i < 0 ? or : args.splice(i, 2)[1]; };
 const count = +option('--count', 100), first = +option('--seed', 1) % 1e9, bode = path.resolve(option('--bin', path.join(HERE, '../bode'))), jobs = +option('--jobs', 2), show = +option('--show', 3), writer = option('--writer', 'bode') === 'node' ? process.execPath : bode;
 for (const k of args) if (!known.includes(k)) { console.error(`no such kind: ${k}`); process.exit(2); }
