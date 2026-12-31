@@ -98,7 +98,8 @@ static napi_value processes(napi_env env, napi_callback_info info) {
   uv_loop_t loop;
   uv_process_t p;
   uv_loop_init(&loop);
-  char *hello[] = { "/bin/sh", "-c", "echo $WORD $0 $(pwd); cat; exit 3", "zero", NULL }, *with[] = { "WORD=hello", "PATH=/usr/bin:/bin", NULL };
+  // (it waits, so that what it says comes after what is said here)
+  char *hello[] = { "/bin/sh", "-c", "sleep 0.1; echo $WORD $0 $(pwd); cat; exit 3", "zero", NULL }, *with[] = { "WORD=hello", "PATH=/usr/bin:/bin", NULL };
   int failed = start(&loop, &p, hello, with, "/usr", 0);
   printf("spawn %s, pid %d\n", name_of(failed), uv_process_get_pid(&p) == p.pid && p.pid > 0);
   fflush(stdout);
