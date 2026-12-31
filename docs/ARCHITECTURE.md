@@ -558,7 +558,8 @@ nothing else could run in between, nobody can tell whether that happened, so the
   machine code makes and fulfils them (`jit_promises` in `jit_gen.blood`). Where one coroutine or function waits, the job goes from there straight into
   `vm.jobs`. A value that is an object has to be known to have no `then`.
 - The queue of jobs runs in machine code (`jit_jobs.blood`): `then` with a function, `finally`, resolving functions, thenables, and async functions that go on. It leaves for one job at a time when that needs
-  the interpreter. Jobs that were queued meanwhile take the places of those that are done, if there are no more of them than before, so that a chain does not go through `drain_jobs` for
+  the interpreter. `WORDS_THENLESS` has shapes of which it is known that they have no `then`, and `WORDS_BARE` prototypes of the main realm for objects without properties: arrays mostly have no shape
+  (`jit_note_thenless`). Jobs that were queued meanwhile take the places of those that are done, if there are no more of them than before, so that a chain does not go through `drain_jobs` for
   each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
@@ -1980,7 +1981,9 @@ the two share a register, and what is known of the one is known of the other.
 property, a prototype's, none, a getter or setter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
 A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
 call gives would stand in its place.
-It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
+It is a cache of 4,096 places without chains, where an entry may also lie one place further on: two with the same place
+would throw each other out again and again. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
+(`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
 
@@ -2365,7 +2368,7 @@ noted, and freed at the next stop (`free_late`).
 
 **Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
 prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
-translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
+translating and stays true as long as `vm.epoch` does (`raw_kinds`); a class derived from Map or Set is gone through like these as long as it has no iterator of its own (`derived_iterates`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
 `list_values` and `extend_values` do the same with the entries of a set or map, which are values of 16 bytes and have a hole where one was deleted: `[...set]`, `Array.from(set)`, `[...map.keys()]` and
 `[...map.values()]`, where the iterator is an object and is left at its end. The other way round, `coll_fill` makes a set or map of a list without asking for `add` or `set`, as long as they are the
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
@@ -2424,7 +2427,9 @@ and TextEncoder and TextDecoder do not leave machine code while the texts are AS
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
-The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`).
+The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`),
+and so is `list[Symbol.iterator].call(list)`, which TypeScript makes of `for (… of list)`.
+An `instanceof` that has met several classes asks the table for `Symbol.hasInstance`, which must be that of Function.prototype, and for `prototype` (`jit_instance_any`).
 What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
 `isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
