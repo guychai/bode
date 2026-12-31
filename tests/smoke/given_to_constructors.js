@@ -79,6 +79,16 @@ for (const warm of [false, true]) {
   lib.one = () => 100; s += use(); say('library, changed', s);
   delete lib.two; try { use(); } catch (e) { say('library, gone', e.name); }
 }
+// what `Object.create()` is given may get and lose what it likes, a new one each time or always the same
+{
+  const push = (tw) => { tw.ids = Object.create(tw.ids); }, pop = (tw) => { tw.ids = Object.getPrototypeOf(tw.ids); };
+  let s = 0; const tw = { ids: Object.create(null) }; tw.ids.root = 1;
+  for (let i = 0; i < 20000; i++) { push(tw); tw.ids[i & 15] = i; if (i % 3000 === 0) tw.ids.zz = 5; push(tw); s += tw.ids[i & 15] + (tw.ids.zz ?? 0) + tw.ids.root; pop(tw); if (i % 7) pop(tw); if (i % 3500 === 0) tw.ids[i] = 1; }
+  // one prototype, always the same, that gets and loses things
+  const P = { a: 1 }; const mk = (i) => { const o = Object.create(P); o.x = i; return o; };
+  for (let i = 0; i < 12000; i++) { const o = mk(i); s += o.x + o.a + (o.later ?? 0) + (o[3] ?? 0) + (o[Symbol.toPrimitive] ? 1 : 0); if (i === 7000) P[3] = 10; if (i === 8000) P.later = 7; if (i === 9000) delete P.later; if (i === 10000) P.a = 2; if (i === 11000) Object.defineProperty(P, 'x', { set() { s++; }, get() { return 3; } }); }
+  say('Object.create', s);
+}
 // promises: `then`, `constructor` and `resolve`, once `await` and `then` are hot
 (async () => {
   const wait = async (n) => { let s = 0; for (let i = 0; i < n; i++) s += await Promise.resolve(i & 3).then((x) => x + 1); return s; };
