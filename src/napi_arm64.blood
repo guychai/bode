@@ -1,0 +1,353 @@
+/// The machine code of the libraries for native addons on arm64 (AAPCS64): what `Shim.x64` and `v8_library` are for x86-64.
+///
+/// Every call to Blood leaves the same frame, whichever library it comes from. In words: x0 to x7, d0 to d7, x19 to x30, d8 to d15, and then the arguments on the
+/// stack. C++ gives the address of a result that comes by hidden reference in x8, where x86-64 has it as the first argument: for functions that return such
+/// (`hidden`) the frame has x8 in front of the others, and x7 as the first on the stack, so that the natives need not know.
+/// The state block is in x17, the number of the function in x9; x16 is for whatever comes.
+///
+/// tools/check_arm64.mjs compares the numbers with the comments.
+namespace bode
+
+pub fn Shim.words(mut s: Shim, code: [u32]) { for w in code { s.word32(w.to_u64()) } }
+
+/// An instruction that names a place of the code by its distance in words, in `bits` bits from bit `shift`.
+priv fn Shim.a64_place(mut s: Shim, op: u32, target: u64, bits: u32, shift: u32) {
+    let by = ((target.wrapping_sub(s.code.len()) >> 2) & ((1u64 << bits) - 1)).to_u32()
+    s.words([op | by << shift])
+}
+priv fn Shim.a64_jump(mut s: Shim, target: u64) { s.a64_place(0x14000000, target, 26, 0) }
+/// cbz x17, target
+priv fn Shim.a64_no_state(mut s: Shim, target: u64) { s.a64_place(0xB4000011, target, 19, 5) }
+/// ldr x(reg), word `w` of the library's data
+priv fn Shim.a64_shared(mut s: Shim, reg: u32, w: u64) { s.a64_place(0x58000000 | reg, SHIM_DATA + SHIM_STATE_AT + w * 8 - SHIM_CODE, 19, 5) }
+
+/// Loads x17 with the address of the thread's state block; the distance of its word from the thread pointer is in the data, or `tls`.
+priv fn Shim.a64_state(mut s: Shim, tls: Option<u64>) {
+    match tls {
+        .None => s.a64_shared(17, SH_TLS),
+        .Some(at) => s.words([a64_movz(17, (at & 0xFFFF).to_u32()), a64_movk(17, (at >> 16 & 0xFFFF).to_u32(), 1)]),
+    }
+    s.words([0xD53BD050, 0xF8716A11])                                          // mrs x16, tpidr_el0; ldr x17, [x16, x17]
+}
+/// Keeps the registers that belong to the caller, and gives them back.
+priv fn Shim.a64_save(mut s: Shim) {
+    s.words([0xD10283FF, 0xA90053F3, 0xA9015BF5])                              // sub sp, sp, #160; stp x19, x20, [sp]; stp x21, x22, [sp, #16]
+    s.words([0xA90263F7, 0xA9036BF9, 0xA90473FB])                              // stp x23, x24, [sp, #32]; stp x25, x26, [sp, #48]; stp x27, x28, [sp, #64]
+    s.words([0xA9057BFD, 0x6D0627E8, 0x6D072FEA])                              // stp x29, x30, [sp, #80]; stp d8, d9, [sp, #96]; stp d10, d11, [sp, #112]
+    s.words([0x6D0837EC, 0x6D093FEE])                                          // stp d12, d13, [sp, #128]; stp d14, d15, [sp, #144]
+}
+priv fn Shim.a64_restore(mut s: Shim) {
+    s.words([0xA94053F3, 0xA9415BF5, 0xA94263F7])                              // ldp x19, x20, [sp]; ldp x21, x22, [sp, #16]; ldp x23, x24, [sp, #32]
+    s.words([0xA9436BF9, 0xA94473FB, 0xA9457BFD])                              // ldp x25, x26, [sp, #48]; ldp x27, x28, [sp, #64]; ldp x29, x30, [sp, #80]
+    s.words([0x6D4627E8, 0x6D472FEA, 0x6D4837EC])                              // ldp d8, d9, [sp, #96]; ldp d10, d11, [sp, #112]; ldp d12, d13, [sp, #128]
+    s.words([0x6D493FEE, 0x910283FF])                                          // ldp d14, d15, [sp, #144]; add sp, sp, #160
+}
+/// Notes the stack pointer of Blood, ST_MAIN_SP.
+priv fn Shim.a64_leave_main(mut s: Shim) {
+    s.words([0x910003F0, 0xF9000230])                                          // mov x16, sp; str x16, [x17]
+}
+/// Back to Blood, with x0; x17 is the state block.
+priv fn Shim.a64_to_main(mut s: Shim) {
+    s.words([0xF9400230, 0x9100021F])                                          // ldr x16, [x17]; mov sp, x16
+    s.a64_restore()
+    s.words([0xD65F03C0])                                                      // ret
+}
+/// The frame of a call to Blood, and room for calls below it (ST_FRAME, ST_CO_SP). That of a `hidden` one starts 8 bytes above the stack pointer, which is always
+/// a multiple of 16.
+priv fn Shim.a64_frame(mut s: Shim, hidden: bool) {
+    if hidden {
+        s.words([0xD10043FF, 0xF90007E7])                                      // sub sp, sp, #16; str x7, [sp, #8]
+    }
+    s.a64_save()
+    if hidden {
+        // (what a64_save wrote lies 8 bytes too low for the frame, but only a64_restore reads it)
+        s.words([0xD10203FF, 0x910023F0])                                      // sub sp, sp, #128; add x16, sp, #8
+        s.words([0xA9000208, 0xA9010A01])                                      // stp x8, x0, [x16]; stp x1, x2, [x16, #16]
+        s.words([0xA9021203, 0xA9031A05])                                      // stp x3, x4, [x16, #32]; stp x5, x6, [x16, #48]
+        s.words([0x6D040600, 0x6D050E02])                                      // stp d0, d1, [x16, #64]; stp d2, d3, [x16, #80]
+        s.words([0x6D061604, 0xFD003A06])                                      // stp d4, d5, [x16, #96]; str d6, [x16, #112]
+    } else {
+        s.words([0xD10203FF, 0x910003F0])                                      // sub sp, sp, #128; mov x16, sp
+        s.words([0xA9000600, 0xA9010E02])                                      // stp x0, x1, [x16]; stp x2, x3, [x16, #16]
+        s.words([0xA9021604, 0xA9031E06])                                      // stp x4, x5, [x16, #32]; stp x6, x7, [x16, #48]
+        s.words([0x6D040600, 0x6D050E02])                                      // stp d0, d1, [x16, #64]; stp d2, d3, [x16, #80]
+        s.words([0x6D061604, 0x6D071E06])                                      // stp d4, d5, [x16, #96]; stp d6, d7, [x16, #112]
+    }
+    s.words([0xF9000A30, 0x910003F0])                                          // str x16, [x17, #16]; mov x16, sp
+    s.words([0xD1010210, 0xF9000630])                                          // sub x16, x16, #64; str x16, [x17, #8]
+}
+
+/// The library with Node-API; `wanted` and `direct` as for `Shim.x64`.
+pub fn Shim.a64(mut s: Shim, wanted: [str], direct: [str]) {
+    // enter(fn, a, b, c, d, e)
+    s.define("bode_enter")
+    s.a64_save()
+    s.a64_state(.None)
+    s.a64_leave_main()
+    s.words([0xF9400630, 0x9100021F, 0xAA0003F0])                              // ldr x16, [x17, #8]; mov sp, x16; mov x16, x0
+    s.words([0xAA0103E0, 0xAA0203E1, 0xAA0303E2])                              // mov x0, x1; mov x1, x2; mov x2, x3
+    s.words([0xAA0403E3, 0xAA0503E4, 0xD63F0200])                              // mov x3, x4; mov x4, x5; blr x16
+    s.a64_state(.None)
+    s.words([0xF9000E20, 0x12800000])                                          // str x0, [x17, #24]; mov w0, #-1
+    let leave = s.code.len()
+    s.a64_to_main()
+    // resume(frame, status)
+    s.define("bode_resume")
+    s.a64_save()
+    s.a64_state(.None)
+    s.a64_leave_main()
+    s.words([0x9100001F, 0xAA0103E0, 0x910203FF])                              // mov sp, x0; mov x0, x1; add sp, sp, #128
+    s.a64_restore()
+    s.words([0xD65F03C0])                                                      // ret
+    // what all calls to Blood have in common
+    let wrong = s.code.len()
+    s.words([0x52800120, 0xD65F03C0])                                          // mov w0, #9; ret
+    let common = s.code.len()
+    s.a64_state(.None)
+    s.a64_no_state(wrong)
+    s.a64_frame(false)
+    s.words([0x2A0903E0])                                                      // mov w0, w9
+    s.a64_jump(leave)
+    // set_state(block), for this thread
+    s.define("bode_set_state")
+    s.a64_shared(17, SH_TLS)
+    s.words([0xD53BD050, 0xF8316A00, 0xD65F03C0])                              // mrs x16, tpidr_el0; str x0, [x16, x17]; ret
+    // forward(signal): tkill(getpid(), signal); the main thread has the number of the process
+    s.define("bode_forward")
+    s.words([0x2A0003E1, 0xD2801588, 0xD4000001])                              // mov w1, w0; mov x8, #172; svc #0
+    s.words([0xD2801048, 0xD4000001, 0xD65F03C0])                              // mov x8, #130; svc #0; ret
+    // uv_buf_init(base, length): the struct in two registers
+    s.define("uv_buf_init")
+    s.words([0x2A0103E1, 0xD65F03C0])                                          // mov w1, w1; ret
+    s.a64_ffi(leave, direct)
+    for i in 0..wanted.len() {
+        if wanted[i] != "" { s.define(wanted[i]) }
+        // any thread may end the process
+        if wanted[i] == "napi_fatal_error" {
+            s.a64_state(.None)
+            s.words([0xB5000091])                                              // cbnz x17, .+16
+            s.a64_shared(4, SH_PROCESS)
+            s.a64_direct(0)
+        }
+        // and count a reference, which V8 lets happen (WebRTC does it)
+        if wanted[i] == "napi_reference_ref" || wanted[i] == "napi_reference_unref" {
+            s.a64_state(.None)
+            s.words([0xB5000071])                                              // cbnz x17, .+12
+            s.a64_direct(if wanted[i] == "napi_reference_ref" { 1 } else { 2 })
+        }
+        s.words([a64_movz(9, i.to_u32())])
+        s.a64_jump(common)
+    }
+    for i in 0..direct.len() {
+        if direct[i] != "" { s.define(direct[i]) }
+        s.a64_direct(i)
+    }
+}
+
+/// Jumps to an exported function of Blood.
+priv fn Shim.a64_direct(mut s: Shim, i: u64) {
+    s.a64_shared(16, SH_DIRECT + i)
+    s.words([0xD61F0200])                                                      // br x16
+}
+
+/// Calls and callbacks of node:ffi.
+priv fn Shim.a64_ffi(mut s: Shim, leave: u64, direct: [str]) {
+    // ffi_call(block): the function, how many words go on the stack, x0 to x7, d0 to d7, room for d0, the words
+    s.define("bode_ffi_call")
+    s.words([0xA9BE7BFD, 0x910003FD, 0xF9000BF3])                              // stp x29, x30, [sp, #-32]!; mov x29, sp; str x19, [sp, #16]
+    s.words([0xAA0003F3, 0xF9400669, 0x9100052A])                              // mov x19, x0; ldr x9, [x19, #8]; add x10, x9, #1
+    s.words([0x927FF94A, 0xCB2A6FFF])                                          // and x10, x10, #0xfffffffffffffffe; sub sp, sp, x10, uxtx #3
+    s.words([0x9102626B, 0x910003EC])                                          // add x11, x19, #152; mov x12, sp
+    s.words([0xB40000A9, 0xF840856D, 0xF800858D])                              // cbz x9, .+20; ldr x13, [x11], #8; str x13, [x12], #8
+    s.words([0xD1000529, 0x17FFFFFC])                                          // sub x9, x9, #1; b .-16
+    s.words([0x6D450660, 0x6D460E62])                                          // ldp d0, d1, [x19, #80]; ldp d2, d3, [x19, #96]
+    s.words([0x6D471664, 0x6D481E66])                                          // ldp d4, d5, [x19, #112]; ldp d6, d7, [x19, #128]
+    s.words([0xA9410660, 0xA9420E62])                                          // ldp x0, x1, [x19, #16]; ldp x2, x3, [x19, #32]
+    s.words([0xA9431664, 0xA9441E66])                                          // ldp x4, x5, [x19, #48]; ldp x6, x7, [x19, #64]
+    s.words([0xF9400270, 0xD63F0200, 0xFD004A60])                              // ldr x16, [x19]; blr x16; str d0, [x19, #144]
+    s.words([0x910003BF, 0xF9400BF3, 0xA8C27BFD, 0xD65F03C0])                  // mov sp, x29; ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; ret
+    // ffi_callback: x9 is the number of the callback, x10 the state block of the engine it belongs to
+    s.define("bode_ffi_callback")
+    s.a64_state(.None)
+    s.words([0xEB0A023F, 0x54000080, 0xAA0A03E0])                              // cmp x17, x10; b.eq .+16; mov x0, x10
+    for i in 0..direct.len() { if direct[i] == "bode_ffi_other_thread" { s.a64_direct(i) } }
+    s.a64_frame(false)
+    s.words([0x32020120])                                                      // orr w0, w9, #0x40000000
+    s.a64_jump(leave)
+    // ffi_resume(frame, result)
+    s.define("bode_ffi_resume")
+    s.a64_save()
+    s.a64_state(.None)
+    s.a64_leave_main()
+    s.words([0x9100001F, 0xAA0103E0, 0x9E670020, 0x910203FF])                  // mov sp, x0; mov x0, x1; fmov d0, x1; add sp, sp, #128
+    s.a64_restore()
+    s.words([0xD65F03C0])                                                      // ret
+}
+
+/// The code of a region of callbacks (node_ffi.blood), whose first has this number: the state block and the address of `ffi_callback` are in its last two words.
+pub fn a64_ffi_region(at: u64, size: u64, number: u64) needs { std.Unsafe } {
+    // ldr x10, at + size - 16; ldr x16, at + size - 8; br x16
+    poke64(at, (0x5800000A | (size - 16) >> 2 << 5) | (0x58000010 | (size - 8 - 4) >> 2 << 5) << 32)
+    poke64(at + 8, 0xD61F0200)
+    for i in 0..size / 16 - 2 {
+        let p = at + 16 + i * 16
+        let k = (number + i).to_u32()
+        // mov x9, k; b at
+        poke64(p, a64_movz(9, k & 0xFFFF).to_u64() | a64_movk(9, k >> 16, 1).to_u64() << 32)
+        poke64(p + 8, 0x14000000 | (at.wrapping_sub(p + 8) >> 2 & 0x3FFFFFF))
+    }
+}
+
+// ---------------------------------------------------------------- the C++ API of V8
+
+/// jmp to an address
+pub fn a64_far(at: u64) -> Vec<u32> {
+    [a64_movz(16, (at & 0xFFFF).to_u32()), a64_movk(16, (at >> 16 & 0xFFFF).to_u32(), 1), a64_movk(16, (at >> 32 & 0xFFFF).to_u32(), 2), 0xD61F0200]
+}
+
+/// What all functions of that library have in common: the places of `common` for functions with and without a hidden result.
+pub fn Shim.a64_v8_start(mut s: Shim, tls: u64, addresses: [u64]) -> (u64, u64) {
+    let wrong = s.code.len()
+    s.words([0xD2800000, 0xD65F03C0])                                          // mov x0, #0; ret
+    let places: [u64; 2] = [0, 0]
+    for hidden in 0..2u64 {
+        places[hidden] = s.code.len()
+        s.a64_state(.Some(tls))
+        s.a64_no_state(wrong)
+        s.a64_frame(hidden == 1)
+        s.words([0x32030120])                                                  // orr w0, w9, #0x20000000
+        s.a64_to_main()
+    }
+    // resume(frame, x0): x1, d0 and d1 come from the frame
+    s.define("bode_v8_resume")
+    s.a64_save()
+    s.a64_state(.Some(tls))
+    s.a64_leave_main()
+    // (the frame of a hidden one starts 8 bytes above the stack pointer)
+    s.words([0x927CEC10, 0x9100021F, 0x927D0010, 0x6D440400])                  // and x16, x0, #0xfffffffffffffff0; mov sp, x16; and x16, x0, #8; ldp d0, d1, [x0, #64]
+    s.words([0xF9400802, 0xAA0103E0, 0xAA0203E1, 0x910203FF])                  // ldr x2, [x0, #16]; mov x0, x1; mov x1, x2; add sp, sp, #128
+    s.a64_restore()
+    s.words([0x8B3067FF, 0xD65F03C0])                                          // add sp, sp, x16, uxtx #1; ret
+    // share(control): one more owner of a std::shared_ptr
+    s.define("bode_v8_share")
+    s.words([0x91002000, 0x885F7C01, 0x11000421])                              // add x0, x0, #8; ldxr w1, [x0]; add w1, w1, #1
+    s.words([0x88027C01, 0x35FFFFA2, 0xD65F03C0])                              // stxr w2, w1, [x0]; cbnz w2, .-12; ret
+    // release(control): one less; the last disposes of the object, then of the control block
+    s.define("bode_v8_release")
+    s.words([0xA9BE7BFD, 0x910003FD, 0xF9000BF3])                              // stp x29, x30, [sp, #-32]!; mov x29, sp; str x19, [sp, #16]
+    s.words([0xAA0003F3, 0x91002261])                                          // mov x19, x0; add x1, x19, #8
+    s.words([0x885FFC22, 0x51000442, 0x8803FC22])                              // ldaxr w2, [x1]; sub w2, w2, #1; stlxr w3, w2, [x1]
+    s.words([0x35FFFFA3, 0x350001C2])                                          // cbnz w3, .-12; cbnz w2, .+56
+    s.words([0xF9400261, 0xF9400821, 0xD63F0020, 0xAA1303E0])                  // ldr x1, [x19]; ldr x1, [x1, #16]; blr x1; mov x0, x19
+    s.words([0x91003261])                                                      // add x1, x19, #12
+    s.words([0x885FFC22, 0x51000442, 0x8803FC22])                              // ldaxr w2, [x1]; sub w2, w2, #1; stlxr w3, w2, [x1]
+    s.words([0x35FFFFA3, 0x35000082])                                          // cbnz w3, .-12; cbnz w2, .+16
+    s.words([0xF9400261, 0xF9400C21, 0xD63F0020])                              // ldr x1, [x19]; ldr x1, [x1, #24]; blr x1
+    s.words([0xF9400BF3, 0xA8C27BFD, 0xD65F03C0])                              // ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; ret
+    // mark(data, length, pin): the deleter of memory that Blood owns. If the engine is gone already it is our turn to free
+    s.define("bode_v8_mark")
+    s.words([0x52800023, 0x885FFC44, 0x8805FC43])                              // mov w3, #1; ldaxr w4, [x2]; stlxr w5, w3, [x2]
+    s.words([0x35FFFFC5, 0x340000C4, 0xAA0203E0])                              // cbnz w5, .-8; cbz w4, .+24; mov x0, x2
+    s.words(a64_far(addresses[DIRECT_PIN_END]))
+    s.words([0xD65F03C0])                                                      // ret
+    // leave_pin(pin): the engine is gone. Gives 1 if the store was gone before
+    s.define("bode_v8_leave_pin")
+    s.words([0xAA0003E1, 0x52800043, 0x885FFC20])                              // mov x1, x0; mov w3, #2; ldaxr w0, [x1]
+    s.words([0x8805FC23, 0x35FFFFC5, 0xD65F03C0])                              // stlxr w5, w3, [x1]; cbnz w5, .-8; ret
+    s.define("bode_v8_nothing")
+    s.words([0xD2800000, 0xD65F03C0])                                          // mov x0, #0; ret
+    // methods of an ArrayBuffer::Allocator: (this, length) or (this, address, length)
+    s.define("bode_v8_allocate")
+    s.words([0xD2800020])                                                      // mov x0, #1
+    s.words(a64_far(addresses[DIRECT_CALLOC]))
+    s.define("bode_v8_allocate_any")
+    s.words([0xAA0103E0])                                                      // mov x0, x1
+    s.words(a64_far(addresses[DIRECT_MALLOC]))
+    s.define("bode_v8_free")
+    s.words([0xAA0103E0])                                                      // mov x0, x1
+    s.words(a64_far(addresses[DIRECT_FREE]))
+    s.define("bode_v8_most")
+    s.words([0x92FFFC00, 0xD65F03C0])                                          // mov x0, #0x1fffffffffffff; ret
+    s.define("bode_v8_free_this")
+    s.words(a64_far(addresses[DIRECT_FREE]))
+    // v8::AllocationProfile of ours: the address of the root, then the vector of samples
+    s.define("bode_v8_profile_root")
+    s.words([0xF9400400, 0xD65F03C0])                                          // ldr x0, [x0, #8]; ret
+    s.define("bode_v8_profile_samples")
+    s.words([0x91004000, 0xD65F03C0])                                          // add x0, x0, #16; ret
+    for kind in 0..VISIT_KINDS {
+        s.define("bode_v8_visit$kind")
+        s.words([0xF9400406, 0xF9400807, 0xEB0700DF, 0x54000102])              // ldr x6, [x0, #8]; ldr x7, [x0, #16]; cmp x6, x7; b.hs .+32
+        s.words([a64_movz(8, kind.to_u32())])
+        s.words([0xA90004C8, 0xA9010CC2, 0xA90214C4])                          // stp x8, x1, [x6]; stp x2, x3, [x6, #16]; stp x4, x5, [x6, #32]
+        s.words([0x9100C0C6, 0xF9000406, 0xD2800000, 0xD65F03C0])              // add x6, x6, #48; str x6, [x0, #8]; mov x0, #0; ret
+    }
+    (places[0], places[1])
+}
+
+/// Whether the result of a function comes by hidden reference: classes with a destructor, as std::unique_ptr and std::string, and those of more than 16 bytes.
+/// Only those that some module answers are here; the others end the process with their name.
+priv fn v8_hidden(id: u32) -> bool {
+    match id {
+        V_ARRAY_BUFFER_GET_BACKING_STORE | V_SHARED_ARRAY_BUFFER_GET_BACKING_STORE | V_ARRAY_BUFFER_NEW_BACKING_STORE | V_SHARED_ARRAY_BUFFER_NEW_BACKING_STORE |
+        V_ARRAY_BUFFER_NEW_BACKING_STORE_OVER | V_SHARED_ARRAY_BUFFER_NEW_BACKING_STORE_OVER | V_ARRAY_BUFFER_NEW_RESIZABLE_BACKING_STORE |
+        V_FUNCTION_GET_SCRIPT_ORIGIN | V_MESSAGE_GET_SCRIPT_ORIGIN | V_NODE_ARRAY_BUFFER_ALLOCATOR_CREATE | V_NODE_COMMON_ENVIRONMENT_SETUP_ARRAY_BUFFER_ALLOCATOR |
+        V_NODE_GET_ANONYMOUS_MAIN_PATH | V_NODE_TRIGGER_NODE_REPORT | V_NODE_TRIGGER_NODE_REPORT_ENVIRONMENT => true,
+        _ => false,
+    }
+}
+
+/// Function `id` of the library: machine code, or a call to Blood.
+pub fn Shim.a64_v8(mut s: Shim, id: u32, tls: u64, addresses: [u64], common: (u64, u64)) {
+    if id >= V8_END_DIRECT {
+        s.words([a64_movz(9, id)])
+        s.a64_jump(if v8_hidden(id) { common.1 } else { common.0 })
+        return
+    }
+    match id {
+        V_ISOLATE_GET_CURRENT | V_ISOLATE_TRY_GET_CURRENT | V_INTERNAL_INTERNALS_GET_CURRENT_ISOLATE => {
+            s.a64_state(.Some(tls))
+            s.words([0xD2800000, 0xB4000051, 0xF9401220, 0xD65F03C0])          // mov x0, #0; cbz x17, .+8; ldr x0, [x17, #32]; ret
+        },
+        V_ISOLATE_GET_CURRENT_CONTEXT => {
+            s.words([0xF9440000, 0xD65F03C0])                                  // ldr x0, [x0, #2048]; ret
+        },
+        V_BACKING_STORE_DATA => {
+            s.words([0xF9400000, 0xD65F03C0])                                  // ldr x0, [x0]; ret
+        },
+        V_BACKING_STORE_BYTE_LENGTH => {
+            s.words([0xF9400400, 0xD65F03C0])                                  // ldr x0, [x0, #8]; ret
+        },
+        V_BACKING_STORE_MAX_BYTE_LENGTH => {
+            s.words([0xF9400800, 0xD65F03C0])                                  // ldr x0, [x0, #16]; ret
+        },
+        V_BACKING_STORE_IS_SHARED => {
+            s.words([0x39406000, 0xD65F03C0])                                  // ldrb w0, [x0, #24]; ret
+        },
+        V_BACKING_STORE_IS_RESIZABLE_BY_USER_JAVA_SCRIPT => {
+            s.words([0x39406400, 0xD65F03C0])                                  // ldrb w0, [x0, #25]; ret
+        },
+        V_C_FUNCTION_NEW => {
+            s.words([0xA9000801, 0xD65F03C0])                                  // stp x1, x2, [x0]; ret
+        },
+        V_C_FUNCTION_INFO_NEW => {
+            s.words([0x79400025, 0x79000005, 0x39000804])                      // ldrh w5, [x1]; strh w5, [x0]; strb w4, [x0, #2]
+            s.words([0xB9000402, 0xF9000403, 0xD65F03C0])                      // str w2, [x0, #4]; str x3, [x0, #8]; ret
+        },
+        V_C_FUNCTION_INFO_ARGUMENT_INFO => {
+            s.words([0xF9400408, 0x8B214500, 0xD65F03C0])                      // ldr x8, [x0, #8]; add x0, x8, w1, uxtw #1; ret
+        },
+        V_BACKING_STORE_END => s.words(a64_far(addresses[DIRECT_STORE_END])),
+        V_ISOLATE_REQUEST_INTERRUPT => s.words(a64_far(addresses[DIRECT_INTERRUPT])),
+        V_NODE_REQUEST_INTERRUPT => s.words(a64_far(addresses[DIRECT_INTERRUPT_NODE])),
+        V_ISOLATE_TERMINATE_EXECUTION => s.words(a64_far(addresses[DIRECT_TERMINATE])),
+        V_V8_INITIALIZE | V_V8_INITIALIZE_ICU | V_V8_INITIALIZE_ICU_DEFAULT_LOCATION | V_LOCKER_IS_LOCKED => {
+            s.words([0xD2800020, 0xD65F03C0])                                  // mov x0, #1; ret
+        },
+        V_HANDLE_SCOPE_OP_NEW | V_HANDLE_SCOPE_OP_NEW_ARRAY | V_HANDLE_SCOPE_OP_DELETE_OP | V_HANDLE_SCOPE_OP_DELETE_ARRAY => s.words(a64_far(addresses[DIRECT_ABORT])),
+        V_TRY_CATCH_OP_NEW | V_TRY_CATCH_OP_NEW_ARRAY | V_TRY_CATCH_OP_DELETE_OP | V_TRY_CATCH_OP_DELETE_ARRAY => s.words(a64_far(addresses[DIRECT_ABORT])),
+        _ => {
+            s.words([0xD2800000, 0xD65F03C0])                                  // mov x0, #0; ret
+        },
+    }
+}
