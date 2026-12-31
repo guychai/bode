@@ -32,12 +32,12 @@ const SETS = [
 const MARKS = [range(0x300, 0x362), ['\u0301', '\u0300', '\u0308', '\u030a', '\u0327', '\u0323', '\u031b', '\u0302', '\u0306', '\u030c', '\u0328', '\u0338'], ['\u0f71', '\u0f72', '\u0f74', '\u0f80', '\u0f39'], ['\u3099', '\u309a'], ['\u0345', '\u0342', '\u0313', '\u0314'], ['\u20dd', '\u20d0', '\u0483', '\u05b0', '\u0651', '\u093c', '\u09bc', '\u0e48']];
 
 /**
- * Where ICU contradicts itself, in Japanese: two texts begin alike up to a voicing mark, and an iteration mark follows in one of them. It then looks back for the character before,
+ * Where ICU contradicts itself, in Japanese: two texts begin alike up to a voicing mark, and an iteration mark or ー follows in one of them. It then looks back for the character before,
  * over the mark, and goes on from a wrong place: "\u309aヾb" is before "\u309aヾa" when the latter is taken apart, and not when both are.
  * Left out is only a pair with these characters where bode's answers are an order and Node's are none, or where bode says what Node itself says of both texts taken apart,
  * or without the mark that it stumbles over.
  */
-const SLIP = /[\u3099\u309a](?=[\u309d\u309e\u30fd\u30fe])/;
+const SLIP = /[\u3099\u309a](?=[\u309d\u309e\u30fc-\u30fe])/;
 
 function dice(seed) {
   let s = seed | 0;
