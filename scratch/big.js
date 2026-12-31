@@ -10,6 +10,8 @@ const ops = {
   sqr: (c) => { const { a } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = a[i & M] * a[i & M]; return x; }; },
   add: (c) => { const { a, b } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = a[i & M] + b[i & M]; return x; }; },
   sub: (c) => { const { a, b } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = a[i & M] - b[i & M]; return x; }; },
+  add1: (c) => { const { a } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = a[i & M] + 5n; return x; }; },
+  sub1: (c) => { const { a } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = a[i & M] - 5n; return x; }; },
   neg: (c) => { const { a } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = -a[i & M]; return x; }; },
   div: (c) => { const { w, b } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = w[i & M] / b[i & M]; return x; }; },
   mod: (c) => { const { w, b } = c; let x; return (n) => { for (let i = 0; i < n; i++) x = w[i & M] % b[i & M]; return x; }; },
