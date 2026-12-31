@@ -1944,6 +1944,9 @@ run then, so nobody sees the order. At the first of anything else it gives up, a
 **Short ways and hooks.** Each short way for a method of the library relies on hooks that a program may change: the iterator of a prototype, `next`, `Symbol.species`, `Symbol.toPrimitive`, own properties, a
 subclass. `tests/smoke/changed_hooks.js` has a table of uses and changes all of these for each, before and after the code is warm. A new short way belongs into its table.
 
+**Keys that are worked out.** `o[k]` and `k in o` share one search (`find_key`, `look_for_key`). It gives the place of a value, or 0 with the getter that it met in `WORDS_GETTER`: `o[k]` calls that from
+machine code as `o.name` does, and `k in o` knows that there is something. 0 without a getter is for the interpreter: setters alone, proxies and exotic objects in the chain.
+
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
@@ -2067,6 +2070,9 @@ and hold an object are pinned as they are met (`jit_fix_global`), and are consta
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
+In a round of such a loop as little as possible may be asked anew. That the list is an array and the callback this closure holds until somebody assigns to the variable, so versions of the code inside a
+loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
+what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
