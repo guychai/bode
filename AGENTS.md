@@ -73,6 +73,7 @@ node tools/smoketest.mjs                                  # tests/smoke, also wi
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
+tools/packtest.sh                                         # what tools/pack.sh makes to be installed: npm, npx, `-g` and addons in containers without Node and network, against Node's own tarball; needs docker; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
@@ -93,11 +94,13 @@ node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with
 node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
+node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
+node tools/wasmdamage.mjs --count 30                      # the modules of WebAssembly's suite with bytes changed and hostile imports, likewise; after changes of the checks of modules, or of the JavaScript side
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
 node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
 node tools/datefuzz.mjs                                   # dates, times and ranges of them in all languages and calendars, with random options, likewise; after changes of lib/internal/intl/patterns.js, datetime.js, zones.js or calendar.js
@@ -120,11 +123,13 @@ node tools/wycheproof.mjs                                 # the published vector
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
+node tools/bench/connections.mjs --bin ./old --bin ./bode --bin node   # what connections cost at both ends: handshakes of TLS, answers over https and HTTP/2, messages of WebSockets
 node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
 node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a request waits for the collector where many objects live, at work and at rest
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 
 - GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time
@@ -153,7 +158,7 @@ node tools/costfuzz.mjs --shard 1/6                       # functions that get t
 
 A change of its own, with all test suites. What belongs to the version, in this order:
 
-1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one).
+1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one). In `tools/pack.sh` the version, that of the npm that comes with it, and the sums of both.
 2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, `gen_dates`, after it `gen_numbers` and `gen_zone_names`, `gen_intl`, and `gen_words` and `gen_collation`
    (all in `tools/`; the head of each says how to run it). What has not changed there comes out the same.
 3. Root certificates: `NSS` and its sum in `tools/gen_roots.mjs`, which says where to find them. It leaves out what has expired on the day that it runs, where Node's list has what was valid when that was made:
