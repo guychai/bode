@@ -134,8 +134,10 @@ const OTHERS = {
   'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
   'instanceof of BigInts and symbols': 'let s = 0; class A {} const V = [5n, Symbol(), new A(), 1]; function a(i) { const v = V[i & 3]; if (v instanceof Map || v instanceof A) s++; }',
   'field of a class derived from Map': 'let s = 0; class Q extends Map { x = 1; y = 2; #z = 3; z() { return this.#z; } } function a(i) { const q = new Q(); s += q.x + q.y + q.z(); }',
-  'new Map of pairs': 'let s = 0; function a(i) { s += new Map([[i, 1], ["a", 2]]).size + new Map(undefined).size; }',
-  'new Set of a list': 'let s = 0; function a(i) { s += new Set([i, 1, "a", 1]).size + new Set([]).size; }',
+  // (places that never had memory are for the interpreter: some in each hundred, and twice as many where empty ones take turns with these)
+  'new Map of pairs': 'let s = 0; function a(i) { s += new Map([[i, 1], ["a", 2]]).size; }',
+  'new Map of nothing': 'let s = 0; function a(i) { s += new Map(undefined).size + new Set(null).size; }',
+  'new Set of a list': 'let s = 0; function a(i) { s += new Set([i, 1, "a", 1]).size; }',
   'typeof of what a callback shares': 'const V = [[1, "x", [2, null]], ["a", [3]], [undefined, 5]], K = [Date, RegExp]; let s = 0; function a(i) { const stack = [V[i % 3]]; while (stack.length > 0) { const v = stack.pop(); if (v === null || typeof v !== "object") continue; if (K.some((t) => v instanceof t)) continue; for (let k = 0; k < v.length; k++) stack.push(v[k]); s++; } }',
   'instanceof of many classes': 'let s = 0; class A {} class B extends A {} class C {} function F() {} const V = [A, B, C, F, Map, Array, Object], O = new B(); function is(v, c) { return v instanceof c; } function a(i) { if (is(O, V[i % 7])) s++; }',
   'for…of over a derived map': 'let s = 0; class Q extends Map {} const M = new Q([["a", 1], ["b", 2]]); function a(i) { for (const [k, v] of M) s += v; }',
