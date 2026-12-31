@@ -10,7 +10,7 @@
 //   2, 3 place and length of the trie's index    4, 5 of its data    6 the first character that has the last value of the data
 //   7, 8 of the 64-bit weights    9, 10 of the 32-bit ones    11, 12 of the tries of contractions and prefixes
 //   13 the table that moves scripts (256 bytes), or 0    14, 15 of the ranges for bytes that are split there, 16 from where on nothing moves
-//   17 the first byte of numbers, for numeric    18, 19 place and length of a list of
+//   17 the first byte of numbers, for numeric, and 0x100 if ICU has no short way for Latin letters there (i18n/collationfastlatin.h), as in all tables for searching    18, 19 place and length of a list of
 //   16-bit units, each two of which are the first and the one after the last of a row: characters that something before them may be read together with, besides those of the first table
 // What a table does not have, or does not know (FALLBACK_CE32), the first one has: that of the root.
 import fs from 'node:fs';
@@ -80,7 +80,7 @@ function convert(b) {
   put(Buffer.from(Uint16Array.from(beside.flat().map((c) => Math.min(c, 0xffff))).buffer), 18, 2);
   head[0] = options;
   head[1] = scripts[(options >> 4) & 7] * 0x10000 - 1;
-  head[17] = at(1) >>> 24;
+  head[17] = at(1) >>> 24 | ((at(1) >>> 16 & 0xff) === 0 ? 0x100 : 0);
   return Buffer.concat([Buffer.from(head.buffer), ...pieces, Buffer.alloc(-end & 7)]);
 }
 
