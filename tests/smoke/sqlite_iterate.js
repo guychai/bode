@@ -26,6 +26,15 @@ for (const [before, back] of [['BEGIN', 'ROLLBACK'], ['SAVEPOINT s', 'ROLLBACK T
   assert.strictEqual(count, change.startsWith('CREATE') ? 100 : 300);
   db.close();
 }
+// a statement that fails outside of a transaction leaves the others alone, also if it is one that changes the schema
+{
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE t(a); CREATE TABLE z(x); INSERT INTO t VALUES (1), (2), (3)');
+  const seen = [];
+  for (const { a } of db.prepare('SELECT a FROM t').iterate()) { seen.push(a); if (a === 1) assert.throws(() => db.exec('DROP TABLE z'), { message: 'database table is locked' }); }
+  assert.deepStrictEqual(seen, [1, 2, 3]);
+  db.close();
+}
 
 // the log is not put back while the same connection reads from it
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-iterate-')), db = new DatabaseSync(path.join(dir, 'log.db'));
