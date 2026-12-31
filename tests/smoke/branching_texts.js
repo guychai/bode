@@ -32,7 +32,7 @@ for (const [first, rounds, wide] of [[1, 90, false], [57, 70, true], [120, 40, f
 
 // a short text that is such a branch comes behind another one: behind the text that it begins with itself, in the same buffer, too
 for (let round = 0; round < 400; round++) {
-  const n = 64 + round % 60;
+  const n = (round % 2 ? 64 : 250) + round % 60;
   let x = 'q'.repeat(n - 8) + String(round).padStart(6, '0'), kept = [];
   for (let i = 0; i < 5; i++) { kept.push(x + '!'); x += '.'; }
   const text = [...x].join(''), p = x + 'A', q = x + 'B', r = x + 'C';
