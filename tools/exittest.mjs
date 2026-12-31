@@ -75,6 +75,9 @@ const OTHERS = {
   'spread of object': 'let s = 0; const x = { a: 1 }; function a(i) { s = { ...x, i }; }',
   'getters of many': `let s = 0; const V = ${MANY} get q() { return k; } })); function a(i) { s += V[i % 10].q; }`,
   'setters of many': `const V = ${MANY} set q(v) { this.z = v; } })); function a(i) { V[i % 10].q = i; }`,
+  'setters by key': 'class S { set q(v) { this.z = v; } set r(v) { this.y = v; } } const V = new S(), K = ["q", "r"]; function a(i) { V[K[i & 1]] = i; }',
+  'setters whose value is used': 'let s = 0; class S { set q(v) { this.z = v; } } const V = new S(), f = (k, v) => V[k] = v, g = (v) => V.q = v; function a(i) { s += f("q", i) + g(i); }',
+  'setters that hand on': 'const P = {}; for (const n of ["q", "r"]) Object.defineProperty(P, n, { set(v) { return this.t[n] = v; } }); class S { set q(v) { this.z = v; } set r(v) { this.y = v; } } const O = Object.create(P); O.t = new S(); function a(i) { O.q = i; O.r = i; }',
   'methods of many': `let s = 0; const V = ${MANY} m() { return k; } })); function a(i) { s += V[i % 10].m(); }`,
   'default of parameter': 'let s = 0; function g(x, y = x + 1) { return x + y; } function a(i) { s = g(i) + g(i, 2); }',
   arguments: 'let s = 0; function g() { return arguments.length; } function a(i) { s = g(i, 1, 2); }',
@@ -129,6 +132,7 @@ const OTHERS = {
   // small library functions, and what they are called with
   'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
   'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
+  'Object.create(others)': 'let s = 0; const P = Array.from({ length: 20 }, (_, x) => ({ x })); function a(i) { s += Object.create(P[i % 20]).x; }',
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
   'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
   'property of any value': 'let s = 0; const V = [1, "a", { a: 1 }, [1], 1.5, true, { b: 1 }, { c: 2, d: 3 }]; function g(v) { return typeof v?.then === "function"; } function a(i) { if (g(V[i & 7])) s++; }',
