@@ -45,11 +45,12 @@ Only `src/jit_asm_arm64.blood` knows arm64. `Asm`'s methods go there where `ARM6
 | **Pages** | 4 KB | by the kernel, `page_size()` |
 | **Order of memory** | all writes in order | machine code belongs to one engine and reads nothing of others but flags that need no order; `Atomics` are functions in Blood |
 
-WebAssembly's machine code and that for SHA-512 and for long numbers write opcodes of x86-64 themselves (`Asm.rr`, `rm`, `vex`). They stay off there.
+Some machine code writes opcodes of x86-64 itself. That of WebAssembly does it by `Asm.rr`, `rm`, `rl` and their forms with a number behind (`rr_n`, `rm_n`), which arm64 translates; where it has one
+instruction for several of x86-64, as for vectors, the generator asks for that one (`if ARM64` in `wasm_jit_simd.blood`). That for SHA-512 and for long numbers uses `vex`, and stays off there.
 
 ## How it is tested
 
-- `node tools/asmtest.mjs` runs 1228 pieces of code, each method with many operands, on 60 sets of registers and memory, and compares registers, flags and memory with what x86-64 made of the same.
+- `node tools/asmtest.mjs` runs 1794 pieces of code, each method with many operands, on 60 sets of registers and memory, and compares registers, flags and memory with what x86-64 made of the same.
 - `tools/smoketest.mjs`, also with `BODE_JIT=check`; `tools/jitfuzz.mjs` with all its kinds; test262 and Node's tests; `packagetest`.
 - That x86-64 is as before: the bytes of machine code are compared (`BODE_JIT=map`), and the binary's speed.
 
@@ -85,10 +86,28 @@ Joining a copy with the operation behind it (`arm_from`), done in the back end a
 - constants of doubles, which take up to five instructions each time, from beside the code or kept in a register over a loop;
 - `x | 0` of a double with `fjcvtzs`, where the processor has it (from ARMv8.3 on; the system says so);
 - places in `vm` beyond 32 KB, which take an instruction more, moved nearer (they have 1 to 3 % of the time in machine code);
-- machine code for WebAssembly, whose loops take 19 times as long as in Node, and for the long numbers of RSA (2.3 times). SHA needs none: Blood's own takes 1.0 to 1.3 times what Node's does.
+- machine code for the long numbers of RSA (2.3 times what Node takes). SHA needs none: Blood's own takes 1.0 to 1.3 times what Node's does.
 
 **AES** (ECB, CBC, CTR, GCM) has the processor's instructions, `aese`, `aesd` and `pmull`, in the same generator as on x86-64 (`crypto_code.blood`). A round begins with its key there and ends with it
 on x86-64, so `aes_rounds` has a loop of its own; keys, counters, chaining and the reduction of GHASH are the same source. The system says whether the instructions are there (`AT_HWCAP`).
+
+**WebAssembly** has its machine code: the same generator, whose opcodes the back end translates. Milliseconds for six kinds of code, the least of five:
+
+| | Interpreter | bode | Node |
+|---|---|---|---|
+| calls: `fib(32)` | 125 | 12 | 5.6 |
+| calls through a table, 20 million | 578 | 83 | 26 |
+| loads and stores of bytes, 26 million | 497 | 37 | 16 |
+| doubles in memory, 16 million | 524 | 34 | 34 |
+| vectors in memory, 20 million | 1,689 | 23 | 14 |
+| a jump by a table and a remainder, 20 million | 502 | 64 | 18 |
+
+Two things are not as on x86-64:
+
+- *The stack.* A call pushes 8 bytes, and functions may call each other until the interpreter's stack is full, so 16 KB of room do not do. `Asm.enter_c_for` makes as much as the limit of the run allows
+  (`WS_ROOM`), and calls of C have theirs below. `tests/smoke/wasm_deep.js` goes to the end of it.
+- *Atomic loads of shared memory* are not in machine code. Writers hold the mutex of the memory; a reader without it could see an atomic word before what was written ahead of it. With such loads and a
+  barrier on both sides of them, `tests/smoke/wasm_shared_order.js` counted up to 483 of these in five seconds; so that is no matter of theory.
 
 **Tried, and taken out again: tags in registers.** A fifth of all instructions in the machine code of tsc and webpack only make constants, and 2 to 3 % make the tags that cells are compared with
 (`0xFFF90006` takes two). With three of these tags in x25 to x27, which nothing else uses, each such comparison was one instruction instead of three. tsc, webpack, eslint, prettier and babel took as

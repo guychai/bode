@@ -2401,7 +2401,7 @@ When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- progra
 ## Processors
 
 bode is made for x86-64. On Linux with arm64 it builds and runs as well, on every such processor (`-march=armv8-a`, as Node's own binaries). The JIT and regular expressions have machine code there, too:
-[ARM64.md](ARM64.md) says how. WebAssembly is interpreted; AES has machine code, SHA-512 and long numbers take their plain ways.
+[ARM64.md](ARM64.md) says how. WebAssembly and AES have machine code, too; SHA-512 and long numbers take their plain ways.
 
 **How the source knows.** Blood (0.0.27) has no constant for the processor, so `ARM64` in `src/target.blood` is one. `tools/build.sh` sets it on such a machine and puts it back
 afterwards. Being a constant it costs nothing: what is for the other processor is not in the binary.
@@ -2429,6 +2429,7 @@ Structs that the C library fills are read at the same places otherwise: `stat` i
 - *Under a mutex*, which orders everything: the pool's jobs, thread-safe functions, broadcasts, `Atomics.waitAsync`, the thread pool of engines, what the process has once for native addons.
 - *`Atomics` and the atomic instructions of WebAssembly* take the mutex of their buffer for each operation, so they are in one order for all, and a fence has nothing to do. `Atomics.wait` holds the mutex
   of the list from its look at the value until it is in the list, and the futex of the system orders the rest.
+  So machine code may do such a load without the mutex on x86-64, but not on arm64 (`wj_direct`): what was written before the mutex was taken may be seen after what is written under it.
 - *An `eventfd` or a socket* between writer and reader: the system's lock orders what was written before the one and is read after the other. So it is with the end of an engine (`EN_CODE`) and messages.
 - *Things made before a thread*, or before `dlopen`, are seen by it.
 - *Flags that say nothing but themselves* (`EN_STOP`, `JB_STOP`, `ISO_TERMINATE`) need no order: whoever sees one takes the lock for the rest, or looks again soon.

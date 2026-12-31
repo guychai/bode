@@ -42,7 +42,7 @@ pub struct WasmJit {
 }
 
 /// See `WasmModule.heat_call`.
-pub fn Vm.wasm_heats(vm: Vm) -> (u64, u64) { if ARM64 || !vm.jit.on { (0, 0) } else if vm.jit.always { (1, 1) } else { (HEAT_CALLS, HEAT_TURNS) } }
+pub fn Vm.wasm_heats(vm: Vm) -> (u64, u64) { if !vm.jit.on { (0, 0) } else if vm.jit.always { (1, 1) } else { (HEAT_CALLS, HEAT_TURNS) } }
 
 // ---------------------------------------------------------------- memory for code
 
@@ -51,6 +51,11 @@ pub fn Vm.wasm_heats(vm: Vm) -> (u64, u64) { if ARM64 || !vm.jit.on { (0, 0) } e
 priv fn Vm.wasm_jit_setup(mut vm: Vm) needs { Io } {
     vm.node.wasm.jit.tried = true
     vm.node.wasm.jit.stress = vm.jit.always && vm.jit.counted
+    // what makes the processor look at new code again comes with the JIT for programs (`Vm.jit_flush`)
+    if ARM64 {
+        if !vm.jit.ready { vm.jit_setup() }
+        if !vm.jit.on || vm.jit.floor == 0 { return }
+    }
     // no access; private, anonymous, and no memory set aside. Less of it where address space is short.
     // For tests, BODE_JIT=small: so little that it is full all the time.
     let size = if vm.jit.small { 0x8000 } else { WJ_REGION }
@@ -59,6 +64,11 @@ priv fn Vm.wasm_jit_setup(mut vm: Vm) needs { Io } {
     if at == 0xFFFFFFFFFFFFFFFF { return }
     vm.node.wasm.jit.room = at
     vm.node.wasm.jit.size = size
+    // every arm64 has what this needs
+    if ARM64 {
+        if !vm.wasm_shared_code() { vm.node.wasm.jit.room = 0; let _ = Libc.munmap_at(at, size) }
+        return
+    }
     // features(leaf): ebx and ecx. The caller wants rbx back.
     let q = Asm.at(at)
     q.push(RBX)
@@ -86,9 +96,11 @@ priv fn Vm.wasm_put_code(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
     let j = vm.node.wasm.jit.used
     if j + code.len() + 64 > vm.node.wasm.jit.size { return false }
     let at = vm.node.wasm.jit.room + j
-    let from = at & ~(WJ_PAGE - 1)
-    let len = ((at + code.len() + WJ_PAGE - 1) & ~(WJ_PAGE - 1)) - from
+    let page = if ARM64 { page_size() } else { WJ_PAGE }
+    let from = at & ~(page - 1)
+    let len = ((at + code.len() + page - 1) & ~(page - 1)) - from
     if !put_code(from, len, at, code.view_of()) { return false }
+    vm.jit_flush(at, code.len())
     vm.node.wasm.jit.used = (j + code.len() + 15) & ~15
     true
 }
@@ -100,6 +112,7 @@ priv fn Vm.wasm_shared_code(mut vm: Vm) -> bool needs { Io } {
     let again = a.label()
     // enter(state, address): goes to machine code with the registers it expects (`Wj.run`, LK_ENTER, LK_AFTER)
     vm.node.wasm.jit.enter = a.here()
+    a.enter_c_for(mem(RDI, (WS_ROOM * 8).to_i32()))
     for r in saved { a.push(r) }
     a.mov(R15, RDI)
     a.store64(ws(WS_NATIVE), RSP)
@@ -135,7 +148,7 @@ priv fn Vm.wasm_shared_code(mut vm: Vm) -> bool needs { Io } {
     a.store64(ws(WS_FP), RBX)
     a.bind(end)
     for k in 0..6u64 { a.pop(saved[5 - k]) }
-    a.ret()
+    a.leave_c()
     // leave: rax is the exit, rbx the frame; leave_all: values are in registers yet
     vm.node.wasm.jit.leave_all = a.here()
     for r in 1u8..16 { if r != RSP { a.store64(ws(WS_REGS + r.to_u64()), r) } }
@@ -159,7 +172,7 @@ priv fn Vm.wasm_shared_code(mut vm: Vm) -> bool needs { Io } {
     a.store64(ws(WS_PC), RAX)
     a.imm(RAX, N_OVERFLOW.to_i64())
     a.jmp(leave)
-    if !a.finish() || !vm.wasm_put_code(a.code) { return false }
+    if !a.finish() || (ARM64 && a.misused) || !vm.wasm_put_code(a.code) { return false }
     vm.node.wasm.jit.shared = vm.node.wasm.jit.used
     true
 }
@@ -268,7 +281,14 @@ priv fn Vm.wasm_translate(mut vm: Vm, m: u64, f: u64, at: u64) -> bool needs { I
         known.least = l.min * WASM_PAGE
     }
     let c = Wj { a: Asm.at(j.room + j.used), f: move flow, code: move code, base: at, k: move known }
-    if !c.run() || !vm.wasm_put_code(c.a.code) { return false }
+    let good = c.run()
+    if ARM64 && c.a.misused {
+        // this must not happen: an instruction that src/jit_asm_arm64.blood does not know
+        if vm.jit.log || vm.jit.checking != 0 { vm.write_err("jit: function $f of WebAssembly needs opcode ${c.a.misuse[0]} with ${c.a.misuse[1]} and ${c.a.misuse[2]}\n") }
+        if vm.jit.checking != 0 { Native.abort() }
+        return false
+    }
+    if !good || !vm.wasm_put_code(c.a.code) { return false }
     // from here on it is used
     let start = c.a.address_of(c.start)
     let list = vm.node.wasm.jit.homes.len().to_u32()
