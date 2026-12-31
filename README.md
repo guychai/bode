@@ -32,7 +32,7 @@ Pre-alpha: do not run anything important on it.
   WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
   the web's Worker, native addons through Node-API, V8's C++ API, NAN and ffi (Linux on x86-64), single executable applications, startup
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
-- **Missing:** the rarer parts of V8's C++ API for addons.
+- **Missing:** the rarer parts of V8's C++ API for addons, and OpenSSL's functions, which a few of them (nodegit) take from the binary.
 - **Different:** each worker thread has a thread pool of its own.
 - **Speed**, against Node on one x86-64 machine: bode starts in a third of the time (`-e 0`: 10 ms, Node 26). Large programs such as
   TypeScript's checker, ESLint, webpack and Jest take 0.6 to 1.1 times Node's CPU time, but up to twice its elapsed time, as bode does on one
