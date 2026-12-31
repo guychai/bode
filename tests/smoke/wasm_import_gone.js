@@ -1,7 +1,8 @@
-// Flags: --expose-gc
 // What an imported function gives back is read by the type that it was called with, also if the instance that it belongs to is gone by then, and
 // other functions have its number. Likewise for the function that JavaScript called.
 'use strict';
+require('node:v8').setFlagsFromString('--expose-gc');
+const gc = require('node:vm').runInNewContext('gc');
 const I32 = 0x7f, EXTERNREF = 0x6f, FUNCREF = 0x70, get0 = [0x20, 0], table = [1, FUNCREF, 0, 1];
 const vec = (a) => [a.length, ...a.flat()], text = (s) => [s.length, ...Buffer.from(s)], section = (id, b) => [id, b.length, ...b];
 /** One type; what is imported as `e.x`; the body of the only function, if there is one; the exported function `f`. */
