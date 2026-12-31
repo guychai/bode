@@ -104,6 +104,8 @@ const OTHERS = {
   'parseInt of a number': 'let s = 0; function a(i) { s = parseInt(i / 3 + 1, 10); }',
   'Math.random': 'let s = 0; function a(i) { s = Math.random(); }',
   'slice of arguments': 'let s = 0; function g() { return Array.prototype.slice.call(arguments, 1); } function a(i) { s = g(i, 1, 2).length; }',
+  'for…in over a list': 'let s = 0; const A = [1, 2, 3]; function a(i) { for (const k in A) s += A[k]; }',
+  'for…in over indexes': 'let s = 0; const O = { 1: 1, 2: 2, x: 3 }; function a(i) { for (const k in O) s += O[k]; }',
   'spread perhaps': 'let s; function a(i) { s = { a: 1, ...(i & 1 && { b: 2 }) }; }',
   'spread of one or none': 'let s; function a(i) { s = { a: 1, ...(i & 1 ? { b: i } : {}) }; }',
   'spread left out': 'let s; const M = [undefined, { b: 1 }]; function g(more) { return { a: 1, ...more }; } function a(i) { s = g(M[i & 1]); }',
