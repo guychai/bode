@@ -1100,6 +1100,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     `node_inflate.blood` is the way back: an entry of its tables has all that a code stands for (a literal, or a length or distance with its
     extra bits), and codes come from a word of 64 bits that is filled up. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
+  - `gzipSync(data)` and the like, without options and with up to 1 MB, make no stream: `sys.zlibOnce` does all in one call, with
+    the tables of the last one (`vm.node.deflater`), whose window is cleared first: bytes behind the end of the input would change what is
+    found. It gives undefined wherever something is odd or wrong, as damaged input, a length that is not the true one, a lowered `kMaxLength`
+    or a hook that watches streams, and then a stream does it and throws what Node throws.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
     same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
