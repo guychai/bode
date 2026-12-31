@@ -9,3 +9,8 @@ for (const name of ['v', 'f', 'sqlite_schema', 't']) { say(`ANALYZE ${name}`); s
 say('ALTER TABLE t ADD COLUMN e -- a comment hides the end')
 say('ALTER TABLE t ADD COLUMN e /* and this one does not */')
 say('SELECT e, typeof(d) FROM t')
+// of a changed schema that cannot be read, the table is named, not a view before it
+db.exec('CREATE VIEW u AS SELECT x FROM s; CREATE TABLE s(x, y, z)')
+say('ALTER TABLE s RENAME COLUMN y TO z')
+say('ALTER TABLE s DROP COLUMN x')
+say('SELECT * FROM u')
