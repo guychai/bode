@@ -3,14 +3,16 @@
 const { Worker, isMainThread, workerData: state, parentPort } = require('node:worker_threads');
 const assert = require('node:assert');
 if (!isMainThread) {
-  // answers in word 1 what it sees in word 0, for as long as the main thread wants
+  // answers what it sees in word 0, for as long as the main thread wants: odd numbers in word 1, even ones in word 2. The main thread may see an answer before the
+  // notification comes that belongs to it, and then waits for the next one in the other word, where that does nothing
   let seen = 0;
   const next = () => {
     const wait = Atomics.waitAsync(state, 0, seen, 30000);
     const answer = () => {
       seen = Atomics.load(state, 0);
-      Atomics.store(state, 1, seen);
-      Atomics.notify(state, 1);
+      const at = seen % 2 ? 1 : 2;
+      Atomics.store(state, at, seen);
+      Atomics.notify(state, at);
       if (seen === -1) parentPort.close(); else next();
     };
     if (wait.async) wait.value.then((how) => { assert.strictEqual(how, 'ok'); answer(); }); else setImmediate(answer);
@@ -38,12 +40,12 @@ if (!isMainThread) {
   assert.deepStrictEqual(order.slice(6), [3, 'ok']);
   // back and forth, waiting here with the loop and without
   for (let i = 1; i <= 300; i++) {
-    const wait = i % 2 ? Atomics.waitAsync(words, 1, i - 1, 30000) : undefined;
+    const at = i % 2 ? 1 : 2, last = Math.max(i - 2, 0), wait = i % 2 ? Atomics.waitAsync(words, at, last, 30000) : undefined;
     Atomics.store(words, 0, i);
     Atomics.notify(words, 0);
-    const how = wait ? await wait.value : Atomics.wait(words, 1, i - 1, 30000);
+    const how = wait ? await wait.value : Atomics.wait(words, at, last, 30000);
     assert.ok(how === 'ok' || (!wait && how === 'not-equal'), `${i}: ${how}`);
-    assert.strictEqual(Atomics.load(words, 1), i);
+    assert.strictEqual(Atomics.load(words, at), i);
   }
   Atomics.store(words, 0, -1);
   Atomics.notify(words, 0);
