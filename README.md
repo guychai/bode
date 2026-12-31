@@ -44,7 +44,8 @@ Pre-alpha: do not run anything important on it.
 
 ## Build
 
-On Linux (x86-64) with git, `clang` (on Ubuntu and Debian: `apt install git clang`) and about 6 GB of memory. [mise](https://mise.jdx.dev) installs the versions of Blood and
+On Linux (x86-64) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
+older ones cannot read the profile that bode is built by, and `tools/build.sh` does without it then and says so. [mise](https://mise.jdx.dev) installs the versions of Blood and
 Node that `mise.toml` names; without it, any Blood of that version will do.
 
 ```sh
