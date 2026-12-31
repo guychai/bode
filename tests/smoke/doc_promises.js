@@ -53,6 +53,16 @@ for (const code of ['new (require("worker_threads").Worker)("0", { eval: true })
   const { status, stderr } = spawnSync(process.execPath, ['--process-timeout=1s', '-e', `setInterval(() => {}, 1e4); ${code}`], { encoding: 'utf8' });
   console.log(code, status, stderr.split('\n').filter((l) => l.startsWith('    ')).map((l) => l.replace(/\d+/g, 'N')));
 }
+{ // a pipe can be opened as a terminal, which then has no size
+  const code = 'const w = new (require("tty").WriteStream)(1).on("error", (e) => console.error(e.code, e.syscall)); w.write("text"); w._refreshSize()';
+  const { stdout, stderr } = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8' });
+  console.log(stdout, stderr);
+}
+{ // the script that a program with a snapshot is built from may fail
+  fs.writeFileSync(path.join(dir, 'fails.js'), 'nowhere()');
+  fs.writeFileSync(path.join(dir, 'sea.json'), JSON.stringify({ main: 'fails.js', output: 'program', useSnapshot: true }));
+  console.log(run('--build-sea', 'sea.json'));
+}
 { // an error of a worker is a copy, to whose stack nothing is added
   const { status, stderr } = spawnSync(process.execPath, ['-e', 'new (require("worker_threads").Worker)("null.x", { eval: true })'], { encoding: 'utf8' });
   console.log(status, /TypeError: Cannot read/.test(stderr), stderr.includes('Emitted'));
