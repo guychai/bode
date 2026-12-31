@@ -8,6 +8,10 @@ let sum = 0;
 const time = spent(() => { for (let i = 0; i < 40000; i++) { sum += found[long]; if (long in found) sum++; if (found[other] !== undefined) sum = NaN; } });
 console.log(sum, time < 3 ? 'at once' : `took ${time} s`);
 console.log(found[equal], found[other], Object.keys(found).length);
+// whichever two they are, and three
+const more = Array.from({ length: 20 }, (_, i) => make(99999, 'x') + i);
+const both = spent(() => { for (const k of more) for (let i = 0; i < 4000; i++) if (!(long in found) || k in found || other in found) sum = NaN; });
+console.log(sum, both < 3 ? 'at once' : `took ${both} s`);
 
 // many texts in turns, more than are remembered, and collections in between
 const texts = Array.from({ length: 40 }, (_, i) => make(60 + i % 7, String.fromCharCode(97 + i % 26)) + i), all = {};
