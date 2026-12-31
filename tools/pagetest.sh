@@ -5,7 +5,7 @@
 #   tools/pagetest.sh [NAME...]       (BIN=./bode)
 cd "$(dirname "$0")/.." || exit
 bin=$(realpath "${BIN:-bode}")
-[ $# -gt 0 ] || set -- basic deep large_table large_blocks_idle memory_of_buffers sqlite_two_files sqlite_close_log sqlite_large wasm_loops workers worker_ends worker_queues threads
+[ $# -gt 0 ] || set -- basic deep large_table large_blocks_idle memory_rest_between memory_of_buffers sqlite_two_files sqlite_close_log sqlite_large wasm_loops workers worker_ends worker_queues threads
 for name; do [ -e "tests/smoke/$name.js" ] || { echo "no such test: $name"; exit 2; }; done
 sudo apt-get update -q > /dev/null && sudo apt-get install -qy qemu-system-arm busybox-static cpio > /dev/null || exit
 work=$PWD/target/pagetest
