@@ -104,6 +104,18 @@ for (let k = 0; k < 60; k++) {
   if (k % 20 === 19) gc();
 }
 
+// functions of contexts and of scripts that are gone, which hot code of the program had made a part of itself, and others that get their numbers
+{
+  const call = (f, i) => f(i) + 1, twice = (f, i) => call(f, i) + call(f, i), kinds = [(k) => `(i) => i + ${k}`, (k) => `(i) => { const g = (x) => x * ${k}; return g(i) - 1; }`, (k) => `(function (i) { return this === undefined ? ${k} : i; })`,
+    (k) => `{ class C { constructor(i) { this.i = i; } get() { return this.i + ${k}; } } (i) => new C(i).get(); }`];
+  const wants = [(i, k) => i + k, (i, k) => i * k - 1, (i) => i, (i, k) => i + k];
+  for (let k = 0; k < 160; k++) {
+    const n = k & 3, text = kinds[n](k), f = k % 5 ? vm.runInNewContext(text) : vm.runInThisContext(text), rounds = k < 4 ? HOT : 120;
+    for (let i = 0; i < rounds; i++) strictEqual(twice(f, i), 2 * (wants[n](i, k) + 1), `function ${k}`);
+    if (k % 16 === 15) gc();
+  }
+}
+
 // promises: one context changes its own `then`, or that of the program
 (async () => {
   const a = dress(realm()), log = [];
