@@ -34,6 +34,11 @@ pub struct Wal {
     /// No other program: the index is ordinary memory.
     private: bool = false
     readonly: bool = false
+    /// The index may be read, but not written (it belongs to another user).
+    shm_ro: bool = false
+    /// `shm_ro`, and nobody keeps the index: this one is in our own memory, made from the log, which had `aside_size` bytes.
+    aside: bool = false
+    aside_size: u64 = 0
     hdr: [u32; 12] = [0; 12]
     /// Which read mark is locked, or -1.
     mark: i32 = -1
@@ -69,22 +74,62 @@ fn wal_sum(swap: bool, d: [u8], a: u32, b: u32) -> (u32, u32) {
     (x, y)
 }
 
-pub fn Wal.open(path: str, readonly: bool, private: bool) -> Wal needs { Sys } fails { SqlErr } {
+/// `db`: the database itself.
+pub fn Wal.open(path: str, db: i32, readonly: bool, private: bool) -> Wal needs { Sys } fails { SqlErr } {
     let ro = readonly
-    let fd = if readonly { -1 } else { os_open("$path-wal", O_RDWR | O_CREAT | O_NOFOLLOW) }
-    if fd < 0 { fd = os_open("$path-wal", O_RDONLY); ro = true }
-    // whoever only reads needs none if there is none; one that is there but cannot be opened may hold transactions
-    if fd < 0 && !(readonly && os_missing("$path-wal")) { fail plain_err(CANTOPEN) }
+    // (also for who only reads: a writer that comes later uses this one)
+    let fd = os_open_beside("$path-wal", db)?
+    if fd < 0 { fd = os_open("$path-wal", O_RDONLY | O_NOFOLLOW); ro = true }
+    if fd < 0 { fail plain_err(CANTOPEN) }
     let w = Wal { fd, private, readonly: ro, unsure: if ro { "" } else { "$path-wal" } }
     if !private {
-        w.shm = os_open("$path-shm", O_RDWR | O_CREAT | O_NOFOLLOW)
+        w.shm = os_open_beside("$path-shm", db) catch { e => -1 }
+        if w.shm < 0 { w.shm = os_open("$path-shm", O_RDONLY | O_NOFOLLOW); w.shm_ro = true; w.readonly = true }
         if w.shm < 0 { os_close(fd); fail plain_err(CANTOPEN) }
+        if w.shm_ro { w.private = true; w.aside = true; return w }
         // the first one to come starts with an empty index
         if os_lock(w.shm, LOCK_WRITE, LOCK_AT + 8, 1) { let _ = os_truncate(w.shm, 3) }
         if !os_lock(w.shm, LOCK_READ, LOCK_AT + 8, 1) { os_close(fd); os_close(w.shm); fail plain_err(BUSY) }
     }
     w
 }
+/// Whether somebody keeps the index by now: it is used then instead of the one aside.
+fn Wal.join(mut w: Wal) -> bool needs { Sys } fails { SqlErr } {
+    if !os_locked(w.shm, LOCK_AT + 8, 1) { return false }
+    if !os_lock(w.shm, LOCK_READ, LOCK_AT + 8, 1) { fail plain_err(BUSY) }
+    for a in w.blocks { Os.free(a) }
+    w.blocks = []
+    w.hdr = [0; 12]
+    w.private = false
+    w.aside = false
+    true
+}
+/// Starts reading with the index aside. False: look again.
+fn Wal.mark_aside(mut w: Wal, mut changed: bool) -> bool needs { Sys } fails { SqlErr } {
+    if w.join()? { return false }
+    // who comes now to write cannot put the log into the database, nor start it again, as long as this lock is held
+    if !os_lock(w.shm, LOCK_READ, LOCK_AT + L_READ, 1) { return false }
+    let r: Result<bool, SqlErr> = try {
+        if w.join()? { false }
+        else {
+            let head: Vec<u8> = Vec.zeroed_u8(32)
+            let size = os_size(w.fd)
+            if os_read(w.fd, mut head, 0) < 0 { fail plain_err(IOERR | (1 << 8)) }
+            // the same log, which ends with the last transaction that we know
+            let same = w.blocks.len() > 0 && size == w.aside_size && (size == 0 || (w.hdr[H_FRAMES] > 0 && size == wal_offset(w.hdr[H_FRAMES] + 1, w.page_size())
+                && le32(head.view_of(), 16) == w.hdr[H_SALT] && le32(head.view_of(), 20) == w.hdr[H_SALT + 1]))
+            if !same { let _ = w.block(0)?; w.recover()?; w.aside_size = size; changed = true }
+            true
+        }
+    }
+    if !(r is .Ok(true)) { let _ = os_lock(w.shm, LOCK_NONE, LOCK_AT + L_READ, 1) }
+    if !(r?) { return false }
+    w.mark = 1
+    w.min_frame = 1
+    true
+}
+/// The size of the pages in the log.
+fn Wal.page_size(w: Wal) -> u64 { let size = (w.hdr[H_SIZE] >> 16).to_u64(); (size & 0xFF00) | ((size & 1) << 16) }
 
 fn Wal.sync(mut w: Wal, full: bool) -> bool needs { Sys } {
     let ok = os_sync(w.fd, full)
@@ -114,8 +159,8 @@ fn Wal.block(mut w: Wal, i: u64) -> u64 needs { Sys } fails { SqlErr } {
         if w.private { at = Os.malloc(SHM_BLOCK); let _ = Os.fill(at, 0, SHM_BLOCK) }
         else {
             let need = (n + 1) * SHM_BLOCK
-            if os_size(w.shm) < need && !os_truncate(w.shm, need) { fail plain_err(IOERR | (19 << 8)) }
-            at = Os.mmap(0, SHM_BLOCK, 3, 1, w.shm, (n * SHM_BLOCK).to_i64())
+            if os_size(w.shm) < need && (w.shm_ro || !os_truncate(w.shm, need)) { fail plain_err(IOERR | (19 << 8)) }
+            at = Os.mmap(0, SHM_BLOCK, if w.shm_ro { 1 } else { 3 }, 1, w.shm, (n * SHM_BLOCK).to_i64())
             if at == 0 || at == std.u64.MAX { fail plain_err(IOERR | (21 << 8)) }
         }
         w.blocks.push(at)
@@ -177,11 +222,17 @@ fn Wal.try_header(mut w: Wal) -> Option<bool> needs { Sys } {
     .Some(changed)
 }
 fn Wal.read_header(mut w: Wal) -> bool needs { Sys } fails { SqlErr } {
-    let _ = w.block(0)?
+    let there = !w.shm_ro || w.private || w.blocks.len() > 0 || os_size(w.shm) >= SHM_BLOCK
+    if there { let _ = w.block(0)? }
     let changed = false
-    let r = w.try_header()
+    let r: Option<bool> = if there { w.try_header() } else { .None }
     if r is .Some(c) { changed = c }
-    else {
+    else if w.shm_ro && !w.private {
+        // it has to be made, which is for others to do, if they are not at it
+        if !w.lock(LOCK_READ, L_WRITE, 1) { fail plain_err(BUSY) }
+        let _ = w.lock(LOCK_NONE, L_WRITE, 1)
+        fail plain_err(READONLY | (1 << 8))
+    } else {
         let mine = w.writing
         if !mine && !w.lock(LOCK_WRITE, L_WRITE, 1) { fail plain_err(BUSY) }
         w.writing = true
@@ -378,6 +429,7 @@ pub fn Wal.begin_read(mut w: Wal, busy_ms: i64) -> bool needs { Sys } fails { Sq
     changed
 }
 fn Wal.try_mark(mut w: Wal, keep: bool, mut changed: bool) -> bool needs { Sys } fails { SqlErr } {
+    if w.aside { return w.mark_aside(mut changed)? }
     if !keep {
         let r = try w.read_header()
         match r {
@@ -404,7 +456,8 @@ fn Wal.try_mark(mut w: Wal, keep: bool, mut changed: bool) -> bool needs { Sys }
     let best: u32 = 0
     let which: u64 = 0
     for i in 1..5u64 { let m = w.read_mark(i); if best <= m && m <= frames { best = m; which = i } }
-    if best < frames || which == 0 {
+    if which == 0 && w.shm_ro { fail plain_err(READONLY | (5 << 8)) }
+    if !w.shm_ro && (best < frames || which == 0) {
         for i in 1..5u64 {
             if w.lock(LOCK_WRITE, L_READ + i, 1) {
                 w.set_mark(i, frames)
@@ -425,7 +478,7 @@ fn Wal.try_mark(mut w: Wal, keep: bool, mut changed: bool) -> bool needs { Sys }
 }
 pub fn Wal.end_read(mut w: Wal) needs { Sys } {
     w.end_write()
-    if w.mark >= 0 { if !w.private { let _ = w.lock(LOCK_NONE, L_READ + w.mark.to_u64(), 1) }; w.mark = -1 }
+    if w.mark >= 0 { if w.aside { let _ = os_lock(w.shm, LOCK_NONE, LOCK_AT + L_READ, 1) } else if !w.private { let _ = w.lock(LOCK_NONE, L_READ + w.mark.to_u64(), 1) }; w.mark = -1 }
 }
 pub fn Wal.begin_write(mut w: Wal) needs { Sys } fails { SqlErr } {
     if w.writing { return }
@@ -563,8 +616,7 @@ fn Wal.copy_back(mut w: Wal, mode: u8, db: i32, page_size: u64, busy_ms: i64, sy
     let done = w.backfilled()
     let wait = busy_ms
     if done < frames {
-        let size = (w.hdr[H_SIZE] >> 16).to_u64()
-        if (size & 0xFF00) | ((size & 1) << 16) != page_size { fail plain_err(CORRUPT) }
+        if w.page_size() != page_size { fail plain_err(CORRUPT) }
         let safe = frames
         if !w.private {
             for i in 1..5u64 {

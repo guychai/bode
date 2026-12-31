@@ -1,0 +1,20 @@
+// Which function an error names where the trap of a proxy is called by a built-in function, or is one itself.
+'use strict';
+const text = (f) => { try { f(); return 'no error'; } catch (e) { return `${e.name}: ${e.message}`; } };
+const P = new Proxy(function() {}, { apply: 5 });
+const Q = new Proxy(P, { apply: Reflect.apply });
+const R = new Proxy(Q, { apply: Reflect.apply });
+const C = new Proxy(class {}, { construct: 5 });
+const i = 1;
+console.log(text(() => [i, 2].map(P)));
+console.log(text(() => [i, 2].map(Q)));
+console.log(text(() => [i, 2].map(R)));
+console.log(text(() => [i, 2].forEach(Q)));
+console.log(text(() => P(1)));
+console.log(text(() => Q(1)));
+console.log(text(() => Q.call(1)));
+console.log(text(() => Reflect.apply(P, 1, [])));
+console.log(text(() => Reflect.apply(Q, 1, [])));
+console.log(text(() => [2, 1].sort(Q)));
+console.log(text(() => new C()));
+console.log(text(() => Reflect.construct(C, [])));
