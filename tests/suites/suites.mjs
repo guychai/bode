@@ -419,7 +419,7 @@ export const SUITES = {
   browsers: { version: 'puppeteer-core, playwright-core', files: 'browsers', run: [['program', 'run.sh']] },
   apps: { version: 'next, astro, vite, vitepress', files: 'apps', run: [['program', 'run.sh']], limit: 600 },
   'safe-buffer': { version: '5.2.1', repo: 'feross/safe-buffer', commit: '89d3d5b4abd6308c6008499520373d204ada694b', run: [['tape', 'test/*.js']] },
-  inherits: { version: '2.0.4', repo: 'isaacs/inherits', commit: '9a2c29400c6d491e0b7beefe0c32efa3b462545d', run: [['tap', '--reporter=tap', 'test/browser.js', 'test/builtin.js', 'test/old.js']] },
+  inherits: { version: '2.0.4', repo: 'isaacs/inherits', commit: '9a2c29400c6d491e0b7beefe0c32efa3b462545d', run: EACH('test/browser.js test/builtin.js test/old.js'), marks: EACH_MARKS },
   once: { version: '1.4.0', repo: 'isaacs/once', commit: '0e614d9f5a7e6f0305c625f6b581f6d80b33b8a6', run: [['tap', 'test/*.js']] },
   picocolors: { version: '1.1.1', repo: 'alexeyraspopov/picocolors', commit: '6f0a4638348ed20633d623ee973f9c9a96f65104', run: EACH('tests/test.js', 'unset NO_COLOR; export FORCE_COLOR=1; '), marks: EACH_MARKS },
   'emoji-regex': { version: '11.0.0', repo: 'mathiasbynens/emoji-regex', commit: '28a10d9e23663582faed522853d2ddae38868ca9', prepare: [['npm', 'run', 'build']], run: [['test', 'test/tests.mjs']] },
