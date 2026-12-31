@@ -243,6 +243,12 @@ What it consists of at the end, by `BODE_HEAP=parts`, in MB. The rest is mostly 
 - **Tried and dropped**: properties that grow by the next size of block instead of twice (2 % less memory in tsc for 1 % more time), and shorter longest steps between collections (`LONGEST_STEP`: no difference).
 - **Written down and not built**, as each brings less than 3 % or so: positions of instructions as differences (3 MB in jsdom), smaller blocks for short texts (4 to 6 MB in css and tsc), and
   `malloc_trim` while a program works (2 to 9 MB).
+- **The tables of machine code** in large tsc (`BODE_HEAP=parts` tells them one by one): 20 MB of code, 20 for the exits, 10 for ways that are to be made, 12 for functions and 4 for frames. Of 327,000 exits 41,000 are ever
+  taken (18,000 of 251,000, and 23,000 of 76,000 ways), but each had 8 bytes for where it leads and 4 for its place. Now only those that are taken have these, and ways are written as differences to another one: exits 12.5 MB, ways 5.6,
+  and the process 452 MB instead of 458, in the same time.
+- **Tried with them and dropped**: to pack what functions have by instruction (20 bytes for each) once nothing was compiled of them for long, as is so for three of four. 3 MB less, for 12 ms of 830 that the JIT works, and everyone who reads these
+  lists would have to ask for them first. And ways as differences each to the one before: 0.6 MB less, but reading one means to read up to eight. **Not tried**: the code of exits that nobody has taken are jumps of 10 to 15 bytes, some 3 of the
+  20 MB, which could be calls of 5.
 - **What is left is the size of an object**, 96 bytes: large tsc keeps a million of them, most with 13 to 64 values in a list beside them, where V8 needs 24 bytes and 8 for each property. A slot of 64 bytes, or
   properties in one piece with the object, should save 10 to 20 % there (an estimate, not measured), and touches all of the JIT.
 
