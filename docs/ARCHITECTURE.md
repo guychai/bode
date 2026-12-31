@@ -247,8 +247,11 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
 - **What a new string costs** is memory that is not in the cache: 4 to 5 ns for each 64 bytes that it takes, its entry of 40 bytes included, as the heap goes through all its memory between two
   collections. So a string that is not made at all saves the most. Collections that come sooner cost more than the cache gives back.
-- **Arrays with names of their own** (`list.count = 3`) read and take elements like others. Only what is kept as a property, as the elements of a frozen array are, has to be looked for:
+- **Arrays with names of their own** (`list.count = 3`) read and take elements like others. Only what is kept as a property, as the elements of a sealed array are, has to be looked for:
   `KeyTable.numbers` says whether there may be any, and every way to add a key must keep it.
+- **Frozen arrays** keep their elements in the list and are read like others. `Vm.list_frozen` says that the elements of a list are frozen: the array takes no new keys *and* its length is
+  fixed. An array may get into that state without being frozen (`Object.preventExtensions`, and `length` made read-only by itself); then its elements become properties, so whoever changes one of the
+  two goes through `Vm.shut` or `set_array_len_writable`. **What writes into a list asks `len_writable` first**, in machine code too (`CA_WRITES`), and what only reads need not ask.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
   hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
