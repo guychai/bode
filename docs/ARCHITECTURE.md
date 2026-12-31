@@ -193,6 +193,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
   `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
+- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`FnState.mark`, `Compiler.at_mark`):
+  `x = [1, nope()]` at the statement, `f(1).x(nope())` at `x`. Behind a call, a property is reported at its dot. `tests/smoke/error_positions.js` has 420 of them.
 - **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
   of it. The others stay in place, so jump targets and positions keep their meaning.
 - **Inline caches** (`shape.blood`): a property instruction that runs a second time turns into one with a cache
@@ -443,7 +445,7 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 `--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
 group allows counts, `lib/internal/memory_limits.js`, and there it is three quarters, since objects are larger than in V8) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
-`ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+`ERR_WORKER_OUT_OF_MEMORY`. A worker without limits of its own gets the same share as the main thread (`heapShare` in `options.js`): with more, a container would end the whole process. `--heapsnapshot-near-heap-limit` hooks in there.
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
 If a container (a control group) limits it, the system ends a program that is over that without a word. So after each collection bode asks how much the process has (`Vm.own_bytes`), and makes the next one
@@ -699,6 +701,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   `connection_h2.js` (over `node:http2`), as the server chose by ALPN. `proxy.js` has the agents for proxies: forwarding, tunnels, SOCKS5, and what
   the environment says. `node:http` is not involved. `channels.js` holds the diagnostics channels. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
+- **Names of hosts** (`lib/internal/dns/`): a question goes out over one UDP socket for each lookup and server, which the questions for A and AAAA share (`Sockets` in `cares.js`). An error of the socket, as
+  that nobody listens there, comes out of whichever call is next, so it is told to all who wait for that socket, and they go on with the next server.
 - **What strangers send or could foresee**: `trimOf()` of `internal/util.js` trims texts in linear time, where `/[ ]+$/` starts
   over at each space. `randomBelow()` is for numbers that others must not guess (boundaries of forms, DNS queries, names of
   blobs and temporary folders), which `Math.random()` gives away.
@@ -1332,6 +1336,12 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **A large row** is read only as far as somebody asks: `load_row` takes the beginning, `Conn.column` the rest of what it needs (`Bt.data_at`), and `length()`, `typeof()` and `IS NULL` of a
   column do not read it at all (`COL_*` in `p5` of `Column`). So `row` may be shorter than `size`; whoever needs the whole record calls `Conn.whole_row`.
   A record that lies in one page as a whole is not copied at all: `VCur.direct` says where in the page it begins, and `Conn.in_page` whether that still holds. Whoever reads columns asks `Conn.look` first.
+- **`UPDATE` leaves alone what it does not touch**: only the indexes whose columns change are opened, and columns that no index, check, trigger or `RETURNING` reads go from the old
+  record to the new one as bytes (`Gen.unread`, `ChangedRecord`). Whatever is new and reads the registers of the new row must be named in `Gen.unread` or be one of its conditions.
+- **`count(*)` over a range of an index** counts the entries within a page in one step (`Bt.count_run`; `link` marks such loops in `p5` of `IdxGT` and `IdxGE`).
+- **After a `DROP` the numbers stay** that the planner knew of the other tables and indexes (`Db.again(true)`, `keep_numbers`), as in SQLite, which does not read the schema again there. All else that
+  reads it again takes them from `sqlite_stat1`.
+- While a program runs, its place is in a local variable (`npc` in `Conn.run`): what sets or reads `v.pc` elsewhere needs it handed over, as `Program` and the virtual tables do.
 - **`ORDER BY` with `LIMIT`** keeps only the rows that can still be among the first (`SorterRoom`), and computes the columns of a row only if it is kept.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
   securely merges everything. FTS4's automerge joins whole levels. SQLite reads all of it, and the other way round.
@@ -2522,6 +2532,8 @@ children and threads (`last` 2).
   databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
   without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
 - What is `off` in `suites.mjs` runs only by its name: it takes too long for each push, or ends differently from one run to the next in Node too.
+- `node tools/doctest.mjs [PAGE | PAGE#N]` runs the 2,764 examples in Node's documentation (`doc/api`, fetched with its tests; none of it is in this repository) with Node and with bode, in bubblewrap
+  and without the network: names like example.org lead to a server in there. Output, exit code, files and what a server that listens answers are compared. `tests/docs/stays.txt` has what differs and stays, with the reason.
 - `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 

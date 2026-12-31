@@ -17,6 +17,11 @@ for (const args of [
   ['--process-timeout=5', '--run=x'],
   ['--process-timeout=5s', '--run=x', '--inspect-port=0'],
   ['--report-on-process-timeout'],
+  ['--vfs-load=x', '--report-on-process-timeout'],
+  ['--vfs-load=x'],
+  ['--trace-require-module'],
+  ['--no-trace-require-module=1'],
+  ['--stack-trace-limit'],
 ]) {
   const { status, stderr } = spawnSync(process.execPath, args, { encoding: 'utf8', input: '' });
   console.log(args.join(' '), status);

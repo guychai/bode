@@ -16,7 +16,7 @@
 // With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, with --scopes about functions that share variables, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
-// Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
+// Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1600: about 400 MB are address space that
 // is reserved at the start, which counts, and the machine code of the checks takes up to 350 MB besides what the program needs. Programs that Node cannot finish either, as they never end or need
 // more than that, are left out. Those that bode did not get through although Node did are lost: nobody knows whether they would be right. Both are named by their
 // seeds at the end, and with lost ones the run does not end as passed.
@@ -30,7 +30,7 @@ import { expectSource } from './lint_src.mjs';
 const args = process.argv.slice(2);
 for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--scopes', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
-const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
+const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1600 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
 const only = args.includes('--only') ? new Set(option('--only').split(',').map(Number)) : undefined;
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
