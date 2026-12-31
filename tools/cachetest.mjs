@@ -174,11 +174,11 @@ same(open, more, 'entries that others can write');
 assert.strictEqual(taken(open), 0);
 for (const f of names) fs.chmodSync(f, 0o600);
 
-// ---- another build, which differs in one letter of a constant: of the same length, with the same code. (A section less: the image, which is then made anew.)
+// ---- another build, which differs in one letter of a constant: of the same length, with the same code. (Without the two sections of tools/gen_image.mjs, which makes them anew.)
 restore();
 const exe = fs.readFileSync(bin), letter = exe.indexOf('Unexpected end of input');
 assert.ok(letter > 0);
-exe.writeUInt16LE(exe.readUInt16LE(60) - 1, 60);
+exe.writeUInt16LE(exe.readUInt16LE(60) - 2, 60);
 const other = path.join(dir, 'other');
 for (const change of ['U', 'u']) {
   exe.write(change, letter);
