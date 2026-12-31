@@ -9,6 +9,7 @@
 //   connections  two connections to one file with a log, open iterators, checkpoints and changes of the schema
 //   loops        several open iterators on one connection, which changes everything around them
 //   schemas      tables, indexes, views, triggers and tables of modules that are made, renamed, changed and dropped, in files whose pages move: the whole schema and all contents after each step
+//   alters       columns that are added, renamed and dropped again and again while older rows are shorter than the table; after each step Node opens the file that bode wrote
 // Kinds that need `strace` (tools/sqlite/crash.js). Afterwards both programs open the files, in turns: all has to be whole and as after the last commit:
 //   kill         the writer is killed exactly at its Nth write, sync, truncation or removal of a file
 //   power        what was not synced before a random moment is there or not, in pieces of 512 bytes, as after a loss of power. The writes are taken from a run of the writer
@@ -20,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'kill', 'power', 'fail'];
+const HERE = path.dirname(fileURLToPath(import.meta.url)), args = process.argv.slice(2), known = ['pages', 'statements', 'connections', 'loops', 'schemas', 'alters', 'kill', 'power', 'fail'];
 const option = (name, or) => { const i = args.indexOf(name); return i < 0 ? or : args.splice(i, 2)[1]; };
 const count = +option('--count', 100), first = +option('--seed', 1) % 1e9, bode = path.resolve(option('--bin', path.join(HERE, '../bode'))), jobs = +option('--jobs', 2), show = +option('--show', 3), writer = option('--writer', 'bode') === 'node' ? process.execPath : bode;
 for (const k of args) if (!known.includes(k)) { console.error(`no such kind: ${k}`); process.exit(2); }
@@ -37,6 +38,10 @@ const report = (text) => { if (++bad <= show) console.log(text); };
 async function compare(kind, seeds, dir) {
   const [a, b] = await Promise.all([process.execPath, bode].map((bin, i) => { const d = path.join(dir, `${i}`); fs.mkdirSync(d, { recursive: true }); return run(bin, [programs, kind, d, ...seeds]); }));
   if (a.code !== 0) throw Error(`Node: ${a.err || a.signal}`);
+  if (kind === 'alters') {
+    const [x, y] = await Promise.all([0, 1].map(async (i) => { const d = path.join(dir, `${i}`, 'files'), r = await run(process.execPath, [programs, 'files', d]); fs.rmSync(d, { recursive: true, force: true }); return (r.out + r.err).trimEnd().split('\n'); })), at = x.findIndex((l, i) => l !== y[i]);
+    if (at >= 0 || x.length !== y.length) report(`alters, what Node reads in a file:\n  written by Node: ${x[at]}\n  written by bode: ${y[at]}`);
+  }
   const parts = (r) => r.out.split('== ').slice(1).map((t) => t.trimEnd().split('\n')), n = parts(a), o = parts(b);
   n.forEach((want, i) => {
     const got = o[i] ?? [], at = want.findIndex((l, j) => l !== got[j]);

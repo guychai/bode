@@ -50,9 +50,7 @@ fn Gen.alter(mut g: Gen, s: Alter) needs { Sys } fails { SqlErr } {
                 if g.c.flag(CF_FK) && refs && !null { n.list.push("Cannot add a REFERENCES column with non-NULL default value") }
                 if def.not_null && null { n.list.push("Cannot add a NOT NULL column with default value NULL") }
                 if !null {
-                    let x = g.a.e(def.dflt)
-                    let y = if x.op == .Neg || x.op == .UPlus { g.a.e(x.l) } else { x }
-                    if !(y.op == .Int || y.op == .Real || y.op == .Str || y.op == .Blob || y.op == .Null || y.op == .Truth || y.op == .Id) { n.list.push("Cannot add a column with non-constant default") }
+                    if g.a.op(def.dflt) != .Id && g.constant(def.dflt, AFF_BLOB) is .None { n.list.push("Cannot add a column with non-constant default") }
                 }
             } else if def.gen == 2 { n.list.push("cannot add a STORED column") }
             if t.cols.len().to_i64() >= g.c.limits[LIM_COLUMN] { fail logic_err("too many columns on ${t.name}") }
@@ -266,7 +264,7 @@ fn Gen.set_names(mut g: Gen, t: TabRef, set: u32) needs { Sys } fails { SqlErr }
 
 /// Everything in the schema has to be understood. `when`: " after rename" and the like.
 fn Conn.test_schema(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr } {
-    if c.flag(CF_LEGACY_ALTER) { return }
+    let legacy = c.flag(CF_LEGACY_ALTER)
     for i in [d, 1u64] {
         if i == 1 && d == 1 && i != d { continue }
         c.load(i)?
@@ -274,11 +272,31 @@ fn Conn.test_schema(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr
             if row[4] is .Null { continue }
             let sql = row[4].to_text()
             let kind = row[0].to_text()
-            if lower_name(sql).starts_with("create virtual") { continue }
+            if lower_name(sql).starts_with("create virtual") || legacy && (kind == "view" || kind == "trigger") { continue }
             let r = try c.find_names(i, kind, sql, move Ren {})
             if move r is .Err(e) { if e.code != ERROR { fail e }; fail logic_err("error in $kind ${row[1].to_text()}$when: ${e.msg}") }
         }
         if d == 1 { break }
+    }
+}
+/// The indexes first, as they are made when the schema is read. An index is made with the computed columns and checks of its table: if that is wrong too, it is the error.
+/// A name in double quotes that is not found is a text at that time: test_schema() says so afterwards, in the order of the schema.
+fn Conn.test_indexes(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr } {
+    let rows = c.schema_rows(d)?
+    let tables = rows.clone()
+    for (_, x) in rows {
+        if x[0].to_text() != "index" || x[4] is .Null { continue }
+        let r = try c.find_names(d, "index", x[4].to_text(), move Ren {})
+        if move r is .Err(e) {
+            if e.code != ERROR { fail e }
+            if e.msg.ends_with("string literal in single-quotes?") { continue }
+            for (_, t) in tables {
+                if t[0].to_text() != "table" || !eq_name(t[1].to_text(), x[2].to_text()) || t[4] is .Null { continue }
+                let q = try c.find_names(d, "table", t[4].to_text(), move Ren {})
+                if move q is .Err(f) { if f.code != ERROR { fail f }; fail logic_err("error in table ${t[1].to_text()}$when: ${f.msg}") }
+            }
+            fail logic_err("error in index ${x[1].to_text()}$when: ${e.msg}")
+        }
     }
 }
 fn Conn.alter_step(mut c: Conn, k: Native) needs { Sys } fails { SqlErr } {
@@ -362,7 +380,7 @@ fn Conn.alter_step(mut c: Conn, k: Native) needs { Sys } fails { SqlErr } {
         let n = c.dbs[d].table(t.name).to_u32()
         let rf = TabRef { db: d.to_u32(), no: n }
         let r = try c.find_names(d, "table", sql, Ren { strict: k.n == 8 })
-        if move r is .Err(e) { if k.n == 8 || e.code != ERROR { fail e }; fail logic_err("error in table ${t.name} after add column: ${e.msg}") }
+        if move r is .Err(e) { if k.n == 8 || e.code != ERROR || e.msg.starts_with("default value of column [") { fail e }; fail logic_err("error in table ${t.name} after add column: ${e.msg}") }
         if (some || k.n == 3) && (k.m != 0 || k.n == 8) {
             let max: i64 = 1000000
             let out: Vec<Vec<Val>> = []
@@ -388,12 +406,29 @@ fn cut_text(sql: str, from: u64, to: u64, table: bool) -> str {
     }
     "${lossy(z[0..a])}${lossy(z[b..z.len()])}"
 }
-/// Rewrites the rows without the values of a column.
+/// What rows that were written before a column was added have for it, as it would lie in the record: of type REAL can be an integer.
+pub fn Conn.added_value(mut c: Conn, d: u64, t: u64, col: u64) -> Val {
+    if !c.dbs[d].tabs[t].cols[col].has_dflt { return .Null }
+    let g = Gen { c: std.mem.replace(mut c, Conn {}) }
+    let k = g.default_value(TabRef { db: d.to_u32(), no: t.to_u32() }, col.to_i32())
+    c = move g.c
+    if k == 0 { .Null } else { g.p.vals[k.to_u64()].clone() }
+}
+/// Rewrites the rows without the values of a column. As in SQLite each gets all the others, also those that were added after it was written:
+/// it might have none else, and a record without any value counts as damaged.
 fn Conn.drop_values(mut c: Conn, d: u64, t: Table, col: i32) needs { Sys } fails { SqlErr } {
     let i = c.dbs[d].bt
-    let at = t.stored(col).to_u64()
     let cur = Cursor { root: t.root }
+    // the values in the order of the record: which one goes, and what rows have that end before them
+    let at = t.stored(col).to_u64()
+    let later: Vec<Val> = Vec.filled(if t.without_rowid { t.indexes[t.pk_index().to_u64()].cols.len() } else { t.n_stored() }, .Null)
     if t.without_rowid { let x = t.indexes[t.pk_index().to_u64()].clone(); at = x.place(col).to_u64(); cur.index = true; cur.info = c.key_info(x); cur.info.n = x.n_key }
+    let no = c.dbs[d].table(t.name).to_u64()
+    for k in 0..t.cols.len() {
+        if t.cols[k].gen == 1 { continue }
+        let place = if t.without_rowid { t.indexes[t.pk_index().to_u64()].place(k.to_i32()) } else { t.stored(k.to_i32()) }
+        later[place.to_u64()] = c.added_value(d, no, k)
+    }
     let more = c.bts[i].first(mut cur)?
     let rec: Vec<u8> = []
     while more {
@@ -404,14 +439,15 @@ fn Conn.drop_values(mut c: Conn, d: u64, t: Table, col: i32) needs { Sys } fails
         let id: i64 = 0
         if !t.without_rowid { id = c.bts[i].rowid(mut cur)? } else if row.len() < cur.info.n { fail plain_err(CORRUPT) }
         let key: Vec<Val> = if t.without_rowid { row[0..cur.info.n].to_vec() } else { [] }
-        if at < row.len() {
-            let kept: Vec<Val> = []
-            for j in 0..row.len() { if j != at { kept.push(row[j].clone()) } }
-            let out: Vec<u8> = []
-            push_record(mut out, kept.view_of(), [], c.dbs[d].enc, true)
-            c.bts[i].insert(mut cur, 0, id, out.view_of())?
-            let _ = if t.without_rowid { c.bts[i].seek_key(mut cur, key.view_of(), 0)? } else { c.bts[i].seek_row(mut cur, id)? }
-        }
+        for k in row.len()..later.len() { row.push(later[k].clone()) }
+        row.truncate(later.len())
+        let _ = try row.remove(at)
+        if row.len() == 0 { row.push(.Null) }
+        rec.clear()
+        // (SQLite writes 0 and 1 as bytes here: it does not know the format of the file at this moment)
+        push_record(mut rec, row.view_of(), [], c.dbs[d].enc, false)
+        c.bts[i].insert(mut cur, 0, id, rec.view_of())?
+        let _ = if t.without_rowid { c.bts[i].seek_key(mut cur, key.view_of(), 0)? } else { c.bts[i].seek_row(mut cur, id)? }
         more = c.bts[i].next(mut cur)?
     }
 }
@@ -467,7 +503,11 @@ fn Conn.retest(mut c: Conn, d: u64, when: str, deep: bool) needs { Sys } fails {
     c.bad = []
     let r = try c.load(d)
     if r is .Ok(_) { r = try c.load(1) }
-    if r is .Ok(_) && c.bad.len() == 3 { r = .Err(logic_err("error in ${c.bad[0]} ${c.bad[1]}$when: ${c.bad[2]}")) }
+    // (an index is not what is wrong if a table cannot be read at all)
+    if r is .Ok(_) && deep && (c.bad.len() != 3 || c.bad[0] == "index") { r = try c.test_indexes(d, when) }
+    if r is .Ok(_) && c.bad.len() == 3 {
+        r = .Err(logic_err(if c.bad[2].starts_with("default value of column [") { c.bad[2].clone() } else { "error in ${c.bad[0]} ${c.bad[1]}$when: ${c.bad[2]}" }))
+    }
     if r is .Ok(_) && deep { r = try c.test_schema(d, when) }
     c.tolerant = false
     c.bad = []

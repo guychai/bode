@@ -1,7 +1,7 @@
 # bode architecture
 
 bode is a JavaScript engine plus (later) a Node.js 26–compatible runtime, written entirely
-in Blood v0.0.28. This page covers how the engine fits together and the Blood details that
+in Blood v0.0.27. This page covers how the engine fits together and the Blood details that
 are easy to get wrong.
 
 ## Pipeline
@@ -169,6 +169,13 @@ initialisers itself, and has `fstat`, `lstat`, `atexit` and `pthread_atfork`, wh
 slower, and a function that is not in the list is an error of the linker. What glibc has only since 2.29 is asked of the kernel (`getdents64`, `pidfd_open`), or looked
 for while bode runs: without `posix_spawn_file_actions_addchdir_np` a child that starts in a folder is made with `fork`. `tools/oldtest.sh` starts the binary in containers of old
 systems, with the smoke tests and the addons, and looks at the versions that it asks for. The processor has to know AVX2 (`x86-64-v3`), which Node does not ask for.
+
+**What one installs.** `tools/pack.sh` lays out a build as Node's tarballs are, so that what knows those knows this. `bin/node` is the program and `bin/bode` the link: `process.execPath`
+is the file behind all links, npm and others look at its name, and `npm install -g` goes to the folder above it. `process.config.variables.node_prefix` is that folder as well, and with
+`use_prefix_to_find_headers` node-gyp takes the headers there without asking the network, as long as `include/node/node_version.h` has the version of `process.version`; from a bare `./bode` it fetches them
+as before. The headers are Node's own, but not those of OpenSSL: an addon that calls it would be compiled and then not load. npm is the version that comes with this Node, unchanged from the registry.
+Both are fetched and have to have the sums in the script. The same build and commit give the same bytes. `tools/packtest.sh` works with the tarball in containers of an old and a new system without network,
+and does the same with Node's own, whose output has to be the same.
 
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
@@ -858,8 +865,10 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
   relies on that gives up the rights of root. `tools/roottest.sh`, which needs root, compares it with Node.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
-  word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well; then the thread ends its own threads, runs the clean-up hooks of
+  word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well, and before each native function (`check_stop` in `call_native`), as a loop
+  of long ones would come to the other places seconds later; then the thread ends its own threads, runs the clean-up hooks of
   its addons and exits. What it does outside of JavaScript, such as a call of an addon, is done first, as in Node.
+  `tools/threaddeath.mjs` stops threads within all kinds of work, and looks at what they share with others while one of them dies.
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
@@ -956,15 +965,16 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_blocks.blood` | ARIA, Camellia and SM4, for the same modes |
-| `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
+| `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them; sixteen blocks at a time where it has them for 32 bytes (VAES, VPCLMULQDQ) |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
+| `src/crypto_fine.blood` | The same with limbs of 52 bits for 1024, 1536 and 2048 bits, the primes of RSA keys, where the processor multiplies those (AVX512-IFMA); powers with it look at the whole table for each window. For keys of 2048 bits both primes at once, as each step of a product waits for the one before |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
 | `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
 | `src/crypto_p256.blood` | P-256 by itself, as nearly every certificate and handshake uses it: numbers of four words, multiples of the base point from tables. Only verification (`vt_…`), which knows no secret, takes time that depends on its numbers |
 | `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
 | `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
-| `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
+| `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA. ML-KEM calculates with sixteen numbers of 16 bits at a time (Montgomery's products, signed) |
 | `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
 | `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
 | `lib/internal/crypto/keys.js` | KeyObject and CryptoKey, which are handles on such records; key arguments |
@@ -1203,6 +1213,7 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
+  In Japanese, ICU contradicts itself where two texts share a voicing mark and an iteration mark or a long mark (ゝ, ヾ, ー) follows it in one of them; bode gives the order that ICU gives to both taken apart, and the tool counts these.
 - **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
 - **Usual numbers** go a short way: `usual` in `number.js` writes numbers below 10^15 as texts, without parts, if a program asks for no other rounding or signs than the usual: plain ones, money, percentages,
@@ -1306,6 +1317,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
   Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses. A page below a root that has no cells is damage too:
   its rows would be missing without a word. So is a schema that names something twice (`Conn.is_new()`).
+- **Rows from before `ADD COLUMN`** are shorter than their table: `Gen.default_value()` and `Conn.added_value()` say what they have for the rest. Whoever writes a row
+  anew writes all columns, `DROP COLUMN` too: a record without any column counts as damaged.
 - **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
   files that either program made, changed or was killed over, or wrote while calls of the system failed, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
@@ -1347,7 +1360,7 @@ string builtins, promise integration). `sys` ids 300 to 339.
   that looks like one only keeps an object longer: nothing is moved.
 - **Memories** are ordinary buffers, without the guard pages V8 reserves; `memory.grow` moves them and detaches
   the old ArrayBuffer. A shared memory gets room for its maximum, or as much as there is, when it is first
-  sent to a worker, and its length lies beside it for all threads to see.
+  sent to a worker, and its length lies beside it for all threads to see. `memory.buffer` compares its length with that each time.
 - **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
   exports are live, and `wasm:js-string` and imported string constants work as in Node.
 - **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
@@ -1382,14 +1395,17 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 - **What stays with `wasm_ext`**: making objects, atomic operations other than loads, bulk operations, exceptions, memories after the first, casts to abstract types, a few vector
   instructions.
 - **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `always,small` has room for a few functions only, `BODE_JIT=log` tells what is compiled.
-  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found.
+  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found. `node tools/wasmdamage.mjs` does so with damaged modules of the suite.
   Node runs with `--liftoff-only` there: V8's optimizing compiler joins equal calls, and its stack traces name the wrong one of them.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
 Error numbers and rights are those of uvwasi, with these differences on purpose:
 
 - Every part of a path is looked at, so a symbolic link cannot lead out of a preopened directory. In
-  Node a link to a directory can, and so can a last part that is opened without following links.
+  Node a link to a directory can, and so can a last part that is opened without following links. A path is
+  walked by descriptors: each directory is opened in the one before without following links, and the call itself
+  takes the last directory and one name (`openat` and the like). So an open directory stays what it is when the program
+  renames it and puts a link in its place, and nobody can put one there between the look and the call.
 - Times of files are exact, and `poll_oneoff` answers for ordinary files, absolute times and files that are not open.
 
 ## Test runner, watch mode, coverage
@@ -1745,6 +1761,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
+- **A program with more rights than whoever starts it** (a set-user-ID bit, capabilities of its file) takes no orders from their environment: a variable that says what is loaded, whom to trust or where to
+  write is read with `safeEnv` of `lib/internal/safe_env.js`, which does not see it then, as in Node. `BODE_DEV_LIB` and `BODE_IMAGE` have no effect either.
+- **Two ways past `--permission` stay, as Node has them.** An asynchronous write to a relative path is checked against the folder of the moment, but the system resolves it when a thread gets to it, so
+  `process.chdir()` right after the call can lead it to a folder without permission. And with `--allow-worker` a program can start a worker with `execArgv: []`, which has no restrictions at all.
 
 ## ShadowRealm
 
@@ -2025,6 +2045,9 @@ every store go through `replace_prop_at`, which reshapes the prototype and so ad
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
 To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
+A way that found nothing between an object and its method, such as `Symbol.toPrimitive` before the object's own `toString`, has to look at the epoch as well: the object's
+shape says nothing about its prototypes. And a pin on a getter is one on that getter: another one may take its place, which is why its value is compared or pinned, too.
+`tools/worldfuzz.mjs` changes such things in the middle of expressions.
 
 **Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
 `toExponential` ask for with one, and `nearest` the number that digits mean, also with one or two. Where 128 bits cannot tell, `scaled` and `nearest` give nothing, and all digits are worked out

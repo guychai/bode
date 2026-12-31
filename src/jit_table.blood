@@ -39,6 +39,8 @@ const PL_GETTER: u32 = 5
 const PL_TYPED: u32 = 6
 /// Assigning calls a setter of `holder`, or of the object itself for NONE: what holds it is where the value would be.
 const PL_SETTER: u32 = 8
+/// The object itself has it, and what prototypes do not have counts too: the `toString` that a template calls, as long as there is no `Symbol.toPrimitive`.
+const PL_OWN_YET: u32 = 9
 /// More than any distance within an object.
 const BESIDE: u64 = 0x1000
 /// Added for a value in the list that an object with something else in its `elems` has (`Vm.value_home`): the distance is that from the start of the list.
@@ -122,11 +124,14 @@ priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> 
     }
 }
 
-/// Whether `length` of object `o` is that of a typed array of bytes.
+/// Whether `length` of object `o` is that of a typed array of bytes, as long as `vm.epoch` stays.
 pub fn Vm.has_typed_length(mut vm: Vm, o: u32) -> bool needs { Units } {
     if !(vm.objs[o.to_u64()].kind is .TypedArray { .. }) { return false }
     let .Some((h, idx)) = vm.locate(o, A_LENGTH) else { return false }
-    idx != IC_ABSENT && idx & IC_ACCESSOR != 0 && h != NONE && vm.builtin_id(vm.prop_getter(h.to_u64(), (idx & ~IC_ACCESSOR).to_u64())) == N_TYPED_LENGTH
+    if idx == IC_ABSENT || idx & IC_ACCESSOR == 0 || h == NONE { return false }
+    let at = idx & ~IC_ACCESSOR
+    // (without the pin a getter could take the place of another one, and nobody would be told)
+    vm.builtin_id(vm.prop_getter(h.to_u64(), at.to_u64())) == N_TYPED_LENGTH && vm.jit_pin(h, at)
 }
 
 /// Empties the table. Its memory stays where it is: machine code knows the address.
@@ -201,13 +206,13 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
             if !(vm.prop_value(g, at.to_u64()) is .Obj(_)) || (h == NONE && vm.value_home(oi, at.to_u64()).0 != oi) { return false }
             (PL_GETTER, h, at, 0)
         }
-        else if h == NONE { (PL_OWN, 0, idx, 0) } else { (PL_HOLDER, h, idx, 0) }
+        else if h == NONE { (if a == NAME_TEXT { PL_OWN_YET } else { PL_OWN }, 0, idx, 0) } else { (PL_HOLDER, h, idx, 0) }
     }
     vm.jit.last_place = LastPlace { kind, holder, at, after }
     // where the value is: from the object on, or as BESIDE from its `elems` on
-    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if kind == PL_OWN && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
+    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if (kind == PL_OWN || kind == PL_OWN_YET) && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
     if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER) { holder = home.to_u32() }
-    let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if kind == PL_OWN || kind == PL_LIST { home } else { 0 })
+    let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if (kind == PL_OWN || kind == PL_OWN_YET) || kind == PL_LIST { home } else { 0 })
     let i = place_of(shape, name)
     vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
     vm.jit.places[i + 1] = holder.to_u64() | (kind.to_u64() << 32)
@@ -914,10 +919,18 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         let getter = a.label()
         a.cmp32_mi(mem(RDX, 12), PL_GETTER.to_i32())
         a.jcc(CC_E, getter)
+        let own = a.label()
+        a.cmp32_mi(mem(RDX, 12), PL_OWN_YET.to_i32())
+        a.jcc(CC_E, own)
         let typed = a.label()
         a.cmp32_mi(mem(RDX, 12), PL_TYPED.to_i32())
         a.jcc(CC_E, typed)
         a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
+        a.pop(RSI)
+        a.ret()
+        a.bind(own)
+        a.load32(RDX, mem(RDX, 16))
+        to_value(mut a, l)
         a.pop(RSI)
         a.ret()
         a.bind(typed)
