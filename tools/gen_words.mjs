@@ -8,21 +8,10 @@
 // (what has bytes counts from there), and then the tries as ICU has them (common/ucharstrie.cpp, common/bytestrie.cpp).
 import fs from 'node:fs';
 import path from 'node:path';
+import { icuData } from './icu_data.mjs';
 
 const KINDS = ['cjdict', 'thaidict', 'laodict', 'khmerdict', 'burmesedict'];
-const exe = fs.readFileSync(process.execPath), fail = (text) => { console.error(`gen_words: ${text}`); process.exit(1); };
-const major = process.versions.icu.split('.')[0], prefix = `icudt${major}l/`;
-
-/** The table of ICU's data: names and places, from the head of the whole. */
-let table;
-for (let at = 0; !table && (at = exe.indexOf('CmnD', at + 1)) > 0;) {
-  const from = at - 12, head = exe.readUInt16LE(from);
-  if (exe.readUInt16BE(from + 2) !== 0xda27 || exe[from + 8] !== 0) continue;
-  const toc = from + head, n = exe.readUInt32LE(toc), text = (to) => exe.toString('latin1', to, exe.indexOf(0, to));
-  if (n === 0 || n > 20000 || !text(toc + exe.readUInt32LE(toc + 4)).startsWith(prefix)) continue;
-  table = new Map(Array.from({ length: n }, (_, i) => [text(toc + exe.readUInt32LE(toc + 4 + i * 8)).slice(prefix.length), toc + exe.readUInt32LE(toc + 8 + i * 8)]));
-}
-if (!table) fail(`no data of ICU ${major} in ${process.execPath}`);
+const { exe, table } = icuData(), fail = (text) => { console.error(`gen_words: ${text}`); process.exit(1); };
 
 const parts = [], index = Buffer.alloc(KINDS.length * 16);
 let size = index.length;
