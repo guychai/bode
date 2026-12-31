@@ -1,0 +1,260 @@
+/// Powers modulo long secret numbers with the instructions that multiply and add four numbers of 52 bits at once (AVX512-IFMA), as machine code written at run time:
+/// for RSA from 2048 bits on by halves, and Diffie-Hellman.
+///
+/// The way is the "almost Montgomery multiplication" of Shay Gueron and Vlad Krasnov, in the order that OpenSSL has it (rsaz-2k-avxifma.pl): numbers are lists of limbs of 52
+/// bits, results are below twice the modulus and need no subtraction in between. As in crypto_mont.blood nothing branches on what is multiplied and no address depends on it.
+/// Without the instructions, and for other lengths, the code there does the same.
+namespace bode
+
+/// The lengths in words of 64 bits that there is code for, how many limbs of 52 bits these take, and how many registers of four limbs.
+priv const FINE_WORDS: [u64; 3] = [16, 24, 32]
+priv const FINE_LIMBS: [u64; 3] = [20, 30, 40]
+priv const FINE_REGS: [u64; 3] = [5, 8, 10]
+priv const LOW52: u64 = 0xFFFFFFFFFFFFF
+@derive(Copy)
+pub struct FineKit { mul: [u64; 3] = [0; 3], squares: [u64; 3] = [0; 3], both: u64 = 0, both_squares: u64 = 0 }
+
+// for Asm.wide: the number at an address four times; and for Asm.evex: sums with the lower and the upper 52 bits of products, a number four times, two registers as one
+priv const W_FOUR: u32 = 0x10259
+priv const E_LOW: u32 = 0x102B4
+priv const E_HIGH: u32 = 0x102B5
+priv const E_FOUR: u32 = 0x1027C
+priv const E_ALIGN: u32 = 0x10303
+
+/// The code of one length. It gets addresses of the result, a, b and n, as in crypto_mont.blood, but n0 stands behind n; with `squares` the number of times in the place of b,
+/// and a is the result. With two sides it does two products at once, of numbers that stand one behind the other, each with a modulus of its own (and n0 behind both): each step
+/// of a product waits for the one before, and the time of waiting is enough for a second one. Only for the shortest length, as it takes all registers.
+priv fn fine_code(mut a: Asm, which: u64, squares: bool, sides: u8) requires sides == 1 || (sides == 2 && which == 0) {
+    let regs = FINE_REGS[which].to_u8()
+    let size = regs.to_i32() * 32
+    for r in [RBX, RBP, R12, R13] { a.push(r) }
+    a.load64(RSI, mem(RDI, 8))
+    a.load64(if squares { R13 } else { RCX }, mem(RDI, 16))
+    a.load64(R8, mem(RDI, 24))
+    a.load64(RDI, mem(RDI, 0))
+    a.imm(R12, LOW52.cast_signed())
+    // ymm0 and up are the sums, each limb with room for more than 52 bits; ymm10 and 11, 13 and 14 for the other side, a limb of b and the multiple of n; ymm12 is zero
+    a.wide(W_XOR, 12, 12, 12)
+    let once = a.label()
+    a.bind(once)
+    if squares { a.mov(RCX, RSI) }
+    for j in 0..regs * sides { a.wide(W_XOR, j, j, j) }
+    // r10 (r9) is the lowest limb, whole; its place in ymm0 (ymm5) does not count
+    let low = [R10, R9]
+    for s in 0..sides.to_u64() { a.imm(low[s], 0) }
+    a.imm(R11, FINE_LIMBS[which].cast_signed())
+    let again = a.label()
+    a.bind(again)
+    for side in 0..sides {
+        let first = side * regs
+        let off = side.to_i32() * size
+        let by = 10 + side * 3
+        let times = by + 1
+        let r = low[side.to_u64()]
+        a.load64(RDX, mem(RCX, off))
+        a.wide_m(W_FOUR, by, 0, RCX, off)
+        a.mulx(RBX, RAX, RSI, off)
+        a.add(r, RAX)
+        a.grp(true, 2, RBX, 0)
+        // what makes the lowest limb zero
+        a.load64(RDX, mem(R8, sides.to_i32() * size + side.to_i32() * 8))
+        a.imul(RDX, r)
+        a.and64(RDX, R12)
+        a.evex(E_FOUR, times, 0, RDX)
+        a.mulx(RBP, RAX, R8, off)
+        a.add(r, RAX)
+        a.rr(0, true, 0x13, RBX, RBP)
+        a.shr_i(r, 52)
+        a.shl_i(RBX, 12)
+        a.add(r, RBX)
+        for j in 0..regs { a.evex_m(E_LOW, first + j, by, RSI, off + j.to_i32() * 32) }
+        for j in 0..regs { a.evex_m(E_LOW, first + j, times, R8, off + j.to_i32() * 32) }
+        // down by one limb
+        for j in 0..regs { a.evex(E_ALIGN, first + j, if j + 1 < regs { first + j + 1 } else { 12 }, first + j); a.data(1) }
+        a.wide_low(RAX, first)
+        a.add(r, RAX)
+        for j in 0..regs { a.evex_m(E_HIGH, first + j, by, RSI, off + j.to_i32() * 32) }
+        for j in 0..regs { a.evex_m(E_HIGH, first + j, times, R8, off + j.to_i32() * 32) }
+    }
+    a.add_i(RCX, 8)
+    a.sub_i(R11, 1)
+    a.jcc(CC_NE, again)
+    // limbs of 52 bits again
+    for j in 0..regs * sides { a.wide_m(W_STORE, j, 0, RDI, j.to_i32() * 32) }
+    for side in 0..sides {
+        let r = low[side.to_u64()]
+        for k in 0..regs.to_i32() * 4 {
+            let at = side.to_i32() * size + k * 8
+            if k > 0 { a.load64(RAX, mem(RDI, at)); a.add(r, RAX) }
+            a.mov(RAX, r)
+            a.and64(RAX, R12)
+            a.store64(mem(RDI, at), RAX)
+            a.shr_i(r, 52)
+        }
+    }
+    if squares {
+        a.mov(RSI, RDI)
+        a.sub_i(R13, 1)
+        a.jcc(CC_NE, once)
+    }
+    a.wide_end()
+    for r in [R13, R12, RBP, RBX] { a.pop(r) }
+    a.ret()
+}
+/// All of it, behind the code of crypto_mont.blood.
+pub fn fine_codes(mut a: Asm, mut kit: FineKit) {
+    for i in 0..3 {
+        while a.code.len() % 16 != 0 { a.data(0xCC) }
+        kit.mul[i] = a.here()
+        fine_code(mut a, i, false, 1)
+        while a.code.len() % 16 != 0 { a.data(0xCC) }
+        kit.squares[i] = a.here()
+        fine_code(mut a, i, true, 1)
+    }
+    while a.code.len() % 16 != 0 { a.data(0xCC) }
+    kit.both = a.here()
+    fine_code(mut a, 0, false, 2)
+    while a.code.len() % 16 != 0 { a.data(0xCC) }
+    kit.both_squares = a.here()
+    fine_code(mut a, 0, true, 2)
+}
+/// Which of the lengths, or 3 for none.
+pub fn FineKit.which(k: FineKit, words: u64) -> u64 {
+    for i in 0..3 { if FINE_WORDS[i] == words && k.mul[i] != 0 { return i } }
+    3
+}
+
+/// The same number in limbs of 52 bits, and back.
+priv fn to_fine(x: [u64], lanes: u64) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(lanes, 0u64)
+    for i in 0..lanes {
+        let at = i * 52
+        let k = at / 64
+        let s = at % 64
+        if k >= x.len { break }
+        let v = x[k] >> s
+        if s > 12 && k + 1 < x.len { v = v | (x[k + 1] << (64 - s)) }
+        r[i] = v & LOW52
+    }
+    r
+}
+priv fn from_fine(x: [u64], words: u64) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(words, 0u64)
+    for i in 0..x.len {
+        let at = i * 52
+        let k = at / 64
+        let s = at % 64
+        if k < words { r[k] = r[k] | (x[i] << s) }
+        if s > 12 && k + 1 < words { r[k + 1] = r[k + 1] | (x[i] >> (64 - s)) }
+    }
+    r
+}
+
+/// The modulus of `m` in limbs, with n0 behind.
+priv fn fine_modulus(m: Mont, lanes: u64) -> Vec<u64> { let n = to_fine(m.n, lanes); n.push(m.n0 & LOW52); n }
+/// base, in the Montgomery form of `m`, as the code of length `which` wants it, and what is one there.
+///
+/// Here numbers are multiplied with S = 2^(52 limbs), there with R = 2^(64 words). m.one is R mod n; doubled a few times it becomes S, which is one here,
+/// and then S^2 / R, by which numbers of there come here.
+priv fn fine_enter(m: Mont, kit: FineKit, which: u64, base: [u64], mut one: Vec<u64>) -> Vec<u64> needs { Native } requires which < 3 {
+    let lanes = FINE_REGS[which] * 4
+    let n = fine_modulus(m, lanes)
+    let more = FINE_LIMBS[which] * 52 - m.n.len() * 64
+    let v = m.one.clone()
+    for _ in 0..more { mod_double(mut v, m.n) }
+    one = to_fine(v, lanes)
+    for _ in 0..more { mod_double(mut v, m.n) }
+    let b = Vec.filled(lanes, 0u64)
+    let c = to_fine(base, lanes)
+    mont_run(kit.mul[which], n[0..lanes], 0, c, to_fine(v, lanes), mut b)
+    wipe_limbs(mut c)
+    b
+}
+/// The way back.
+priv fn fine_leave(m: Mont, kit: FineKit, which: u64, r: [u64]) -> Vec<u64> needs { Native } requires which < 3 {
+    let l = m.n.len()
+    let lanes = FINE_REGS[which] * 4
+    let n = fine_modulus(m, lanes)
+    // times R / S; what comes out is less than n and a little, which can take one bit more than n
+    let b = Vec.filled(lanes, 0u64)
+    mont_run(kit.mul[which], n[0..lanes], 0, r, to_fine(m.one, lanes), mut b)
+    let out = from_fine(b, l + 1)
+    let less = out.clone()
+    let below = sub_from(mut less, m.n)
+    take_if(mut out, std.crypto.ct_mask_u64(below ^ 1), less)
+    out.truncate(l)
+    wipe_limbs(mut b)
+    wipe_limbs(mut less)
+    out
+}
+/// base^e by the code `mul` and `squares`, for one number of `lanes` limbs or for each of two with its own exponent: windows of five bits, each with a look at the whole table.
+/// `e` has the exponents one behind the other, all of the same length.
+priv fn fine_windows(mul: u64, squares: u64, n: [u64], one: Vec<u64>, base: [u64], e: [u64], sides: u64) -> Vec<u64> needs { Native } requires sides > 0 {
+    let all = one.len()
+    let lanes = all / sides
+    let words = e.len / sides
+    let table: Vec<u64> = Vec.filled(32 * all, 0u64)
+    let x = one.clone()
+    let r = one.clone()
+    for i in 0..32 {
+        for s in 0..sides { for j in 0..lanes { table[(s * 32 + i) * lanes + j] = x[s * lanes + j] } }
+        mont_run(mul, n[0..all], 0, x, base, mut r)
+        std.mem.swap(mut x, mut r)
+    }
+    r = one.clone()
+    let y = Vec.filled(all, 0u64)
+    let masks: [u64; 32] = [0; 32]
+    let i = (words * 64 + 4) / 5
+    while i > 0 {
+        i = i - 1
+        mont_squares(squares, n[0..all], 0, 5, mut r)
+        let at = i * 5
+        for s in 0..sides {
+            let d = e[s * words + at / 64] >> (at % 64)
+            if at % 64 > 59 && at / 64 + 1 < words { d = d | (e[s * words + at / 64 + 1] << (64 - at % 64)) }
+            d = d & 31
+            for k in 0..32 { masks[k] = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(k ^ d)) }
+            pick_row(table[s * 32 * lanes..(s + 1) * 32 * lanes], masks, mut x[s * lanes..(s + 1) * lanes])
+        }
+        mont_run(mul, n[0..all], 0, r, x, mut y)
+        std.mem.swap(mut r, mut y)
+    }
+    std.mem.volatile_zero_slice(mut masks[0..32])
+    wipe_limbs(mut table)
+    wipe_limbs(mut x)
+    wipe_limbs(mut y)
+    r
+}
+/// base^e, with both sides in the Montgomery form of `m`, by the code of length `which`.
+pub fn fine_pow(m: Mont, kit: FineKit, which: u64, base: [u64], e: [u64]) -> Vec<u64> needs { Native } requires which < 3 {
+    let one: Vec<u64> = []
+    let b = fine_enter(m, kit, which, base, mut one)
+    let r = fine_windows(kit.mul[which], kit.squares[which], fine_modulus(m, one.len()), one, b, e, 1)
+    let out = fine_leave(m, kit, which, r)
+    wipe_limbs(mut b)
+    wipe_limbs(mut r)
+    out
+}
+/// Two powers of 16 words at once, by the two primes of a key.
+pub fn fine_pow_both(p: Mont, q: Mont, kit: FineKit, a: [u64], dp: [u64], b: [u64], dq: [u64]) -> (Vec<u64>, Vec<u64>) needs { Native } requires dp.len == dq.len {
+    let one: Vec<u64> = []
+    let other: Vec<u64> = []
+    let x = fine_enter(p, kit, 0, a, mut one)
+    let y = fine_enter(q, kit, 0, b, mut other)
+    let lanes = one.len()
+    x.append_copy(y)
+    one.append_copy(other)
+    let n = to_fine(p.n, lanes)
+    n.append_copy(to_fine(q.n, lanes))
+    n.push(p.n0 & LOW52)
+    n.push(q.n0 & LOW52)
+    let e = dp.to_vec()
+    for w in dq { e.push(w) }
+    let r = fine_windows(kit.both, kit.both_squares, n, one, x, e, 2)
+    let out = (fine_leave(p, kit, 0, r[0..lanes]), fine_leave(q, kit, 0, r[lanes..2 * lanes]))
+    wipe_limbs(mut x)
+    wipe_limbs(mut y)
+    wipe_limbs(mut e)
+    wipe_limbs(mut r)
+    out
+}

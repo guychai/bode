@@ -20,10 +20,12 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     if !vm.tidy.off { vm.pin_objects(mut work) }
     // the frequent small collections of V8 let WeakRefs keep what they refer to: programs hold things that way which they ask for again soon, such as sessions of TLS
     if vm.heap.exact || vm.tidy.wanted { vm.fresh.clear() }
+    let before: Vec<u64> = if vm.heap.yields { vm.heap.marks.clone() } else { [] }
     vm.heap_begin()
     let texts = vm.strs.len() - vm.free_strs.len()
     if vm.tidy.mixed { vm.tidy.always = !vm.tidy.always }
-    vm.tidy.on = vm.tidy_due()
+    // (one at rest could not stop while it goes through many names)
+    vm.tidy.on = vm.tidy_due() && !(vm.heap.yields && texts > REST_TEXTS)
     if vm.tidy.on { vm.tidy_begin() } else if !vm.tidy.off { vm.pin_stack() }
     vm.tidy.held = []
     vm.tidy.held_syms = []
@@ -36,6 +38,8 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.former.for_each { _, was => kept.push(was) }
     for was in kept { work.push(.Obj(was)) }
     vm.mark_drain(mut work)
+    if vm.heap.gave_up { vm.give_up(before, start); return }
+    vm.heap.yields = false
     // weak collections: ephemeron fixpoint, then clear entries whose keys died
     let (in_use, long_in_use) = (NO_LIMIT, NO_LIMIT)
     loop {
@@ -73,9 +77,11 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     in_use = std.num.min(in_use, live)
     let (extra, lists) = (vm.heap.values * 8, std.num.min(long_in_use, vm.heap.long) / 20)
     let marked = vm.gc_clock()
+    if vm.heap.peaks { vm.report_peak() }
     // the dead give back what they had when their places are taken. But if most of what was allocated is the size of a few large things (each object and
     // string counts as one, and there are no more of them than places), these must not take memory for one more round
-    let at_once = vm.tidy.wanted || vm.allocs > (vm.objs.len() + vm.strs.len()) * 2
+    let few_large = vm.few_large()
+    let at_once = vm.tidy.wanted || few_large || vm.heap.new_large
     vm.heap_end(at_once)
     let swept = vm.gc_clock()
     vm.sweep_texts_begin()
@@ -84,6 +90,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.bigint_sweep()
     let since = vm.allocs
     vm.allocs = 0
+    vm.heap.since = since
     vm.node.owners.clear()
     vm.trim_shapes()
     let tidied = vm.tidy.on
@@ -96,6 +103,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let made = had - std.num.min(had, vm.heap.lived)
     let step = if vm.tidy.pace > 0 { vm.tidy.pace } else { vm.longer_step(least, live, made, texts, since, began) }
     vm.heap.lived = live
+    vm.heap.new_large = few_large && since >= LARGE_BLOCKS && !vm.heap.exact
     vm.pace(step)
     if vm.heap_limit > 0 || vm.pages.limit != NO_LIMIT {
         // strings are counted while they are swept. Before that this is the most that they can be: long ones count as many allocations
@@ -108,12 +116,36 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
         // code and names may be what fills it
         if vm.heap_full && !tidied && vm.tidy_helps() { vm.heap_full = false; vm.tidy.wanted = true; vm.gc(); return }
     }
+    if vm.pages.group > 0 { vm.pace_to_group(live) }
     // as many objects may be made until the next one: the table does not move meanwhile, and what is not used takes no memory, but may count for a limit
     let free = vm.objs.len() - live
     if vm.jit.layout.packed != 0 && vm.pages.due > free { vm.room_for_objs(vm.pages.due - free + GROUP) }
     vm.heap_paced(vm.pages.due)
     vm.gc_says([start, marked, swept, read, done, vm.gc_clock()], live, tidied)
 }
+
+/// Somebody waits, and nothing was freed so far: all is as if this collection had not begun. `before` are the marks of the last one, by which places are taken.
+priv fn Vm.give_up(mut vm: Vm, before: Vec<u64>, start: u64) needs { Io } {
+    for i in 0..before.len() { vm.heap.marks[i] = before[i] }
+    vm.heap.marks.truncate(before.len())
+    vm.heap.rounds -= 1
+    vm.weak_holders.clear()
+    for i in 0..vm.bigints.vals.len() { vm.bigints.vals[i].mark = false }
+    if vm.tidy.on {
+        vm.tidy.on = false
+        vm.tidy.scripts = []
+        vm.tidy.progs = []
+    }
+    if vm.heap.log { write_stderr("gc: gave up after ${vm.gc_clock() - start} us\n") }
+}
+
+@inline
+priv fn Vm.few_large(vm: Vm) -> bool { vm.allocs > (vm.objs.len() + vm.strs.len()) * 2 }
+/// 32 MB, as buffers count.
+const LARGE_BLOCKS: u64 = 1 << 19
+/// Whether large blocks that were made a short time ago may be garbage. The collection that they bring on finds them in use, mostly, and the next one is far away: a program that
+/// goes to sleep would keep them all the time. They are more than all the rest of the heap, so looking through it costs less than filling them did.
+pub fn Vm.large_waits(vm: Vm) -> bool { vm.heap.new_large || (vm.allocs >= LARGE_BLOCKS && vm.few_large()) }
 
 /// How many allocations there may be until the next collection, at least `step`. Where collections take much of the time, as when a program goes through one thing after the other
 /// and keeps little, there may be as many as fit into the places that the tables have already: a program that needed them once has that memory anyway. `live` objects are left; between this
@@ -122,6 +154,8 @@ priv fn Vm.longer_step(mut vm: Vm, step: u64, live: u64, made: u64, texts: u64, 
     let now = thread_ns()
     let (took, last) = (now - began, vm.heap.last_end)
     vm.heap.last_end = now
+    vm.heap.took = took
+    vm.heap.ended = std.perf.now_ns()
     // (a heap that was copied into another thread brings a time of the first one along)
     if vm.heap.exact || last == 0 || last > began || took * COSTS_MUCH < began - last || made == 0 || since <= made { return step }
     // (what is no object counts as a string)
@@ -161,6 +195,26 @@ priv fn Vm.pace_to_memory(mut vm: Vm, used: u64, live: u64) {
     if vm.pages.due > room { vm.pace(std.num.max(room, least)) }
 }
 
+/// The same for the limit of a container, whose system ends the program when it is over that. There it is known what the process really has, and new objects can take the places and the
+/// memory of all that is dead; garbage beyond that may take half of what is left.
+priv fn Vm.pace_to_group(mut vm: Vm, live: u64) needs { Io } {
+    let own = vm.own_bytes()
+    // (what is no object, such as machine code that is still to come, needs some of it, too)
+    let most = vm.pages.group - vm.pages.group / 16
+    let room = if own >= most { 0 } else { (most - own) / 2 / 256 }
+    let places = std.num.min(vm.objs.len() - live, vm.heap.since)
+    if vm.pages.due > places + room { vm.pace(std.num.max(places + room, std.num.max(live / 8, 20000))) }
+}
+
+/// What counts for that limit and cannot be read again from a file, about: machine code is mapped twice and counts once.
+priv fn Vm.own_bytes(vm: Vm) -> u64 needs { Io } {
+    let (_, text) = vm.read_whole(b"/proc/self/statm")
+    let n: [u64; 3] = [0; 3]
+    let k: u64 = 0
+    for c in text { if c == 32 { k += 1; if k == 3 { break } } else if c >= 48 && c <= 57 { n[k] = n[k] * 10 + (c - 48).to_u64() } }
+    n[1].saturating_sub(n[2]) * 4096 + vm.jit.used
+}
+
 /// The roots; those of realms other than the current one are added when something of theirs is found.
 pub fn Vm.collect_roots(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     for i in 0..vm.realms.len() { vm.realms[i].live = i.to_u32() == vm.realm }
@@ -195,7 +249,7 @@ pub fn Vm.collect_roots(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     vm.rx_mark_roots(mut work)
     vm.mod_mark_roots(mut work)
     vm.stand_roots(0, mut work)
-    if vm.realm != 0 { vm.stand_roots(vm.realm.to_u64(), mut work) }
+    if vm.realm != 0 { vm.mark_realm_rest(vm.realm.to_u64(), mut work) }
     vm.node_mark_roots(mut work)
 }
 
@@ -272,7 +326,9 @@ pub fn Vm.mark_value(mut vm: Vm, v: Value, mut work: Vec<Value>) {
 
 pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     if vm.jit.mark != 0 { vm.jit_mark(mut work); return }
+    let turns: u64 = 0
     while work.len() > 0 {
+        if vm.heap.yields { turns += 1; if turns % 4096 == 0 && vm.asked() { vm.heap.gave_up = true; return } }
         let v = work.pop() ?? .Undef
         match v {
             .Str(s) => { vm.mark_text(s) },

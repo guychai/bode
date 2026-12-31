@@ -23,11 +23,15 @@ pub struct SqliteState {
     text: str = ""
     /// Proxies that say not to be any: storage objects. They live as long as the program.
     opaque: Vec<u32> = []
+    /// The names `changes` and `lastInsertRowid`, once they are needed.
+    did: Vec<PropKey> = []
 }
 
 /// How rows are returned.
 const SQ_BIGINTS: i64 = 1
 const SQ_ARRAYS: i64 = 2
+/// Only the first row is wanted.
+const SQ_ONE: i64 = 4
 
 priv fn Vm.sq_failed(mut vm: Vm, e: bode.sql.SqlErr) -> Value {
     vm.node.sqlite.code = e.code
@@ -61,7 +65,7 @@ priv fn Vm.sq_bytes(mut vm: Vm, move own: Vec<u8>) -> Value {
 priv fn Vm.sq_drop(mut vm: Vm) { vm.handles.truncate(vm.handles.len() - 1) }
 /// An integer as a number if it fits, or as a BigInt: although none was asked for, and the caller makes the error.
 priv fn Vm.sq_int(mut vm: Vm, i: i64, big: bool) -> Value {
-    if big || i > 9007199254740991 || i < -9007199254740991 { return vm.bigint_value(std.bigint.BigInt.from_i64(i)) }
+    if big || i > 9007199254740991 || i < -9007199254740991 { return vm.bigint_value(Big.from_i64(i)) }
     .Num(i.to_f64())
 }
 priv fn Vm.sq_value(mut vm: Vm, v: bode.sql.Val, big: bool) -> Value {
@@ -217,11 +221,38 @@ priv fn Vm.sq_names(mut vm: Vm, d: u64, s: u64) needs { Units } {
 
 /// Column names are atoms (tidy.blood).
 pub fn Vm.sq_mark_names(mut vm: Vm) {
+    for i in 0..vm.node.sqlite.did.len() { if vm.node.sqlite.did[i] is .Atom(a) { vm.mark_text(a) } }
     for d in 0..vm.node.sqlite.dbs.len() {
         for i in 0..vm.node.sqlite.dbs[d].names.len() {
             for j in 0..vm.node.sqlite.dbs[d].names[i].keys.len() { if vm.node.sqlite.dbs[d].names[i].keys[j] is .Atom(a) { vm.mark_text(a) } }
         }
     }
+}
+
+/// Gives the parameters of a statement their values; those that are left out are NULL.
+priv fn Vm.sq_bind(mut vm: Vm, d: u64, s: u64, values: Value) needs { Units } {
+    for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].vars.len() {
+        let v: bode.sql.Val = if values is .Obj(o) && i < vm.array_len(o).to_u64() { vm.sq_from(vm.dense_get(o, i)) } else { .Null }
+        vm.node.sqlite.dbs[d].c.stmts[s].vars[i] = move v
+    }
+}
+/// { changes, lastInsertRowid }: what a statement has done.
+priv fn Vm.sq_done(mut vm: Vm, d: u64, big: bool) -> Value needs { Units } {
+    if vm.node.sqlite.did.len() == 0 {
+        for name in ["changes", "lastInsertRowid"] {
+            let b: [u8] = name
+            let a = vm.intern(sq_units(b))
+            vm.node.sqlite.did.push(vm.key_of_atom(a))
+        }
+    }
+    let o = vm.new_object()
+    vm.handles.push(.Obj(o))
+    let n = vm.sq_int(vm.node.sqlite.dbs[d].c.changes, big)
+    vm.push_prop(o, Prop { key: vm.node.sqlite.did[0], value: n, setter: NONE, flags: F_DEFAULT })
+    let r = vm.sq_int(vm.node.sqlite.dbs[d].c.last_rowid, big)
+    vm.push_prop(o, Prop { key: vm.node.sqlite.did[1], value: r, setter: NONE, flags: F_DEFAULT })
+    vm.sq_drop()
+    .Obj(o)
 }
 
 /// The row a statement is at, or the integer that did not fit into a number.
@@ -369,9 +400,7 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
         // 3 a number that grows with each change
         353 => {
             if vm.int_arg(base, argc, 1) == 3 {
-                let n = vm.node.sqlite.dbs[d].c.total_changes
-                for b in vm.node.sqlite.dbs[d].c.bts { n += b.version.to_i64() + b.data_version.to_i64() }
-                return .Num(n.to_f64())
+                return .Num(vm.node.sqlite.dbs[d].c.stamp().to_f64())
             }
             return .Bool(match vm.int_arg(base, argc, 1) {
             0 => !vm.node.sqlite.dbs[d].c.autocommit,
@@ -414,17 +443,18 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
             let f = vm.node.sqlite.dbs[d].c.file_of(n.to_u64())
             return if f == "" { .Null } else { vm.str_value(f) }
         },
-        // sqliteExport(db, name): the pages of a database as an ArrayBuffer
+        // sqliteExport(db, name): the pages of a database as an ArrayBuffer; with `false` behind it also if its schema cannot be read;
+        // with `true` only how many
         // sqliteImport(db, name, bytes): puts a database in memory in its place; with a fourth argument over its content
         354 | 355 => {
             let n = vm.node.sqlite.dbs[d].c.db(bode.sql.lossy(vm.bytes_arg(a1).view_of()))
             if n < 0 { return vm.sq_failed(bode.sql.SqlErr { code: 0, msg: "not an error" }) }
-            if k == 354 && argc > 2 {
+            if k == 354 && a2 is .Bool(true) {
                 let r = try vm.node.sqlite.dbs[d].c.page_total(n.to_u64())
                 return match r { .Ok(pages) => .Num(pages.to_f64()), .Err(e) => vm.sq_failed(e) }
             }
             if k == 354 {
-                let r = try vm.node.sqlite.dbs[d].c.image(n.to_u64())
+                let r = try vm.node.sqlite.dbs[d].c.image(n.to_u64(), argc > 2)
                 return match move r { .Ok(b) => vm.buffer_from(move b), .Err(e) => vm.sq_failed(e) }
             }
             let b = vm.bytes_arg(a2)
@@ -453,43 +483,47 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
             if move r is .Err(e) { vm.sq_failed(e) } else { .Undef }
         },
         // sqliteBind(db, statement, values): parameters that are left out are NULL
-        352 => {
-            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].vars.len() {
-                let v: bode.sql.Val = if a2 is .Obj(o) && i < vm.array_len(o).to_u64() { vm.sq_from(vm.dense_get(o, i)) } else { .Null }
-                vm.node.sqlite.dbs[d].c.stmts[s].vars[i] = move v
-            }
-            .Undef
-        },
-        // sqliteStep(db, statement, how, host): a row, undefined at the end, a negative number, or the integer that is no number
-        // sqliteAll(db, statement, how, host): an array of rows, a negative number, or such an integer
-        // sqliteRun(db, statement, how, host): runs it to its end: [changes, last row id]
+        352 => { vm.sq_bind(d, s, a2); .Undef },
+        // sqliteStep(db, statement, how, host, values): a row, undefined at the end, a negative number, or the integer that is no number
+        // sqliteAll(db, statement, how, host, values): an array of rows, a negative number, or such an integer
+        // sqliteRun(db, statement, how, host, values): runs it to its end: { changes, lastInsertRowid }
+        // The parameters get the values first, if there are some.
         344 | 345 | 346 => {
             let how = vm.int_arg(base, argc, 2)
             let host = vm.arg(base, argc, 3)
-            let rows = vm.new_array([])
-            vm.handles.push(.Obj(rows))
+            let given = vm.arg(base, argc, 4)
+            if given is .Obj(_) { vm.sq_bind(d, s, given) }
+            if k == 346 {
+                loop {
+                    let x = vm.sq_advance(d, s, host)?
+                    if x < 0 { return .Num(-1.0) }
+                    if x == 2 { return vm.sq_done(d, (how & SQ_BIGINTS) != 0) }
+                }
+            }
+            let rows: u32 = if k == 345 { vm.new_array([]) } else { 0 }
+            vm.handles.push(if k == 345 { .Obj(rows) } else { .Undef })
             loop {
                 let r = try vm.sq_advance(d, s, host)
                 let x: i32 = match r { .Ok(x) => x, .Err(t) => { vm.sq_drop(); fail t } }
                 if x < 0 { vm.sq_drop(); return .Num(-1.0) }
                 if x == 2 { break }
-                if k == 346 { continue }
                 let made = try vm.sq_row(d, s, how)
                 let v = match made { .Ok(v) => v, .Err(t) => { vm.sq_drop(); let _ = try vm.node.sqlite.dbs[d].c.reset(s); fail t } }
                 if !(v is .Obj) { vm.sq_drop(); let _ = try vm.node.sqlite.dbs[d].c.reset(s); return v }
-                if k == 344 { vm.sq_drop(); return v }
+                if k == 344 {
+                    vm.sq_drop()
+                    if (how & SQ_ONE) == 0 { return v }
+                    vm.handles.push(v)
+                    let r = try vm.node.sqlite.dbs[d].c.reset(s)
+                    let x: Result<(), Throw> = if host is .Obj(_) { try vm.sq_ended(d, host) } else { .Ok(()) }
+                    vm.sq_drop()
+                    x?
+                    return if move r is .Err(e) { vm.sq_failed(e) } else { v }
+                }
                 vm.array_push(rows, v)
             }
-            if k == 344 { vm.sq_drop(); return .Undef }
-            if k == 346 {
-                let big = (how & SQ_BIGINTS) != 0
-                let c = vm.sq_int(vm.node.sqlite.dbs[d].c.changes, big)
-                vm.array_push(rows, c)
-                let r = vm.sq_int(vm.node.sqlite.dbs[d].c.last_rowid, big)
-                vm.array_push(rows, r)
-            }
             vm.sq_drop()
-            .Obj(rows)
+            if k == 344 { .Undef } else { .Obj(rows) }
         },
         // sqliteStatementInfo(db, statement): whether it only reads
         348 => .Bool(vm.node.sqlite.dbs[d].c.stmts[s].prog.readonly),

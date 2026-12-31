@@ -142,18 +142,24 @@ async function prepare(name) {
   return { tree, at };
 }
 
-/** The tests in what a program printed as TAP: those with tests below them by the path to them, those of tape and its like by the comment above. */
-function fromTap(text) {
+const OFFLINE = /^Error: (?:getaddrinfo (?:EAI_AGAIN|ENOTFOUND) |connect ENETUNREACH )/;
+/** The tests in what a program printed as TAP: those with tests below them by the path to them, those of tape and its like by the comment above.
+ * The comments of ava name no tests: they are about hooks, and what other tests print may stand between.
+ * ava prints errors that nothing catches as if they were tests. Those of a network, which is not there, are left out: a test that connects to a server elsewhere and
+ * does not wait for it (is-stream) ends before or after they come, with Node too. `offline` says how many they were. All other errors count. */
+function fromTap(text, isAva) {
   const above = [], found = new Map();
+  found.offline = 0;
   let group = '', nested = false;
   const add = (id, state, error) => { const old = found.get(id); if (!old || state === 'fail') found.set(id, { state: old?.state === 'fail' ? 'fail' : state, error }); };
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const sub = /^( *)# Subtest: (.*)/.exec(lines[i]);
     if (sub) { nested = true; above.length = sub[1].length / 4; above.push(sub[2]); continue; }
-    if (!nested && /^# (?!tests |pass |fail |ok$|skip)/.test(lines[i])) { group = lines[i].slice(2); continue; }
+    if (!nested && !isAva && /^# (?!tests |pass |fail |ok$|skip)/.test(lines[i])) { group = lines[i].slice(2); continue; }
     const m = /^( *)(not )?ok\b(?: \d+)?(?: -)? ?(.*?)(?:\s+# (SKIP|TODO|time=).*?)?(?: \{)?$/i.exec(lines[i]);
     if (!m) continue;
+    if (isAva && m[2] && OFFLINE.test(m[3])) { found.offline++; continue; }
     const state = /skip|todo/i.test(m[4] ?? '') ? 'skip' : m[2] ? 'fail' : 'pass';
     const names = nested ? [...above.slice(0, m[1].length / 4), m[3]] : [group || m[3]];
     add(names.join(' > ').trim(), state, state === 'fail' ? lines.slice(i, i + 25).join('\n') : undefined);
@@ -206,14 +212,18 @@ async function results(name, exe, who, { tree, at }) {
     const file = path.join(out, `${i}.results`), printed = path.join(out, `${i}.txt`), exit = path.join(out, `${i}.exit`);
     const text = fs.existsSync(printed) ? fs.readFileSync(printed, 'utf8') : '';
     const add = (id, r) => { if (s.random) id = id.replace(s.random, '*'); let n = 1, as = id; while (found.has(as)) as = `${id} #${++n}`; found.set(as, r); };
-    if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text)) add(id, r);
-    else if (kind === 'marks') {
+    let offline = false; // (did ava fail for errors of the network alone? It counts them with the tests that failed)
+    if (/^(tap|tape|printed)$/.test(kind)) {
+      const inTap = fromTap(text, s.run[i].some((a) => /^(?:.*\/)?ava(?:\/|$)/.test(a)));
+      offline = inTap.offline > 0 && inTap.offline === Number(/^# fail (\d+)$/m.exec(text)?.[1]);
+      for (const [id, r] of inTap) add(id, r);
+    } else if (kind === 'marks') {
       for (const { groups: { id, mark, pass } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: pass !== undefined || /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
     } else if (kind === 'program') {
       for (const [, id, body] of text.matchAll(/^== (.*)\n([^]*?)(?=^== |$(?![^]))/gm)) { const said = normal(body); add(id, { state: `printed ${crypto.hash('sha256', said).slice(0, 8)}`, error: said }); }
     } else if (fs.existsSync(file)) for (const l of fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)) { const [id, state, error] = JSON.parse(l); add(id, { state, error }); }
     const ended = fs.existsSync(exit) ? Number(fs.readFileSync(exit, 'utf8')) : code === 'timeout' ? 'timeout' : `not ended (${code})`;
-    add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${ended}`, error: text.slice(-3000) });
+    add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${offline && ended === 1 ? 0 : ended}`, error: text.slice(-3000) });
   }
   const all = { seconds: (Date.now() - start) / 1000, tests: [...found].map(([id, r]) => [id, r.state, r.error]) };
   fs.writeFileSync(path.join(at, `${who}.json`), JSON.stringify(all));

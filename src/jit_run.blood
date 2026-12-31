@@ -167,6 +167,10 @@ pub const WORDS_CLEAN: u64 = 97
 pub const WORDS_LATE: u64 = 98
 /// How many of the free places for maps and sets, from the end of the list, may have memory: `Vm.map_release`.
 pub const WORDS_WARM: u64 = 486
+/// State of Math.random (xorshift64*).
+pub const WORDS_RANDOM: u64 = 595
+/// A day whose date is known, for the getters of dates: DAY_WORDS words for the last one asked for in local time, and as many for UTC (`Vm.day_words`).
+pub const WORDS_DAY: u64 = 596
 /// Not 0 while there may be places of dead strings that were not looked for yet: the table does not grow meanwhile (`Vm.text_places`).
 pub const WORDS_SHUT: u64 = 99
 /// The string that was made last by a join in machine code, if only whoever asked for that has it (`Op.AddPart`); NONE if not.
@@ -198,7 +202,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 586] = [0; 586]
+    words: [u64; 616] = [0; 616]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -444,7 +448,9 @@ pub struct JitState {
     alike: u64 = 0
     search_list: u64 = 0
     /// BigInts (jit_big.blood).
-    big_ops: [u64; 10] = [0; 10]
+    big_ops: [u64; 14] = [0; 14]
+    /// Compares two BigInts.
+    big_order: u64 = 0
     /// Strings (jit_text.blood).
     concat: u64 = 0
     concat_ways: [u64; 4] = [0; 4]
@@ -467,7 +473,7 @@ pub struct JitState {
     decode: u64 = 0
     encode: u64 = 0
     /// Work on bytes (jit_buffers.blood).
-    raws: [u64; 11] = [0; 11]
+    raws: [u64; 12] = [0; 12]
     /// Makes an ArrayBuffer (jit_bytes.blood).
     bytes: u64 = 0
     cases: [u64; 2] = [0; 2]
@@ -667,6 +673,8 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     vm.jit.words[2] = JIT_ROUNDS
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_MATH.to_u64()] = std.ffi.CFn.raw(Libc.math_function())
+    vm.jit.words[WORDS_BIG_OP.to_u64()] = std.ffi.CFn.raw(Libc.big_function())
+    vm.jit.words[WORDS_BIG_INVERSE.to_u64()] = std.ffi.CFn.raw(Libc.big_inverse_function())
     vm.jit.words[WORDS_NOTHING.to_u64()] = Cell.of(.Undef).bits
     vm.quick_lists()
     for (at, tag) in [(WORDS_CELL_OBJ, l.obj), (WORDS_CELL_STR, l.text), (WORDS_CELL_BOOL, l.boolean)] {
@@ -674,6 +682,8 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     }
     if vm.jit.checking != 0 { vm.jit.poison = vm.intern_str("(a value that nobody was to read any more)") }
     vm.jit_shared_code()
+    // (there may be links and parts already, which the code has to read)
+    if vm.jit.flat == 0 { vm.jit.on = false }
     // (until the first stop, see `heap_stop`)
     if l.packed != 0 { vm.room_for_objs(STOP_ROOM + GROUP * 16) }
 }
@@ -933,6 +943,7 @@ priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
     vm.jit.outdated = false
     // (not above: frames may still be in the code then, which has these numbers)
     vm.bigints.baked.clear()
+    vm.bigints.baked_wide.clear()
     vm.jit.used = vm.jit.floor
     vm.jit.names = []
     vm.jit.brands = Set.new()
@@ -1779,6 +1790,8 @@ priv fn Vm.jit_shared_truth(mut vm: Vm, mut a: Asm) {
     a.bind(other)
     a.cmp32_i(RAX, l.obj.to_i32())
     a.jcc(CC_E, yes)
+    a.cmp32_i(RAX, l.sym.to_i32())
+    a.jcc(CC_E, yes)
     a.cmp32_i(RAX, l.undef.to_i32())
     a.jcc(CC_E, no)
     a.cmp32_i(RAX, l.null.to_i32())
@@ -2225,17 +2238,17 @@ priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) -> bool needs { Units } {
         .NewSpread => vm.jit_enter_class(vm.stack[n - 3]),
         .SuperCallSpread => vm.jit_enter_class(vm.stack[n - 2]),
         .SuperCallArgs => vm.jit_enter_class(vm.stack[vm.frames[vm.frames.len() - 1].locals.to_u64() + 1]),
-        .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1], vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
+        .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
         // (in an object literal, where nobody has the object yet)
         .DefineProp(a) | .DefinePropSeen(a) | .DefinePropIc { atom: a, .. } => vm.jit_enter_place(vm.stack[n - 2], a, true),
-        .SetElem | .DefineElem => { let k = vm.jit_place_name(vm.stack[n - 2], vm.stack[n - 3]); if k != NAME_NOWHERE { vm.jit_may_spread(vm.stack[n - 3], k) }; k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
-        .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1], vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
-        .In => { let k = vm.jit_place_name(vm.stack[n - 2], vm.stack[n - 1]); let o = vm.jit_behind(vm.stack[n - 1], A_HAS); vm.jit_enter_place(o, k, false) },
+        .SetElem | .DefineElem => { let k = vm.jit_place_name(vm.stack[n - 2]); if k != NAME_NOWHERE { vm.jit_may_spread(vm.stack[n - 3], k) }; k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
+        .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
+        .In => { let k = vm.jit_place_name(vm.stack[n - 2]); let o = vm.jit_behind(vm.stack[n - 1], A_HAS); vm.jit_enter_place(o, k, false) },
         // Reflect.get, Reflect.has and Reflect.set of an object, a key and what comes after that
         .Call(2) | .Call(3) | .Call(4) => {
             let at = n - (match op { .Call(argc) => argc.to_u64(), _ => 0 })
             let id = vm.builtin_id(vm.stack[at - 2])
-            let k = if id == N_REFLECT + 4 || id == N_REFLECT + 7 || id == N_REFLECT + 11 { vm.jit_place_name(vm.stack[at + 1], vm.stack[at]) } else { NAME_NOWHERE }
+            let k = if id == N_REFLECT + 4 || id == N_REFLECT + 7 || id == N_REFLECT + 11 { vm.jit_place_name(vm.stack[at + 1]) } else { NAME_NOWHERE }
             k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[at], k, id == N_REFLECT + 11)
         },
         _ => false,

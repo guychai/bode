@@ -39,6 +39,8 @@ const PL_GETTER: u32 = 5
 const PL_TYPED: u32 = 6
 /// Assigning calls a setter of `holder`, or of the object itself for NONE: what holds it is where the value would be.
 const PL_SETTER: u32 = 8
+/// The object itself has it, and what prototypes do not have counts too: the `toString` that a template calls, as long as there is no `Symbol.toPrimitive`.
+const PL_OWN_YET: u32 = 9
 /// More than any distance within an object.
 const BESIDE: u64 = 0x1000
 /// Added for a value in the list that an object with something else in its `elems` has (`Vm.value_home`): the distance is that from the start of the list.
@@ -78,26 +80,13 @@ pub fn Vm.jit_placed_getter(vm: Vm) -> bool { vm.jit.last_place.kind == PL_GETTE
 /// The same for a setter.
 pub fn Vm.jit_placed_setter(vm: Vm) -> bool { vm.jit.last_place.kind == PL_SETTER }
 
-/// How a multiple of `n` is divided by it: shifted to the right by the first, and then multiplied by the second.
-priv fn divides_by(n: u64) -> (u8, u64) {
-    let (odd, shift) = (n, 0u8)
-    while odd & 1 == 0 { odd = odd >> 1; shift += 1 }
-    // each round doubles the bits that are right
-    let x = odd
-    for _ in 0..5 { x = x.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(x))) }
-    (shift, x)
-}
-
-/// The name in the table for key `k` of `of`, as a program has it; NONE if it cannot be there.
-pub fn Vm.jit_place_name(vm: Vm, k: Value, of: Value) -> u32 needs { Units } {
+/// The name in the table for key `k`, as a program has it; NONE if it cannot be there.
+pub fn Vm.jit_place_name(vm: Vm, k: Value) -> u32 needs { Units } {
     match k {
         .Str(s) => {
             let a = s
-            // (among names it only finds the numbers of elements)
-            if !vm.strs[s.to_u64()].atom || (of is .Obj(o) && vm.objs[o.to_u64()].kind is .Array { .. }) {
-                let i = units_array_index(vm.chars(s))
-                if i < 100000000 { return i | NAME_INDEX }
-            }
+            let i = if vm.strs[s.to_u64()].atom && !vm.strs[s.to_u64()].number { NONE } else { units_array_index(vm.chars(s)) }
+            if i < 100000000 { return i | NAME_INDEX }
             if !vm.strs[s.to_u64()].atom {
                 let units = vm.chars(s)
                 if units.len() > NAME_UNITS || units.len() == 0 { return NONE }
@@ -133,11 +122,14 @@ priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> 
     }
 }
 
-/// Whether `length` of object `o` is that of a typed array of bytes.
+/// Whether `length` of object `o` is that of a typed array of bytes, as long as `vm.epoch` stays.
 pub fn Vm.has_typed_length(mut vm: Vm, o: u32) -> bool needs { Units } {
     if !(vm.objs[o.to_u64()].kind is .TypedArray { .. }) { return false }
     let .Some((h, idx)) = vm.locate(o, A_LENGTH) else { return false }
-    idx != IC_ABSENT && idx & IC_ACCESSOR != 0 && h != NONE && vm.builtin_id(vm.prop_getter(h.to_u64(), (idx & ~IC_ACCESSOR).to_u64())) == N_TYPED_LENGTH
+    if idx == IC_ABSENT || idx & IC_ACCESSOR == 0 || h == NONE { return false }
+    let at = idx & ~IC_ACCESSOR
+    // (without the pin a getter could take the place of another one, and nobody would be told)
+    vm.builtin_id(vm.prop_getter(h.to_u64(), at.to_u64())) == N_TYPED_LENGTH && vm.jit_pin(h, at)
 }
 
 /// Empties the table. Its memory stays where it is: machine code knows the address.
@@ -193,9 +185,8 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
                 if idx != IC_ABSENT && vm.prop_flags(h.to_u64(), idx.to_u64()) & F_WRITABLE == 0 { return false }
                 let n = vm.prop_count(oi)
                 let next = vm.next_shape(shape, place_key(a), F_DEFAULT)
-                // numbers are added by the interpreter: they come before all names
-                // (an array may have its elements where the first one would go, which the shared code looks at)
-                if n >= SHAPE_PROPS || next <= DICT_SHAPE || a & NAME_INDEX != 0 { return false }
+                // (numbers are added like names: who lists them puts them first. An array may have its elements where the first one would go, which the shared code looks at)
+                if n >= SHAPE_PROPS || next <= DICT_SHAPE || (a & NAME_INDEX != 0 && !(vm.objs[oi].kind is .Ordinary)) { return false }
                 if n >= NEAR && keeps_list(vm.objs[oi].kind) {
                     // (a longer list is for the interpreter)
                     if n > (NEAR - 1) * 2 { return false }
@@ -208,13 +199,13 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
             if !(vm.prop_value(g, at.to_u64()) is .Obj(_)) || (h == NONE && vm.value_home(oi, at.to_u64()).0 != oi) { return false }
             (PL_GETTER, h, at, 0)
         }
-        else if h == NONE { (PL_OWN, 0, idx, 0) } else { (PL_HOLDER, h, idx, 0) }
+        else if h == NONE { (if a == NAME_TEXT { PL_OWN_YET } else { PL_OWN }, 0, idx, 0) } else { (PL_HOLDER, h, idx, 0) }
     }
     vm.jit.last_place = LastPlace { kind, holder, at, after }
     // where the value is: from the object on, or as BESIDE from its `elems` on
-    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if kind == PL_OWN && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
+    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if (kind == PL_OWN || kind == PL_OWN_YET) && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
     if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER) { holder = home.to_u32() }
-    let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if kind == PL_OWN || kind == PL_LIST { home } else { 0 })
+    let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if (kind == PL_OWN || kind == PL_OWN_YET) || kind == PL_LIST { home } else { 0 })
     let i = place_of(shape, name)
     vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
     vm.jit.places[i + 1] = holder.to_u64() | (kind.to_u64() << 32)
@@ -288,9 +279,9 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     a.push(RSI)
     vm.jit_shared_search(mut a, LOOK_GET)
     vm.jit.get_any = a.here()
-    vm.jit_shared_place(mut a, table, false, .None)
+    vm.jit_shared_place(mut a, table, false, false)
     vm.jit.set_any = a.here()
-    vm.jit_shared_place(mut a, table, true, .None)
+    vm.jit_shared_place(mut a, table, true, false)
     let digits = a.here()
     jit_shared_index(mut a)
     let find = a.here()
@@ -298,9 +289,9 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     for sets in [false, true] {
         let named = a.here()
         let array = a.label()
-        vm.jit_shared_place(mut a, table, sets, .Some((digits, array)))
+        vm.jit_shared_place(mut a, table, sets, true)
         if sets { vm.jit.set_key = a.here() } else { vm.jit.get_key = a.here() }
-        let by_number = vm.jit_shared_key(mut a, named, find, array, sets, false)
+        let by_number = vm.jit_shared_key(mut a, named, find, digits, array, sets, false)
         if sets { vm.jit.set_index = by_number } else { vm.jit.get_index = by_number }
     }
     let named = a.here()
@@ -308,7 +299,7 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_shared_own(mut a)
     vm.jit.own_key = a.here()
     let array = a.label()
-    let _ = vm.jit_shared_key(mut a, named, find, array, false, true)
+    let _ = vm.jit_shared_key(mut a, named, find, digits, array, false, true)
 }
 
 /// Whether the object with number eax itself has a property of the name in ecx: rax is then something else than 0, that of WORDS_NOTHING for no. 0 if the interpreter has to
@@ -459,7 +450,7 @@ priv fn Vm.jit_shared_typed(vm: Vm, mut a: Asm, zero: u32) {
 /// The same for a key at address rdx: also elements of arrays, by numbers and by texts of these. With `own` only whether the object itself has it, as
 /// `Vm.jit_shared_own` says. `array` becomes the place for element ecx of the array with the number eax at address rdx.
 /// What comes back is where to go with an integer in rcx instead, any at all.
-priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32, sets: bool, own: bool) -> u64 {
+priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, digits: u64, array: u32, sets: bool, own: bool) -> u64 {
     let l = vm.jit.layout
     let zero = a.label()
     let text = a.label()
@@ -507,8 +498,9 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32,
     a.add_m(RDX, mem(R15, l.v_strs))
     // only the strings that names are made of can be compared by number
     let atom = a.label()
+    let there = a.label()
     a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
-    a.jcc(CC_NE, atom)
+    a.jcc(CC_NE, there)
     a.call_to(find)
     let number = a.label()
     a.cmp32_i(RCX, NAME_INDEX.to_i32())
@@ -517,6 +509,14 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32,
     a.bind(atom)
     if sets { a.or32_i(RCX, NAME_SET.cast_signed()) }
     a.jmp_to(named)
+    a.bind(there)
+    a.cmp8_mi(mem(RDX, l.s_number.to_i32()), 0)
+    a.jcc(CC_E, atom)
+    a.push(RSI)
+    a.load64(RSI, mem(RDX, l.s_own.to_i32()))
+    a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    a.call_to(digits)
+    a.pop(RSI)
     a.bind(number)
     a.cmp32_i(RCX, -1)
     a.jcc(CC_E, zero)
@@ -660,7 +660,8 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm, digits: u64) {
     a.mov(RDX, R11)
     a.call_to(vm.jit.same)
     a.mov(RCX, RSI)
-    a.jcc(CC_E, out)
+    let hit = a.label()
+    a.jcc(CC_E, hit)
     a.bind(unknown)
     text_units(mut a, l, vm.jit.flat, RSI, R11)
     // `text_hash`, to r8
@@ -713,10 +714,18 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm, digits: u64) {
     a.jcc(CC_NE, next)
     a.mov32(RCX, RSI)
     a.cmp32_mi(mem(R11, l.s_buf.to_i32()), -1)
-    a.jcc(CC_NE, out)
+    a.jcc(CC_NE, hit)
     a.add_i(RSI, NAMED_FROM.to_i32())
     a.store32(mem(R11, l.s_next.to_i32()), RSI)
-    a.jmp(out)
+    a.bind(hit)
+    // ecx is the name, which may be an index
+    a.imul_i(RAX, RCX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.cmp8_mi(mem(RAX, l.s_number.to_i32()), 0)
+    a.jcc(CC_E, out)
+    a.load64(RSI, mem(RAX, l.s_own.to_i32()))
+    let index = a.label()
+    a.jmp(index)
     a.bind(none)
     a.imm(RCX, NAME_NOWHERE.to_i64())
     // what begins with a digit may be a number, by which properties are not kept as names
@@ -725,6 +734,7 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm, digits: u64) {
     a.sub_i(RDI, 48)
     a.cmp32_i(RDI, 10)
     a.jcc(CC_AE, out)
+    a.bind(index)
     a.load32(RCX, mem(R11, l.s_len.to_i32()))
     a.call_to(digits)
     a.cmp32_i(RCX, -1)
@@ -739,7 +749,7 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm, digits: u64) {
 }
 
 /// With `keys`, the object's own properties are looked through when the table does not tell; objects without a shape have theirs looked through anyway.
-priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Option<(u64, u32)>) {
+priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bool) {
     let l = vm.jit.layout
     let other = a.label()
     let miss = a.label()
@@ -900,10 +910,18 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Op
         let getter = a.label()
         a.cmp32_mi(mem(RDX, 12), PL_GETTER.to_i32())
         a.jcc(CC_E, getter)
+        let own = a.label()
+        a.cmp32_mi(mem(RDX, 12), PL_OWN_YET.to_i32())
+        a.jcc(CC_E, own)
         let typed = a.label()
         a.cmp32_mi(mem(RDX, 12), PL_TYPED.to_i32())
         a.jcc(CC_E, typed)
         a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
+        a.pop(RSI)
+        a.ret()
+        a.bind(own)
+        a.load32(RDX, mem(RDX, 16))
+        to_value(mut a, l)
         a.pop(RSI)
         a.ret()
         a.bind(typed)
@@ -974,39 +992,13 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Op
     a.shr_i(RCX, 32)
     a.jmp(again)
     a.bind(shaped)
-    let special = if keys is .Some(_) { a.label() } else { miss }
-    if !(keys is .Some(_)) {
+    if !keys {
         a.cmp32_mi(mem(RAX, l.o_shape.to_i32()), DICT_BIT.to_i32())
         a.jcc(CC_B, miss)
     }
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
-    a.jcc(CC_NE, special)
+    a.jcc(CC_NE, miss)
     if sets { vm.jit_shared_search(mut a, LOOK_SET) } else { a.pop(RSI); a.jmp_to(vm.jit.look_up) }
-    if keys is .Some((digits, array)) {
-        a.bind(special)
-        // (a name may be an index of an array)
-        a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_array.to_u8())
-        a.jcc(CC_NE, miss)
-        a.shr_i(RCX, 32)
-        if sets { a.and32_i(RCX, (~NAME_SET).cast_signed()) }
-        a.cmp32_i(RCX, NAME_SYMBOL.to_i32())
-        a.jcc(CC_AE, miss)
-        a.imul_i(RCX, RCX, l.str_size.to_i32())
-        a.add_m(RCX, mem(R15, l.v_strs))
-        a.load64(RSI, mem(RCX, l.s_own.to_i32()))
-        a.load32(RCX, mem(RCX, l.s_len.to_i32()))
-        a.call_to(digits)
-        a.cmp32_i(RCX, -1)
-        a.jcc(CC_E, miss)
-        a.mov(RDX, RAX)
-        a.sub(RAX, R13)
-        let (shift, times) = divides_by(l.obj_size.to_u64())
-        a.shr_i(RAX, shift)
-        a.imm(RSI, times.cast_signed())
-        a.imul(RAX, RSI)
-        a.pop(RSI)
-        a.jmp(array)
-    }
     a.bind(miss)
     a.store64_i(mem(R15, WORDS_GETTER * 8), 0)
     a.imm(RAX, 0)
@@ -1636,7 +1628,11 @@ priv fn Vm.jit_sample_of(mut vm: Vm, c: Jc, i: u64, k: u64) -> Value needs { Uni
     let key = if c.slots[k].at == AT_CONST { c.slots[k].k } else { c.slots[k].hint }
     if o != NONE {
         let oi = o.to_u64()
-        if key is .Str(s) { sample = vm.jit_sample(o, .Atom(s)) } else if key is .Sym(s) { sample = vm.jit_sample(o, .Sym(s)) }
+        if key is .Str(_) | .Sym(_) {
+            let name = vm.jit_place_name(key)
+            if name & NAME_INDEX != 0 && name < NAME_SYMBOL && vm.objs[oi].kind is .Array { .. } { let at = (name & ~NAME_INDEX).to_u64(); if at < vm.objs[oi].elems.len() { sample = vm.objs[oi].elems[at].get() } }
+            else if name != NONE && name != NAME_NOWHERE { sample = vm.jit_sample(o, place_key(name)) }
+        }
         else if vm.objs[oi].kind is .Array { .. } && vm.objs[oi].elems.len() > 0 {
             let n = vm.objs[oi].elems.len()
             let at = n / 2

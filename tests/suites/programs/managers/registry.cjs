@@ -36,9 +36,9 @@ make({ name: 'native', version: '1.0.0', gypfile: true, scripts: { install: 'nod
   'binding.gyp': '{"targets":[{"target_name":"native","sources":["native.c"]}]}', 'native.c': '#include <node_api.h>\nstatic napi_value answer(napi_env e, napi_callback_info i) { napi_value v; napi_create_int32(e, 42, &v); return v; }\nNAPI_MODULE_INIT() { napi_value f; napi_create_function(env, "answer", NAPI_AUTO_LENGTH, answer, 0, &f); napi_set_named_property(env, exports, "answer", f); return exports; }\n' });
 make({ name: 'create-thing', version: '1.0.0', bin: 'bin.js' }, { 'bin.js': '#!/usr/bin/env node\nrequire("fs").writeFileSync("thing.txt", process.argv.slice(2).join()); console.log("made a thing", process.argv.slice(2));\n' });
 make({ name: 'breaks', version: '1.0.0', scripts: { postinstall: 'node -e "console.error(\'it breaks\'); process.exit(3)"' } }, says('breaks'));
-// the package managers themselves, for corepack
+// the package managers themselves, for corepack, where they are (tools/packtest.sh has none)
 const walk = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(f.parentPath, f.name));
-for (const n of ['yarn', 'pnpm']) { const at = path.join(__dirname, 'node_modules', n), files = walk(at); let packed;
+for (const n of ['yarn', 'pnpm'].filter((n) => fs.existsSync(path.join(__dirname, 'node_modules', n)))) { const at = path.join(__dirname, 'node_modules', n), files = walk(at); let packed;
   add(JSON.parse(fs.readFileSync(path.join(at, 'package.json'))), Buffer.alloc(0));
   const key = Object.keys(tarballs).findLast((k) => k.startsWith(`${n}/`));
   Object.defineProperty(tarballs, key, { get: () => packed ??= tar(files.map((f) => [path.relative(at, f), fs.readFileSync(f), fs.statSync(f).mode & 0o777])) });

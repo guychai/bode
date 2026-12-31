@@ -4,9 +4,9 @@
 namespace bode
 
 /// Whether iterators like these are gone through as the library does it, and are closed by doing nothing, as long as `vm.epoch` stays.
-/// `src` is that of Kind.BuiltinIter: 0 for arrays, 2 for maps, 3 for sets.
-priv fn Vm.views_stay(mut vm: Vm, src: u8) -> bool needs { Units } {
-    let (slot, id): (u64, u32) = match src { 0 => (I_ARRAY_ITER_PROTO, N_ARRAY_ITER_NEXT), 2 => (I_MAP_ITER_PROTO, N_MAP_ITER_NEXT), 3 => (I_SET_ITER_PROTO, N_SET_ITER_NEXT), _ => return false }
+/// `src` is that of Kind.BuiltinIter: 0 for arrays, 2 for maps, 3 for sets, RXITER_SRC for the matches of a text.
+pub fn Vm.views_stay(mut vm: Vm, src: u8) -> bool needs { Units } {
+    let (slot, id): (u64, u32) = match src { 0 => (I_ARRAY_ITER_PROTO, N_ARRAY_ITER_NEXT), 2 => (I_MAP_ITER_PROTO, N_MAP_ITER_NEXT), 3 => (I_SET_ITER_PROTO, N_SET_ITER_NEXT), RXITER_SRC => (I_REGEXP_ITER_PROTO, N_REGEXP_ITER_NEXT), _ => return false }
     let (p, root) = (vm.intr[slot], vm.intr[I_ITERATOR_PROTO])
     if p == NONE || root == NONE || vm.proto_at(p.to_u64()).obj_id() != root { return false }
     if !vm.stays_native(p, .Atom(A_NEXT), id) || !vm.stays_native(root, .Sym(SYM_ITERATOR), N_ARRAY + 50) { return false }
@@ -14,7 +14,8 @@ priv fn Vm.views_stay(mut vm: Vm, src: u8) -> bool needs { Units } {
     vm.locate(p, A_RETURN) is .Some((_, at)) && at == IC_ABSENT
 }
 
-/// What CA_COLL says of such an iterator.
+/// What CA_COLL says of such an iterator. (That of `matchAll` is no view: it is VIEW_OTHER or more.)
+const VIEW_OTHER: u32 = 32
 priv fn view_mark(src: u8, kind: u8) -> u32 { 16 | (src.to_u32() << 2) | kind.to_u32() }
 
 /// Leaves unless the object in slot `i`, at address `d`, is an iterator that the library made for this kind of thing.
@@ -93,25 +94,53 @@ pub fn Vm.jit_make_view(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
 
 /// `[...x]` where `x`, in slot `i`, is an iterator of the keys or values of a map or set: all that is left of them at once. NONE, with nothing done but checks, for others.
 pub fn Vm.jit_spread_view(mut vm: Vm, mut c: Jc, i: u64) -> u32 needs { Units } {
-    let l = c.l
-    if c.extend_values == 0 || c.guess(i) != TY_OBJ || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
-    let o = c.object(i)
-    let (src, kind): (u8, u8) = if c.fact(CA_COLL, c.identity(i)) is .Some(f) && f.v & 16 != 0 { (((f.v >> 2) & 3).to_u8(), (f.v & 3).to_u8()) }
-        else if o != NONE && vm.objs[o.to_u64()].kind is .BuiltinIter { kind, src, .. } && vm.prop_count(o.to_u64()) == 0 { (src, kind) } else { return NONE }
-    if (src != 2 && src != 3) || kind > 1 || !vm.views_stay(src) { return NONE }
-    let p = vm.intr[if src == 2 { I_MAP_ITER_PROTO } else { I_SET_ITER_PROTO }]
-    if (o != NONE && vm.proto_at(o.to_u64()).obj_id() != p) || !c.need(i, TY_OBJ) || !c.need(i - 1, TY_OBJ) { return NONE }
+    if c.extend_values == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
+    let v = vm.jit_rest_of(c, i)
+    if v == 0 || !c.need(i, TY_OBJ) || !c.need(i - 1, TY_OBJ) { return NONE }
     c.settle()
-    c.need_epoch()
-    let d = c.object_at(i)
-    c.need_view(i, d, src, kind)
-    vm.jit_need_bare(mut c, d, p)
+    let d = vm.jit_need_rest(mut c, i, v)
     let to = c.object_at(i - 1)
-    c.need_kind(i - 1, to, l.k_array, CA_ARRAY)
+    c.need_kind(i - 1, to, c.l.k_array, CA_ARRAY)
     let s = c.take()
     // (it may have grown already when the interpreter goes on, at a hole)
     c.drop_lengths()
     let slow = c.other_way()
+    c.rest_of_view(d, s, v, slow)
+    c.a.mov(RAX, to)
+    c.a.call_to(c.extend_values)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.view_ends(d, s)
+    c.drop_lengths()
+    c.pop()
+    c.pc + 1
+}
+
+/// Whether the object in slot `i` is an iterator of the keys or values of a map or set, and which: 0 for all others.
+pub fn Vm.jit_rest_of(mut vm: Vm, c: Jc, i: u64) -> u32 needs { Units } {
+    if c.guess(i) != TY_OBJ { return 0 }
+    let o = c.object(i)
+    let (src, kind): (u8, u8) = if c.fact(CA_COLL, c.identity(i)) is .Some(f) && f.v & 16 != 0 && f.v < VIEW_OTHER { (((f.v >> 2) & 3).to_u8(), (f.v & 3).to_u8()) }
+        else if o != NONE && vm.objs[o.to_u64()].kind is .BuiltinIter { kind, src, .. } && vm.prop_count(o.to_u64()) == 0 { (src, kind) } else { return 0 }
+    if (src != 2 && src != 3) || kind > 1 || !vm.views_stay(src) { return 0 }
+    if o != NONE && vm.proto_at(o.to_u64()).obj_id() != vm.intr[if src == 2 { I_MAP_ITER_PROTO } else { I_SET_ITER_PROTO }] { return 0 }
+    view_mark(src, kind)
+}
+
+/// Leaves unless slot `i` has such an iterator. Its address.
+pub fn Vm.jit_need_rest(mut vm: Vm, mut c: Jc, i: u64, v: u32) -> u8 needs { Units } {
+    let (src, kind) = (((v >> 2) & 3).to_u8(), (v & 3).to_u8())
+    c.need_epoch()
+    let d = c.object_at(i)
+    c.need_view(i, d, src, kind)
+    vm.jit_need_bare(mut c, d, vm.intr[if src == 2 { I_MAP_ITER_PROTO } else { I_SET_ITER_PROTO }])
+    d
+}
+
+/// For the iterator at address `d`: its store to `s`, where the entries that are left are to rdx and how many to rcx. To `slow` if it is at its end.
+pub fn Jc.rest_of_view(mut c: Jc, d: u8, s: u8, v: u32, slow: u32) {
+    let l = c.l
+    let values = v == view_mark(2, 1)
     c.a.cmp8_mi(mem(d, l.iter_done.to_i32()), 0)
     c.a.jcc(CC_NE, slow)
     c.a.load32(s, mem(d, l.iter_target.to_i32()))
@@ -122,7 +151,7 @@ pub fn Vm.jit_spread_view(mut vm: Vm, mut c: Jc, i: u64) -> u32 needs { Units } 
     c.a.add_m(s, mem(R15, l.v_maps))
     // (only the keys tell which entries were deleted)
     let whole = l.m_keys.to_i32() + 8
-    if src == 2 && kind == 1 {
+    if values {
         c.a.load64(RCX, mem(s, whole))
         c.a.cmp_m(RCX, mem(s, l.m_live.to_i32()))
         c.a.jcc(CC_NE, slow)
@@ -132,25 +161,23 @@ pub fn Vm.jit_spread_view(mut vm: Vm, mut c: Jc, i: u64) -> u32 needs { Units } 
     c.a.sub(RCX, RDX)
     c.a.jcc(CC_B, slow)
     c.a.shl_i(RDX, 4)
-    c.a.add_m(RDX, mem(s, if src == 2 && kind == 1 { l.m_vals.to_i32() } else { l.m_keys.to_i32() }))
-    c.a.mov(RAX, to)
-    c.a.call_to(c.extend_values)
-    c.a.test(RAX, RAX)
-    c.a.jcc(CC_E, slow)
-    // it is at its end, and lets the map or set go
-    c.a.load64(RCX, mem(s, whole))
+    c.a.add_m(RDX, mem(s, if values { l.m_vals.to_i32() } else { l.m_keys.to_i32() }))
+}
+
+/// It is at its end then, and lets the map or set go. Changes rcx.
+pub fn Jc.view_ends(mut c: Jc, d: u8, s: u8) {
+    let l = c.l
+    c.a.load64(RCX, mem(s, l.m_keys.to_i32() + 8))
     c.a.store64(mem(d, l.iter_pos.to_i32()), RCX)
     c.a.store8_i(mem(d, l.iter_done.to_i32()), 1)
     c.a.store32_i(mem(d, l.iter_target.to_i32()), -1)
     c.a.add32_mi(mem(s, l.m_views.to_i32()), -1)
-    c.pop()
-    c.pc + 1
 }
 
 /// Which of them is in slot `i`: what CA_COLL says of it, if it was made here, or what the example is, if that has the usual prototype and no properties. 0 for all others.
 priv fn Vm.view_in(vm: Vm, c: Jc, i: u64) -> u32 {
     if c.guess(i) != TY_OBJ { return 0 }
-    if c.fact(CA_COLL, c.identity(i)) is .Some(f) && f.v & 16 != 0 { return f.v }
+    if c.fact(CA_COLL, c.identity(i)) is .Some(f) && f.v & 16 != 0 { return if f.v >= VIEW_OTHER { 0 } else { f.v } }
     let o = c.object(i)
     if o == NONE { return 0 }
     let Kind.BuiltinIter { kind, src, .. } = vm.objs[o.to_u64()].kind else { return 0 }
@@ -222,7 +249,7 @@ pub fn Vm.jit_view_close(mut vm: Vm, mut c: Jc, at: u64, pops: u64) -> u32 needs
     if o == NONE || c.noted(JR_SHAPE) >= 2 || c.noted(JR_TYPE) >= 2 { return NONE }
     let Kind.BuiltinIter { kind, src, .. } = vm.objs[o.to_u64()].kind else { return NONE }
     if src == 1 || !vm.views_stay(src) || vm.prop_count(o.to_u64()) > 0 { return NONE }
-    let p = vm.intr[match src { 0 => I_ARRAY_ITER_PROTO, 2 => I_MAP_ITER_PROTO, _ => I_SET_ITER_PROTO }]
+    let p = vm.intr[match src { 0 => I_ARRAY_ITER_PROTO, 2 => I_MAP_ITER_PROTO, RXITER_SRC => I_REGEXP_ITER_PROTO, _ => I_SET_ITER_PROTO }]
     if vm.proto_at(o.to_u64()).obj_id() != p || !c.need(at, TY_OBJ) { return NONE }
     c.need_epoch()
     let d = c.object_at(at)
@@ -239,7 +266,7 @@ pub fn Vm.jit_view_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     let o = c.object(at)
     if c.guess(at) != TY_OBJ || c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 4 { return NONE }
     let (t, src, kind, k): (u32, u8, u8, u64) = if o != NONE && vm.objs[o.to_u64()].kind is .BuiltinIter { target, pos, kind, src, .. } { (target, src, kind, pos) }
-        else if c.fact(CA_COLL, c.identity(at)) is .Some(f) && f.v & 16 != 0 { (NONE, ((f.v >> 2) & 3).to_u8(), (f.v & 3).to_u8(), 0) }
+        else if c.fact(CA_COLL, c.identity(at)) is .Some(f) && f.v & 16 != 0 && f.v < VIEW_OTHER { (NONE, ((f.v >> 2) & 3).to_u8(), (f.v & 3).to_u8(), 0) }
         else { return NONE }
     if src == 1 { return NONE }
     let ap = vm.intr[I_ARRAY_PROTO]
@@ -362,15 +389,14 @@ pub fn Vm.jit_view_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     c.pc + 1
 }
 
-/// `next` of such an iterator of keys or values, called by hand: `map.keys().next().value`, for one. NONE, with nothing done but checks, if it is to be called.
+/// `next` of such an iterator or that of a text, called by hand: `map.keys().next().value`, for one, or what compilers make of `for...of` for older engines. NONE, with nothing done but checks, if it is to be called.
 pub fn Vm.jit_view_next(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let i = base + 1
-    let src: u8 = match id { N_ARRAY_ITER_NEXT => 0, N_MAP_ITER_NEXT => 2, _ => 3 }
+    let src: u8 = match id { N_ARRAY_ITER_NEXT => 0, N_STRING_ITER_NEXT => 1, N_MAP_ITER_NEXT => 2, _ => 3 }
     if vm.jit.view_next == 0 || c.guess(i) != TY_OBJ || c.noted(JR_SLOW) >= 3 { return NONE }
     let o = c.object(i)
-    // (pairs, and what has another target, are for the library)
     let mark = if c.fact(CA_COLL, c.identity(i)) is .Some(f) { f.v } else if o != NONE && vm.objs[o.to_u64()].kind is .BuiltinIter { kind, src, .. } { view_mark(src, kind) } else { return NONE }
-    if mark != view_mark(src, 0) && mark != view_mark(src, 1) { return NONE }
+    if mark != view_mark(src, 0) && mark != view_mark(src, 1) && mark != view_mark(src, 2) { return NONE }
     vm.jit_know_results()
     c.settle()
     if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
@@ -393,6 +419,7 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     let l = vm.jit.layout
     let (no, out, coll, values, cell) = (a.label(), a.label(), a.label(), a.label(), a.label())
     let (ends, look, found, keys) = (a.label(), a.label(), a.label(), a.label())
+    let (text, both, pair) = (a.label(), a.label(), a.label())
     let (pos, kind) = (mem(RDI, l.iter_pos.to_i32()), mem(RDI, l.iter_kind.to_i32()))
     a.push(RDI)
     a.push(RSI)
@@ -405,11 +432,11 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     a.jcc(CC_NE, no)
     a.cmp8_mi(mem(RDI, l.iter_done.to_i32()), 0)
     a.jcc(CC_NE, no)
-    a.cmp8_mi(kind, 1)
-    a.jcc(CC_A, no)
     a.load32(RSI, mem(RDI, l.iter_target.to_i32()))
     a.cmp32_i(RSI, -1)
     a.jcc(CC_E, no)
+    a.cmp32_i(RDX, 1)
+    a.jcc(CC_E, text)
     a.times(RSI, RSI, l.obj_size.to_i32())
     a.add(RSI, R13)
     a.load64(RCX, pos)
@@ -421,6 +448,8 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     a.load32(RAX, mem(RSI, l.array_len.to_i32()))
     a.cmp(RCX, RAX)
     a.jcc(CC_B, look)
+    let end = a.label()
+    a.bind(end)
     a.lea(RDX, mem(R15, WORDS_UNDEF * 8))
     a.imm(RAX, 1)
     a.call_to(vm.jit.result)
@@ -443,6 +472,14 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     a.imm(RAX, Cell.of(.Empty).bits.cast_signed())
     a.cmp(RDX, RAX)
     a.jcc(CC_E, no)
+    a.cmp8_mi(kind, 2)
+    a.jcc(CC_NE, cell)
+    a.sub_i(RSP, 24)
+    a.store64(mem(RSP, 16), RCX)
+    a.from_int(0, RCX)
+    a.fstore(mem(RSP, 0), 0)
+    a.store64(mem(RSP, 8), RDX)
+    a.jmp(pair)
     a.bind(cell)
     a.imm(RAX, 0)
     a.call_to(of_cell)
@@ -450,6 +487,38 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     a.jcc(CC_E, out)
     a.add64_mi(pos, 1)
     a.jmp(out)
+    // a text: characters of one unit, those of two are for the library
+    a.bind(text)
+    a.cmp8_mi(mem(RDI, l.iter_text.to_i32()), 0)
+    a.jcc(CC_E, no)
+    if vm.jit.char_text == 0 { a.jmp(no) } else {
+        a.imul_i(RSI, RSI, l.str_size.to_i32())
+        a.add_m(RSI, mem(R15, l.v_strs))
+        a.load64(RCX, pos)
+        a.load32(RAX, mem(RSI, l.s_len.to_i32()))
+        a.cmp(RCX, RAX)
+        a.jcc(CC_AE, end)
+        text_units(mut a, l, vm.jit.flat, RDX, RSI)
+        a.load16(RDX, mem_x(RDX, RCX, 1, 0))
+        a.mov32(RAX, RDX)
+        a.and32_i(RAX, 0xF800)
+        a.cmp32_i(RAX, 0xD800)
+        a.jcc(CC_E, no)
+        let (known, there) = (a.label(), a.label())
+        a.cmp32_i(RDX, CHARS.to_i32())
+        a.jcc(CC_B, known)
+        a.mov32(RAX, RDX)
+        a.call_to(vm.jit.char_text)
+        a.cmp32_i(RAX, -1)
+        a.jcc(CC_E, out)
+        a.jmp(there)
+        a.bind(known)
+        a.load32(RAX, mem_x(R15, RDX, 2, (WORDS_CHARS * 8).to_i32()))
+        a.bind(there)
+        a.or64_m(RAX, mem(R15, WORDS_CELL_STR * 8))
+        a.mov(RDX, RAX)
+        a.jmp(cell)
+    }
     // a map or a set: past the entries that were deleted
     a.bind(coll)
     a.load32(RSI, mem(RSI, l.map_slot.to_i32()))
@@ -467,6 +536,8 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     a.add_i(RCX, 1)
     a.jmp(next)
     a.bind(found)
+    a.cmp8_mi(kind, 2)
+    a.jcc(CC_E, both)
     a.cmp8_mi(mem(RDI, l.iter_src.to_i32()), 2)
     a.jcc(CC_NE, keys)
     a.cmp8_mi(kind, 1)
@@ -476,6 +547,46 @@ pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
     a.bind(keys)
     a.imm(RAX, 0)
     a.call_to(vm.jit.result)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.add_i(RCX, 1)
+    a.store64(pos, RCX)
+    a.jmp(out)
+    // an array of the key and the value, or of the value twice, and the result with that
+    a.bind(both)
+    a.sub_i(RSP, 24)
+    a.store64(mem(RSP, 16), RCX)
+    pack_value(mut a, l, mem(RSP, 0), mem(RDX, 0))
+    a.cmp8_mi(mem(RDI, l.iter_src.to_i32()), 2)
+    let (twice, packed) = (a.label(), a.label())
+    a.jcc(CC_NE, twice)
+    a.sub_m(RDX, mem(RSI, l.m_keys.to_i32()))
+    a.add_m(RDX, mem(RSI, l.m_vals.to_i32()))
+    pack_value(mut a, l, mem(RSP, 8), mem(RDX, 0))
+    a.jmp(packed)
+    a.bind(twice)
+    a.load64(RAX, mem(RSP, 0))
+    a.store64(mem(RSP, 8), RAX)
+    a.bind(packed)
+    a.bind(pair)
+    a.imm(RAX, -1)
+    if vm.jit.list != 0 {
+        a.imm(RAX, 0)
+        a.imm(RCX, 2)
+        a.mov(RDX, RSP)
+        a.call_to(vm.jit.list)
+    }
+    a.load64(RCX, mem(RSP, 16))
+    a.add_i(RSP, 24)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.store32_i(mem(RDX, l.o_count.to_i32()), 0)
+    a.load64(RSI, mem(R15, WORDS_RX_ARRAY * 8))
+    a.store32(mem(RDX, l.o_proto.to_i32()), RSI)
+    a.mov32(RDX, RAX)
+    a.or64_m(RDX, mem(R15, WORDS_CELL_OBJ * 8))
+    a.imm(RAX, 0)
+    a.call_to(of_cell)
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, out)
     a.add_i(RCX, 1)

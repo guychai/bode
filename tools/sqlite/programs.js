@@ -181,6 +181,108 @@ const kinds = {
     for (const [sql, it] of its) { try { let k = 0; for (const r of it) k++; s.note('rest ' + sql, k); } catch (e) { s.note('rest', e.message); } }
     s.whole(db); for (const t of 'tuw') ask(`SELECT * FROM ${t} ORDER BY a, b`); db.close(); s.clean();
   },
-};
 
-for (const seed of seeds) { lines.length = 0; kinds[kind](+seed); console.log(`== ${seed}\n${lines.join('\n')}`); }
+  // changes of the schema: tables of modules with their own tables beside them, roots that auto_vacuum moves, renames. The whole schema and all contents are compared after each
+  schemas(seed) {
+    const s = setup(seed), { rnd, file, other } = s, at = rnd(3) ? file : ':memory:', of = (l) => l[rnd(l.length)]; let db, tx = false, n = 0;
+    const way = () => of(['', ' ON CONFLICT REPLACE', ' ON CONFLICT REPLACE', ' ON CONFLICT IGNORE', ' ON CONFLICT FAIL']);
+    const run = (sql) => s.go(db, sql), start = () => { db = new DatabaseSync(at); run(`PRAGMA synchronous=0; ATTACH '${other}' AS o; PRAGMA o.synchronous=0; PRAGMA foreign_keys=${rnd(2)}; PRAGMA cache_size=${of([10, -2000])}`); };
+    db = new DatabaseSync(at); run(`PRAGMA page_size=${512 << rnd(3)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${of(['WAL', 'DELETE', 'MEMORY'])}`); db.close(); start();
+    const names = (type) => { try { return db.prepare(`SELECT name, 'main' d, sql FROM main.sqlite_schema WHERE type = ? UNION ALL SELECT name, 'temp', sql FROM temp.sqlite_schema WHERE type = ? UNION ALL SELECT name, 'o', sql FROM o.sqlite_schema WHERE type = ? ORDER BY 2, 1`).all(type, type, type); } catch { return []; } };
+    const shadow = /_(data|idx|content|docsize|config|segments|segdir|stat|node|rowid|parent)$/, tables = () => names('table').filter((t) => !shadow.test(t.name) && !t.name.startsWith('sqlite_')), virtual = (t) => /^CREATE VIRTUAL/.test(t.sql);
+    const id = (t) => `"${t.name}"`, q = (t) => `${t.d}.${id(t)}`, any = (l) => (l.length ? of(l) : { name: 'none', d: 'main', sql: '' }), cols = (t) => { try { return db.prepare(`PRAGMA ${t.d}.table_info(${id(t)})`).all().map((c) => c.name); } catch { return []; } };
+    const look = () => {
+      for (const d of ['main', 'temp', 'o']) s.say(db, `SELECT type, name, tbl_name, sql FROM ${d}.sqlite_schema ORDER BY type, name`);
+      for (const t of [...tables(), ...names('view')]) { let r; try { r = db.prepare(`SELECT * FROM ${q(t)}`).all().map((o) => JSON.stringify(Object.values(o).map(val))).sort(); } catch (e) { r = e.message; } s.note(q(t), r); if (/fts/.test(t.sql)) s.say(db, `SELECT rowid FROM ${q(t)} WHERE ${t.name} MATCH 'w3'`); }
+      s.whole(db);
+    };
+    const fill = (t, m) => { const c = cols(t).length || 1; run(`${numbers(rnd(50), m)} INSERT ${of(['', '', '', 'OR IGNORE', 'OR REPLACE', 'OR FAIL'])} INTO ${q(t)} SELECT ${/rtree/.test(t.sql) ? ['i', ...Array.from({ length: c - 1 }, (_, k) => `i + ${k}`)].join() : Array.from({ length: c }, (_, k) => of(['i', `'w' || (i % ${3 + k})`, `'w3 v' || i`, "hex(zeroblob(i * 5))"])).join()} FROM n`); };
+    // (a trigger in temp names no table: a rename in another database changes such a name in SQLite, whichever table it means)
+    const make = () => {
+      const d = of(['main', 'main', 'main', 'o', 'temp']), name = `t${n++ % 12}`, t = any(tables());
+      switch (rnd(12)) {
+        case 0: run(`CREATE TABLE ${d}.${name}(a INTEGER PRIMARY KEY${way()} AUTOINCREMENT, b UNIQUE${way()}, c${rnd(3) ? ` UNIQUE${way()}` : ''})`); break;
+        case 1: run(`CREATE TABLE ${d}.${name}(a, b, c, PRIMARY KEY(b, a)${way()}, UNIQUE(c, a)${way()}) WITHOUT ROWID`); break;
+        case 2: run(`CREATE TABLE ${d}.${name} AS SELECT * FROM ${q(t)}`); break;
+        case 3: run(`CREATE TABLE ${d}.${name}(a INTEGER PRIMARY KEY, b REFERENCES ${id(t)}, c DEFAULT 'w3', g AS (a * 2))`); break;
+        case 4: case 5: run(`CREATE VIRTUAL TABLE ${d}.${name} USING fts5(a, b${of(['', ", prefix='2'", ", content=''", ', tokenize=porter', ", detail=none", ', columnsize=0'])})`); break;
+        case 6: run(`CREATE VIRTUAL TABLE ${d}.${name} USING fts${of([3, 4])}(a, b)`); break;
+        case 7: run(`CREATE VIRTUAL TABLE ${d}.${name} USING rtree(id, x0, x1${of(['', ', y0, y1', ', +more'])})`); break;
+        case 8: run(`CREATE VIEW ${d}.v${rnd(5)} AS SELECT * FROM ${rnd(2) ? q(t) : id(t)}`); return;
+        case 9: { const u = any(tables()), c = cols(u); run(`CREATE TRIGGER ${t.d}.r${rnd(6)} AFTER ${of(['INSERT', 'DELETE', 'UPDATE'])} ON ${id(t)} BEGIN ${t.d === 'temp' ? 'SELECT 1' : `INSERT INTO ${id(u)}(${c[c.length - 1]}) VALUES ('w3')`}; END`); return; }
+        default: { const c = cols(t); if (c.length) run(`CREATE ${of(['', '', 'UNIQUE '])}INDEX ${t.d}.i${rnd(9)} ON ${id(t)}(${of([c[c.length - 1], c.join(), `${c[0]} DESC`, `length(${c[c.length - 1]})`])})${rnd(4) ? '' : ` WHERE ${c[0]} > 5`}`); return; }
+      }
+      fill({ name, d, sql: names('table').find((x) => x.name === name && x.d === d)?.sql ?? '' }, 1 + rnd(60));
+    };
+    for (let i = 4 + rnd(6); i > 0; i--) make();
+    look();
+    for (let i = 14 + rnd(16); i > 0; i--) {
+      const t = rnd(3) ? any(tables()) : any(tables().filter(virtual)), c = cols(t);
+      switch (rnd(18)) {
+        case 0: case 1: case 2: run(`DROP TABLE ${q(t)}`); break;
+        case 3: { const type = of(['view', 'index', 'trigger', 'index']), x = any(names(type).filter((x) => x.sql)); run(`DROP ${type} ${q(x)}`); break; }
+        case 4: case 5: run(`ALTER TABLE ${q(t)} RENAME TO ${rnd(3) ? `t${n++ % 12}` : `"n ${n++}"`}`); break;
+        case 6: if (c.length) run(`ALTER TABLE ${q(t)} RENAME COLUMN "${of(c)}" TO c${n++}`); break;
+        case 7: if (c.length) run(`ALTER TABLE ${q(t)} DROP COLUMN "${of(c)}"`); break;
+        case 8: run(`ALTER TABLE ${q(t)} ADD COLUMN c${n++} DEFAULT ${of(['5', "'w3'", 'NULL'])}`); break;
+        case 9: case 10: run(`${rnd(3) ? '' : `PRAGMA auto_vacuum=${rnd(3)}; `}VACUUM${rnd(4) ? '' : ' o'}`); break;
+        case 11: if (!tx) { run('BEGIN'); tx = true; } else { run(of(['COMMIT', 'ROLLBACK'])); tx = false; } break;
+        case 12: run(`SAVEPOINT x; DROP TABLE ${q(t)}; ${rnd(2) ? 'CREATE TABLE sx(a UNIQUE); ' : ''}ROLLBACK TO x; RELEASE x`); break;
+        case 13: run(of(['REINDEX', 'ANALYZE', 'PRAGMA incremental_vacuum', 'PRAGMA o.incremental_vacuum'])); break;
+        case 14: run(`DELETE FROM ${q(t)}${rnd(2) ? ' WHERE rowid % 2 = 0' : ''}`); break;
+        case 15: if (!tx && at !== ':memory:') { db.close(); start(); } break;
+        case 16: fill(t, 1 + rnd(80)); break;
+        default: make();
+      }
+      if (!db.isTransaction) tx = false;
+      look();
+    }
+    db.close(); s.clean();
+  },
+  // columns that are added, renamed and dropped while rows from before are shorter than the table, in files with small pages; a copy of the file after each step, for the other program
+  alters(seed) {
+    const s = setup(seed), { rnd, file } = s, of = (l) => l[rnd(l.length)], keep = `${dir}/files`; fs.mkdirSync(keep, { recursive: true });
+    let n = 0, step = 0; const db = new DatabaseSync(file), run = (sql) => s.go(db, sql);
+    run(`PRAGMA page_size=${512 << rnd(3)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA encoding='${of(['UTF-8', 'UTF-8', 'UTF-16le'])}'; PRAGMA synchronous=0; PRAGMA foreign_keys=${rnd(2)}`);
+    const value = () => of(['NULL', 'NULL', "'w'", "'0" + rnd(9) + "'", "''", `${rnd(1000)}`, `-${1 + rnd(9)}`, '-1.5', '2.0', '1e3', "x'00ff'", 'word', 'true', '0x1f', '900719925474099', `'${'long '.repeat(1 + rnd(120))}'`]), type = () => of(['', '', ' INT', ' REAL', ' TEXT', ' BLOB', ' NUMERIC']);
+    const flat = rnd(4) === 0, strict = !flat && rnd(6) === 0, one = strict ? ' ANY' : '';
+    run(`CREATE TABLE t(${flat ? `${rnd(2) ? 'x, ' : ''}k PRIMARY KEY${rnd(2) ? ', y' : ''}) WITHOUT ROWID` : `${of([`x${one}`, `x${one}`, `x${one}, y${one}`, `id INTEGER PRIMARY KEY, x${one}`, `x${one}, g${one} AS (length(x))`, `x${one}, g${one} AS (x || 'g') STORED`, `x${one} UNIQUE, y${one}`])})${strict ? ' STRICT' : ''}`}`);
+    run("CREATE TABLE log(a, b); CREATE TABLE u(p, q)");
+    const cols = () => db.prepare('PRAGMA table_xinfo(t)').all(), names = (all) => cols().filter((c) => all || c.hidden === 0).map((c) => `"${c.name}"`);
+    const fill = (m) => { const c = names(); run(`${numbers(1 + rnd(500), m)} INSERT ${of(['', 'OR REPLACE', 'OR IGNORE'])} INTO t(${c.join()}) SELECT ${c.map((c) => (c === '"id"' ? 'NULL' : c === '"k"' ? 'i * 7919 % 1009' : of(['i', 'i', "'v' || i", 'NULL', 'i * 0.5']))).join()} FROM n`); };
+    fill(1 + rnd(of([4, 60])));
+    for (let i = 12 + rnd(12); i > 0; i--) {
+      const c = names(true), any = of(c), set = of(names());
+      switch (rnd(22)) {
+        case 0: case 1: case 2: case 3: case 4: run(`ALTER TABLE t ADD COLUMN c${n++}${strict ? of([' ANY', ' INT', ' TEXT', ' REAL']) : type()}${of(['', '', ' NOT NULL'])} DEFAULT ${value()}`); break;
+        case 5: run(`ALTER TABLE t ADD COLUMN c${n++}${one}${rnd(2) ? '' : ` AS (${any} || 'c')`}`); break;
+        case 6: case 7: case 8: case 9: case 10: run(`ALTER TABLE t DROP COLUMN ${of([c[0], c[0], any])}`); break;
+        case 11: run(`ALTER TABLE t RENAME COLUMN ${any} TO ${of([`c${n++}`, 'x', 'y'])}`); break;
+        case 12: fill(1 + rnd(30)); break;
+        case 13: run(`UPDATE t SET ${set} = ${of([any, 'NULL', '5', "'new'"])} WHERE ${flat ? '"k"' : 'rowid'} % 3 = ${rnd(3)}`); break;
+        case 14: run(`DELETE FROM t WHERE ${flat ? '"k"' : 'rowid'} % 4 = ${rnd(4)}`); break;
+        case 15: run(rnd(2) ? `CREATE INDEX i${rnd(3)} ON t(${any}, ${of(c)})` : `DROP INDEX IF EXISTS i${rnd(3)}`); break;
+        case 16: run(`BEGIN; ALTER TABLE t ADD COLUMN z${one} DEFAULT ${value()}; ALTER TABLE t DROP COLUMN ${any}; ${of(['ROLLBACK', 'COMMIT', "SAVEPOINT p; ALTER TABLE t DROP COLUMN z; ROLLBACK TO p; COMMIT"])}`); if (db.isTransaction) run('ROLLBACK'); break;
+        case 17: run(`DELETE FROM u; INSERT INTO u SELECT ${any}, ${of(c)} FROM t; ${of(['REINDEX', 'ANALYZE', 'SELECT 1'])}`); break;
+        case 18: run('VACUUM'); break;
+        case 19: run(rnd(2) ? `DROP TRIGGER IF EXISTS r; CREATE TRIGGER r AFTER ${of(['UPDATE', 'DELETE'])} ON t BEGIN INSERT INTO log VALUES (old.${any}, old.${of(c)}); END` : 'DROP TRIGGER IF EXISTS r'); break;
+        // (without rowids SQLite can change the rows in the order of an index, and the changes are in another order then: there only the bytes are compared, not where they are)
+        case 20: { const g = db.createSession({ table: 't' }); run(`UPDATE t SET ${set} = 'session'`); run(`DELETE FROM t WHERE ${any} IS NULL`); let r; try { const b = Buffer.from(g.changeset()); r = (flat ? b.sort() : b).toString('hex'); } catch (e) { r = e.message; } s.note('changeset', r); try { g.close(); } catch { /* */ } break; }
+        default: run(`CREATE TABLE copy AS SELECT * FROM t; ${of(['DROP TABLE copy', `DROP TABLE t; ALTER TABLE copy RENAME TO t`])}`);
+      }
+      for (const name of ['t', 'log', 'u']) s.say(db, `SELECT * FROM ${name}`); s.whole(db);
+      const to = `${seed}-${String(step++).padStart(3, '0')}.db`; fs.copyFileSync(file, `${keep}/${to}`); lines.push(`file ${to}`);
+    }
+    db.close(); s.clean();
+  },
+};
+/** What is in the copies that `alters` left in the folder of a program: said by Node of both. */
+function files() {
+  for (const f of fs.readdirSync(dir).sort()) {
+    const db = new DatabaseSync(`${dir}/${f}`, { readOnly: true }), ask = (sql) => { try { return JSON.stringify(db.prepare(sql).all().map((o) => Object.values(o).map((v) => (typeof v === 'bigint' ? `${v}n` : val(v))))); } catch (e) { return e.message; } };
+    const all = ask('SELECT type, name, sql FROM sqlite_schema ORDER BY 1, 2') + ['t', 'log', 'u'].map((t) => ask(`SELECT * FROM ${t}`)).join(), whole = ask('PRAGMA integrity_check'); db.close();
+    console.log(`${f} ${whole === '[["ok"]]' ? 'ok' : `DAMAGED ${whole.slice(0, 200)}`} ${sha(all)} ${all.slice(0, 200)}`);
+  }
+}
+
+if (kind === 'files') files(); else for (const seed of seeds) { lines.length = 0; kinds[kind](+seed); console.log(`== ${seed}\n${lines.join('\n')}`); }

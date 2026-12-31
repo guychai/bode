@@ -27,7 +27,7 @@ fn Gen.simple_statement(mut g: Gen, st: Stmt) -> bool needs { Sys } fails { SqlE
     match st {
         .Begin(how) => {
             let _ = g.auth(AUTH_TRANSACTION, .Some("BEGIN"), .None, .None)?
-            if how != 0 { for d in 0..g.c.dbs.len() { let ro = g.c.dbs[d].read_only || g.c.bts[g.c.dbs[d].bt].readonly; g.op(.Transaction, d.to_i32(), if ro { 0 } else { how.to_i32() }, 0) } }
+            if how != 0 { for d in 0..g.c.dbs.len() { let ro = g.c.dbs[d].read_only || g.c.bts[g.c.dbs[d].bt].readonly || g.c.bts[g.c.dbs[d].bt].newer; g.op(.Transaction, d.to_i32(), if ro { 0 } else { how.to_i32() }, 0) } }
             g.op(.AutoCommit, 0, 0, 0)
             ()
         },
@@ -42,6 +42,8 @@ fn Gen.simple_statement(mut g: Gen, st: Stmt) -> bool needs { Sys } fails { SqlE
         },
         .Attach { file, name, key } => g.attach(file, name, key)?,
         .Detach(e) => g.detach(e)?,
+        // a setting can be made before anyone has looked into the file, and whatever is in it
+        .Pragma { db, name, value, how } => { if !pragma_alone(lower_name(g.a.text(name))) { return false }; g.pragma(db, name, value, how)? },
         _ => return false,
     }
     true
@@ -82,9 +84,11 @@ fn Gen.check_name(g: Gen, name: str) fails { SqlErr } {
     if g.c.flag(CF_DEFENSIVE) { for d in g.c.dbs { if d.is_shadow(name) { fail logic_err("object name reserved for internal use: $name") } } }
 }
 /// A name as it was written, for messages that quote the statement.
-fn Gen.raw_name(g: Gen, s: u32, at: i32) -> str {
-    let z: [u8] = g.sql
-    if at < 0 || at.to_u64() >= z.len() { return g.a.text(s) }
+fn Gen.raw_name(g: Gen, s: u32, at: i32) -> str { raw_name(g.sql, at, g.a.text(s)) }
+/// The name at `at` as it is written there, or `name` if that is not known.
+fn raw_name(sql: str, at: i32, name: str) -> str {
+    let z: [u8] = sql
+    if at < 0 || at.to_u64() >= z.len() { return name.clone() }
     let t = next_token(z, at.to_u64())
     lossy(z[t.s.to_u64()..t.e.to_u64()])
 }
@@ -304,6 +308,7 @@ fn Gen.create_index(mut g: Gen, s: CreateIndex) needs { Sys } fails { SqlErr } {
     g.schema_change(db)
     let root = g.reg()
     g.op(.CreateBtree, db.to_i32(), root, 2)
+    if g.c.dbs[d].format < 4 { ascending(mut x) }
     // the index has to be there for the code that fills it
     g.c.dbs[d].tabs[no.to_u64()].indexes.insert(0, x.clone()) ?? ()
     let f = try g.fill_index(r, 0, root)
@@ -542,6 +547,7 @@ fn Conn.schema_rows(mut c: Conn, d: u64) -> Vec<(i64, Vec<Val>)> needs { Sys } f
     while more {
         rec.clear()
         c.bts[i].data(mut cur, mut rec)?
+        if !record_sound(rec.view_of(), 5) { fail torn() }
         let row = unpack(rec.view_of(), c.dbs[d].enc)
         while row.len() < 5 { row.push(.Null) }
         let id = c.bts[i].rowid(mut cur)?
@@ -591,7 +597,7 @@ fn Conn.schema_step(mut c: Conn, mut v: Vdbe, o: Ins) needs { Sys } fails { SqlE
             let row: Vec<Val> = [text_val(k.a), text_val(k.b), text_val(k.c), .Int(root), if k.d == "" { .Null } else { text_val(k.d) }]
             let id = c.next_rowid(d, 1)?
             c.put_row(d, 1, id, row)?
-            if k.d != "" { c.define(d, k.b, root.to_u32(), k.d)? }
+            if k.d != "" { c.define(d, k.b, root.to_u32(), k.d, "", "")? }
             else {
                 match c.dbs[d].index(k.b) { .Some((t, i)) => c.dbs[d].tabs[t.to_u64()].indexes[i.to_u64()].root = root.to_u32(), .None => fail plain_err(CORRUPT) }
             }
@@ -641,7 +647,7 @@ fn Conn.table_rows(mut c: Conn, d: u64, root: u32) -> Vec<(i64, Vec<Val>)> needs
     let cur = Cursor { root }
     let more = c.bts[i].first(mut cur)?
     let rec: Vec<u8> = []
-    while more { rec.clear(); c.bts[i].data(mut cur, mut rec)?; let row = unpack(rec.view_of(), c.dbs[d].enc); let id = c.bts[i].rowid(mut cur)?; out.push((id, move row)); more = c.bts[i].next(mut cur)? }
+    while more { rec.clear(); c.bts[i].data(mut cur, mut rec)?; if !record_sound(rec.view_of(), 1000000) { fail torn() }; let row = unpack(rec.view_of(), c.dbs[d].enc); let id = c.bts[i].rowid(mut cur)?; out.push((id, move row)); more = c.bts[i].next(mut cur)? }
     out
 }
 /// Deletes what ANALYZE has found out about a table or an index.
@@ -649,6 +655,12 @@ fn Conn.forget_stats(mut c: Conn, d: u64, name: str, index: bool) needs { Sys } 
     for s in ["sqlite_stat1", "sqlite_stat4"] {
         let t = c.dbs[d].table(s)
         if t < 0 { continue }
+        if c.recording {
+            let total = c.total_changes
+            let _ = c.sql("DELETE FROM ${full_name(c.dbs[d].name, s)} WHERE ${if index { "idx" } else { "tbl" }}=?", [text_val(name)])?
+            c.total_changes = total
+            continue
+        }
         let root = c.dbs[d].tabs[t.to_u64()].root
         for (id, row) in c.table_rows(d, root)? { let k = if index { 1u64 } else { 0 }; if row.len() > k && row[k].to_text() == name { c.del_row(d, root, id)? } }
     }
@@ -670,7 +682,12 @@ fn Gen.explained(mut g: Gen) {
             rows.push([.Int(i.to_i64()), text_val(op_name(o.op)), .Int(o.p1.to_i64()), .Int(o.p2.to_i64()), .Int(o.p3.to_i64()), g.p4_text(o), .Int(o.p5.to_i64()), .Null])
         }
     }
-    let q = Prog { gen: g.p.gen, enc: g.p.enc, explain: g.p.explain, is_select: true, vars: g.p.vars.clone() }
+    let q = Prog.begun()
+    q.gen = g.p.gen
+    q.enc = g.p.enc
+    q.explain = g.p.explain
+    q.is_select = true
+    q.vars = g.p.vars.clone()
     let n = names.len().to_i32()
     for m in names { q.out.push(ColInfo { name: m.clone() }) }
     q.ops.push(Ins { op: .Noop })

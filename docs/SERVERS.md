@@ -1,5 +1,7 @@
 # Where the time of a request goes
 
+How things stand is in the last section, "What a connection costs"; before it, in the order of time, what was found and changed.
+
 Taken on 2026-12-27 at the head of `feat/speed4`, before phase 5 of the work on speed. Three servers, 16 connections that stay open, a request at a time on each: `hello` (`res.end('hello world')`), `express` (JSON in and out) and
 `proxy` (undici in front of another server). The profiles were taken on a machine that was busy with other work, and scaled to the CPU time measured when it was quiet: shares count, not the last digit.
 
@@ -41,50 +43,6 @@ Both numbers were right, for different things. Share of the time outside the ker
 | Together | 42 % | 32 % | 26 % |
 
 What a new layout of objects can gain is the first line and a part of the third: at most 20 to 25 µs of the 110 of Express. The rest is looked for here.
-
-## By module
-
-The library with all it calls, in µs; beside it Node's functions of the same purpose, whose parser, collector and other native work are not in it (4 µs in each).
-
-| hello | bode | Node |
-|---|---|---|
-| Parser (`internal/http_parser`): 2.8 for the native scanner in three calls, 1.1 for the collector that it sets off | 6.4 | in "native" |
-| `_http_*` | 6.3 | 0.9 |
-| Streams | 1.8 | 0.8 |
-| Ticks, timers, hooks, the loop | 2.4 | 0.7 |
-| Events | 1.1 | 0.5 |
-| `net` and the handle under it | 1.4 | 0.1 |
-
-| express | bode | Node |
-|---|---|---|
-| Parser | 7.5 | in "native" |
-| `_http_*` | 17.1 | 3.5 |
-| Streams | 4.7 | 2.2 |
-| Ticks, timers, hooks, the loop | 6.5 | 0.8 |
-| Events | 2.6 | 0.6 |
-| `net` and the handle | 3.5 | 0.1 |
-| `Buffer`, `StringDecoder`, `crypto.Hash` | 8.2 | 1.6 |
-| Express, router, body-parser and the 14 packages they use | 40 | 9.5 |
-
-| proxy | bode | Node |
-|---|---|---|
-| undici | 24 | 5.8 |
-| Parser | 5.3 | in "native" |
-| `_http_*` | 12.5 | 2.8 |
-| Streams | 12.6 | 3.5 |
-| Ticks, timers, hooks, the loop | 13 | 1.6 |
-| Events | 9.3 | 1.4 |
-| `net` and the handle | 5.3 | 0.5 |
-| `Buffer` | 7.8 | 1.3 |
-
-There is no single cause. The largest that belong together:
-
-1. **The parser**: three calls into the scanner, each of which copies its registers, and eight strings a request that are mostly the same as in the request before.
-2. **Texts compared by their characters** (`switch` over a name that was just made lower case; the search for a header): 3.8 µs of Express.
-3. **Buffers**: `new FastBuffer(…)` goes through the interpreter, also for a piece of another buffer.
-4. **Small native functions**: each costs about 50 ns to reach. `hrtime`, `Buffer.byteLength`, `Reflect.apply`, `String.prototype.trim`, `in` and `delete`, `Number()`.
-5. **Properties that machine code finds nowhere**, as Express gives each request another prototype.
-6. **Layers**: ten calls between the loop and `onHeadersComplete`.
 
 # After the work of phase 5
 
@@ -301,19 +259,6 @@ A profile of `proxy` by address (`perf` with the clock of the kernel): kernel 35
 properties at places where many shapes come by is the largest part, some 7 %; Node's profile has the same at its top (`LoadIC_Megamorphic`). `hello`: kernel 52 %, functions 22 %, natives 16 %, shared 7 %. So nothing single is left here
 that would change much.
 
-http2, WebSocket and `fetch`, on a busy machine, in µs of processor time with Node on the other side:
-
-| | bode | Node |
-|---|---|---|
-| http2 server: a small answer / 100 KB | 20 / 140 | 25 / 105 |
-| http2 client: the same | 32 / 175 | 36 / 132 |
-| `fetch`: small / JSON / 100 KB / with a body to send | 86 / 152 / 179 / 133 | 169 / 189 / 578 / 248 |
-| `http.get` | 64 | 45 |
-| `WebSocket` client: small / 100 KB / deflate | 21 / 156 / 23 | 19 / 240 / 26 |
-| `ws` from npm as the server: the same | 26 / 142 / 87 | 22 / 94 / 67 |
-
-They take about half of Node's memory. http2 copies the bytes of an answer twice on their way, which Node does not; `ws` takes the mask off in a loop in JavaScript.
-
 # What a request consists of
 
 Counted on 2026-12-30, before any change. System calls for each request, bode / Node, connections that stay open:
@@ -357,9 +302,73 @@ And all together, µs of processor time, the least of 14 rounds, three passes (r
 | Express | 57.3 | 49.3 | 42.4 | 1.35 | 1.16 |
 | Fastify | 29.0 | 24.6 | 15.6 | 1.86 | 1.58 |
 
-An http2 answer of 100 KB costs the server 176 µs, Node 128; the client 172 and 212. Of the 176 the kernel has 66, machine code 53, and all of libc, copying included, 18: a copy less would save some 4 %. Flow control makes 2.5 rounds
-of the event loop of each such answer, in Node too, and each round is what costs more here.
-
 A server of WebSockets with compression has two streams of zlib for each. Making one more looked through all others for a free number: 5 µs with few, 250 µs with 40,000 open; now it takes the last number that was given back. A pair took 254 KB
 after one short message, as the window and the chains were made at full length; they grow with what comes, and it takes 126 KB (Node 57 to 86, without garbage). The tables of the fixed codes, which short messages have, were built for
 each block, and are constants now: a block of one letter is read in 1.3 µs, which were 4.3.
+
+# What a connection costs
+
+Taken on 2026-12-31 on GitHub's machines (run 52924428179), processor time in µs, the least of 5 to 9 rounds in turns. "Before" is the same version of bode without what is told below, measured twice in each run, of which the
+lower is shown: two passes differ by up to 10 %, and by more for a single stream of HTTP/2.
+
+Requests, by `tools/bench/servers.mjs`, where nothing was changed this time (EPYC 9V74 / Xeon 8573C):
+
+| | bode | Node | bode / Node |
+|---|---|---|---|
+| `hello` | 14.1 / 13.6 | 10.9 / 10.1 | 1.3 |
+| `head` | 16.6 / 16.6 | 14.3 / 14.7 | 1.15 |
+| `json` | 22.2 / 23.3 | 20.1 / 21.6 | 1.1 |
+| `parts` | 16.2 / 16.9 | 14.4 / 15.1 | 1.1 |
+| `page` | 30.4 / 26.4 | 26.1 / 24.9 | 1.1 |
+| `file` | 165 / 169 | 162 / 173 | 1.0 |
+| `proxy` | 77.5 / 70.8 | 59.0 / 49.9 | 1.35 |
+| `fetch` | 97 / 101 | 131 / 133 | 0.75 |
+| Express | 42.9 / 35.3 | 37.7 / 32.3 | 1.1 |
+| Fastify | 21.1 / 21.0 | 15.4 / 15.7 | 1.35 |
+| memory at the end, MB | 153 / 158 | 230 / 278 | 0.6 |
+
+Connections, by `tools/bench/connections.mjs`, before / now / Node, with Node at the other end. Handshakes are of TLS 1.3 with new connections:
+
+| | server, EPYC 9V45 | server, EPYC 9V74 | client, EPYC 9V45 |
+|---|---|---|---|
+| handshake, P-256 certificate, X25519 | 431 / 409 / 300 | 610 / 593 / 460 | 621 / 597 / 834 |
+| the same with ML-KEM, the usual group | 473 / 429 / 325 | 710 / 642 / 469 | 715 / 670 / 819 |
+| RSA certificate of 2048 bits, X25519 | 818 / 675 / 466 | 1,258 / 970 / 711 | 610 / 595 / 828 |
+| the same with ML-KEM | 902 / 701 / 547 | 1,356 / 1,011 / 734 | 698 / 657 / 922 |
+| resumed | 317 / 311 / 253 | 469 / 461 / 344 | 396 / 380 / 516 |
+| https, 1 KB | 20.2 / 19.6 / 19.4 | 34.9 / 34.8 / 28.3 | 42.9 / 33.1 / 23.7 |
+| https, 100 KB | 79 / 66 / 45 | 111 / 100 / 77 | 123 / 95 / 85 |
+| WebSocket (`ws`), small / 1 KB, now only | 9.4 / 10.4, Node 8.7 / 9.0 | 11.5 / 13.7, Node 10.1 / 11.2 | 10.0 / 11.6, Node 8.8 / 9.4 |
+| the same with compression | 79 / 74, Node 62 / 62 | 129 / 129, Node 84 / 87 | 82 / 82, Node 64 / 62 |
+
+HTTP/2 on an EPYC 7763, which is older and without 52-bit multiplication, before / now / Node:
+
+| | server, plain | server, TLS | client, plain | client, TLS |
+|---|---|---|---|---|
+| 100 bytes, 1 stream | 145 / 156 / 132 | 146 / 159 / 133 | 124 / 130 / 128 | 134 / 146 / 158 |
+| 10 streams | 45 / 44 / 35 | 38 / 37 / 32 | 41 / 41 / 30 | 39 / 38 / 32 |
+| 100 streams | 28 / 30 / 19 | 26 / 26 / 25 | 33 / 33 / 18 | 28 / 28 / 22 |
+| 100 KB, 1 stream | 240 / 286 / 185 | 330 / 318 / 274 | 249 / 276 / 275 | 360 / 350 / 301 |
+| 10 streams | 198 / 208 / 152 | 285 / 300 / 238 | 206 / 206 / 192 | 328 / 331 / 264 |
+| 100 streams | 221 / 237 / 166 | 304 / 311 / 240 | 205 / 206 / 252 | 328 / 312 / 297 |
+
+What is sure of it: the handshakes and https. For HTTP/2 these differences are noise; what was changed there was measured alone, see below.
+
+What was changed, and what it brings alone:
+
+- **Signing with RSA**: 682 µs are 380 (Node 240) where the processor multiplies numbers of 52 bits (AVX512-IFMA). Other processors stay as they were (EPYC Milan: 867, Node 812). Both primes of
+  the key are worked on at once, since each step of a product waits for the one before; one after the other it was 510. Of what is left the powers are the most; then the numbers that hide what is signed, which are made
+  new for each signature. OpenSSL keeps and squares them, which would save some 5 % of a handshake and hold secrets for longer.
+- **ML-KEM**: 46 µs to close are 31, 55 to open are 35 (Node 22 and 31), by sixteen numbers of 16 bits at a time. A third of the rest is Keccak.
+- **AES-GCM** takes sixteen blocks at a time where the processor does (VAES, VPCLMULQDQ): 16 KB in 10.9 µs instead of 14.0 (Node 9.3).
+- **Handshakes**: the hash of what was said runs along instead of beginning anew each time, messages are put together with one copy, and lines for a key log are made only if somebody listens.
+- **Memory of sealed records and of the output of HTTP/2** is given back as soon as the system has it, instead of at the next collection: 5 %
+  of an answer of 100 KB over HTTP/2, in 35 of 36 comparisons on three machines (run 52926363069).
+- **`https.Agent`** remembers the name of the connection that it worked out last, which each request asks for three times.
+
+What was looked at and left:
+
+- **P-256**: signing takes 36 µs, Node 23, or 3 % of a handshake: formulas without exceptions, which take the same steps for all numbers, and an inversion.
+- **Small answers over HTTP/2** make the same system calls, bytes and frames as in Node. The time is spread over streams, events and frames, without a single cause.
+- **Large answers over HTTP/2** are copied once into frames, and once more when they are sealed.
+- **WebSockets with compression**: steps of zlib's streams, which work in other threads and are waited for.
