@@ -1229,7 +1229,8 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   the same results. `Intl.DateTimeFormat` in Node.js uses ICU's own astronomy for Chinese and Korean dates, which gives
   other days than its Temporal for some dates, mostly far away; here both use Temporal's, as test262 wants.
 - **Strings:** V8 takes text after the brackets of a month and day or a year and month (`0127[UTC]x`), and refuses times
-  with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
+  with an offset that begin like a month (`0809+05`). It takes any last character in the name of a zone, where only the zone of the text is not needed (`[Asia/Calcutta ]`, `[A/]`), a digit after its `/`,
+  and refuses notes whose key or value has a single character (`[x=yy]`). A duration may have a part twice there (`P1Y2M3M`). We follow the standard. Error messages are V8's, also for the texts that only bode refuses.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
 `lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`, of which only those that changed are compiled again.
@@ -2089,6 +2090,8 @@ bits in a floating point register; `store_cell` writes one, `unpack_value` and `
 
 **One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
 (typed arrays, `DataView`, messages, addons, `node:ffi`, WebAssembly) and through `Jc.one_nan` in machine code. A new source of doubles has to do the same: without it a program can make up references.
+So the bytes of a NaN that a program writes into a buffer and reads as something else can differ from Node's, where they depend on how the NaN was made: `undefined` as a number has a sign there, `0 / 0` in a
+constant has none, `5 % 0` has one again. The standard leaves them open; `tools/apifuzz.mjs` finds it now and then.
 
 **Values on the stack** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).
