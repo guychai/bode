@@ -17,3 +17,32 @@ const seq = (...r) => ({ [Symbol.iterator]() { let i = 0; return { next() { retu
     try { await g(); console.log('fine'); } catch (e) { console.log(String(g), e.message); }
   }
 })();
+// the default of an array pattern, which V8 names if the pattern is in another one, and where that is
+for (const s of [
+ "[[a] = f.y] = []", "[[a] = f.g()] = []", "[[] = u] = []", "[[a] = (-f)] = []", "[[a] = (f.y + 1)] = []", "[[a] = f.h.y] = []", "[[a] = id(3)] = []", "[[a] = new Date] = []", "[[a] = 5] = []", "[[a] = u] = [,]",
+ "[{ x: [a] = f.y }] = [{}]", "({ x: [a] = f.y } = {})", "({ x: [a] = u } = {})", "({ x: [a] = f.g() } = {})", "let [[c] = f.y] = []", "let { x: [c] = f.y } = {}", "let { x: [c] = u } = {}", "let [[c] = u] = []",
+ "let { x: { z: [c] = f.y } = {} } = {}", "for (const [[c] = f.y] of [[]]) ;", "for (let { x: [c] = f.y } of [{}]) ;", "for ([[a] = f.y] of [[]]) ;", "[[a] = f?.y] = []", "[[a] = id`x`] = []", "[[a] = f['y']] = []",
+ "[[a] = f[a]] = []", "[[a] = (f.y)] = []", "[[a] = (0, f.y)] = []", "[[a] = a = f.y] = []", "[[a] = null] = []", "[[a] = {}] = []", "[[a] = o] = []", "[[a] = () => 1] = []", "[[a] = f.y || f.y] = []", "[[a] = -id(1)] = []",
+ "[[a] = id(1) + 1] = []", "[[a] = f.y ? 1 : 2] = []", "[[a] = await_] = []", "[[a] = this] = []", "[[a] = true] = []", "[[a] = 'x' - 1] = []", "[[a] = f.g(1, 2)] = []", "[[a] = new f.g(1)] = []", "[[a] = new f.g] = []",
+ "[[a] = id(id)(1)] = []", "[[a], b] = [f.y]", "[[a]] = [f.y]", "[[[a] = f.y] = []] = []", "[...[a, [b] = f.y]] = []", "[a, [b] = f.y] = [1]", "(([[c] = f.y]) => 1)([])", "(({ x: [c] = f.y }) => 1)({})", "(([c] = f.y) => 1)()",
+ "(function ([c] = f.y) {})()", "(function ([[c] = f.y]) {})([])", "(([c] = f.g()) => 1)()", "var [[c] = f.y] = []", "const [[c] = f.y] = []", "[[a] = f.y, b] = [undefined, 2]", "[{ a } = f.y] = []", "[{ a } = u] = []",
+ "[{ a } = f.g()] = []", "({ x: { a } = f.y } = {})", "let [{ c } = f.y] = []", "[[a] = f.y] = [null]", "[[a] = f.y] = [5]", "[[a] = 'ab'] = [7]", "u[[[a] = f.y]]", "x = [[a] = f.y]", "id([[a] = f.y])", "({ x: [a] = f.y })",
+ "x = { x: [[a] = f.y] }", "[[a] = f.y, b] = [[a] = f.y]", "[[a] = u += 1] = []", "[[a] = u++] = []", "[[a] = !u] = []", "[[a] = typeof u] = []", "[[a] = void u] = []", "[[a] = +u] = []", "[[a] = ~u] = []", "[[a] = u ?? u] = []",
+ "[[a] = `x${u}` * 1] = []", "[[a] = class {}] = []", "[[a] = function () {}] = []", "[[a] = /x/] = []", "[[a] = 1n] = []", "[[a] = f[0]] = []", "[[a] = f[u]] = []", "[[a] = (f.g())] = []", "[[a] = (u, f.g())] = []",
+ "[[a] = (a, new Date)] = []", "[[a] = (u)] = []", "[[a] = ((u))] = []", "[[a] = -(1 + u)] = []", "[[a] = u == u] = []", "[[a] = u in {}] = []", "[[a] = eval('1')] = []", "[[a] = f.y = u] = []", "[[a] = [b] = []] = [1]",
+ "[[a] = delete f.y] = []", "for ([[a] = f.y] in { x: 1 }) ;", "for (const [[z] = f.y] in { '': 1 }) ;", "(([c] = id(1)) => 1)()", "(([c] = new Date) => 1)()", "(([c] = (f.g())) => 1)()", "(function([c] = f.g(1)) {})()",
+ "({ m([c] = f.g(1)) {} }).m()", "(([c] = f.y.z()) => 1)()", "(([c] = f.g() + 1) => 1)()", "(([c] = u, [d] = f.g()) => 1)([])", "(([c] = u) => 1)(2)", "(([c] = f.g()) => 1)(2)", "(({ c } = f.g()) => 1)()", "(([c] = id`x`) => 1)()",
+ "[[a] = this.x] = []", "let [z] = f.g()", "[a] = f.g()", "[a] = f.y", "[a] = [[b] = f.y]", "try { throw [] } catch ([[c] = f.y]) {}", "try { throw { x: 1 } } catch ({ x: [c] = f.y }) {}",
+]) {
+  try { (0, eval)(`"use strict"; (function (f, u, id) { let a, b, x; const y = () => 1;\n${s}\n})`).call({}, { y: undefined, g() {}, h: { y: 1 } }, undefined, (v) => v); console.log(s.padEnd(60), 'fine'); } catch (e) {
+    console.log(s.padEnd(60), e.message, /default|is not iterable/.test(e.message) && !/^(number|object|function|bigint)/.test(e.message) ? /<anonymous>:(\d+:\d+)\)/.exec(e.stack)?.[1] : '');
+  }
+}
+// a key of undefined is named, unless it is an object that V8 cannot name by its constructor
+class A {} class B { toString() { return 'zz'; } } class C { get [Symbol.toStringTag]() { return 'tag'; } }
+const things = { a: 'a', n: 1, half: 1.5, big: 1n, yes: true, nul: null, und: undefined, sym: Symbol('s'), obj: {}, arr: [], arr1: [1], A: new A, B: new B, C: new C, date: new Date(0), re: /a/, err: new Error('x'), map: new Map, bare: Object.create(null), prox: new Proxy({}, {}), prom: Promise.resolve(1),
+  str: new String('q'), num: new Number(1), own: { toString() { return 'x'; } }, tag: { [Symbol.toStringTag]: 'T' }, fn: function f() {}, cls: A, ta: new Uint8Array(1), args: (function () { return arguments; })(), buf: Buffer.from('a'), gen: (function* () {})() };
+for (const [name, k] of Object.entries(things)) for (const v of [undefined, null]) {
+  const texts = [() => v[k], () => { v[k] = 1; }, () => { v[k]++; }, () => { v[k] += 1; }, () => { v[k] ??= 1; }, () => v[k](), () => { [v[k]] = [1]; }].map((g) => { try { g(); return 'fine'; } catch (e) { return e.message.replace(/Cannot (read|set) properties of (undefined|null)/, '$1'); } });
+  console.log(name.padEnd(5), String(v).padEnd(10), texts.join(' | '));
+}

@@ -346,11 +346,18 @@ const run = (bin, texts, env, limit = 60000) => new Promise((done) => {
 });
 const MODES = [['always', { BODE_JIT: 'always' }], ['plain', {}], ['gc', { BODE_JIT: 'always', BODE_GC: 'always,7' }]];
 
-const entries = (line) => line.split(' ');
+/** What a line has seen, one by one (a value may have spaces in it). */
+const entries = (line) => line.split(/ (?=[^\s=]+=)/);
 /** What differs and stays, with the reason: V8's own mistakes, by the standard and by test262. See "Mistakes of V8 that bode does not make" in docs/ARCHITECTURE.md. */
 const STAYS = [
   // V8 looks at what a class extends after it has evaluated the keys of its members; the standard does so before
-  (a, b) => b.includes('Class extends value') && !a.includes('Class extends value'),
+  (a, b) => {
+    if (!b.includes('Class extends value')) return false;
+    const x = entries(a), y = entries(b).filter((e) => !e.startsWith('ended='));
+    let k = 0;
+    for (const e of x) if (e === y[k]) k++;
+    return !a.includes('Class extends value') || k === y.length;
+  },
   // V8 closes an iterator that failed itself (`next`, `done`, `value` or what they give) in `yield*` and `for await` of an async function and in Iterator.concat. By the standard only what goes
   // wrong with a value that came closes it (test262: Iterator/concat/underlying-iterator-not-closed-when-step-throws.js, and `? IteratorStepValue`, AsyncFromSyncIteratorContinuation in the text)
   (a, b, text) => {
@@ -374,6 +381,10 @@ const STAYS = [
     const other = (line) => entries(line).filter((e) => !/^has=/.test(e)).join(' '), asked = (line) => entries(line).filter((e) => /^has=/.test(e)), more = asked(b);
     return other(a) === other(b) && asked(a).every((e) => { const k = more.indexOf(e); if (k >= 0) more.splice(k, 1); return k >= 0; });
   },
+  // a variable that is read or assigned too early: where its name passes a `with` or what a sloppy `eval` has declared, V8 says that it is not defined, though it is
+  (a, b, text) => /with \(|eval\(/.test(text) && a !== b && a === b.replaceAll(/Cannot access '([^']+)' before initialization/g, '$1 is not defined'),
+  // `yield*` of something that cannot be iterated, in what a call gets in an async generator: V8 says of the function that is called that it is none
+  (a, b, text) => /async function\*|async \*/.test(text) && /\(.*yield\*/.test(text) && a.includes('TypeError:') && a.replaceAll(/TypeError:[^\s=]+ is not a function/g, '') === b.replaceAll(/TypeError:[^\s=]+ is not a function/g, ''),
 ];
 const same = (a, b, text) => a === b || STAYS.some((f) => f(a, b, text));
 

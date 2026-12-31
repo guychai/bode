@@ -550,6 +550,11 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
 - An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
 - What a class extends is looked at before the keys of its members are evaluated, not after.
+- A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
+- `f(yield* 3)` in an async generator: V8 says that `f` is not a function.
+
+**Strict parts of sloppy functions.** All of a class is strict, also what it extends and the computed keys of its members, which belong to the code of the function around it. There the compiler (`FnState.head`)
+puts `Op.Strictly` before each instruction that asks whether its function is strict; the interpreter does both as one. Ordinary code has none of that.
 
 **Lengths** that a program can choose are checked before memory is taken: `Vm.fits` refuses a text that is too long before its pieces are put together, and not at the
 end, when all memory may be gone.
