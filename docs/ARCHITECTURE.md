@@ -1387,7 +1387,10 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 Error numbers and rights are those of uvwasi, with these differences on purpose:
 
 - Every part of a path is looked at, so a symbolic link cannot lead out of a preopened directory. In
-  Node a link to a directory can, and so can a last part that is opened without following links.
+  Node a link to a directory can, and so can a last part that is opened without following links. A path is
+  walked by descriptors: each directory is opened in the one before without following links, and the call itself
+  takes the last directory and one name (`openat` and the like). So an open directory stays what it is when the program
+  renames it and puts a link in its place, and nobody can put one there between the look and the call.
 - Times of files are exact, and `poll_oneoff` answers for ordinary files, absolute times and files that are not open.
 
 ## Test runner, watch mode, coverage
@@ -1743,6 +1746,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
+- **A program with more rights than whoever starts it** (a set-user-ID bit, capabilities of its file) takes no orders from their environment: a variable that says what is loaded, whom to trust or where to
+  write is read with `safeEnv` of `lib/internal/safe_env.js`, which does not see it then, as in Node. `BODE_DEV_LIB` and `BODE_IMAGE` have no effect either.
+- **Two ways past `--permission` stay, as Node has them.** An asynchronous write to a relative path is checked against the folder of the moment, but the system resolves it when a thread gets to it, so
+  `process.chdir()` right after the call can lead it to a folder without permission. And with `--allow-worker` a program can start a worker with `execArgv: []`, which has no restrictions at all.
 
 ## ShadowRealm
 
