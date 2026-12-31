@@ -1132,7 +1132,8 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   first days of the Japanese eras. `patterns.js` does what ICU's DateTimePatternGenerator and DateIntervalFormat do: the nearest of the known skeletons, its fields made longer or
   shorter, missing ones added, dates and times joined; for ranges the pattern for the largest field that differs, or both dates in full. `datetime.js` does what V8 adds:
   skeletons out of options, hour cycles, styles, the kinds of Temporal and which part of a range comes from which end.
-  `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
+  `zones.js` finds the names of zones as ICU's TimeZoneNames and TimeZoneGenericNames do, in ICU's own data, which `tools/gen_zone_names.mjs` takes out of Node's binary: `zones/<language>.js` has the
+  names and cities, `places.js` the country of each zone and which names it had in common with others at which times. Zones themselves are those of Temporal. So that `Date` agrees,
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
   most); names, patterns and eras of the calendars come from `dates/`, too.
@@ -1172,8 +1173,7 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   `total()` divides integers and rounds once.
 - **Time zones** (`temporal_zone.blood`) come with bode, as Node's come with ICU: what a container has below `/usr/share/zoneinfo`, if anything, does not
   matter. `tools/gen_zones.mjs` asks Node for the names, the changes of the clocks, what each time is called and the zones of the regions, and writes
-  `zone_names.blood` and `zone_data.blood` (its head describes the format); after it, `tools/gen_intl.mjs` has to run, as the locales have the names by
-  number. A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
+  `zone_names.blood` and `zone_data.blood` (its head describes the format). A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
   gave is kept, and equality follows the links.
 - **The zone of the environment** is one for `Date`, Intl and Temporal: `vm.here_zone()`, found again after `TZ` changed. The rules for `TZ` are ICU's, not
   those of the C library (`Zones.environment`). `Date` remembers between which two changes of the clocks it was last, and so rarely looks anything up. The C

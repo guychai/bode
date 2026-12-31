@@ -15,7 +15,7 @@ import { compare, dice, print } from './localefuzz.mjs';
 const CALENDARS = [undefined, 'buddhist', 'chinese', 'coptic', 'dangi', 'ethioaa', 'ethiopic', 'gregory', 'hebrew', 'indian', 'islamic-civil', 'islamic-tbla', 'islamic-umalqura', 'iso8601', 'japanese', 'persian', 'roc'];
 const USUAL = [{}, { dateStyle: 'full', timeStyle: 'full' }, { dateStyle: 'long' }, { dateStyle: 'medium', timeStyle: 'short' }, { dateStyle: 'short' }, { year: 'numeric', month: '2-digit', day: '2-digit' }, { month: 'short', day: 'numeric', hour: 'numeric' },
   { era: 'short' }, { weekday: 'short', hour: '2-digit', minute: '2-digit', dayPeriod: 'short' }, { year: '2-digit', month: 'long' }, { month: 'numeric', day: 'numeric' }, { minute: 'numeric', fractionalSecondDigits: 2 }, { year: 'numeric', month: 'narrow', day: 'numeric', weekday: 'narrow' }];
-const ZONES = ['UTC', 'America/New_York', 'Asia/Kolkata', 'Europe/Berlin', '+05:30'], CYCLES = ['h11', 'h12', 'h23', 'h24'], names = ['long', 'short', 'narrow'], digits = ['numeric', '2-digit'];
+const ZONES = ['UTC', 'America/New_York', 'Asia/Kolkata', 'Europe/Berlin', '+05:30'], ALL_ZONES = Intl.supportedValuesOf('timeZone'), CYCLES = ['h11', 'h12', 'h23', 'h24'], names = ['long', 'short', 'narrow'], digits = ['numeric', '2-digit'];
 
 /** Random options. Each field is there once in `often`, on average. */
 function options({ below, of }) {
@@ -23,10 +23,10 @@ function options({ below, of }) {
   if (below(4) === 0) for (const name of ['dateStyle', 'timeStyle']) maybe(name, ['full', 'long', 'medium', 'short'], 2);
   else {
     maybe('weekday', names, 4); maybe('era', names, 8); maybe('year', digits, 2); maybe('month', [...digits, ...names], 2); maybe('day', digits, 2); maybe('dayPeriod', names, 8);
-    maybe('hour', digits, 3); maybe('minute', digits, 3); maybe('second', digits, 4); maybe('fractionalSecondDigits', [1, 2, 3], 9); maybe('timeZoneName', ['short', 'long', 'shortOffset', 'longOffset'], 9);
+    maybe('hour', digits, 3); maybe('minute', digits, 3); maybe('second', digits, 4); maybe('fractionalSecondDigits', [1, 2, 3], 9); maybe('timeZoneName', ['short', 'long', 'shortOffset', 'longOffset', 'shortGeneric', 'longGeneric'], 4);
   }
   maybe('hour12', [true, false], 6); maybe('hourCycle', CYCLES, 6); maybe('calendar', CALENDARS.slice(1), 2); maybe('numberingSystem', ['latn', 'deva', 'hanidec', 'thai'], 20);
-  o.timeZone = of(ZONES);
+  o.timeZone = of(o.timeZoneName !== undefined && below(3) ? ALL_ZONES : ZONES);
   return o;
 }
 const isStyled = (o) => o.dateStyle !== undefined || o.timeStyle !== undefined;
