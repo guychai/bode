@@ -4,6 +4,8 @@
 const { DatabaseSync } = require('node:sqlite'), fs = require('fs'), os = require('os'), path = require('path');
 const { spawnSync } = require('child_process');
 const t = (g) => { try { return g(); } catch (e) { return `${e.errcode} ${e.message}`; } };
+// (permissions do not stop root, as in a container, so the test goes on as nobody)
+if (process.getuid() === 0) { process.setgroups([]); process.setgid(65534); process.setuid(65534); }
 const count = (db) => t(() => db.prepare('SELECT count(*) n FROM t').get().n);
 // (connections of one process share what they may do with the index, so the others are processes)
 if (process.argv[2]) {
@@ -36,9 +38,7 @@ try {
     const w = new DatabaseSync(f); w.exec('INSERT INTO t VALUES (3)'); console.log(count(r)); w.exec('INSERT INTO t VALUES (4)'); console.log(count(r));
     w.close(); console.log(count(r)); r.close();
   }
-  const root = process.getuid() === 0; // whom no permissions stop
-  if (root) console.log('(as root)');
-  else {
+  {
     // the folder may not be written, by all ways of keeping a journal
     for (const how of ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL']) {
       const [dir, f] = make(false); fs.chmodSync(dir, 0o555); const db = new DatabaseSync(f);
