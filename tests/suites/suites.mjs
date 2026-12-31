@@ -23,8 +23,14 @@ const VITE = [['npm', 'install'], ['npm', 'install', '--no-save', 'vite']];
 /** Files that are a test each. */
 const EACH = (files, first = '') => [['marks', 'sh', '-c', `${first}for t in ${files}; do timeout 60 node $t > /tmp/said 2>&1 && echo "✓ $t" || { echo "× $t"; tail -20 /tmp/said; }; done`]], EACH_MARKS = /^(?<mark>[✓×]) (?<id>.*)$/gm;
 
+/** A file whose tests are `console.assert`, which prints what fails and ends with 0 all the same. */
+const ASSERTS = (file) => [['marks', 'sh', '-c', `if node ${file} > /tmp/said 2>&1 && ! grep -q "Assertion failed" /tmp/said; then echo "✓ ${file}"; else echo "× ${file}"; cat /tmp/said; fi`]];
+
 /** What Mocha's reporter `spec` prints, for packages of a repository with several, where the kind `mocha` does not reach. Without how long a slow test took. */
 const SPEC_MARKS = /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*?)(?: \(\d+ms\))?$/gm;
+
+/** What uvu prints of each suite in a file: how many of its tests passed. (It ends with 0 as well when a test never comes to an end, so its exit code alone says little.) */
+const UVU_MARKS = /^ *(?<id>\S[^\n•✘]*?) +[•✘ ]*\((?:(?<pass>(\d+) \/ \3)|\d+ \/ \d+)\)/gm;
 
 /** What Vitest's reporter `verbose` prints, for versions and packages where the kind `vitest` does not reach. */
 const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?(?: \((?:retry|repeat) x\d+\))?$/gm;
@@ -180,7 +186,9 @@ export const SUITES = {
   pirates: { version: '4.0.7', repo: 'danez/pirates', commit: 'ecd5f6cd8491c4f0e496f98ed18fb073257a0444', run: [['plain', 'node', 'node_modules/ava/cli.js']] },
   // ends before the last file is done, in Node too, and each time with another one left
   concurrently: { off: true, version: '10.1.0', repo: 'open-cli-tools/concurrently', commit: '9ff595070014927c2e7f30e97f740ee96b85430f', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'unit', 'lib/']] },
-  sirv: { version: '3.0.2', repo: 'lukeed/sirv', commit: '1135207e92c40354543cbd15c763c7a61d79d432', run: [['plain', 'node', 'node_modules/uvu/bin.js', 'tests', '-i', 'public', '-i', 'helpers']] },
+  sirv: { version: '3.0.2', repo: 'lukeed/sirv', commit: '1135207e92c40354543cbd15c763c7a61d79d432', prepare: [['npm', 'run', 'build']], env: { NODE_NO_WARNINGS: '1' },
+    // (the tests of the command end at its server for HTTP/2, with Node too: the key that they make is too short for it. So the others have a run of their own.)
+    run: [['marks', 'node', 'node_modules/uvu/bin.js', 'tests', 'cli', '-i', 'public', '-i', 'helpers'], ['marks', 'node', 'node_modules/uvu/bin.js', 'tests', 'sirv.mjs', '-i', 'public', '-i', 'helpers']], marks: UVU_MARKS },
   '@fastify/busboy': { version: '3.2.7', repo: 'fastify/busboy', commit: '3063f51834894cbdfc5fb083fe3487eaadc5a591', run: [['test']] },
   'fast-json-stringify': { version: '8.0.5', repo: 'fastify/fast-json-stringify', commit: 'def05eab717bd1031392a53dbdafc970dd1570be', run: [['test']] },
   'pino-pretty': { version: '13.2.0', repo: 'pinojs/pino-pretty', commit: '67763018981ed8dea549e67b76fcf6994dadc070', run: [['test', 'test/*.test.js']] },
@@ -360,7 +368,7 @@ export const SUITES = {
   'postgres-array': { version: '4.0.1', repo: 'bendrucker/postgres-array', commit: '42a92328fc93663ec0a5d1bd0c756d94c54a41fb', run: [['tape', 'test.js']] },
   'pg-types': { version: '4.1.1', repo: 'brianc/node-pg-types', commit: '0e29b4f1a16c5e39c99bc82bcd1ed1a49393d879', run: [['tape', 'test/*.js']] },
   'color-convert': { version: '3.1.3', repo: 'Qix-/color-convert', commit: '5c106a633b5cd2de554d9c287ad31f9eeca7a271', run: [['plain', 'node', 'test/basic.js']] },
-  flatted: { version: '3.6.1', repo: 'WebReflection/flatted', commit: '9894752c6d1ba41f484db3c92c0d60bbd4719c66', run: [['plain', 'node', 'test/index.js']] },
+  flatted: { version: '3.6.1', repo: 'WebReflection/flatted', commit: '9894752c6d1ba41f484db3c92c0d60bbd4719c66', run: ASSERTS('test/index.js'), marks: EACH_MARKS },
   'ci-info': { version: '4.5.0', repo: 'watson/ci-info', commit: '034b4aff6484cfa9973c1da90bf7b9a132766dfc', run: [['plain', 'node', 'test.js']] },
   'combined-stream': { version: '1.0.8', repo: 'felixge/node-combined-stream', commit: '5298bece5aba2cf4d2f5ec84c4fc128572c41cee', run: [['plain', 'node', 'test/run.js']] },
   'acorn-jsx': { version: '5.3.2', repo: 'acornjs/acorn-jsx', commit: 'f5c107b85872230d5016dbb97d71788575cda9c3', run: [['plain', 'node', 'test/run.js']] },
@@ -368,10 +376,10 @@ export const SUITES = {
   long: { version: '5.3.2', repo: 'dcodeIO/long.js', commit: 'e1bcb4f65096465b69f0fd67e68fc2a79a67ade9', prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'tests/index.js']] },
   events: { version: '3.3.0', repo: 'Gozala/events', commit: 'aed9f91fee236bdedab8d593f7aa418ae6ed2718', run: [['plain', 'node', 'tests/index.js']] },
   readdirp: { version: '5.1.1', repo: 'paulmillr/readdirp', commit: '5dba3694a1de891ea6edb0301240326f8f8c81f1', prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'test/index.test.js']] },
-  'formdata-polyfill': { version: '4.0.10', repo: 'jimmywarting/FormData', commit: 'fbb503396bfda85e255a2adb3711c44ff1544c7b', run: [['plain', 'node', 'test/test-esm.js']] },
+  'formdata-polyfill': { version: '4.0.10', repo: 'jimmywarting/FormData', commit: 'fbb503396bfda85e255a2adb3711c44ff1544c7b', run: ASSERTS('test/test-esm.js'), marks: EACH_MARKS },
   // (its tests are loaded by the package esm, which does not work with Node 26: here they are ES modules by their names)
   kleur: { version: '4.1.5', repo: 'lukeed/kleur', commit: 'fa3454483899ddab550d08c18c028e6db1aab0e5', prepare: [['sh', '-c', 'for f in index colors utils; do sed "s#./utils#./utils.mjs#" test/$f.js > test/$f.mjs; done']], run: EACH('test/index.mjs test/colors.mjs', 'unset NO_COLOR; export FORCE_COLOR=1; '), marks: EACH_MARKS },
-  'estree-walker': { version: '3.0.3', repo: 'Rich-Harris/estree-walker', commit: 'baab849875bee41211bd60493eaad88cfaee1620', run: [['plain', 'node', 'node_modules/uvu/bin.js', 'test']] },
+  'estree-walker': { version: '3.0.3', repo: 'Rich-Harris/estree-walker', commit: 'baab849875bee41211bd60493eaad88cfaee1620', run: [['marks', 'node', 'node_modules/uvu/bin.js', 'test']], marks: UVU_MARKS },
   'fast-xml-parser': { version: '5.12.2', repo: 'NaturalIntelligence/fast-xml-parser', commit: 'dc3217395312da9b4707f96f9b43d73f4b8e4fd1', run: [['plain', 'npx', 'jasmine', 'spec/*spec.js']] },
   // programs of our own, which use tools and packages from npm
   // Tools that people run all day, by their own tests.
