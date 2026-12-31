@@ -69,9 +69,13 @@ for (const line of shared.exports.locales.split("|")) {
 // Those whose bundle is of another place.
 const all = shared.exports.locales.split("|").flatMap((line) => { const [language, ...rest] = line.split(" "); return [language, ...rest.map((t) => `${language}-${t}`)]; });
 const regenerated = all.filter((tag) => { const name = tag.replaceAll("-", "_"), other = parents[name]; return !bundles.includes(name) || (other?.[0] === "=" && other.slice(1).split("_")[0] !== name.split("_")[0]); });
-// Signs before a fraction that go with other digits than the Latin ones.
-const decimals = {};
-for (const name of bundles) for (const [digits, value] of Object.entries(read(name).NumberElements ?? {})) if (digits !== "latn" && value.symbols?.decimal !== undefined) decimals[`${name}/${digits}`] = value.symbols.decimal;
+// Signs before a fraction and before numbers below zero that go with other digits than the Latin ones.
+const decimals = {}, minus = {};
+for (const name of bundles) for (const [digits, { symbols }] of Object.entries(read(name).NumberElements ?? {})) {
+  if (digits === "latn") continue;
+  if (symbols?.decimal !== undefined) decimals[`${name}/${digits}`] = symbols.decimal;
+  if (symbols?.minusSign !== undefined) minus[`${name}/${digits}`] = symbols.minusSign;
+}
 // The regions where the first week of a year has at least four days.
 const fourDays = Object.entries(read("supplementalData").weekData).filter(([, days]) => days[1] === 4).map(([region]) => region).join(" ");
 // The days on which the eras of Japan before Meiji begin. Until 1582 they are in the Julian calendar.
@@ -118,6 +122,6 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out);
 for (const [language, [usual, others]] of groups) {
   const packed = (all) => (isEmpty(all) ? {} : pack(all)), value = { usual: language === "root" || language === "en" ? usual : packed(usual), others: packed(others) };
-  if (language === "root") Object.assign(value, { parents: Object.fromEntries(Object.entries(byParent).map(([p, names]) => [p, names.join(" ")])), periods: dayPeriods(), regenerated: regenerated.join(" "), fourDays, decimals, eraStarts });
+  if (language === "root") Object.assign(value, { parents: Object.fromEntries(Object.entries(byParent).map(([p, names]) => [p, names.join(" ")])), periods: dayPeriods(), regenerated: regenerated.join(" "), fourDays, decimals, minus, eraStarts });
   writeFileSync(`${out}${language}.js`, `'use strict';\n// Written by tools/gen_dates.mjs from ICU ${process.versions.icu}. Do not edit.\nmodule.exports = ${escaped(value)};\n`);
 }

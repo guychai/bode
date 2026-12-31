@@ -393,6 +393,8 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   what is freed long before its memory is used again is no longer in the cache then. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
+- **Before a program sleeps** (`give_back` in `node_bind.blood`) it collects once if blocks of 32 MB and more in all were made since the last time and are more than the rest of the heap (`Vm.large_waits`).
+  The collection that such a block brings on finds it in use, mostly, and the next one is far away. It looks only at what the program can reach, as `gc()` does, since the stack still has numbers of what was in use.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
   are used only after the next collection.
 - **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
@@ -1007,6 +1009,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   Limits exist for the size of chains, for empty records, warnings and key updates in a row, and for each type of message
   (`kMostMessage`, as in OpenSSL). Type and size are looked at before the rest of a message is there, and one that comes in
   many pieces costs no more than in one.
+- **Hellos and errors are OpenSSL's**: the same extensions in the same order, checks in the same order, and the code of the error is that of the first thing wrong. So a peer
+  cannot tell bode from Node by them, and `tools/tlsfuzz.mjs` can damage the same byte in both; what stays different is in its `known()`, with the reasons. Where OpenSSL lets pass what
+  a standard forbids (a server's answer with an extension that nobody knows), the standard counts. `tests/smoke/tls_damaged.js` has 170 changed messages with what Node says of each.
 - **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
   branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
   decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
@@ -1123,12 +1128,14 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
   most); names, patterns and eras of the calendars come from `dates/`, too.
-  `tools/datefuzz.mjs` compares all of this with Node, in all locales. Two things stay different, as test262 wants what the standard says: Chinese and Korean dates are those of Temporal
-  (see below), and objects of Temporal before 1582 are shown in the calendar that they are in, where V8 takes the days for Julian ones.
+  `tools/datefuzz.mjs` compares all of this with Node, in all locales. Some things stay different, as test262 wants what the standard says and V8 does not do it: Chinese and Korean
+  dates are those of Temporal (see below), and objects of Temporal before 1582 are shown in the calendar that they are in, where V8 takes the days for Julian ones. The others are marked
+  with "STANDARD" in `datetime.js`, one line each, and left out by `standard()` in the fuzzer: for objects of Temporal, `era` alone comes with the usual fields, `hour12` and `hourCycle`
+  count without `hour`, too, and a style without fields that the object lacks is shown as it is; for all values, `hour12: true` in `en-US-u-hc-h23` gives a time style the width it has in `en-US`.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation** (`src/collation.blood`, tables in `src/collation.bin`, 2.6 MB, made by `tools/gen_collation.mjs` from the data in Node's binary): ICU's own tables, in a section `.bode_collation`
   of the binary that is mapped when a text first needs it. `collator.js` chooses the table for a language and a way to sort, and puts it and the options into one number, the
-  key; `sys.collate(key, a, b)` does the rest. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
+  key; `sys.collate(key, a, b)` does the rest. `localeCompare` is a native that calls the library only until it has the key of the usual collator (`sys.sortBy`), as the way there took most of its time. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
   whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.

@@ -8,7 +8,7 @@
 // --show   how many differences are shown (default 20)
 //
 // Not tried, as bode goes by the standard there (docs/ARCHITECTURE.md): Chinese and Korean dates but for the years 2031 to 2050, as Node's Intl has other days
-// than its Temporal in some years, and objects of Temporal before 1582.
+// than its Temporal in some years, objects of Temporal before 1582, and what `standard()` takes out.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +36,18 @@ function options({ below, of }) {
   o.timeZone = of(ZONES);
   return o;
 }
+const isStyled = (o) => o.dateStyle !== undefined || o.timeStyle !== undefined;
+/** Leaves out of random options what test262 wants otherwise than V8 does it: the places with "STANDARD" in lib/internal/intl/datetime.js. */
+function standard(o, locale, ofTemporal) {
+  // hours of a tag against those of the options, with a time style
+  if (o.timeStyle !== undefined && locale.includes('-hc-')) { delete o.hour12; delete o.hourCycle; }
+  if (!ofTemporal || isStyled(o)) return;
+  // (year and hour, as ICU's patterns lose other fields now and then)
+  if (o.year === undefined) delete o.era;
+  if (o.hour === undefined) { delete o.hour12; delete o.hourCycle; }
+}
+/** Which objects of Temporal (date, date with time, time, month of a year, day of a month, instant) lack something that a style has; only there V8 and the standard agree. */
+const lacking = ({ dateStyle, timeStyle }) => { const zoned = timeStyle === 'full' || timeStyle === 'long'; return [timeStyle, zoned, dateStyle || zoned, true, true, false]; };
 const isLunar = (calendar) => calendar === 'chinese' || calendar === 'dangi';
 /** Prints a line for each format, from the one numbered `from`. */
 function child(locales, seed, count, from) {
@@ -46,6 +58,7 @@ function child(locales, seed, count, from) {
   }
   for (let n = Math.max(from - locales.length * USUAL.length, 0); n < count; n++) {
     const d = dice(Math.imul(seed, 0x9E3779B1) ^ Math.imul(n + 1, 0x85EBCA6B)), { below, of } = d, locale = of(locales) + (below(12) ? '' : `-u-hc-${of(CYCLES)}`), o = options(d), way = below(3), kind = below(8);
+    standard(o, locale, kind === 7);
     // (most times lie between 1910 and 2080, others within some 2,000 years)
     const within = (from, to) => Math.floor(from + (to - from) * (below(1e9) / 1e9)), time = isLunar(o.calendar) ? within(1.94e12, 2.5e12) : way ? within(-1.89e12, 3.5e12) : within(-7e13, 7e13), start = kind === 7 ? Math.max(time, -1.22e13) : time, end = start + of([0, 1e3, 1e5, 4e7, 1e8, 3e9, 4e10]);
     let result;
@@ -57,7 +70,7 @@ function child(locales, seed, count, from) {
       else if (kind === 6) result = f.resolvedOptions();
       else if (kind === 7) {
         const instant = Temporal.Instant.fromEpochMilliseconds(start), there = instant.toZonedDateTimeISO('UTC').withCalendar(f.resolvedOptions().calendar);
-        result = [there.toPlainDate(), there.toPlainDateTime(), there.toPlainTime(), there.toPlainDate().toPlainYearMonth(), there.toPlainDate().toPlainMonthDay(), instant].map((v) => { try { return f.format(v); } catch (e) { return `${e.name}: ${e.message}`; } });
+        result = [there.toPlainDate(), there.toPlainDateTime(), there.toPlainTime(), there.toPlainDate().toPlainYearMonth(), there.toPlainDate().toPlainMonthDay(), instant].filter((_, i) => !isStyled(o) || lacking(o)[i]).map((v) => { try { return f.format(v); } catch (e) { return `${e.name}: ${e.message}`; } });
       } else result = f.format(start);
     } catch (e) { result = `${e.name}: ${e.message}`; }
     print(locales.length * USUAL.length + n, `${locale} ${JSON.stringify(o)} ${start} ${end - start} ${['format', 'format', 'format', 'parts', 'range', 'parts of a range', 'options', 'Temporal'][kind]}`, result);
