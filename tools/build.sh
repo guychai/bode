@@ -14,5 +14,5 @@ if [ "$(uname -sm)" = 'Linux x86_64' ]; then
   tools/glibc.sh target/glibc
   export BLOOD_CC="$PWD/target/glibc/clang" BLOOD_NO_RELR=1
 fi
-blood build -o "$out" "$@"
+blood build -o "$out" "$@" --symbols
 "$out" tools/gen_image.mjs "$out"
