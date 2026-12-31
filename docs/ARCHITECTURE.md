@@ -281,7 +281,8 @@ read makes the text, its first line included, so a name or message set in betwee
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
 What Node throws natively (`process.dlopen`, `vm` timeouts, `cpSync`, `v8.deserialize`, a fatal `TextDecoder`) has its code as a property only: make such errors plainly, with
-`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys.
+`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys. Errors from the C++ library in Node, as those of `cpSync` for a whole
+folder, are `nativeError` in `lib/fs.js`. Syntax errors of ES modules have no place in front of their stack; `places` in `internal/errors.js` keeps it for the case that nobody catches them.
 
 ### The end of the stack
 
@@ -1468,7 +1469,8 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
 Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
 `Runtime.getHeapUsage` are its own as well; code cannot be changed while it runs (`Debugger.setScriptSource`) and frames
-cannot be restarted.
+cannot be restarted. With `replMode`, `let`, `const` and `class` cannot be declared again. `/json/protocol` names commands,
+their parameters and events, but describes no types.
 
 ## Native addons
 
