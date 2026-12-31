@@ -2236,7 +2236,7 @@ of words (captures, registers of loops, places of lookarounds) and a stack of it
 to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
 entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
 leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. `jit_rx_ahead` looks further:
-it knows for each of the next three units which ones a way can go on with. An alternation of four or more ways looks these up in tables with a bit for each way, and jumps straight to the
+it knows for each of the next three units which ones a way can go on with. An alternation of many ways, or of ways that begin alike, looks these up in tables with a bit for each way (all of four or more do with `BODE_JIT=always`), and jumps straight to the
 first one that is possible; if another one is possible too, an entry on the stack has the bits of those that are left. A search uses the same sets as two tables of 16 bytes for each unit
 (`sift`), or goes one by one when so many places are worth a try that skipping would not pay (`cost_of`; how often units come up is a guess, `RX_OFTEN`). Units from 128 on count as one:
 the tables only ever let through too much, never too little. A pattern that always ends with the text and has no loops, like `\.[jt]s$`, is searched only where so little is left of it
