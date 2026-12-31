@@ -42,6 +42,7 @@ async function each(name, make, options = {}, from = 's', to = 'd') {
   await each('a mode for new files', () => file('s/a', '1'), { mode: fs.constants.COPYFILE_FICLONE });
   await each('links are followed, folder on file', () => { file('t/f', '1'); fs.mkdirSync('s'); fs.symlinkSync('../t', 's/l'); file('d/l', 'old'); }, { dereference: true });
   await each('links are followed, file on folder', () => { file('t', '1'); fs.mkdirSync('s'); fs.symlinkSync('../t', 's/l'); fs.mkdirSync('d/l', { recursive: true }); }, { dereference: true });
+  await each('folder below a link to itself', () => { file('s/a/b', '1'); fs.mkdirSync('d'); fs.symlinkSync('../s', 'd/l'); try { fs.cpSync('s', path.resolve('d/l/c')); } catch (e) { console.log(e.code); } });
   await each('times', () => { file('s/a', '1'); fs.chmodSync('s/a', 0o444); fs.utimesSync('s/a', 1e9, 1e9); fs.utimesSync('s', 1e9, 1e9); }, { preserveTimestamps: true });
   console.log(fs.statSync('d').mtimeMs, fs.statSync('d/a').mtimeMs);
   if (process.getuid() !== 0) {
