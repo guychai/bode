@@ -88,6 +88,7 @@ node tools/jitfuzz.mjs --pairs --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --spreads --count 300              # the same, mostly with objects made of others: spreads, `Object.assign`, the rest in a pattern; after any change of how objects are made
 node tools/jitfuzz.mjs --lasts --count 300               # the same, mostly with variables read for the last time as operands of calls; after any change of what machine code holds in registers
 node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with loops whose variables change their type once they are hot; after any change of how machine code is entered
+node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
