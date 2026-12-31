@@ -100,6 +100,11 @@ priv fn Vm.ways_through(vm: Vm, p: u64) -> Ways {
             pc += 1
         }
     }
+    // the beginning of a loop is where ways meet, even if nothing leads back
+    for pc in 0..n {
+        let (a, _) = jump_targets(vm.plain_op(base + pc.to_u32()))
+        if a != NONE && a.to_u64() <= pc { let _ = w.targets.insert(a) }
+    }
     w
 }
 /// Where it goes on after `op` and `then`, a jump that depends on it, if that is known: V8 makes no code for either. NONE for anything else. `on` is what comes behind.
@@ -197,7 +202,10 @@ priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, ways: Ways, caught:
             },
             .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } => return if then is .Undef { r.taken() } else if r.any && pos != NONE { pos } else { AT_FIRST },
             .Num(_) | .True | .False | .Null | .Str(_) => {
-                if op is .Num(x) && is_arithmetic(then) && x == std.f64.trunc(x) && std.f64.abs(x) < 1073741824.0 { return r.used(vm.protos[p].pos[pc.to_u64() + 1]) }
+                if op is .Num(x) && is_arithmetic(then) && x == std.f64.trunc(x) && std.f64.abs(x) < 1073741824.0 {
+                    let at = vm.protos[p].pos[pc.to_u64() + 1]
+                    return if vm.assigns_there(p, at) { AT_FIRST } else { r.used(at) }
+                }
                 if op is .Str(a) {
                     if then is .GetElem | .GetElemKeep { return vm.protos[p].pos[pc.to_u64() + 1] }
                     if a == A_EMPTY && vm.comes_first(p, pc + 1, true) { pc += 1; continue }
@@ -208,13 +216,23 @@ priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, ways: Ways, caught:
                 pc = on
                 continue
             },
-            .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } => return if pos == NONE { AT_FIRST } else { pos },
-            .GetElem | .GetElemKeep | .SetElem | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetGlobal(_) | .SetGlobalProbed(_) | .Neg | .Plus | .BitNot | .SpreadSteps { .. } => return r.used(pos),
+            .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } => return if pos == NONE { AT_FIRST } else { pos },
+            // (for a call; `a.x++` has no place of its own)
+            .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } => return if pos == NONE || !(then is .Swap) { AT_FIRST } else { pos },
+            .GetElemKeep => return if then is .Swap { r.used(pos) } else { AT_FIRST },
+            .GetElem | .SetElem | .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetGlobal(_) | .SetGlobalProbed(_) | .Neg | .Plus | .BitNot | .SpreadSteps { .. } => return r.used(pos),
             .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Le | .Gt | .Ge | .In | .InstanceOf => return r.used(pos),
             .SetLocal(s) | .SetLocalChecked { slot: s, .. } | .PutLocal(s) => {
                 let v = r.stack.pop() ?? NONE
                 if v != s { return AT_FIRST }
                 if !(op is .PutLocal(_)) { r.stack.push(v) }
+            },
+            // (what leaves blocks and loops on the way to a return)
+            .TryEnd | .PopEnv => {},
+            .Swap => {
+                let (x, y) = (r.stack.pop() ?? NONE, r.stack.pop() ?? NONE)
+                r.stack.push(x)
+                r.stack.push(y)
             },
             .Pop => { let _ = r.stack.pop() ?? NONE },
             .Dup => { r.stack.push(if r.stack.len() > 0 { r.stack[r.stack.len() - 1] } else { NONE }) },
@@ -222,10 +240,13 @@ priv fn Vm.first_place(vm: Vm, p: u64, from: u32, next: u32, ways: Ways, caught:
             .GetIter(_) => return if pc > from && vm.plain_op(base + pc - 1) is .Dup && pos != NONE { pos } else { AT_FIRST },
             .RequireObjectCoercible => {
                 if vm.rests_after(p, pc + 1) { return AT_FIRST }
+                // (a key that is calculated comes first)
+                let picked = false
                 for at in pc + 1..n {
                     match vm.plain_op(base + at) {
-                        .Pick(_) | .GetLocal(_) | .LoadThis => {},
-                        .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .NewObject => return vm.protos[p].pos[at.to_u64()],
+                        .Pick(_) => { picked = true },
+                        .GetLocal(_) | .LoadThis => {},
+                        .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .NewObject if picked => return vm.protos[p].pos[at.to_u64()],
                         _ => return AT_FIRST,
                     }
                 }
@@ -300,7 +321,7 @@ priv fn Vm.held_at(vm: Vm, p: u64, pc: u32, ways: Ways, deep: u32) -> Held {
     }
     // `a;` only reads
     if pops == 1 {
-        let read = match vm.plain_op(base + at) { .GetLocal(s) => s, .LoadThis => VAL_THIS, _ => NONE }
+        let read = match vm.plain_op(base + at) { .GetLocal(s) | .GetLocalChecked { slot: s, .. } => s, .LoadThis => VAL_THIS, _ => NONE }
         if read != NONE {
             let before = vm.held_at(p, at, ways, deep + 1)
             return if before.names.contains(read) { before } else { Held { names: [read], made: false } }
