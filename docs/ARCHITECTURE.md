@@ -1826,6 +1826,19 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **It is a block** with the tables of an engine, at an address that is the same in every process (`IMAGE_BASE`), since its
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
   only when it is written to. What each engine needs for itself is packed behind the block. All functions of the modules in it are compiled.
+- **What is in it** is two lists in `image.js`. `modules` has what every program needs, and small modules that tools ask for (`os`, `assert`), so that these do not wake the others. `asleep` has what nearly every server or tool loads at once (`net`, `http`, `https`, `tls`,
+  `crypto`, `zlib`, `child_process`, `vm`, `fetch` and others), whose loading was more than a third of the time to the first answer of a small server. Not in it: `http2`, `dgram`, `v8` and what few
+  programs load. A new module there has to be looked through for what it asks for while it loads (below).
+- **What sleeps** (`src/asleep.blood`) costs a program that does not use it next to nothing: nothing that the program can reach refers to it, so nobody writes to it, no engine copies its lists, and a
+  collection takes all of it for marked without looking. Only the door knows it, an object that `sys.wakeImage` hands out when the first of these modules is asked for (`wake` in
+  `lib/internal/bootstrap/realm.js`). From then on its objects are like all others. Which objects these are is found when the image is made, by marking without the door; what they refer to outside is a list of roots.
+  Two rules follow. Nothing in Blood may know such an object by its number, except from a list that `collect_roots` marks: then it is awake, and so is what it knows. And a module of `modules` must not keep something of
+  one in `asleep`: what it knows is awake in every program, and no image is written if that is the door itself.
+- **What is shut**: the places of the table of objects that have no object in the image get none later. A new object there would take a page of the file for itself, as the free places are spread among
+  the library's objects; behind the table new ones lie close together.
+- **What of it is never freed**: its strings, symbols, BigInts, programs of regular expressions and scripts, since that would give no memory back. So a thorough collection does not read the names in the code of the library.
+- **Scripts of the runtime in it** keep their text there (`internal/stand_in`, by which modules of packages are made), and `vm.fused_first` says how many of the fused instructions are the image's: these stay a constant,
+  and each engine has a list of its own for those that come after.
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
@@ -2173,7 +2186,8 @@ which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node
 
 **Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
 `Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Before that, where one shape of object came by, code looks only whether it is that shape (`jit_dyn_probe`),
-which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. Where the object has no such name, undefined stays a constant on the stack, so the
+which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. That has a price: where six shapes take turns, or a
+dictionary comes after objects of other shapes, a loop takes a third to a half longer than with the table alone (about as long as in Node), since the code for the first shapes is still asked first. Where the object has no such name, undefined stays a constant on the stack, so the
 instructions for the other ways to the variable are no more than these ways. Proxies, getters, objects that hide names and the variables of `eval` are for the interpreter, and so is an assignment to a
 name that the object has. Such templates begin their sums with an empty text and put empty ones in between: `'' + x` and `x + ''` of a text are that text (`jit_known_join`), which counts as one that
 others have, so nothing is appended to it in place. The lower or upper case of up to 32 units is remembered like joins until the next collection (`jit_shared_case`): names of headers are written with
