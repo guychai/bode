@@ -36,8 +36,6 @@ pub struct VCur {
     at: u64 = 0
     head: u64 = 0
     body: u64 = 0
-    /// How long the record is; `row` is shorter where the pages with the rest are damaged.
-    size: u64 = 0
     seq: i64 = 0
     /// Rows of a sorter.
     rows: Vec<Vec<Val>> = []
@@ -318,6 +316,24 @@ fn col_of(rec: [u8], k: u64, enc: u8) -> Option<Val> fails { SqlErr } {
     let (t, _) = varint(rec, at)
     .Some(decode(rec, t, body, enc))
 }
+/// How many bytes a filter has: a bit for each value of its set, so that most of the others need not be looked for.
+pub const FILTER_SIZE: i32 = 10000
+/// The bit of some values. Numbers that are equal have the same one; `rough`: texts may be equal without having the same bytes.
+fn filter_place(vals: [Val], rough: bool) -> u64 {
+    let h: u64 = 0
+    for x in vals {
+        h = h.wrapping_mul(0x9E3779B97F4A7C15) ^ match x {
+            .Null => 1u64,
+            .Int(n) => n.cast_unsigned(),
+            .Real(f) => { let n = f.to_i64(); if n.to_f64() == f { n.cast_unsigned() } else { f.to_bits() } },
+            .Text(t) | .Json(t) => if rough { 2u64 } else { text_hash(t.view_of()) },
+            .Blob(t) => text_hash(t.view_of()) ^ 3,
+        }
+    }
+    h = (h ^ h >> 32).wrapping_mul(0xD6E8FEB86659FD93)
+    (h ^ h >> 32) % (FILTER_SIZE.to_u64() * 8)
+}
+fn text_hash(b: [u8]) -> u64 { let h: u64 = 0xCBF29CE484222325; for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100000001B3) }; h }
 /// The memory of the text or blob in a register, to be written anew.
 fn Val.take_bytes(mut v: Val) -> Vec<u8> {
     match std.mem.replace(mut v, .Null) { .Blob(b) | .Text(b) => { b.clear(); b }, _ => [] }
@@ -445,6 +461,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 fail SqlErr { code: o.p1, msg }
             },
             .Integer => v.r[b + o.p2.to_u64()] = .Int(o.p1.to_i64()),
+            .Blob if o.p1 > 0 => v.r[b + o.p2.to_u64()] = .Blob(Vec.filled(o.p1.to_u64(), 0)),
             .Int64 | .Real | .Blob => v.r[b + o.p2.to_u64()] = v.prog.vals[o.p4.to_u64()].clone(),
             .String8 => {
                 v.r[b + o.p2.to_u64()] = v.prog.vals[o.p4.to_u64()].clone()
@@ -581,6 +598,15 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 push_record(mut out, v.r[f..f + n], v.prog.affs[a].view_of(), v.prog.enc, true)
                 if out.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
                 v.r[to] = .Blob(move out)
+            },
+            .FilterAdd => {
+                let h = filter_place(v.r[b + o.p3.to_u64()..b + o.p3.to_u64() + o.p4.to_u64()], o.p5 != 0)
+                let r = b + o.p1.to_u64()
+                match std.mem.replace(mut v.r[r], .Null) { .Blob(m) => { m[h >> 3] |= 1u8 << (h & 7).to_u8(); v.r[r] = .Blob(move m) }, x => v.r[r] = move x }
+            },
+            .Filter => {
+                let h = filter_place(v.r[b + o.p3.to_u64()..b + o.p3.to_u64() + o.p4.to_u64()], o.p5 != 0)
+                if v.r[b + o.p1.to_u64()] is .Blob(m) && (m[h >> 3] >> (h & 7).to_u8() & 1) == 0 { v.pc = o.p2.to_u64() }
             },
             .Count => {
                 let i = v.cbase + o.p1.to_u64()
