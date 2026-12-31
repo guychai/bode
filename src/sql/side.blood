@@ -1,0 +1,151 @@
+/// Where a large transaction puts the pages it changed, so that they need not all stay in memory: a temporary file
+/// without a name, whose places are given to pages and to the older contents that savepoints keep. Nobody else
+/// sees it and nothing of it has to outlive a crash, so the journal, the log and the order of writes stay what they
+/// are. (SQLite writes such pages into the database or its log before the commit.)
+///
+/// `Bt.relieve` is called where no page is held by its index. What a function has written to stays in memory until then.
+namespace bode.sql
+
+/// What is known of a changed page that is not in memory, or is there as the file has it.
+@derive(Copy)
+struct Kept { at: u32 = 0, saved: u32 = 0 }
+
+pub struct Side {
+    fd: i32 = -1
+    /// Directories to try, the best one first.
+    dirs: Vec<str> = []
+    /// There is no such file, or it is full: everything stays in memory from here on.
+    failed: bool = false
+    /// How many bytes of changed pages may be in memory.
+    room: u64 = 0xFFFFFFFFFFFFFFFF
+    /// By the number of the page; the place is counted from one, zero is none.
+    kept: Vec<Kept> = []
+    count: u64 = 0
+    /// How many older contents are in the file.
+    older: u64 = 0
+    free: Vec<u32> = []
+    n: u32 = 0
+}
+
+/// Unless the program asked for less. SQLite has 2 MB, but reads the pages again from the system's memory for that.
+const ROOM: u64 = 16 << 20
+
+@inline
+fn Side.at(s: Side, no: u32) -> u32 { if no.to_u64() < s.kept.len() { s.kept[no.to_u64()].at } else { 0 } }
+fn Side.reach(mut s: Side, no: u32) {
+    if no.to_u64() < s.kept.len() { return }
+    let n = std.num.max(s.kept.len() * 2, no.to_u64() + 64)
+    s.kept.append_move(Vec.filled(n - s.kept.len(), Kept {}))
+}
+/// Notes that the content of a page is at a place. The one it had is free then.
+fn Side.put(mut s: Side, no: u32, at: u32, saved: u32) {
+    s.reach(no)
+    let old = s.kept[no.to_u64()].at
+    if old == 0 { s.count += 1 } else if old != at { s.free.push(old) }
+    s.kept[no.to_u64()] = Kept { at, saved }
+}
+/// Takes the place of a page away from it, for an older content or for nothing.
+fn Side.take(mut s: Side, no: u32) -> u32 {
+    let at = s.at(no)
+    if at != 0 { s.kept[no.to_u64()] = Kept {}; s.count -= 1 }
+    at
+}
+fn Side.drop_page(mut s: Side, no: u32) { let at = s.take(no); if at != 0 { s.free.push(at) } }
+fn Side.place(mut s: Side) -> u32 { s.free.pop() ?? { s.n += 1; s.n } }
+fn Side.read(s: Side, at: u32, mut data: [u8]) -> bool needs { Sys } { os_read(s.fd, mut data, (at.to_u64() - 1) * data.len()) == data.len().to_i64() }
+/// The file goes, and the system's memory for it.
+pub fn Side.end(mut s: Side) needs { Sys } {
+    if s.fd < 0 { return }
+    os_close(s.fd)
+    s.fd = -1
+    s.kept = []
+    s.free = []
+    s.count = 0
+    s.older = 0
+    s.n = 0
+}
+
+/// Says where temporary files go. Of databases in memory those that would be files in SQLite may use them.
+pub fn Conn.lend(c: Conn, mut b: Bt) {
+    b.side.dirs = [c.temp_dir.clone()]
+    for dir in c.tmp { b.side.dirs.push(dir.clone()) }
+    b.spill = if c.flag(CF_CACHE_SPILL) { c.spill } else { 0 }
+    if b.memory { b.side.room = if b.temp_file && c.temp_store != 2 { ROOM } else { 0xFFFFFFFFFFFFFFFF } }
+}
+fn Conn.lend_all(mut c: Conn) {
+    for k in 0..c.bts.len() { let b = std.mem.replace(mut c.bts[k], Bt {}); c.lend(mut b); if b.writing { b.set_room() }; c.bts[k] = move b }
+}
+
+/// How much of a transaction may stay in memory, by what `PRAGMA cache_spill` said: 0 all of it, 1 as much as we like, or pages.
+fn Bt.set_room(mut b: Bt) {
+    if b.memory { return }
+    b.side.room = if b.spill == 0 { 0xFFFFFFFFFFFFFFFF } else if b.spill == 1 { std.num.max(ROOM, b.limit() * b.page_size) }
+        else { std.num.max(if b.spill < 0 { (0 - b.spill).to_u64() * 1024 } else { b.spill.to_u64() * b.page_size }, b.limit() * b.page_size) }
+}
+
+@inline
+pub fn Bt.relieve(mut b: Bt) needs { Sys } { if (b.dirty.len() + b.undo.len() - b.side.older) * b.page_size > b.side.room { b.write_side() } }
+
+/// Contents that go to places next to each other are written at once.
+struct Run { data: Vec<u8> = [], first: u32 = 0, last: u32 = 0, ok: bool = true }
+fn Run.add(mut r: Run, fd: i32, at: u32, data: [u8]) needs { Sys } {
+    if r.data.len() > 0 && (at != r.last + 1 || r.data.len() >= (1 << 18)) { r.flush(fd, data.len()) }
+    if r.data.len() == 0 { r.first = at }
+    r.data.push_bytes(data)
+    r.last = at
+}
+fn Run.flush(mut r: Run, fd: i32, size: u64) needs { Sys } {
+    if r.data.len() > 0 && r.ok { r.ok = os_write(fd, r.data.view_of(), (r.first.to_u64() - 1) * size) }
+    r.data.clear()
+}
+
+/// Writes what was changed, and older contents. The pages stay where they are, but from now on they may be forgotten.
+@inline(never)
+fn Bt.write_side(mut b: Bt) needs { Sys } {
+    if b.side.failed { return }
+    if b.side.fd < 0 { b.side.fd = os_temp(b.side.dirs); if b.side.fd < 0 { b.side.failed = true; return } }
+    let r = Run {}
+    for k in 0..b.dirty.len() {
+        let i = b.dirty[k].to_u64()
+        let no = b.pages[i].no
+        if no == 0 { continue }
+        let at = b.side.at(no)
+        if at == 0 { at = b.side.place() }
+        b.side.put(no, at, b.pages[i].saved)
+        r.add(b.side.fd, at, b.pages[i].data.view_of())
+    }
+    let older: Vec<(u64, u32)> = []
+    for k in 0..b.undo.len() {
+        if b.undo[k].at != 0 { continue }
+        let at = b.side.place()
+        r.add(b.side.fd, at, b.undo[k].data.view_of())
+        older.push((k, at))
+    }
+    r.flush(b.side.fd, b.page_size)
+    // what is in memory still counts if this went wrong
+    if !r.ok { b.side.failed = true; return }
+    for k in 0..b.dirty.len() { b.pages[b.dirty[k].to_u64()].dirty = false }
+    b.dirty = []
+    for (k, at) in older { b.undo[k].at = at; b.undo[k].data = [] }
+    b.side.older += older.len()
+}
+
+/// Keeps the content that a page has now, for the newest savepoint, if that does not have it yet.
+fn Bt.keep(mut b: Bt, no: u32) {
+    if b.marks.len() == 0 || no > b.marks[b.marks.len() - 1].n_pages { return }
+    let serial = b.marks[b.marks.len() - 1].serial
+    let s = if no.to_u64() < b.slot_of.len() { b.slot_of[no.to_u64()] } else { 0 }
+    if s != 0 && b.pages[s.to_u64() - 1].dirty {
+        let i = s.to_u64() - 1
+        if b.pages[i].saved < serial { let data = b.pages[i].data.clone(); b.undo.push(Undo { no, data }); b.pages[i].saved = serial }
+    } else if b.side.at(no) != 0 && b.side.kept[no.to_u64()].saved < serial {
+        let at = b.side.take(no)
+        b.undo.push(Undo { no, data: [], at })
+        b.side.older += 1
+    }
+}
+/// Forgets the older contents from the one at `n` on.
+fn Bt.drop_undo(mut b: Bt, n: u64) {
+    if b.side.older > 0 { for k in n..b.undo.len() { if b.undo[k].at != 0 { b.side.free.push(b.undo[k].at); b.side.older -= 1 } } }
+    if n == 0 { b.undo = [] } else { b.undo.truncate(n) }
+}
