@@ -79,6 +79,11 @@ for s,x in zip(S,XS):
         g=('mark' if 'mark' in n0 else 'free') if re.search('mark|sweep',n0) else ('shared machine code' if 'shared' in n0 else 'machine code of functions')
         cat[g]+=1; det[g][n0]+=1; continue
     ns=[n0]+[name(w) for w in x if lo<=w<hi]
+    # system calls: what lies on the stack is partly old, so only the nearest names say whose they are. The lines that BODE_JIT=map writes do not count
+    if n0.startswith('SYSCALL') or re.search('sem_trywait|alloca_cutoff',n0):
+        near=' '.join(ns[1:4])
+        if 'write_err' in near or 'jit_' in near and 'write' in near: cat['(own)']+=1; continue
+        cat['kernel']+=1; det['kernel'][' < '.join(re.sub('_[0-9a-f]{16,}.*','',q) for q in ns[1:3])]+=1; continue
     g=None
     for n in ns:
         for gn,r in G:
@@ -100,4 +105,4 @@ for s,x in zip(S,XS):
 import json
 libc=collections.Counter(n for n in (name(x[0]) for x in S) if not n.startswith(('bode','JIT','std','__blood')))
 top={g:dict(det[g].most_common(12)) for g in det}
-print(json.dumps({'n':len(S),'cat':dict(cat),'top':top,'libc':dict(libc.most_common(14))}))
+print(json.dumps({'n':len(S)-cat.pop('(own)',0),'cat':dict(cat),'top':top,'libc':dict(libc.most_common(14))}))

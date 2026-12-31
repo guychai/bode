@@ -41,5 +41,5 @@ Object.keys(PROGRAMS).forEach((name, i) => {
     for (const c in o.cat) { sum[c] = (sum[c] ?? 0) + o.cat[c]; for (const x in o.top[c]) { (top[c] ??= {})[x] = (top[c][x] ?? 0) + o.top[c][x]; } }
   }
   console.log(JSON.stringify({ name, times, gc, jit, samples: n / rounds, share: sum, total: n, libc }));
-  if (['jsdom', 'large tsc', 'webpack', 'css', 'large prettier'].includes(name)) for (const c in top) console.log(`   ${c}: ${Object.entries(top[c]).sort((a, b) => b[1] - a[1]).slice(0, 9).map(([k, v]) => `${k.replace(/^bode\.(Vm\.)?/, '').slice(0, 40)} ${(100 * v / n).toFixed(1)}`).join(', ')}`);
+  for (const c in top) console.log(`   ${c}: ${Object.entries(top[c]).sort((a, b) => b[1] - a[1]).slice(0, 9).map(([k, v]) => `${k.replace(/^bode\.(Vm\.)?/, '').slice(0, 40)} ${(100 * v / n).toFixed(1)}`).join(', ')}`);
 });
