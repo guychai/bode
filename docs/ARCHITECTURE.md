@@ -1121,8 +1121,14 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   with the data of the language. Each language is asked of in a process of its own, as V8 crashes on some patterns; the
   generator then starts again without them.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
-- **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
-  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
+- **Collation** (`src/collation.blood`, tables in `src/collation.bin`, 2.6 MB, made by `tools/gen_collation.mjs` from the data in Node's binary): ICU's own tables, in a section `.bode_collation`
+  of the binary that is mapped when a text first needs it. `collator.js` chooses the table for a language and a way to sort, and puts it and the options into one number, the
+  key; `sys.collate(key, a, b)` does the rest. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
+  whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
+  the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
+  that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
+  `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
+- **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
@@ -1175,7 +1181,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 
 | File in `src/sql` | Contents |
 |---|---|
-| `os`, `pager`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, the write-ahead log, trees |
+| `os`, `pager`, `side`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, pages that do not fit into memory, the write-ahead log, trees |
 | `lex`, `parse`, `ast` | Text to a tree of numbered nodes |
 | `schema`, `conn`, `attach`, `ddl`, `alter`, `maint`, `check`, `pragma` | The schema, connections, everything that changes or examines it |
 | `resolve`, `gen`, `expr`, `select`, `flatten`, `where`, `whereloop`, `aggregate`, `window`, `dml`, `trigger` | The compiler: names, the planner, code |
@@ -1197,6 +1203,9 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
 - **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+- **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
+  a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
+  database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
 - **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
   Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
@@ -1206,7 +1215,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
-  files that either program made, changed or was killed over, read and checked by the other.
+  files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
+  binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
 
 ## WebAssembly
 
