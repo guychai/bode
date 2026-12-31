@@ -12,3 +12,5 @@ for (const [language, TZ] of [['de_DE.UTF-8', 'America/New_York'], ['fr_FR.UTF-8
   const { stdout } = spawnSync(process.execPath, ['-e', 'for (const t of [0, 1704412800000, 1720137600000, -1e12]) console.log(`${new Date(t)}`)'], { env: { ...process.env, LC_ALL: language, TZ } });
   process.stdout.write(`${language} ${TZ}\n${stdout}`);
 }
+// Britain and Ireland had one time all year then, which has no name
+for (const zone of ['Europe/London', 'Europe/Dublin']) for (const style of ['long', 'longGeneric']) console.log(zone, new Intl.DateTimeFormat('en', { timeZone: zone, timeZoneName: style }).format(Date.UTC(1970, 5, 1)));
