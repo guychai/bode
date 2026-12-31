@@ -164,6 +164,8 @@ pub const WORDS_CLEAN: u64 = 97
 pub const WORDS_LATE: u64 = 98
 /// How many of the free places for maps and sets, from the end of the list, may have memory: `Vm.map_release`.
 pub const WORDS_WARM: u64 = 486
+/// How many arrays are being joined, `vm.joins`: one that is among them is empty for `join`.
+pub const WORDS_JOINING: u64 = 653
 /// State of Math.random (xorshift64*).
 pub const WORDS_RANDOM: u64 = 595
 /// A day whose date is known, for the getters of dates: DAY_WORDS words for the last one asked for in local time, and as many for UTC (`Vm.day_words`).
@@ -205,7 +207,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 653] = [0; 653]
+    words: [u64; 654] = [0; 654]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -445,6 +447,8 @@ pub struct JitState {
     extend_values: u64 = 0
     more_room: u64 = 0
     rooms: Vec<u64> = []
+    /// The names of the first negative numbers, from the least one on.
+    negatives: Vec<u64> = []
     /// The same for strings, and the lists for what they had by its size.
     sweep_texts: u64 = 0
     text_classes: Vec<u64> = []
@@ -457,6 +461,11 @@ pub struct JitState {
     int32: u64 = 0
     alike: u64 = 0
     search_list: u64 = 0
+    search_back: u64 = 0
+    /// A text of two to four units, or 0.
+    few_text: u64 = 0
+    /// `join` of a short list (`jit_shared_join`), or 0.
+    join: u64 = 0
     /// BigInts (jit_big.blood).
     big_ops: [u64; 14] = [0; 14]
     /// Compares two BigInts.
@@ -1257,6 +1266,65 @@ pub const MANY_ARGS: u32 = 0xFFFFFFFF
 /// A list with more elements than this is spread by the interpreter.
 pub const SPREAD_MOST: u64 = 32
 
+/// So many arguments of a bound function are laid out by machine code.
+priv const UNBIND_MOST: i32 = 16
+
+/// The call of the shared code, of the bound function at rdi, turns into that of its target: that takes its place on the stack, with its `this` and its own arguments before the others.
+/// The interpreter, if it has to go on after all, sees from the stack how many there are now (`jit_handle_in`).
+priv fn unbind(mut a: Asm, l: JitLayout, slow: u32) {
+    // (where a getter is called the exit is for the whole instruction, and must find the stack as it was)
+    a.mov(RSI, RBX)
+    a.shr_i(RSI, 32)
+    a.load32(RAX, mem(R12, l.f_locals.to_i32()))
+    a.add(RSI, RAX)
+    a.shl_i(RSI, 4)
+    a.add_m(RSI, mem(R15, l.v_stack))
+    a.mov(R8, RCX)
+    a.shl_i(R8, 4)
+    a.lea(R8, mem_x(RDX, R8, 0, 32))
+    a.cmp(RSI, R8)
+    a.jcc(CC_NE, slow)
+    a.load64(R9, mem(RDI, l.o_elems.to_i32() + 8))
+    a.cmp_i(R9, UNBIND_MOST)
+    a.jcc(CC_A, slow)
+    a.mov(R10, R9)
+    a.shl_i(R10, 4)
+    a.add(R10, R8)
+    a.cmp_m(R10, mem(R15, 0))
+    a.jcc(CC_A, slow)
+    // r8 and r10: the ends of the arguments, now and then; r11: where they begin
+    a.lea(R11, mem(RDX, 32))
+    let (up, moved, fill, filled) = (a.label(), a.label(), a.label(), a.label())
+    a.test(R9, R9)
+    a.jcc(CC_E, filled)
+    a.bind(up)
+    a.cmp(R8, R11)
+    a.jcc(CC_BE, moved)
+    a.sub_i(R8, 16)
+    a.sub_i(R10, 16)
+    a.load128(0, mem(R8, 0))
+    a.store128(mem(R10, 0), 0)
+    a.jmp(up)
+    a.bind(moved)
+    a.mov(R8, R9)
+    a.load64(RSI, mem(RDI, l.o_elems.to_i32()))
+    a.bind(fill)
+    a.load64(RAX, mem(RSI, 0))
+    unpack_value(mut a, l, mem(R11, 0), RAX)
+    a.add_i(RSI, 8)
+    a.add_i(R11, 16)
+    a.sub_i(R8, 1)
+    a.jcc(CC_NE, fill)
+    a.bind(filled)
+    a.load128(0, mem(RDI, l.bound_this.to_i32()))
+    a.store128(mem(RDX, 16), 0)
+    a.load32(RAX, mem(RDI, l.bound_target.to_i32()))
+    a.store64(mem(RDX, 8), RAX)
+    a.add(RCX, R9)
+    a.shl_i(R9, 32)
+    a.add(RBX, R9)
+}
+
 /// A call of the function at address rdx with ecx arguments above it and `this`. The caller goes on where the call instruction left the
 /// address on the machine's stack; rbx has what `leave` gets when this is not a call of a closure with machine code.
 /// For `new`, `this` and new.target are in `words` and the function is known to be a constructor.
@@ -1266,6 +1334,8 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     let slow = a.label()
     a.cmp8_mi(mem(RDX, 0), l.obj.to_u8())
     a.jcc(CC_NE, slow)
+    let begin = a.label()
+    a.bind(begin)
     a.load32(RDI, mem(RDX, 8))
     a.times(RDI, RDI, l.obj_size.to_i32())
     a.add(RDI, R13)
@@ -1290,7 +1360,13 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
         a.jcc(CC_E, slow)
         a.jmp_reg(RAX)
         a.bind(other)
+        let bound = a.label()
+        a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_bound.to_u8())
+        a.jcc(CC_E, bound)
         vm.jit_to_natives(mut a, slow)
+        a.bind(bound)
+        unbind(mut a, l, slow)
+        a.jmp(begin)
         a.bind(slow)
         a.jmp_to(vm.jit.missed)
         return
@@ -2194,8 +2270,11 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
         if vm.jit.log { vm.jit_note(e); vm.jit.exits.ready[x].seen = true }
         if e.kind == JX_STEP {
             let op = if e.fresh { vm.code[(vm.frames[fi].code + e.pc).to_u64()] } else { e.op }
-            // how many arguments a list had is seen from the stack
-            if op is .Call(argc) && argc == MANY_ARGS { op = .Call((vm.stack.len() - vm.frames[fi].locals.to_u64() - e.depth.to_u64() - 1).to_u32()) }
+            // how many arguments a list had is seen from the stack, and so is what a bound function added
+            if op is .Call(argc) {
+                let there = (vm.stack.len() - vm.frames[fi].locals.to_u64() - e.depth.to_u64() - 1).to_u32()
+                if argc == MANY_ARGS || there > argc { op = .Call(there) }
+            }
             if op is .Return | .ReturnAsync && vm.frames[fi].entry && !vm.frames[fi].construct && (vm.handlers.len() == 0 || vm.handlers[vm.handlers.len() - 1].frame.to_u64() < fi) {
                 // a function that a native one called is done
                 vm.result = vm.stack[vm.stack.len() - 1]

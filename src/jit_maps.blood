@@ -32,7 +32,8 @@ pub fn Vm.jit_shared_maps(mut vm: Vm, mut a: Asm) {
     let strict = a.label()
     a.bind(strict)
     vm.jit_shared_equal(mut a)
-    vm.jit_shared_search_list(mut a)
+    vm.jit.search_list = vm.jit_shared_search_list(mut a, false)
+    vm.jit.search_back = vm.jit_shared_search_list(mut a, true)
     // for `==`: also undefined and null, which equal nothing else
     vm.jit.alike = a.here()
     let l = vm.jit.layout
@@ -542,42 +543,55 @@ pub fn Jc.address_of(mut c: Jc, r: u8, i: u64, spare: i32) {
 /// The upper half of a cell for a value with tag `tag`.
 priv fn upper_half(tag: u32) -> i32 { (CELL_TAGS + tag).cast_signed() }
 
-/// Looks for the value whose cell is in WORDS_KEY among the rcx cells at rdx, by `===`: its index in rax, or -1, or -2 if the interpreter has to look, as for a hole on the
-/// way there, NaN and 0. Changes only rax, rcx and rdx.
-priv fn Vm.jit_shared_search_list(mut vm: Vm, mut a: Asm) {
+/// Looks for the value whose cell is in WORDS_KEY among the rcx cells at rdx, by `===`, from the last one on if `back`: its index in rax, or -1, or -2 if the interpreter has to
+/// look, as for a hole on the way there, and for NaN. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_search_list(mut vm: Vm, mut a: Asm, back: bool) -> u64 {
     let l = vm.jit.layout
-    vm.jit.search_list = a.here()
+    let start = a.here()
     let saved = [RBX, RSI, RDI, R8, R9]
     for r in saved { a.push(r) }
-    let (slow, none, found, out, plain, text) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let (slow, none, found, out, plain, text, zero) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
     a.load64(RSI, mem(R15, WORDS_KEY * 8))
-    a.imm(R8, 0)
+    if back { a.lea(R8, mem(RCX, -1)) } else { a.imm(R8, 0) }
     a.mov(RAX, RSI)
     a.shr_i(RAX, 32)
     a.cmp32_i(RAX, upper_half(l.text))
     a.jcc(CC_E, text)
     a.cmp32_i(RAX, upper_half(l.obj))
     a.jcc(CC_E, plain)
+    a.cmp32_i(RAX, upper_half(l.sym))
+    a.jcc(CC_E, plain)
     a.cmp32_i(RAX, CELL_TAGS.cast_signed())
     a.jcc(CC_AE, slow)
     a.lea(RAX, mem_x(RSI, RSI, 0, 0))
     a.test(RAX, RAX)
-    a.jcc(CC_E, slow)
+    a.jcc(CC_E, zero)
     a.from_bits(0, RSI)
     a.fcmp(0, 0)
     a.jcc(CC_P, slow)
     // the same bits, or nothing
     a.bind(plain)
-    a.cmp(R8, RCX)
-    a.jcc(CC_AE, none)
+    at_end(mut a, back, RCX, none)
     a.load64(RAX, mem_x(RDX, R8, 3, 0))
     a.cmp(RAX, RSI)
     a.jcc(CC_E, found)
     a.shr_i(RAX, 32)
     a.cmp32_i(RAX, upper_half(l.empty))
     a.jcc(CC_E, slow)
-    a.add_i(R8, 1)
+    if back { a.sub_i(R8, 1) } else { a.add_i(R8, 1) }
     a.jmp(plain)
+    // 0 or -0
+    a.bind(zero)
+    at_end(mut a, back, RCX, none)
+    a.load64(RAX, mem_x(RDX, R8, 3, 0))
+    a.lea(RSI, mem_x(RAX, RAX, 0, 0))
+    a.test(RSI, RSI)
+    a.jcc(CC_E, found)
+    a.shr_i(RAX, 32)
+    a.cmp32_i(RAX, upper_half(l.empty))
+    a.jcc(CC_E, slow)
+    if back { a.sub_i(R8, 1) } else { a.add_i(R8, 1) }
+    a.jmp(zero)
     // the same string, or another one with the same text, which two atoms never have
     a.bind(text)
     a.mov32(R9, RSI)
@@ -587,8 +601,7 @@ priv fn Vm.jit_shared_search_list(mut vm: Vm, mut a: Asm) {
     a.mov(RBX, RCX)
     let (next, on, read) = (a.label(), a.label(), a.label())
     a.bind(next)
-    a.cmp(R8, RBX)
-    a.jcc(CC_AE, none)
+    at_end(mut a, back, RBX, none)
     a.load64(RAX, mem_x(RDI, R8, 3, 0))
     a.cmp(RAX, RSI)
     a.jcc(CC_E, found)
@@ -613,7 +626,7 @@ priv fn Vm.jit_shared_search_list(mut vm: Vm, mut a: Asm) {
     a.call_to(vm.jit.same)
     a.jcc(CC_E, found)
     a.bind(on)
-    a.add_i(R8, 1)
+    if back { a.sub_i(R8, 1) } else { a.add_i(R8, 1) }
     a.jmp(next)
     a.bind(slow)
     a.imm(RAX, -2)
@@ -626,36 +639,67 @@ priv fn Vm.jit_shared_search_list(mut vm: Vm, mut a: Asm) {
     a.bind(out)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
+    start
 }
 
-/// Array.prototype.indexOf and includes of one argument. NONE, with nothing done but checks, if it is to be called.
-pub fn Vm.jit_search(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+/// To `none` if r8 is past the last one, which is the first of the `n` if it goes `back`.
+priv fn at_end(mut a: Asm, back: bool, n: u8, none: u32) {
+    if back { a.test(R8, R8); a.jcc(CC_S, none) } else { a.cmp(R8, n); a.jcc(CC_AE, none) }
+}
+
+/// Array.prototype.indexOf, lastIndexOf and includes, also from an index on that is not negative. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_search(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let (i, x) = (base + 1, base + 2)
     let o = c.object(i)
     let made = c.fact(CA_ARRAY, c.identity(i)) is .Some(_)
-    let t = c.guess(x)
-    if c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.objs[o.to_u64()].kind is .Array { .. })) || !(t == TY_OBJ || t == TY_STR || t == TY_NUM || t == TY_INT) { return NONE }
-    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    let (t, back) = (c.guess(x), id == N_ARRAY + 16)
+    if c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.objs[o.to_u64()].kind is .Array { .. })) || !(t == TY_OBJ || t == TY_STR || t == TY_NUM || t == TY_INT || c.symbol(x) != NONE) { return NONE }
+    if argc == 2 && !c.has_int32(x + 1) { return NONE }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) || (argc == 2 && !c.need_int(x + 1)) { return NONE }
     let (p, n) = c.elements(i)
     let at = c.object_at(i)
+    let from = if argc == 2 { c.reg(x + 1) } else { NO_REG }
     let d = c.take()
     let slow = c.other_way()
     // (elements at the end that were never written are not in the list)
     c.a.cmp32_m(n, mem(at, c.l.array_len.to_i32()))
     c.a.jcc(CC_NE, slow)
+    if from != NO_REG {
+        // (as many from the end)
+        c.a.test(from, from)
+        c.a.jcc(CC_S, slow)
+    }
     c.store_cell(mem(R15, WORDS_KEY * 8), x)
+    let done = c.a.label()
     c.a.mov(RDX, p)
     c.a.mov(RCX, n)
-    c.a.call_to(c.search_list)
+    if from != NO_REG && back {
+        c.a.lea(RAX, mem(from, 1))
+        c.a.cmp(RAX, RCX)
+        c.a.cmov(CC_B, RCX, RAX)
+    } else if from != NO_REG {
+        c.a.imm(RAX, -1)
+        c.a.cmp(from, n)
+        c.a.jcc(CC_AE, done)
+        c.a.lea(RDX, mem_x(p, from, 3, 0))
+        c.a.sub(RCX, from)
+    }
+    c.a.call_to(if back { c.search_back } else { c.search_list })
     c.a.cmp_i(RAX, -2)
     c.a.jcc(CC_E, slow)
-    if id == N_ARRAY + 15 {
+    if from != NO_REG && !back {
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_S, done)
+        c.a.add(RAX, from)
+    }
+    c.a.bind(done)
+    if id != N_ARRAY + 17 {
         c.a.mov(d, RAX)
-        return c.done_int(3, d, 32)
+        return c.done_int(argc + 2, d, 32)
     }
     c.a.cmp_i(RAX, 0)
     c.a.setcc(CC_GE, d)
-    c.pops(3)
+    c.pops(argc + 2)
     c.push_reg(TY_BOOL, d)
     c.pc + 1
 }
@@ -678,7 +722,7 @@ pub fn Vm.jit_map_method(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -
     let (which, how, n): (i64, u64, u64) = match k {
         1 => (0, MAP_GET, 1), 2 => (0, MAP_PUT, 2), 3 => (0, MAP_HAS, 1), 21 => (1, MAP_ADD, 1), 22 => (1, MAP_HAS, 1),
         4 => (0, MAP_DELETE, 1), 23 => (1, MAP_DELETE, 1),
-        41 => (2, MAP_GET, 1), 42 => (2, MAP_PUT, 2), 43 => (2, MAP_HAS, 1), 51 => (3, MAP_PUT, 1), 52 => (3, MAP_HAS, 1),
+        41 => (2, MAP_GET, 1), 42 => (2, MAP_PUT, 2), 43 => (2, MAP_HAS, 1), 44 => (2, MAP_DELETE, 1), 51 => (3, MAP_PUT, 1), 52 => (3, MAP_HAS, 1), 53 => (3, MAP_DELETE, 1),
         _ => return NONE,
     }
     if argc != n || c.guess(base + 1) != TY_OBJ { return NONE }
