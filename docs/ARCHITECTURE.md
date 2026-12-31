@@ -1294,6 +1294,8 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
 - **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+  A commit first waits until nobody reads any of the files. If that takes too long nothing has happened yet, and `COMMIT` can be tried again;
+  if a write fails later, what was written goes back into each file, from its journal or from memory. So several attached files change together or not at all, except with a log, as in SQLite.
 - **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
   (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). One call of a native binds, runs and gives the result.
 - **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
@@ -1320,7 +1322,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   anew writes all columns, `DROP COLUMN` too: a record without any column counts as damaged.
 - **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
-  files that either program made, changed or was killed over, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
+  files that either program made, changed or was killed over, or wrote while calls of the system failed, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
   binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
 
 ## WebAssembly
