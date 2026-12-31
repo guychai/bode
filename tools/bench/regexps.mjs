@@ -17,8 +17,8 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   else if (a[i].startsWith('--')) o[a[i].slice(2)] = a[++i]; else from = a[i];
 }
 
-// (time of the processor, as others may be at work on the machine)
-const clock = () => { const t = process.threadCpuUsage?.() ?? process.cpuUsage(); return (t.user + t.system) / 1000; };
+// (the time of the processor would be fairer on a busy machine, but it goes on in steps of a millisecond or more; the least of many short samples is free of what others do)
+const clock = () => performance.now();
 
 /** One use of a pattern, over and over with its samples, for about `ms`: nanoseconds for each call. */
 function time(e, ms) {
@@ -36,7 +36,7 @@ function time(e, ms) {
   }[kind];
   let rounds = 1, best = Infinity;
   // (warm, and long enough for the clock; at least a few times, as somebody else may have had the processor)
-  for (let good = 0, end = clock() + ms * 3; good < 5 || clock() < end;) {
+  for (let good = 0, end = clock() + ms * 3; good < 12 || clock() < end;) {
     const start = clock();
     for (let k = 0; k < rounds; k++) once();
     const took = clock() - start;

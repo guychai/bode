@@ -1285,11 +1285,19 @@ priv fn rx_translate(p: RxProg, t: RxTables, room: RxRoom, base: u64) -> (Vec<u8
     if anchored { c.a.test(RDX, RDX); c.a.jcc(CC_NE, c.none) } else {
         c.a.cmp64_mi(word(RW_STICKY), 0)
         c.a.jcc(CC_NE, attempt)
+        // what ends with the text begins near its end
+        let far = farthest_start(p)
+        if far != RX_INF {
+            c.a.lea(RAX, mem(RCX, -(far.to_i32())))
+            c.a.cmp(RAX, RDX)
+            c.a.cmov(CC_G, RDX, RAX)
+        }
         // on to a place where a match can start
         c.a.bind(search)
         // the second half of a pair is no place to start: the first one has to be seen, so that both are passed over
         if c.unicode && set_intersect(first.set.view_of(), [0xDC00, 0xDFFF]).len() > 0 { first.set = set_union(first.set.view_of(), [0xD800, 0xDBFF]) }
-        let (sieve, begins) = c.find_sieve(p, if first.any { 0 } else { few_units(first.set.view_of()).len() })
+        let torn = first.any || set_intersect(first.set.view_of(), [0xD800, 0xDFFF]).len() > 0
+        let (sieve, begins) = c.find_sieve(p, if first.any { 0 } else { few_units(first.set.view_of()).len() }, torn)
         // (`firsts` gives up earlier)
         if first.any && !begins.any { first = RxFirst { any: false, end: false, set: first_ranges(begins) } }
         if sieve.deep > 0 { c.sift(sieve, attempt) }
@@ -1711,4 +1719,78 @@ priv fn Vm.rx_wait(mut vm: Vm, r: u32, s: u32) needs { Io } fails { Throw } {
     vm.rx.room.stack = move stack
     done?
     vm.rx.room.words[(RW_FUEL / 8).to_u64()] = vm.rx_fuel()
+}
+
+/// Texts of all lengths up to 40 units that begin or end where memory begins or ends: who reads one unit before or behind them ends the program.
+test "patterns read nothing beside a text" {
+    let page: u64 = 4096
+    provide { std.Unsafe } { provide { Stack } { provide { Libc } { provide { Native } {
+        // no access, the text, no access, code
+        let base = Libc.mmap_at(0, page * 68, 0, 0x4022, -1, 0)
+        assert base != 0xFFFFFFFFFFFFFFFF
+        assert Native.mprotect(base + page, page, 3) == 0
+        let code_at = base + page * 3
+        assert Native.mprotect(code_at, page * 65, 3) == 0
+        let a = Asm.at(code_at)
+        a.mov(R9, RSI)
+        a.load64(RSI, word(RW_INPUT))
+        a.load64(RCX, word(RW_LEN))
+        a.load64(RDX, word(RW_POS))
+        a.load64(R8, word(RW_STACK))
+        a.load64(R11, word(RW_FUEL))
+        a.call_reg(R9)
+        a.ret()
+        let lost = a.here()
+        a.imm(RAX, 99)
+        a.ret()
+        assert a.finish()
+        let _ = Native.copy_in(code_at, a.code, a.code.len())
+        let room = RxRoom { grow: lost, pause: lost, backref: lost }
+        let sources: [str] = ["one|two|three|four", "\\b(?:one|two|three|four|five|six|on|t)\\b", "(one)|(two)|(three)|([a-z]+)|(\\s)", "on(?=e)", "three", "[oO][nN][eE] [tT]", "e\\s*$",
+            "\\.[jt]s$", "(?:one|three)$", "\\s+$", "[a-z]{3}", "(\\w+) (\\w+)", "\\bt", "\\w\\b.", ".*?e", "[^o]+", "ee\\b", "(?<=o)n", "(?<!t)h?re*", "^(?:one|two|three|four)", "[\\u2028x]", "o|t|f|\\u00e9"]
+        let pieces: [str] = ["one", "two", "three", "four", " ", ".", "js", ".ts", "ONE", "on", "e", "t", "x"]
+        let seed: u64 = 7
+        let words: Vec<u64> = Vec.filled(400, 0u64)
+        let stack: Vec<u64> = Vec.filled(4096, 0u64)
+        for source in sources {
+            let pattern: Vec<u16> = []
+            let bytes: [u8] = source
+            for b in bytes { pattern.push(b.to_u16()) }
+            let t = RxTables {}
+            let p = match try rx_compile(pattern.view_of(), 0, t, 0) { .Ok(p) => p, .Err(_) => { assert false; continue } }
+            let at = code_at + page
+            let (code, _) = rx_translate(p, t, room, at)
+            assert code.len() > 0 && code.len() < page * 64
+            assert Native.mprotect(code_at, page * 65, 3) == 0
+            let _ = Native.copy_in(at, code, code.len())
+            assert Native.mprotect(code_at, page * 65, 5) == 0
+            for round in 0..41 * 12u64 {
+                let len = round % 41
+                let text: Vec<u16> = []
+                while text.len() < len {
+                    seed = (seed * 1103515245 + 12345) % 0x80000000
+                    let piece: [u8] = pieces[(seed >> 8) % pieces.len()]
+                    for b in piece { if text.len() < len { text.push(b.to_u16()) } }
+                }
+                let m = RxMatcher {}
+                let found = rx_search(p, t, text.view_of(), 0, false, mut m)
+                for place in [base + page, base + page * 2 - len * 2] {
+                    if len > 0 { let _ = Native.copy_units_in(place, text, len * 2) }
+                    words[(RW_INPUT / 8).to_u64()] = place
+                    words[(RW_LEN / 8).to_u64()] = len
+                    words[(RW_POS / 8).to_u64()] = 0
+                    words[(RW_STICKY / 8).to_u64()] = 0
+                    words[(RW_FUEL / 8).to_u64()] = 1 << 60
+                    let entries = Native.words_at(mut stack, 0, 0)
+                    words[(RW_STACK / 8).to_u64()] = entries
+                    words[(RW_LIMIT / 8).to_u64()] = entries + (stack.len() - RX_SPARE) * 8
+                    let block = Native.words_at(mut words, 0, 0)
+                    let status = Native.call2(code_at, block, at)
+                    assert status == (if found { RS_FOUND } else { RS_NONE })
+                    if found { for i in 0..m.caps.len() { assert words[RW_SLOTS + i].cast_signed() == m.caps[i] } }
+                }
+            }
+        }
+        let _ = Libc.munmap_at(base, page * 68)
+    } } } }
 }
