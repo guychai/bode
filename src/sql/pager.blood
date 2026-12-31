@@ -44,6 +44,8 @@ pub const JM_WAL: u8 = 5
 const LK_NONE: u8 = 0
 const LK_SHARED: u8 = 1
 const LK_RESERVED: u8 = 2
+/// Waits for the readers that are there; new ones do not come in.
+const LK_PENDING: u8 = 3
 const LK_EXCLUSIVE: u8 = 4
 const PENDING_BYTE: u64 = 0x40000000
 const SHARED_SIZE: u64 = 510
@@ -112,6 +114,9 @@ pub struct Bt {
     auto_vacuum: u8 = 0
     /// Overwrites what is deleted. 2: only where that costs no write.
     secure_delete: u8 = 0
+    /// The new content is in the file, but the commit is not finished: the journal has the old one, or `before` if there is none.
+    written: bool = false
+    before: Vec<Undo> = []
     /// A failure left the file in a state only the journal can repair.
     broken: bool = false
     /// A copy that was given as a database and is none: the code of every attempt to read it.
@@ -305,7 +310,8 @@ fn Bt.lock_exclusive(mut b: Bt) -> bool needs { Sys } {
     if b.lock == LK_EXCLUSIVE { return true }
     if !os_lock(b.fd, LOCK_WRITE, PENDING_BYTE, 1) { return false }
     if !os_lock(b.fd, LOCK_WRITE, PENDING_BYTE + 2, SHARED_SIZE) {
-        // readers are still there. New ones stay out only while we wait
+        // readers are still there. New ones stay out until the transaction ends, or whoever asked gives up
+        b.lock = LK_PENDING
         return false
     }
     b.lock = LK_EXCLUSIVE
@@ -510,6 +516,7 @@ fn Bt.drop_page(mut b: Bt, no: u64) {
 
 pub fn Bt.rollback(mut b: Bt) needs { Sys } {
     if !b.writing { return }
+    b.take_back()
     if b.memory { b.back_to(0); b.writing = false; b.marks = []; b.drop_undo(0); return }
     b.writing = false
     b.marks = []
@@ -584,14 +591,9 @@ pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr 
     }
     nos.sort_by { x, y => x.0.cmp(y.0) }
     if b.has_wal { b.wal.append(mut b.pages, b.side, nos, b.n_pages, b.page_size, b.sync >= 2, b.fullfsync)?; b.grown = true; return }
-    let tries: u64 = 0
-    while !b.lock_exclusive() {
-        if !b.wait(tries) { if b.lock != LK_EXCLUSIVE { let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1) }; fail plain_err(BUSY) }
-        tries += 1
-    }
-    let keep = b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY
+    b.shut_out()?
     let mem: Vec<Undo> = []
-    if keep { b.write_journal(nos, super_name)? }
+    if b.keeps_journal() { b.write_journal(nos, super_name)? }
     else {
         for (no, _) in nos { if no <= b.n_before { let old: Vec<u8> = Vec.zeroed_u8(b.page_size); let _ = os_read(b.fd, mut old, (no.to_u64() - 1) * b.page_size); mem.push(Undo { no, data: move old }) } }
     }
@@ -604,19 +606,33 @@ pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr 
     }
     if ok && b.n_pages < b.n_before { ok = os_truncate(b.fd, b.n_pages.to_u64() * b.page_size) }
     if ok && b.sync > 0 { ok = os_sync(b.fd, b.fullfsync || b.n_pages != b.n_before) }
-    if !ok {
-        // put the old content back
-        if keep { b.play_journal() catch { e => { b.broken = true } } }
-        else {
-            for u in mem { let _ = os_write(b.fd, u.data.view_of(), (u.no.to_u64() - 1) * b.page_size) }
-            let _ = os_truncate(b.fd, b.n_before.to_u64() * b.page_size)
-        }
-        fail plain_err(FULL)
-    }
+    b.written = true
+    b.before = mem
+    if !ok { b.take_back(); fail plain_err(FULL) }
+}
+fn Bt.keeps_journal(b: Bt) -> bool { b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY }
+
+/// Waits until nobody else reads the file, which has to be so before a transaction that changed something can write to it. Nothing is changed by that:
+/// if it takes too long the transaction is as it was, and its commit can be tried again.
+pub fn Bt.shut_out(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if b.memory || b.has_wal || !b.changed() { return }
+    let tries: u64 = 0
+    while !b.lock_exclusive() { if !b.wait(tries) { fail plain_err(BUSY) }; tries += 1 }
 }
 
-/// The second half: the journal goes, and with it the old content.
-pub fn Bt.commit_finish(mut b: Bt) needs { Sys } fails { SqlErr } {
+/// Puts the old content back that `commit_write` replaced: a commit of several files is given up if one of them cannot be written.
+fn Bt.take_back(mut b: Bt) needs { Sys } {
+    if !b.written { return }
+    b.written = false
+    if b.keeps_journal() { b.play_journal() catch { e => { b.broken = true } }; return }
+    for u in b.before { let _ = os_write(b.fd, u.data.view_of(), (u.no.to_u64() - 1) * b.page_size) }
+    let _ = os_truncate(b.fd, b.n_before.to_u64() * b.page_size)
+    b.before = []
+}
+
+/// The second half: the journal goes, and with it the old content. `sure`: without the super-journal it counts for nothing any more, so all is
+/// committed, and if it cannot be removed that is left for whoever reads next.
+pub fn Bt.commit_finish(mut b: Bt, sure: bool) needs { Sys } fails { SqlErr } {
     if !b.writing { return }
     let changed = b.changed()
     if !b.memory {
@@ -628,7 +644,9 @@ pub fn Bt.commit_finish(mut b: Bt) needs { Sys } fails { SqlErr } {
             b.wal.end_write()
         }
         else {
-            if changed && b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY { b.end_journal()? }
+            b.written = false
+            b.before = []
+            if changed && b.keeps_journal() { b.end_journal() catch { e => { if !sure { fail e } } } }
             if changed { let i = b.page(1)?; b.seen = b.pages[i].data.slice(24, 40) }
             b.lock_down(if b.exclusive { LK_EXCLUSIVE } else { LK_SHARED })
         }
@@ -777,7 +795,7 @@ fn Bt.check_journal(mut b: Bt) needs { Sys } fails { SqlErr } {
     b.lock_down(LK_SHARED)
 }
 fn Bt.recover_self(mut b: Bt) needs { Sys } fails { SqlErr } {
-    if !b.lock_shared() || !b.lock_exclusive() { fail plain_err(BUSY) }
+    if !b.lock_shared() || !b.lock_exclusive() { b.lock_down(LK_NONE); fail plain_err(BUSY) }
     if os_exists(b.journal_path()) { b.play_journal()? }
     b.known = false
     b.broken = false
@@ -891,7 +909,7 @@ pub fn Bt.leave_wal(mut b: Bt) needs { Sys } fails { SqlErr } {
     if !b.has_wal { return }
     b.wal.end_read()
     b.reading = false
-    if !b.lock_exclusive() { let _ = os_lock(b.fd, LOCK_READ, PENDING_BYTE + 2, SHARED_SIZE); let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1); fail plain_err(BUSY) }
+    if !b.lock_exclusive() { b.lock_down(LK_SHARED); fail plain_err(BUSY) }
     let _ = b.wal.checkpoint(0, b.fd, b.page_size, 0, b.sync, b.fullfsync)?
     b.wal.close(true, b.path)
     b.has_wal = false
@@ -912,7 +930,7 @@ pub fn Bt.use_wal(mut b: Bt, on: bool) needs { Sys } fails { SqlErr } {
     b.pages[i].data[18] = v
     b.pages[i].data[19] = v
     b.commit_write("")?
-    b.commit_finish()?
+    b.commit_finish(false)?
     b.reading = false
     b.lock_down(LK_NONE)
     if on { b.known = false; b.begin_read()? }
@@ -942,7 +960,7 @@ pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
         b.cut(n.n_pages)
         b.version += 1
         b.commit_write("")?
-        b.commit_finish()?
+        b.commit_finish(false)?
         return
     }
     if b.memory {
@@ -971,7 +989,7 @@ pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
     n.pages[i].data.put_u32_be(28, n.n_pages)
     let tries: u64 = 0
     while !b.lock_exclusive() {
-        if !b.wait(tries) { if b.lock != LK_EXCLUSIVE { let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1) }; fail plain_err(BUSY) }
+        if !b.wait(tries) { fail plain_err(BUSY) }
         tries += 1
     }
     // a journal on disk whatever the mode is: too much is at stake
