@@ -122,8 +122,8 @@ const kinds = {
     // what one connection changes, the other has to notice
     const changes = ['CREATE TABLE s(x, y)', 'CREATE TABLE IF NOT EXISTS s(x, z)', 'DROP TABLE s', 'DROP TABLE IF EXISTS s', 'ALTER TABLE s ADD COLUMN z DEFAULT 5', 'ALTER TABLE s RENAME COLUMN y TO z', 'ALTER TABLE s DROP COLUMN z', 'CREATE INDEX si ON s(x)', 'DROP INDEX si', 'DROP INDEX IF EXISTS si', 'CREATE VIEW v AS SELECT x, z FROM s', 'DROP VIEW IF EXISTS v', 'CREATE TRIGGER g AFTER INSERT ON s BEGIN DELETE FROM t WHERE a = new.x; END', 'DROP TRIGGER g'];
     const uses = ['INSERT INTO s(x) VALUES(9)', 'INSERT INTO s VALUES(1, 2)', 'SELECT * FROM s', 'SELECT z FROM s', 'SELECT y FROM s', 'UPDATE s SET z = 3', 'SELECT * FROM v', 'SELECT x FROM s INDEXED BY si WHERE x = 9', 'PRAGMA table_info(s)', 'SELECT name, sql FROM sqlite_schema', 'DELETE FROM s'];
-    // (ALTER in SQLite trusts the schema that it knows, so that is made to be the newest first)
-    const change = (i, sql) => { if (sql.startsWith('ALTER')) try { dbs[i].prepare('SELECT * FROM s LIMIT 0').all(); } catch {} go(dbs[i], sql); };
+    // (ALTER and CREATE in SQLite trust the schema that they know, so that is made to be the newest first)
+    const change = (i, sql) => { if (!sql.startsWith('DROP')) try { dbs[i].prepare('SELECT * FROM s LIMIT 0').all(); } catch {} go(dbs[i], sql); };
     open(0); open(1);
     for (let n = 25 + rnd(50); n > 0; n--) {
       const i = rnd(2), db = dbs[i], m = 1 + rnd(150), o = rnd(600), len = rnd(5) ? rnd(200) : rnd(4000);
