@@ -4,7 +4,8 @@
 /// bytes, a fact 20, a copy of a function 16 for each instruction. Here a slot takes about 5 bytes and a fact 6. Only what the present piece needs is unpacked:
 /// - a way when it is made (`WayTable.read`),
 /// - the functions around that way (`Vm.jit_open_body`), until there is a piece for another function (`Vm.jit_turn_of`),
-/// - of a version what it expects, when a path comes to its instruction (`JitFun.open`).
+/// - of a version what it expects, when a path comes to its instruction (`JitFun.open`),
+/// - what there is by instruction of a function that has not been compiled for long, when it is again (`Vm.jit_wake`).
 /// Numbers are written as in jit_exits.blood. What is known of objects by name is not kept, as it may be gone by then: scopes, and `this` of arrow functions.
 namespace bode
 
@@ -228,6 +229,7 @@ pub fn WayTable.add_all(mut t: WayTable, c: Jc, kept: Vec<u32>) {
         }
         put_num(mut t.packed, l.facts_end - l.facts)
         for j in l.facts.to_u64()..l.facts_end.to_u64() { put_fact(mut t.packed, c.late_facts[j]) }
+        room_for(mut t.packed, 1024)
     }
 }
 
@@ -379,33 +381,169 @@ priv fn pack_marks(f: JitFun) -> Vec<u8> {
     out
 }
 
-/// Unpacks function `k` of the piece, unless that was done.
-pub fn Vm.jit_open_body(vm: Vm, mut c: Jc, k: u32) {
-    let k = k.to_u64()
-    if k == 0 || c.bodies[k].open != NONE { return }
-    let fun = c.bodies[k].fun.to_u64()
-    let n = vm.jit.funs[fun].heads.len()
-    let ways: Vec<u8> = Vec.with_capacity(vm.jit.funs[fun].ways.len())
-    let seams: Vec<bool> = Vec.filled(vm.jit.funs[fun].seams.len(), false)
-    let at: u64 = 0
-    while ways.len() < vm.jit.funs[fun].ways.len() {
-        let x = read_num(c.bodies[k].marks, mut at)
+/// `ways`, `seams` and `notes` of a function of `n` instructions.
+priv fn read_marks(b: Vec<u8>, mut at: u64, n: u64) -> (Vec<u8>, Vec<bool>, Vec<u16>) {
+    let ways: Vec<u8> = Vec.with_capacity(n + 1)
+    let seams: Vec<bool> = Vec.filled(n + 1, false)
+    while ways.len() < n + 1 {
+        let x = read_num(b, mut at)
         for _ in 0..x / 8 { if x & 4 != 0 { seams[ways.len()] = true }; ways.push((x & 3).to_u8()) }
     }
     let notes: Vec<u16> = Vec.filled(n, 0u16)
     let i: u64 = 0
     loop {
-        let gap = read_num(c.bodies[k].marks, mut at).to_u64()
+        let gap = read_num(b, mut at).to_u64()
         if gap == 0 { break }
         i = i + gap - 1
-        notes[i] = read_num(c.bodies[k].marks, mut at).to_u16()
+        notes[i] = read_num(b, mut at).to_u16()
     }
-    let versions = std.mem.take(mut c.bodies[k].versions)
+    (ways, seams, notes)
+}
+
+/// `JitFun.heads`: the last one for each instruction leads to those before it.
+priv fn heads_of(versions: Vec<Version>, n: u64) -> Vec<u32> {
     let heads: Vec<u32> = Vec.filled(n, NONE)
     for v in 0..versions.len() { heads[versions[v].pc.to_u64()] = v.to_u32() }
+    heads
+}
+
+// ---------------------------------------------------------------- idle functions
+
+/// Three of four functions of a large program have not been compiled for long, and never are again. What there is by instruction are 20 bytes for each, and packed 2.
+
+/// What differs between two sets of locals: how many, and which; or all of it.
+priv fn put_bits(mut out: Vec<u8>, x: u64) {
+    let (rest, n) = (x, 0u8)
+    while rest != 0 && n < 8 { rest = rest & (rest - 1); n += 1 }
+    if n == 8 {
+        out.push(255)
+        for i in 0..8u32 { out.push(((x >> (i * 8)) & 255).to_u8()) }
+        return
+    }
+    out.push(n)
+    rest = x
+    while rest != 0 { out.push(rest.trailing_zeros().to_u8()); rest = rest & (rest - 1) }
+}
+priv fn read_bits(b: Vec<u8>, mut at: u64) -> u64 {
+    let n = b[at]
+    at += 1
+    let x: u64 = 0
+    if n == 255 { for i in 0..8u32 { x = x | (b[at].to_u64() << (i * 8)); at += 1 }; return x }
+    for _ in 0..n { x = x | (1u64 << b[at].to_u32()); at += 1 }
+    x
+}
+
+/// One of `JitFun.reads`, of instruction `i`.
+priv fn put_reads(mut out: Vec<u8>, x: u32, i: u32) {
+    let v: u32 = if x == NONE { 0 } else if x == READS_MAYBE { 1 } else if x == READS_THIS { 2 } else if x == READS_NO_MORE { 3 } else { 4 }
+    if v < 4 { out.push(v.to_u8()); return }
+    if x & READS_ON == 0 { put_num(mut out, 4 + 2 * x); return }
+    let to = x & ~READS_ON
+    // (forwards or back)
+    put_num(mut out, 5 + 2 * (if to >= i { (to - i) * 2 } else { (i - to) * 2 - 1 }))
+}
+priv fn read_reads(b: Vec<u8>, mut at: u64, i: u32) -> u32 {
+    let v = read_num(b, mut at)
+    match v { 0 => return NONE, 1 => return READS_MAYBE, 2 => return READS_THIS, 3 => return READS_NO_MORE, _ => {} }
+    if v & 1 == 0 { return (v - 4) / 2 }
+    let d = (v - 5) / 2
+    READS_ON | (if d & 1 == 0 { i + d / 2 } else { i - (d + 1) / 2 })
+}
+
+/// Packs what there is by instruction, and lets go of the room behind the rest.
+priv fn JitFun.put_away(mut f: JitFun) {
+    let out: Vec<u8> = []
+    put_num(mut out, f.heads.len().to_u32())
+    for b in pack_marks(f) { out.push(b) }
+    let (i, last) = (0u64, 0u64)
+    while i < f.live.len() {
+        let x = f.live[i]
+        let n: u32 = 0
+        while i < f.live.len() && f.live[i] == x { i += 1; n += 1 }
+        put_num(mut out, n)
+        put_bits(mut out, x ^ last)
+        last = x
+    }
+    for i in 0..f.reads.len() { put_reads(mut out, f.reads[i], i.to_u32()) }
+    fit(mut out)
+    f.shut = out
+    f.ways = []
+    f.seams = []
+    f.notes = []
+    f.live = []
+    f.reads = []
+    f.heads = []
+    fit(mut f.versions)
+    fit(mut f.packed)
+    fit(mut f.ks)
+    fit(mut f.loops)
+    fit(mut f.entries)
+    fit(mut f.onward)
+    for k in 0..f.bodies.len() { fit(mut f.bodies[k].marks); fit(mut f.bodies[k].versions); fit(mut f.bodies[k].packed); fit(mut f.bodies[k].ks) }
+}
+
+/// Moves a list to memory of its size, if it has much more.
+priv fn fit<T>(mut v: Vec<T>) {
+    if v.cap() <= v.len() + v.len() / 8 { return }
+    let w: Vec<T> = Vec.with_capacity(v.len())
+    for x in v { w.push(x) }
+    v = w
+}
+
+/// Whoever is about to look at what there is by instruction of function `fun` asks for that first.
+@inline
+pub fn Vm.jit_wake(mut vm: Vm, fun: u64) {
+    vm.jit.funs[fun].last = vm.jit.numbered
+    if vm.jit.funs[fun].shut.len() > 0 { vm.jit_unpack_fun(fun) }
+}
+
+@inline(never)
+priv fn Vm.jit_unpack_fun(mut vm: Vm, fun: u64) {
+    let b = std.mem.take(mut vm.jit.funs[fun].shut)
+    let at: u64 = 0
+    let n = read_num(b, mut at).to_u64()
+    let (ways, seams, notes) = read_marks(b, mut at, n)
+    let live: Vec<u64> = Vec.with_capacity(n + 1)
+    let last: u64 = 0
+    while live.len() < n + 1 {
+        let count = read_num(b, mut at)
+        last = last ^ read_bits(b, mut at)
+        for _ in 0..count { live.push(last) }
+    }
+    let reads: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { reads.push(read_reads(b, mut at, i.to_u32())) }
+    vm.jit.funs[fun].heads = heads_of(vm.jit.funs[fun].versions, n)
+    vm.jit.funs[fun].ways = ways
+    vm.jit.funs[fun].seams = seams
+    vm.jit.funs[fun].notes = notes
+    vm.jit.funs[fun].live = live
+    vm.jit.funs[fun].reads = reads
+}
+
+/// Packs the functions that no piece has needed for the last `JitState.idle` pieces.
+priv fn Vm.jit_put_away(mut vm: Vm) {
+    let now = vm.jit.numbered
+    vm.jit.put_away_at = now
+    for i in 0..vm.jit.funs.len() {
+        if vm.jit.funs[i].shut.len() > 0 || vm.jit.funs[i].heads.len() == 0 || now - vm.jit.funs[i].last < vm.jit.idle { continue }
+        vm.jit.funs[i].put_away()
+    }
+}
+
+/// Unpacks function `k` of the piece, unless that was done.
+pub fn Vm.jit_open_body(mut vm: Vm, mut c: Jc, k: u32) {
+    let k = k.to_u64()
+    if k == 0 || c.bodies[k].open != NONE { return }
+    let fun = c.bodies[k].fun.to_u64()
+    vm.jit_wake(fun)
+    let n = vm.jit.funs[fun].heads.len()
+    let at: u64 = 0
+    let (ways, seams, notes) = read_marks(c.bodies[k].marks, mut at, n)
+    let versions = std.mem.take(mut c.bodies[k].versions)
+    let heads = heads_of(versions, n)
     c.bodies[k].open = c.opened.len().to_u32()
     c.opened.push(JitFun {
-        ways, seams, notes, heads, versions, packed: std.mem.take(mut c.bodies[k].packed), ks: std.mem.take(mut c.bodies[k].ks), states: [], entries: [], onward: [], bodies: [], opened: [], changed: false, extras: c.bodies[k].extras,
+        ways, seams, notes, heads, versions, packed: std.mem.take(mut c.bodies[k].packed), ks: std.mem.take(mut c.bodies[k].ks), states: [], entries: [], onward: [], bodies: [], opened: [], shut: [], changed: false, extras: c.bodies[k].extras,
         loops: vm.jit.funs[fun].loops.clone(), live: vm.jit.funs[fun].live.clone(), reads: vm.jit.funs[fun].reads.clone(), ..vm.jit.funs[fun]
     })
 }
@@ -432,18 +570,33 @@ priv fn JitFun.close_all(mut f: JitFun) {
 /// The next piece is for function `fun`. Every second one is for the same function as the one before: what is unpacked stays so until it is another one's turn.
 pub fn Vm.jit_turn_of(mut vm: Vm, fun: u32) {
     let was = vm.jit.unpacked
-    if was == fun && vm.jit.funs[fun.to_u64()].opened.len() < OPENED_MOST { return }
+    if was == fun && vm.jit.funs[fun.to_u64()].opened.len() < OPENED_MOST { vm.jit.funs[fun.to_u64()].last = vm.jit.numbered; return }
     if was != NONE {
         // (called right where it is in the list, this makes Blood 0.0.27 refuse `Vm.collect`)
         let f = std.mem.replace(mut vm.jit.funs[was.to_u64()], empty_fun())
         f.close_all()
         vm.jit.funs[was.to_u64()] = f
     }
+    // (nothing is unpacked now, and nobody is at work)
+    if vm.jit.numbered - vm.jit.put_away_at >= vm.jit.idle / 4 { vm.jit_put_away() }
     vm.jit.unpacked = fun
+    vm.jit_wake(fun.to_u64())
 }
 
 /// So many functions stay unpacked at most.
 const OPENED_MOST: u64 = 64
+
+test "what there is by instruction of an idle function comes out as it went in" {
+    let out: Vec<u8> = []
+    let sets: [u64; 7] = [0, 1, 1u64 << 63, 0xFFFFFFFFFFFFFFFF, 0x7F, 0xFF, 0x8000000000000401]
+    for x in sets { put_bits(mut out, x) }
+    let reads: [u32; 11] = [NONE, READS_MAYBE, READS_THIS, READS_NO_MORE, 0, 5, 70000, READS_ON | 9, READS_ON | 0, READS_ON | 10, READS_ON | 400000]
+    for x in reads { put_reads(mut out, x, 9) }
+    let at: u64 = 0
+    for x in sets { assert read_bits(out, mut at) == x }
+    for x in reads { assert read_reads(out, mut at, 9) == x }
+    assert at == out.len()
+}
 
 test "slots, facts and levels come out as they went in" {
     let slots: [LateSlot; 5] = [

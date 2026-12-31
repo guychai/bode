@@ -8,11 +8,17 @@ namespace bode
 
 /// How many exits begin at a place that is known.
 priv const GROUP_EXITS: u64 = 8
+priv const GROUP_SHIFT: u8 = 3
 
 pub struct ExitTable {
-    /// By exit: its place in `ready`, or NONE.
-    places: Vec<u32> = []
+    /// How many there are.
+    n: u64 = 0
+    /// Those that were taken. By group: the place in `ready` of the one that was taken last, or NONE.
+    taken: Vec<u32> = []
     ready: Vec<JitExit> = []
+    /// Two words for each in `ready`: where its machine code goes on instead of leaving, or 0; and its number, with the place of the next one of its group, or NONE, in
+    /// the upper half.
+    links: Vec<u64> = []
     packed: Vec<u8> = []
     /// Where groups begin in `packed`.
     starts: Vec<u32> = []
@@ -22,6 +28,7 @@ pub struct ExitTable {
     last: ExitBefore = ExitBefore {}
     /// The exit whose code was asked for last, that code and the values that it writes home: one that is taken is asked for several times.
     open: u32 = NONE
+    open_kind: (u8, u32) = (0, 0)
     open_stub: Stub = Stub { label: 0, id: 0, from: 0, to: 0, depth: 0, build: NONE, tail: NONE }
     open_saves: Vec<Saved> = []
 }
@@ -46,6 +53,9 @@ priv const E_SITE: u32 = 256
 priv const E_SAVES: u32 = 512
 priv const E_BUILD: u32 = 1024
 priv const E_TAIL: u32 = 2048
+
+/// Room for `n` more. A list of megabytes grows by an eighth, not by all that it has: half of the memory would be for nothing.
+pub fn room_for<T>(mut v: Vec<T>, n: u64) { if v.cap() - v.len() < n { v.reserve(std.num.max(n, v.len() / 8)) } }
 
 /// Writes `x` in groups of 7 bits, the lowest first.
 @inline
@@ -79,15 +89,18 @@ pub fn read_diff(b: Vec<u8>, mut at: u64, before: u32) -> u32 { let z = read_num
 priv fn has_reg(at: u8) -> bool { at == AT_REG || at == AT_HALF || at == AT_XMM || at == AT_BOX || at == AT_PACK || at == AT_ASIDE || at == AT_MEM || at == AT_CELL }
 priv fn has_disp(at: u8) -> bool { at == AT_MEM || at == AT_CELL || at == AT_SLOT || at == AT_CONST || at == AT_RAW }
 
-pub fn ExitTable.count(t: ExitTable) -> u64 { t.places.len() }
+pub fn ExitTable.count(t: ExitTable) -> u64 { t.n }
 
 /// Adds an exit; `odd` if its instruction is not the one that the function has there. `s` is the code that it will have, whose values to write home are `saves`,
 /// or with `again` those of the exit before.
 pub fn ExitTable.add(mut t: ExitTable, e: JitExit, odd: bool, s: Stub, saves: [Saved], again: bool) {
-    let id = t.places.len()
-    t.places.push(NONE)
-    let first = id % GROUP_EXITS == 0
+    let first = t.n % GROUP_EXITS == 0
+    t.n += 1
     if first {
+        room_for(mut t.packed, 1024)
+        room_for(mut t.taken, 8)
+        room_for(mut t.starts, 8)
+        t.taken.push(NONE)
         t.starts.push(t.packed.len().to_u32())
         t.last = ExitBefore {}
     }
@@ -203,12 +216,47 @@ pub fn ExitTable.unpack_to(t: ExitTable, id: u64, mut saves: Vec<Saved>, mut at:
     (e, plain, s)
 }
 
-/// The place of exit `id` in `ready`.
+/// The place of exit `id` in `ready`, or NONE if it was never taken.
+@inline
+pub fn ExitTable.find(t: ExitTable, id: u64) -> u32 {
+    let k = t.taken[id / GROUP_EXITS]
+    while k != NONE {
+        let w = t.links[k.to_u64() * 2 + 1]
+        if w & 0xFFFFFFFF == id { return k }
+        k = (w >> 32).to_u32()
+    }
+    k
+}
+
+/// The same; it is taken now.
 @inline
 pub fn Vm.jit_exit(mut vm: Vm, id: u64) -> u64 {
-    let k = vm.jit.exits.places[id]
+    let k = vm.jit.exits.find(id)
     if k != NONE { return k.to_u64() }
     vm.jit_unpack_exit(id)
+}
+
+/// Machine code: goes where exit rax leads to, or to `out` when that is nowhere. Uses rcx and rsi.
+pub fn exit_leads(mut a: Asm, l: JitLayout, out: u32) {
+    a.load64(RCX, mem(R15, l.v_taken))
+    a.mov32(RSI, RAX)
+    a.shr32_i(RSI, GROUP_SHIFT)
+    a.load32(RCX, mem_x(RCX, RSI, 2, 0))
+    let (next, found) = (a.label(), a.label())
+    a.bind(next)
+    a.cmp32_i(RCX, -1)
+    a.jcc(CC_E, out)
+    a.shl_i(RCX, 4)
+    a.add_m(RCX, mem(R15, l.v_links))
+    a.cmp32_m(RAX, mem(RCX, 8))
+    a.jcc(CC_E, found)
+    a.load32(RCX, mem(RCX, 12))
+    a.jmp(next)
+    a.bind(found)
+    a.load64(RCX, mem(RCX, 0))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, out)
+    a.jmp_reg(RCX)
 }
 
 @inline(never)
@@ -218,9 +266,20 @@ priv fn Vm.jit_unpack_exit(mut vm: Vm, id: u64) -> u64 {
     e.coded = s.label != 0
     if plain && e.kind == JX_STEP { e.op = vm.jit_op_at(vm.protos[vm.jit.funs[e.fun.to_u64()].proto.to_u64()].code_at.to_u64() + e.pc.to_u64()) }
     let k = vm.jit.exits.ready.len()
+    room_for(mut vm.jit.exits.ready, 8)
+    room_for(mut vm.jit.exits.links, 16)
     vm.jit.exits.ready.push(e)
-    vm.jit.exits.places[id] = k.to_u32()
+    let g = id / GROUP_EXITS
+    vm.jit.exits.links.push(0)
+    vm.jit.exits.links.push(id | (vm.jit.exits.taken[g].to_u64() << 32))
+    vm.jit.exits.taken[g] = k.to_u32()
     k
+}
+
+/// Kind and instruction of exit `id`, for those that need no more of it: of a way nothing else is ever asked, and it is only taken once.
+pub fn ExitTable.kind_of(mut t: ExitTable, id: u64) -> (u8, u32) {
+    if t.open != id.to_u32() { let _ = t.look(id) }
+    t.open_kind
 }
 
 /// The code that exit `id` will have. The values that it writes home are put in `saves`.
@@ -237,6 +296,7 @@ priv fn ExitTable.look(mut t: ExitTable, id: u64) -> (JitExit, bool) {
     saves.clear()
     let (e, plain, s) = t.unpack(id, mut saves)
     t.open = id.to_u32()
+    t.open_kind = (e.kind, e.pc)
     t.open_stub = s
     t.open_saves = saves
     (e, plain)
@@ -251,8 +311,10 @@ pub fn ExitTable.kinds(t: ExitTable) -> [u64; 8] {
 }
 
 pub fn ExitTable.clear(mut t: ExitTable) {
-    t.places.clear()
+    t.n = 0
+    t.taken.clear()
     t.ready.clear()
+    t.links.clear()
     t.packed.clear()
     t.starts.clear()
     t.odd.clear()
