@@ -76,3 +76,18 @@ for (const Kind of [Uint8Array, Int8Array, Uint8ClampedArray, Uint16Array, Int32
   structuredClone(fixed, { transfer: [fixed] });
   console.log(f(fixed), f(fixed, 0, 0));
 }
+// fill with texts and bytes: all lengths and places, a part of itself, encodings, nothing to fill with
+{
+  const out = [], b = Buffer.alloc(40);
+  const f = (...args) => tried(() => { b.fill(0); b.fill(...args); return b.toString('latin1'); });
+  for (let i = 0; i < 45; i++) {
+    for (const v of ['abc', 'é', 'x'.repeat(i), Buffer.from('12345'), new Uint16Array([258, 772]), new Uint8Array(0)]) out.push(f(v), f(v, i), f(v, i, 40), f(v, 3, i), f(v, 'latin1'));
+    out.push(f('616', 'hex'), f('zz', 'hex'), f('YWJj', 0, i, 'base64'), f('ab', 1, i, 'utf16le'), f('é', 'latin1'), f('a', 'none'), f('ab', -1), f('ab', 0, 41));
+  }
+  say('fill with texts', out);
+  for (let i = 0; i < 40; i++) b[i] = i;
+  console.log(b.fill(b.subarray(3, 8), 1).toString('hex'), b.fill(b.subarray(30), 5, 38).toString('hex'));
+  const text = Buffer.from('Ein äöü und noch ein äöü'), found = [];
+  for (let i = 0; i < 2000; i++) for (const t of ['äöü', 'ein', 'öü', '\ud800', 'ein äöü und']) found.push(text.indexOf(t), text.lastIndexOf(t), text.includes(t, i % 30), text.indexOf(t, -i % 30));
+  say('texts', found);
+}
