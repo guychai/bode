@@ -16,6 +16,10 @@ run(['--secure-heap=65536', '--secure-heap-min=4'], () => {
   const c = crypto.createDiffieHellman(a.getPrime(), a.getGenerator());
   c.setPrivateKey(a.getPrivateKey());
   console.log(c.generateKeys().equals(pa), c.getPrivateKey().equals(a.getPrivateKey()));
+  // 2 ** 9: two bytes, not as many as the prime has
+  c.setPrivateKey(Buffer.of(9));
+  const short = c.generateKeys();
+  console.log(short.toString('hex'), c.getPublicKey('hex'), c.computeSecret(pa).equals(a.computeSecret(short)));
 });
 run(['--secure-heap=65536'], () => {
   const a = crypto.createECDH('prime256v1'), b = crypto.createECDH('prime256v1');
@@ -34,7 +38,9 @@ run(['--secure-heap=1024'], () => {
   kept.length = 0;
   setImmediate(() => {
     gc();
-    const d = crypto.createDiffieHellmanGroup('modp18');
-    console.log(d.generateKeys().length, crypto.secureHeapUsed().used < 1024);
+    // (a public key comes without zeros in front, so that one in 256 is shorter than the prime of 1024 bytes)
+    const d = crypto.createDiffieHellmanGroup('modp18'), key = d.generateKeys();
+    console.log(key.length <= 1024, key.length > 1000, key[0] !== 0, d.getPublicKey().equals(key));
+    console.log(crypto.secureHeapUsed().used < 1024);
   });
 });
