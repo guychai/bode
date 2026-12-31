@@ -49,8 +49,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
-| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in a `std.bigint.BigInt`: `vm.small_value`, `vm.big`) and BigInt abstract ops |
-| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `std.bigint`; `tools/bigintfuzz.mjs` compares them with Node |
+| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in memory for words that is used again: `vm.small_value`, `vm.big`) and BigInt abstract ops |
+| `limbs.blood` | Numbers without a sign as words of 64 bits: sums, products (Karatsuba from 32 words), squares, division by an inverse that is calculated once |
+| `big.blood` | `Big`, a number of any size with its sign, for the engine and the library; the operators with a place for the result (`words_op`); texts |
+| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `limbs.blood`; `tools/bigintfuzz.mjs` compares them with Node |
 | `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
 | `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
@@ -563,7 +565,7 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 
 **Mistakes of V8 that bode does not make.** `tools/semfuzz.mjs` leaves them out (`STAYS`), each with its test of test262 or its place in the standard:
 
-- `yield*` and `for await` in async functions over an iterator that is not async, and `Iterator.concat`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
+- `yield*` and `for await` in async functions over an iterator that is not async, `Iterator.concat` and `Object.fromEntries`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
 - `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
 - An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
 - What a class extends is looked at before the keys of its members are evaluated, not after.
@@ -1706,6 +1708,10 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   `late_options.js` start applications from snapshots with options that their snapshots were made without.
 - **Switches for globals** (`--experimental-websocket`, `--webstorage` and others) are a table in `lib/internal/globals.js`. It is gone through when the library loads and again in `renew`,
   where it changes only what differs. A new switch belongs there and in `renewed`; `tools/imagetest.mjs` has a list of options that must not lead to the slow start.
+- **What `--permission` checks has to be what is used.** The program can replace the methods of Buffer and `process.cwd()`, give a URL that is another one each time it is asked, and set every
+  property of a server. So a path is taken from its argument once (`getValidatedPath`, `guardedCall`), bytes are read with the helpers of `lib/internal/fs_utils.js` and not with Buffer's methods, and
+  `resolve` of `internal/process/permission` asks the system for the folder. What the library does later with a file, such as removing that of a local socket, it keeps in a WeakMap or a private field, never in a
+  property. `tests/smoke/permission_ways.js` tries the ways around.
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
@@ -1756,7 +1762,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
-| `jit_big` | BigInts of less than 64 bits: operators, comparisons, `asIntN`, `asUintN`, literals |
+| `jit_big` | BigInts: operators, comparisons, `asIntN`, `asUintN`, literals; those of less than 64 bits in place, others by a call of `words_op` |
 | `jit_unmade` | Objects that are taken apart where they are made, and so never are |
 | `jit_dataview` | The methods of DataView that read and write a number, and its length, offset and buffer |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
@@ -2218,9 +2224,14 @@ translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
-reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. A BigInt that is not `small`, a result
-of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. Where one is not `small` or the
+result has more than 64 bits, the code takes a free cell that has memory for as many words and calls `bode_big_op`, which writes the result there and asks for no memory of its own: numbers of up to 192 words (12,288 bits).
+Comparisons go over the words in machine code. What is larger, `**`, a division by zero, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
 `vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
+
+Cells with memory for words are of seven sizes (`WIDE_ROOM`), and those that a collection frees keep it, in a list for each size whose heads stand in `vm.jit.words`, so that a sum of 256 bits takes neither `malloc` nor
+a list of words made for the moment. What lies there unused beyond `WIDE_KEEP` goes back at a collection. A divisor keeps its inverse in its cell (`n`): `x % p` with the same `p` over and over calculates it once.
+None of this takes the same time for all numbers. `node:crypto` has its own (`crypto_bn.blood`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. Without a layout, or in a
@@ -2266,6 +2277,9 @@ and TextEncoder and TextDecoder do not leave machine code while the texts are AS
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
+The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`).
+What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
+`isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
 **Places in typed arrays.** To find where the elements of a typed array are takes a dozen checks. What they gave is a fact, `CA_BYTES`, in two registers, and hash functions have more numbers
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
