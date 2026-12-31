@@ -1173,7 +1173,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
-    `lib/internal/vfs/providers/zip.js` mounts an archive.
+    `lib/internal/vfs/providers/zip.js` mounts an archive. An archive may come from a stranger: whether a folder
+    is there is looked up among sorted names (`Members`), not by going through all members, and the sum of a name is made once, however many
+    extra fields want it.
 - **dgram**. `lib/internal/udp_handle.js` does everything through `sys.sock()`: options are
   `setsockopt` calls with bytes laid out in JS. Datagrams that do not fit into the socket's buffer
   wait in `queue` until poll reports room.
