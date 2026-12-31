@@ -1773,7 +1773,7 @@ it is met again. Once `o[k] = v` has missed often on objects with 12 or more pro
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
 ajv's compiler about a quarter faster, and its whole test suite takes half the time. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
 
-**Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is
+**Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is `push` of one value goes the same way (`Jc.append_counted`): the count is in a register from one `push` to the next, and `CA_GROWS` says that the array was asked already. `Jc.count` takes all registers for it before the way out is made: what the way out notes about registers must still be so when it is taken.
 room. The shared code answers all of it for each element (`jit_shared_key`). Where a place adds elements, the code for it asks once (`jit_append_at`, the fact `CA_GROWS`), and after that only
 whether the index is the number of elements and whether there is room, until something is called.
 
