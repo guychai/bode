@@ -13,6 +13,8 @@ if [ "$(uname -m)" = aarch64 ]; then
   # glibc has arm64 since 2.17, which is the oldest version of a name there
   start=start-arm64.s names=$dir/symbols.txt
   awk '$2 ~ /^GLIBC_2\./ { split($2, v, "."); if (v[2] < 17) $2 = "GLIBC_2.17" } { print }' "$from/symbols.txt" > "$names"
+  # what the compiler's own library asks there for the atomic instructions of the processor
+  echo 'libc.so.6 GLIBC_2.17 __getauxval' >> "$names"
 fi
 "$clang" -c "$from/$start" -o "$dir/Scrt1.o"
 for lib in libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 libgcc_s.so.1; do
