@@ -99,3 +99,25 @@ const hot = (f, ...args) => { let r; for (let i = 0; i < ROUNDS; i++) r = f(...a
   const kind = (v) => (v === null ? 'null' : typeof v !== 'object' ? typeof v : typeof v === 'object' && Array.isArray(v) ? 'array' : 'object'), V = [1, 'a', null, {}, [], undefined, true, 5n, () => 1, 2.5, Symbol('s'), new Proxy({}, {}), new Proxy(() => 1, {})];
   let r; for (let i = 0; i < ROUNDS; i++) r = V.map(kind).join(); say(r);
 }
+
+// ---- instanceof with another class each time
+{
+  class A { } class B extends A { } class C { } function F() { } const arrow = () => 1, bound = F.bind(null), calls = [];
+  class Own { static [Symbol.hasInstance](v) { return v === 5; } }
+  class Asks { static get [Symbol.hasInstance]() { calls.push('asked'); return undefined; } }
+  const px = new Proxy(C, { get(t, k) { if (calls.length < 5) calls.push(String(k)); return t[k]; } }), foreign = require('vm').runInNewContext('[Array, Object, function G() {}, []]');
+  const getter = Object.defineProperty(() => 1, 'prototype', { get() { return A.prototype; } });
+  const is = (v, c) => v instanceof c, one = (v, c) => { try { return is(v, c) ? 1 : 0; } catch (e) { return `${e.name}: ${e.message}`; } };
+  const classes = { A, B, C, F, Map, Array, Object, Function, bound, Own, Asks, px, getter, foreignArray: foreign[0], foreignObject: foreign[1], foreignFunction: foreign[2] };
+  const values = [new A(), new B(), new C(), new F(), new Map(), [], {}, F, Object.create(null), 5, 'a', null, undefined, new Proxy(new B(), {}), foreign[3], Symbol('s'), 5n, true];
+  for (const c of [A, B, C, F, Map, Array, Object]) hot(is, new B(), c);
+  for (const [name, c] of Object.entries(classes)) { let r; for (let i = 0; i < 40; i++) r = values.map((v) => one(v, c)).join(' '); say(name, r); }
+  say(calls.length > 5, calls[0]);
+  // what is no function, or has no prototype
+  for (const c of [arrow, {}, Object.create(Function.prototype), Object.create(A), 1, null, undefined]) { say(one({}, c)); say(one(1, c)); }
+  // and what changes
+  const changing = [A, B, C, F]; let n = 0; const all = () => { n = 0; for (let i = 0; i < ROUNDS; i++) if (is(values[i & 3], changing[(i >> 2) & 3])) n++; return n; };
+  say(all()); F.prototype = A.prototype; say(all()); Object.setPrototypeOf(C.prototype, A.prototype); say(all());
+  Object.defineProperty(C, Symbol.hasInstance, { value: () => true }); say(all()); Object.setPrototypeOf(B, { __proto__: Function.prototype, [Symbol.hasInstance]: () => false }); say(all());
+  F.prototype = 1; say(one(new C(), F), one(1, F)); delete A[Symbol.hasInstance]; say(one(values[1], A));
+}

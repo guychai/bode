@@ -3090,7 +3090,7 @@ priv fn Vm.jit_set_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64) -> u32 needs { 
 }
 
 /// Whether objects of the class on top have its `prototype` among their prototypes, as far as `instanceof` does what it always does.
-priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
+priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     let k = c.top()
     let i = k - 1
     let t = c.guess(i)
@@ -3099,7 +3099,9 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     // values of more than one type, which are looked at each time. (Copies of a function in others may each be left once before they are made anew)
     let mixed = c.noted(JR_TYPE) > 0 && c.slots[i].ty <= TY_SOME && c.slots[i].at != AT_CONST && c.slots[i].at != AT_REG
     // (and a class gets another shape when its first objects are made)
-    if f == NONE || c.noted(JR_SHAPE) >= 7 || c.noted(JR_TYPE) >= (if mixed { 7 } else { 3 }) || (t <= TY_SOME && !mixed) || t == TY_EMPTY { return c.step() }
+    // more than one class, or none that this code is made for
+    if f != NONE && c.noted(JR_SHAPE) >= 4 { return vm.jit_instance_any(mut c) }
+    if f == NONE || c.noted(JR_TYPE) >= (if mixed { 7 } else { 3 }) || (t <= TY_SOME && !mixed) || t == TY_EMPTY { return c.step() }
     if !(vm.objs[f.to_u64()].kind is .Closure { .. } | .Native { .. }) { return c.step() }
     // Symbol.hasInstance is that of Function.prototype
     let cur = f
@@ -3172,6 +3174,80 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     c.pops(2)
     c.push_reg(TY_BOOL, e)
     c.pc + 1
+}
+
+/// The same for whatever class is on top: the shared table tells its `Symbol.hasInstance`, which has to be the usual one, and its `prototype`.
+priv fn Vm.jit_instance_any(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+    let k = c.top()
+    let i = k - 1
+    let usual = vm.usual_has_instance()
+    if usual == NONE || (c.slots[k].ty > TY_SOME && c.slots[k].ty != TY_OBJ) { return c.step() }
+    let l = c.l
+    let e = c.take()
+    let slow = c.other_way()
+    c.fills()
+    let (no, done, next, native) = (c.a.label(), c.a.label(), c.a.label(), c.a.label())
+    c.any_object(k, slow)
+    // (what is no function can have the shape of one, and a bound one asks its target)
+    c.a.times(RCX, RAX, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_closure.to_u8())
+    c.a.jcc(CC_E, native)
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_native.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.bind(native)
+    c.a.imm(RCX, (NAME_SYMBOL | SYM_HAS_INSTANCE).to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    is_cell(mut c.a, mem(RAX, 0), l.obj)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp32_mi(mem(RAX, 0), usual.cast_signed())
+    c.a.jcc(CC_NE, slow)
+    c.object_number(k, RAX)
+    c.a.imm(RCX, A_PROTOTYPE.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    // (without an object there it throws, but only for an object on the left: the interpreter knows)
+    is_cell(mut c.a, mem(RAX, 0), l.obj)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RCX, mem(RAX, 0))
+    if c.slots[i].ty <= TY_SOME {
+        // (`compare_tag` may need rax, and nothing else)
+        c.compare_tag(i, l.obj.to_u8())
+        c.a.jcc(CC_NE, no)
+    }
+    if c.slots[i].ty <= TY_SOME || c.slots[i].ty == TY_OBJ {
+        c.object_number(i, RAX)
+        c.a.bind(next)
+        c.a.times(RDX, RAX, l.obj_size.to_i32())
+        c.a.cmp8_mi(mem_x(R13, RDX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+        c.a.jcc(CC_E, slow)
+        c.a.load32(RAX, mem_x(R13, RDX, 0, l.o_proto.to_i32()))
+        c.a.cmp32_i(RAX, RAW_PROTO.cast_signed())
+        c.a.jcc(CC_AE, no)
+        c.a.cmp32(RAX, RCX)
+        c.a.jcc(CC_NE, next)
+        c.a.imm(e, 1)
+        c.a.jmp(done)
+    }
+    c.a.bind(no)
+    c.a.imm(e, 0)
+    c.a.bind(done)
+    c.pops(2)
+    c.push_reg(TY_BOOL, e)
+    c.pc + 1
+}
+
+/// `Function.prototype[Symbol.hasInstance]`, which nobody can change.
+priv fn Vm.usual_has_instance(vm: Vm) -> u32 {
+    let p = vm.intr[I_FUNCTION_PROTO]
+    if p == NONE { return NONE }
+    let at = vm.find_prop(p, .Sym(SYM_HAS_INSTANCE))
+    if at == NONE { return NONE }
+    let q = vm.prop_at(p.to_u64(), at.to_u64())
+    if q.flags & (F_ACCESSOR | F_WRITABLE) != 0 || vm.builtin_id(q.value) != N_FUNCTION + 6 { return NONE }
+    q.value.obj_id()
 }
 
 /// Where `super.x` begins to look: the prototype of the object that the running method was defined on.
