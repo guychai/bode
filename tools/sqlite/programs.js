@@ -32,7 +32,7 @@ const kinds = {
   pages(seed) {
     const { rnd, file, clean, go, say, whole } = setup(seed), db = new DatabaseSync([file, '', ':memory:'][Math.max(0, rnd(5) - 2)]), run = (sql) => go(db, sql);
     run(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=${['WAL', 'WAL', 'WAL', 'DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY'][rnd(7)]}; PRAGMA synchronous=0; PRAGMA cache_size=${rnd(4) ? 10 : -2000}; PRAGMA cache_spill=${rnd(8) ? 10 : 0}`);
-    run(`CREATE ${rnd(3) ? '' : 'TEMP '}TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID`); if (rnd(2)) run('CREATE INDEX i ON t(b, c)');
+    const temp = rnd(3) === 0; run(`CREATE ${temp ? 'TEMP ' : ''}TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE TABLE u(k PRIMARY KEY, v) WITHOUT ROWID`); if (rnd(2)) run('CREATE INDEX i ON t(b, c)');
     let open = 0, tx = false;
     for (let i = 15 + rnd(40); i > 0; i--) {
       const m = 1 + rnd(400), len = rnd(6) ? rnd(300) : rnd(9000), o = rnd(3000);
@@ -49,7 +49,8 @@ const kinds = {
         case 10: run(`INSERT INTO t(b, c) SELECT b, c || 'z' FROM t ORDER BY a LIMIT ${m}`); break;
         case 11: say(db, 'SELECT count(*), sum(a), sum(length(b)), sum(length(c)) FROM t'); break;
         case 12: run(`CREATE TABLE IF NOT EXISTS w${rnd(4)}(x, y UNIQUE)`); run(`DROP TABLE IF EXISTS w${rnd(4)}`); break;
-        case 13: run(`INSERT OR FAIL INTO t(a, b) ${numbers(o, m)} SELECT i, 'f' || i FROM n`); break;
+        // (SQLite 3.54.1 loses parts of long texts in temporary tables when such a statement ends early after a transaction that was undone)
+        case 13: if (!temp) run(`INSERT OR FAIL INTO t(a, b) ${numbers(o, m)} SELECT i, 'f' || i FROM n`); break;
         default: run(`INSERT OR REPLACE INTO ${rnd(2) ? 't(a, b)' : 'u(k, v)'} ${numbers(1, m)} SELECT (i * 7919 + ${o}) % 3000, 'k' || i || replace(hex(zeroblob(${len >> 1})), '0', 'q') FROM n`);
       }
       whole(db);
@@ -113,15 +114,20 @@ const kinds = {
 
   // two connections to one file with a log, open iterators and checkpoints
   connections(seed) {
-    const { rnd, file, clean, note, say } = setup(seed), dbs = [], its = [], cache = [10, 10, 50, -2000][rnd(4)], auto = [0, 5, 20, 1000][rnd(4)];
+    const { rnd, file, clean, note, go, say } = setup(seed), dbs = [], its = [], cache = [10, 10, 50, -2000][rnd(4)], auto = [0, 1, 1, 100000][rnd(4)]; // (after each commit or never: the two programs do not write equally many pages)
     // (how many pages the log has is not compared: two programs may write different ones)
     const ask = (i, sql) => say(dbs[i], sql, (r) => (/checkpoint\(/.test(sql) ? r[0][0] : /incremental/.test(sql) ? 0 : r));
     const open = (i) => { dbs[i] = new DatabaseSync(file, { timeout: 0 }); its[i] = []; for (const q of [`cache_size=${cache}`, 'synchronous=0', 'cache_spill=0', `wal_autocheckpoint=${auto}`]) ask(i, `PRAGMA ${q}`); ask(i, 'SELECT count(*) FROM sqlite_schema'); };
     dbs[0] = new DatabaseSync(file); dbs[0].exec(`PRAGMA page_size=${512 << rnd(4)}; PRAGMA auto_vacuum=${rnd(3)}; PRAGMA journal_mode=WAL; CREATE TABLE t(a INTEGER PRIMARY KEY, b, c); CREATE INDEX i ON t(b)`); dbs[0].close();
+    // what one connection changes, the other has to notice
+    const changes = ['CREATE TABLE s(x, y)', 'CREATE TABLE IF NOT EXISTS s(x, z)', 'DROP TABLE s', 'DROP TABLE IF EXISTS s', 'ALTER TABLE s ADD COLUMN z DEFAULT 5', 'ALTER TABLE s RENAME COLUMN y TO z', 'ALTER TABLE s DROP COLUMN z', 'CREATE INDEX si ON s(x)', 'DROP INDEX si', 'DROP INDEX IF EXISTS si', 'CREATE VIEW v AS SELECT x, z FROM s', 'DROP VIEW IF EXISTS v', 'CREATE TRIGGER g AFTER INSERT ON s BEGIN DELETE FROM t WHERE a = new.x; END', 'DROP TRIGGER g'];
+    const uses = ['INSERT INTO s(x) VALUES(9)', 'INSERT INTO s VALUES(1, 2)', 'SELECT * FROM s', 'SELECT z FROM s', 'SELECT y FROM s', 'UPDATE s SET z = 3', 'SELECT * FROM v', 'SELECT x FROM s INDEXED BY si WHERE x = 9', 'PRAGMA table_info(s)', 'SELECT name, sql FROM sqlite_schema', 'DELETE FROM s'];
+    // (ALTER in SQLite trusts the schema that it knows, so that is made to be the newest first)
+    const change = (i, sql) => { if (sql.startsWith('ALTER')) try { dbs[i].prepare('SELECT * FROM s LIMIT 0').all(); } catch {} go(dbs[i], sql); };
     open(0); open(1);
     for (let n = 25 + rnd(50); n > 0; n--) {
       const i = rnd(2), db = dbs[i], m = 1 + rnd(150), o = rnd(600), len = rnd(5) ? rnd(200) : rnd(4000);
-      switch (rnd(17)) {
+      switch (rnd(20)) {
         case 0: ask(i, ['BEGIN', 'BEGIN IMMEDIATE', 'BEGIN EXCLUSIVE'][rnd(3)]); break;
         case 1: ask(i, 'COMMIT'); break;
         case 2: ask(i, 'ROLLBACK'); break;
@@ -134,6 +140,8 @@ const kinds = {
         case 11: ask(i, 'SELECT count(*), sum(a), sum(length(b)), sum(length(c)) FROM t'); ask(i, 'PRAGMA integrity_check'); break;
         case 12: if (!rnd(3)) { its[i] = []; db.close(); open(i); note(`${i} reopen`, 0); } else ask(i, rnd(2) ? 'PRAGMA incremental_vacuum' : 'VACUUM'); break;
         case 13: ask(i, `SELECT a, b, length(c) FROM t WHERE a = ${o} OR b = 'b${o}'`); break;
+        case 14: case 15: change(i, changes[rnd(changes.length)]); break;
+        case 16: { const sql = uses[rnd(uses.length)]; if (!db.isTransaction || !/^PRAGMA/.test(sql)) ask(i, sql); break; } // (one that finds no table begins to read in SQLite, which shows in what a checkpoint says)
         default: ask(i, `${numbers(o, m)} INSERT OR REPLACE INTO t SELECT i % 700, 'b' || i, zeroblob(${len}) FROM n`);
       }
     }

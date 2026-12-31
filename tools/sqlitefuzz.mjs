@@ -6,7 +6,7 @@
 // Kinds that compare what two programs say, with `PRAGMA integrity_check` after each step (tools/sqlite/programs.js):
 //   pages        transactions and savepoints with next to no memory, in files that get shorter and longer
 //   statements   triggers, foreign keys, conflicts, indexes on expressions, a second database
-//   connections  two connections to one file with a log, open iterators and checkpoints
+//   connections  two connections to one file with a log, open iterators, checkpoints and changes of the schema
 //   loops        several open iterators on one connection, which changes everything around them
 // Kinds that need `strace` (tools/sqlite/crash.js). Afterwards both programs open the files, in turns: all has to be whole and as after the last commit:
 //   kill         the writer is killed exactly at its Nth write, sync, truncation or removal of a file
