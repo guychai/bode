@@ -64,10 +64,24 @@ for (const [n, make] of Object.entries({
   t(n, [make(1)], [make(1)]);
   t(`${n}, another`, { v: make(1) }, { v: make(2) });
 }
+// one that lies in itself against one that has it: this depends on whether a comparison ran out of stack before
+const inside = (when) => {
+  const a = {}; a.a = a;
+  const b = { a: { a } };
+  t(`${when}: itself, and what has it`, a, b);
+  const l = []; l.push(l);
+  t(`${when}: a list likewise`, l, [[l]]);
+  const c = { a: {} }, d = { a: c };
+  t(`${when}: one in the other`, c, d);
+  const e = { a: 1 };
+  t(`${when}: the same twice, but not in itself`, { x: e, y: e, z: [e, e] }, { x: e, y: { a: 1 }, z: [{ a: 1 }, e] });
+};
+inside('before');
 const ring = () => { const o = { a: 1 }; o.o = o; return o; };
 t('ring', ring(), ring());
 const two = () => { const a = [1], b = [a]; a.push(b); return a; };
 t('two in a ring', two(), two());
+inside('after');
 let deep = [1], other = [1], off = [2];
 for (let i = 0; i < 230; i++) { deep = [deep]; other = [other]; off = [off]; }
 t('deep', deep, other);
@@ -82,5 +96,5 @@ assert.strictEqual(old, undefined);
 lines.push(seen.join(''));
 const text = lines.join('\n');
 if (process.argv[2] === 'show') console.log(text);
-assert.strictEqual(require('node:crypto').createHash('sha256').update(text).digest('hex').slice(0, 16), '71e0971c012b4e98');
+assert.strictEqual(require('node:crypto').createHash('sha256').update(text).digest('hex').slice(0, 16), '3a1ebb55066cb038');
 console.log('ok');
