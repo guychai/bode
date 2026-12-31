@@ -299,12 +299,13 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
         let array = a.label()
         vm.jit_shared_place(mut a, table, sets, true)
         if sets { vm.jit.set_key = a.here() } else { vm.jit.get_key = a.here() }
-        let by_number = vm.jit_shared_key(mut a, named, find, digits, array, sets, false)
+        let (by_number, by_text) = vm.jit_shared_key(mut a, named, find, digits, array, sets, false)
+        if sets { vm.jit.set_text = by_text } else { vm.jit.get_text = by_text }
         if sets { vm.jit.set_index = by_number } else { vm.jit.get_index = by_number }
     }
     let named = a.here()
     vm.jit.own_name = named
-    vm.jit_shared_own(mut a)
+    vm.jit_shared_own(mut a, table)
     vm.jit.own_key = a.here()
     let array = a.label()
     let _ = vm.jit_shared_key(mut a, named, find, digits, array, false, true)
@@ -312,7 +313,7 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
 
 /// Whether the object with number eax itself has a property of the name in ecx: rax is then something else than 0, that of WORDS_NOTHING for no. 0 if the interpreter has to
 /// tell. Changes only rax, rcx and rdx.
-priv fn Vm.jit_shared_own(vm: Vm, mut a: Asm) {
+priv fn Vm.jit_shared_own(vm: Vm, mut a: Asm, table: u64) {
     let l = vm.jit.layout
     let miss = a.label()
     let good = a.label()
@@ -331,7 +332,26 @@ priv fn Vm.jit_shared_own(vm: Vm, mut a: Asm) {
     a.cmp32_i(RDX, l.k_typed.to_i32())
     a.jcc(CC_NE, miss)
     a.bind(good)
+    // the table may know it: who asks this reads the property next, as a rule
+    let search = a.label()
+    a.load32(RSI, mem(RAX, l.o_shape.to_i32()))
+    a.mov(RDX, RSI)
+    a.imul_i(RDX, RDX, PLACE_MIX)
+    a.xor32(RDX, RCX)
+    a.and32_i(RDX, (PLACES - 1).to_i32())
+    a.shl_i(RDX, 5)
     a.shl_i(RCX, 32)
+    a.or64(RCX, RSI)
+    a.imm(RSI, table.cast_signed())
+    a.add(RDX, RSI)
+    a.cmp_m(RCX, mem(RDX, 0))
+    a.jcc(CC_NE, search)
+    a.cmp32_mi(mem(RDX, 12), PL_OWN.to_i32())
+    a.jcc(CC_NE, search)
+    a.imm(RAX, 1)
+    a.pop(RSI)
+    a.ret()
+    a.bind(search)
     vm.jit_shared_search(mut a, LOOK_OWN)
     a.bind(list)
     a.cmp32_i(RCX, A_LENGTH.to_i32())
@@ -457,8 +477,8 @@ priv fn Vm.jit_shared_typed(vm: Vm, mut a: Asm, zero: u32) {
 
 /// The same for a key at address rdx: also elements of arrays, by numbers and by texts of these. With `own` only whether the object itself has it, as
 /// `Vm.jit_shared_own` says. `array` becomes the place for element ecx of the array with the number eax at address rdx.
-/// What comes back is where to go with an integer in rcx instead, any at all.
-priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, digits: u64, array: u32, sets: bool, own: bool) -> u64 {
+/// What comes back is where to go with an integer in rcx instead, any at all, and with the number of a string there.
+priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, digits: u64, array: u32, sets: bool, own: bool) -> (u64, u64) {
     let l = vm.jit.layout
     let zero = a.label()
     let text = a.label()
@@ -501,6 +521,7 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, digits: u64
     a.jmp_to(named)
     a.bind(text)
     a.load32(RCX, mem(RDX, 8))
+    let by_text = a.here()
     a.mov(RDX, RCX)
     a.imul_i(RDX, RDX, l.str_size.to_i32())
     a.add_m(RDX, mem(R15, l.v_strs))
@@ -637,7 +658,7 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, digits: u64
     if !sets { a.store64_i(mem(R15, WORDS_GETTER * 8), 0) }
     a.imm(RAX, 0)
     a.ret()
-    by_number
+    (by_number, by_text)
 }
 
 /// The name whose text is that of the string at address rdx: its number in ecx, with NAME_INDEX if that is an index; NAME_NOWHERE if there is none, or NONE if that cannot
@@ -769,6 +790,14 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     let again = a.label()
     a.bind(again)
     a.load32(RDX, mem(RAX, l.o_shape.to_i32()))
+    // the table has nothing for dictionaries, which tables of listeners and of names are, as a rule
+    let usual = a.label()
+    if keys && !sets {
+        a.cmp32_i(RDX, DICT_BIT.to_i32())
+        a.jcc(CC_B, usual)
+        vm.jit_shared_dictionary(mut a, usual)
+        a.bind(usual)
+    }
     a.mov(RSI, RDX)
     a.imul_i(RDX, RDX, PLACE_MIX)
     a.xor32(RDX, RCX)
@@ -1008,12 +1037,150 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     }
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_NE, miss)
+    if keys && !sets { vm.jit_shared_enter(mut a) }
     if sets { vm.jit_shared_search(mut a, LOOK_SET) } else { a.pop(RSI); a.jmp_to(vm.jit.look_up) }
     a.bind(miss)
     a.store64_i(mem(R15, WORDS_GETTER * 8), 0)
     a.imm(RAX, 0)
     a.pop(RSI)
     a.ret()
+}
+
+/// A part of `Vm.jit_shared_place`, for the usual reading of a dictionary: name ecx among the few properties of the object at address rax, whose shape is in edx, if it has no
+/// prototype. rsi is on the stack. Goes to `usual` with everything as it was when there is more to do.
+priv fn Vm.jit_shared_dictionary(vm: Vm, mut a: Asm, usual: u32) {
+    let l = vm.jit.layout
+    let (next, other, found, near, back) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.cmp32_i(RCX, NAME_SYMBOL.to_i32())
+    a.jcc(CC_AE, usual)
+    a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
+    a.jcc(CC_NE, usual)
+    a.load32(RSI, mem(RAX, l.o_count.to_i32()))
+    a.sub_i(RSI, 1)
+    a.cmp_i(RSI, PROPS_LINEAR.to_i32())
+    a.jcc(CC_AE, usual)
+    a.push(RDI)
+    // rdx: the table of its keys; rdi: these; rsi: a place among them, from the last one on
+    a.and32_i(RDX, (~DICT_BIT).cast_signed())
+    a.shl_i(RDX, 4)
+    a.add_m(RDX, mem(R15, l.v_shapes))
+    a.load32(RDX, mem(RDX, 0))
+    a.imul_i(RDX, RDX, std.mem.size_of<KeyTable>().to_i32())
+    a.add_m(RDX, mem(R15, l.v_tables))
+    a.load64(RDI, mem(RDX, 0))
+    a.bind(next)
+    a.cmp32_m(RCX, mem_x(RDI, RSI, 3, 4))
+    a.jcc(CC_E, found)
+    a.bind(other)
+    a.sub_i(RSI, 1)
+    a.jcc(CC_AE, next)
+    // it is nowhere if there is no prototype; what looks like an index could be a letter of a string
+    a.cmp32_mi(mem(RAX, l.o_proto.to_i32()), RAW_PROTO.cast_signed())
+    a.jcc(CC_BE, back)
+    a.mov32(RDX, RCX)
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RDX, l.s_len.to_i32()), 0)
+    a.jcc(CC_E, back)
+    a.load64(RDX, mem(RDX, l.s_own.to_i32()))
+    a.load16(RDX, mem(RDX, 0))
+    a.sub_i(RDX, 48)
+    a.cmp32_i(RDX, 9)
+    a.jcc(CC_BE, back)
+    a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(found)
+    a.cmp8_mi(mem_x(RDI, RSI, 3, 0), l.key_atom.to_u8())
+    a.jcc(CC_NE, other)
+    a.load64(RDX, mem(RDX, 24))
+    a.load8(RDX, mem_x(RDX, RSI, 0, 0))
+    a.and32_i(RDX, F_ACCESSOR.to_i32())
+    a.jcc(CC_NE, back)
+    a.cmp_i(RSI, NEAR.to_i32())
+    a.jcc(CC_B, near)
+    a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
+    a.lea(RAX, mem_x(RAX, RSI, 3, -(NEAR * 8).to_i32()))
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(near)
+    a.lea(RAX, mem_x(RAX, RSI, 3, l.o_vals.to_i32()))
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(back)
+    a.pop(RDI)
+    a.load32(RDX, mem(RAX, l.o_shape.to_i32()))
+}
+
+/// Another one: the table did not tell where the ordinary object at address rax, of the shape in the lower half of rcx, has the property whose name is in the upper half. rdx is where
+/// the table would have that, and rsi is on the stack. If it is one of a few of its own and has a value, that is the result, and the table gets it: nobody else would enter it, as
+/// the interpreter is not asked. Goes on with everything but rsi as it was if not.
+priv fn Vm.jit_shared_enter(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let (next, other, found, near, back, far) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.mov32(RSI, RCX)
+    a.cmp32_i(RSI, DICT_SHAPE.to_i32())
+    a.jcc(CC_BE, far)
+    a.cmp32_i(RSI, DICT_BIT.to_i32())
+    a.jcc(CC_AE, far)
+    a.load32(RSI, mem(RAX, l.o_count.to_i32()))
+    a.sub_i(RSI, 1)
+    a.cmp_i(RSI, PROPS_LINEAR.to_i32())
+    a.jcc(CC_AE, far)
+    a.push(RDI)
+    a.push(RBX)
+    a.push(RDX)
+    a.mov(RBX, RCX)
+    a.shr_i(RBX, 32)
+    a.cmp32_i(RBX, NAME_SYMBOL.to_i32())
+    a.jcc(CC_AE, back)
+    // rdi: the table of its keys; rdx: these; rsi: a place among them, from the last one on
+    a.mov32(RDI, RCX)
+    a.shl_i(RDI, 4)
+    a.add_m(RDI, mem(R15, l.v_shapes))
+    a.load32(RDI, mem(RDI, 0))
+    a.imul_i(RDI, RDI, std.mem.size_of<KeyTable>().to_i32())
+    a.add_m(RDI, mem(R15, l.v_tables))
+    a.load64(RDX, mem(RDI, 0))
+    a.bind(next)
+    a.cmp32_m(RBX, mem_x(RDX, RSI, 3, 4))
+    a.jcc(CC_E, found)
+    a.bind(other)
+    a.sub_i(RSI, 1)
+    a.jcc(CC_AE, next)
+    a.bind(back)
+    a.pop(RDX)
+    a.pop(RBX)
+    a.pop(RDI)
+    a.jmp(far)
+    a.bind(found)
+    a.cmp8_mi(mem_x(RDX, RSI, 3, 0), l.key_atom.to_u8())
+    a.jcc(CC_NE, other)
+    a.load64(RDI, mem(RDI, 24))
+    a.load8(RDI, mem_x(RDI, RSI, 0, 0))
+    a.and32_i(RDI, F_ACCESSOR.to_i32())
+    a.jcc(CC_NE, back)
+    // as `Vm.jit_enter_place` does for PL_OWN
+    a.pop(RDI)
+    a.mov(RDX, RSI)
+    a.shl_i(RDX, 3)
+    a.add_i(RDX, (BESIDE - NEAR * 8).to_i32())
+    a.cmp_i(RSI, NEAR.to_i32())
+    a.jcc(CC_AE, near)
+    a.add_i(RDX, l.o_vals.to_i32() - (BESIDE - NEAR * 8).to_i32())
+    a.bind(near)
+    a.store64(mem(RDI, 0), RCX)
+    a.store32_i(mem(RDI, 12), PL_OWN.to_i32())
+    a.store32(mem(RDI, 16), RDX)
+    to_value(mut a, l)
+    a.pop(RBX)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(far)
 }
 
 /// rax is the address of an object, and rdx that of an entry in the table for an accessor: rax becomes the address of what holds it, and rdx that of the object there; to
@@ -1624,6 +1791,10 @@ priv fn Jc.look_for_key(mut c: Jc, i: u64, k: u64, sets: bool) -> u32 {
         // (the upper half of a register is not always what it should be. A negative number becomes a large one so, and both are none for the shared code)
         if s.at == AT_CONST { if s.k is .Num(x) { c.a.imm(RCX, x.to_i64()) } else { c.give_up(11) } } else if s.at == AT_HALF { c.a.mov32(RCX, s.reg) } else { c.a.mov(RCX, s.reg) }
         c.a.call_to(if sets { c.set_index } else { c.get_index })
+    } else if s.ty == TY_STR && s.at == AT_REG {
+        c.any_object(i, slow)
+        c.a.mov32(RCX, s.reg)
+        c.a.call_to(if sets { c.set_text } else { c.get_text })
     } else {
         c.address_of(RDX, k, WORDS_KEY)
         c.any_object(i, slow)

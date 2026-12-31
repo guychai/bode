@@ -794,6 +794,9 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
   has all of them and there is nothing unusual about them, and gives the strings of the message before where the bytes are the same: a
   client sends the same names, and mostly the same values, each time. For anything else it does nothing, and the scanner begins at the same
   place. `sys.headText` likewise writes the head of an answer whose headers are plain texts and integers.
+- **Heads that come again.** A client on an open connection sends the same headers each time, and only the first line differs. The last eight sets of headers are kept as bytes
+  with what was made of them (`KeptHead`): one comparison of memory replaces reading them. The array of headers is still a new one for each message, as programs may change it. Where
+  no head comes a second time, only each sixteenth is kept, so nothing is paid for it.
 - **Idle connections** keep one timer object each, which is set again and again instead of being made anew.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
@@ -1213,6 +1216,7 @@ Such modules may use nothing but names of the language, as `Buffer` and the time
   whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
   the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
   that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
+  The first way is there in machine code too (`jit_shared_collate`): it goes on from where the texts differ first, and gives everything that is not plain ASCII, or is a digit that counts as a number, back to the native.
   `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
   In Japanese, ICU contradicts itself where two texts share a voicing mark and an iteration mark or a long mark (ゝ, ヾ, ー) follows it in one of them; bode gives the order that ICU gives to both taken apart, and the tool counts these.
 - **Segmenter:** the rules of UAX 29, for words
@@ -2180,6 +2184,9 @@ another shape or key the code goes on in a piece that knows all that was known b
 
 **Computed keys in literals** (`DefineElem`). A constant name or a symbol that is mostly the same becomes a property like one that is written out (`jit_define_known`). Other names, and those behind a computed one, since
 the shape is not known from there on, go by the table of places, which the interpreter fills for them (`jit_note_place`), but not where an assignment would meet a setter: a literal defines, it does not assign.
+
+**Searches that the table does not know.** The interpreter fills the table of places, but a program that is hot no longer asks it. So a search among the few names of an ordinary object enters what it finds itself
+(`jit_shared_enter`), and `hasOwnProperty` looks there first, as who asks it mostly reads that property next. Small dictionaries without a prototype (listeners, headers) have no shape to go by; their names are compared one by one (`jit_shared_dictionary`).
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
