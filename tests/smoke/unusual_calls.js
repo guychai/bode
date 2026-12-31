@@ -1,4 +1,4 @@
-// Native functions that machine code does itself only in the usual case: in the others it calls them, and goes on with what they gave or threw.
+// Native functions that machine code does itself only in the usual case, and goes on after them in the others; and maps and sets that get the memory of others.
 'use strict';
 const assert = require('assert');
 
