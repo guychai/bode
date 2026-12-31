@@ -125,7 +125,8 @@ async function measure(bin) {
   }
 }
 /** Whether the time grew much faster than the text over the last two steps: 16 times as much is in proportion, 256 times is the square. */
-const grows = ({ took }) => { const last = took.at(-1)?.[1] ?? 0, before = took.at(-3)?.[1] ?? 1; return last === Infinity || (last > 500 && last / Math.max(before, 1) > 50); };
+const growth = (took, n) => { const i = took.findLastIndex((x) => x[0] === n); return i < 2 ? 0 : took[i][1] / Math.max(took[i - 2][1], 1); };
+const grows = ({ took }) => { const last = took.at(-1)?.[1] ?? 0; return last === Infinity || (last > 500 && growth(took, took.at(-1)[0]) > 50); };
 const tell = ({ took, end }) => took.slice(-3).map(([n, ms]) => `${n}: ${ms === Infinity ? '?' : ms} ms`).join(', ') + (end ? ` (${end})` : '');
 
 const started = Date.now();
@@ -136,6 +137,8 @@ for (const [k, c] of own) {
   if (!grows(c)) continue;
   const n = c.took.at(-1)[0], there = d?.took.find((x) => x[0] === n)?.[1] ?? (d?.took.at(-1)?.[1] ?? 0) * (n / (d?.took.at(-1)?.[0] ?? n)) ** 2;
   if (!args.includes('--all') && there * 4 > (c.took.at(-1)[1] === Infinity ? 8000 : c.took.at(-1)[1])) continue;
+  // slower, but by the same measure
+  if (!args.includes('--all') && c.took.at(-1)[1] !== Infinity && growth(d?.took ?? [], n) > 25 && growth(c.took, n) < 128) continue;
   bad++;
   console.log(`${c.name}\n  Node: ${d ? tell(d) : 'not run'}\n  bode: ${tell(c)}`);
 }
