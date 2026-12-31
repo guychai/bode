@@ -407,8 +407,30 @@ pub fn Vm.concat(mut vm: Vm, a: u32, b: u32) -> Value needs { Io } fails { Throw
     vm.link(a, b)
 }
 
-/// So much text is written unit by unit where it is repeated.
-priv const REPEAT_SHORT: u64 = 32
+/// Fills `out` from `at` to `end` with `u` over and over, from its beginning on.
+pub fn fill_over(mut out: Vec<u16>, at: u64, end: u64, u: [u16]) {
+    let n = u.len()
+    if n == 0 { return }
+    let i = at
+    if n >= 16 {
+        while i < end {
+            let k: u64 = 0
+            while k + 16 <= n && i + 16 <= end { std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(u, k), mut out, i); i += 16; k += 16 }
+            while k < n && i < end { out[i] = u[k]; i += 1; k += 1 }
+        }
+        return
+    }
+    // What is there is repeated in blocks. Each of them is read as it was written: the processor waits for a block that is made of parts of two others.
+    let step = n
+    while step % 16 != 0 { step += n }
+    let k: u64 = 0
+    while i < std.num.min(at + step, end) { out[i] = u[k]; i += 1; k += 1; if k == n { k = 0 } }
+    while i + 16 <= end { std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(out.view_of(), i - step), mut out, i); i += 16 }
+    while i < end { out[i] = out[i - step]; i += 1 }
+}
+
+/// Texts up to this length are written in blocks of 16 units where something is repeated.
+priv const REPEAT_SHORT: u64 = 512
 
 /// Text `s`, `count` times, which is not too long. A long one consists of links to halves.
 pub fn Vm.repeated(mut vm: Vm, s: u32, count: u64) -> Value needs { Io } fails { Throw } {
@@ -416,19 +438,20 @@ pub fn Vm.repeated(mut vm: Vm, s: u32, count: u64) -> Value needs { Io } fails {
     let n = vm.str_len(s)
     let left = count
     let piece = s
-    if n * count <= REPEAT_SHORT {
-        let out: Vec<u16> = Vec.with_capacity(n * count)
-        vm.append_str(mut out, s)
-        for i in n..n * count { out.push(out[i - n]) }
-        return vm.new_str(move out)
-    }
     if n < LARGE_TEXT {
         // so many of them are written out, each time as many as there are already
         let times = if n * count <= LARGE_TEXT { count } else { LARGE_TEXT / n }
         let all = n * times
-        let out: Vec<u16> = Vec.with_capacity(all)
-        vm.append_str(mut out, s)
-        while out.len() < all { let more = std.num.min(out.len(), all - out.len()); out.append_copy(out.slice(0, more)) }
+        let out: Vec<u16> = []
+        if all <= REPEAT_SHORT {
+            out = Vec.filled(all, 0u16)
+            fill_over(mut out, 0, all, vm.chars(s))
+        } else {
+            // (moving large parts takes less time for longer texts, though each is copied twice)
+            out.reserve(all)
+            vm.append_str(mut out, s)
+            while out.len() < all { let more = std.num.min(out.len(), all - out.len()); out.append_copy(out.slice(0, more)) }
+        }
         if times == count { return vm.new_str(move out) }
         if vm.new_str(move out) is .Str(t) { piece = t }
         // what does not come out even
@@ -495,10 +518,11 @@ const ROOM_FROM: u64 = 1024
 
 /// Makes room in a buffer for `n` more units. A buffer that is full gets twice its room, so that a text which grows is not copied often. It counts as allocated, also
 /// what nobody uses yet: many texts with much room are not to wait for a collection until the memory is full.
-priv fn Vm.reserve_buf(mut vm: Vm, buf: u64, n: u64) {
+priv fn Vm.reserve_buf(mut vm: Vm, buf: u64, n: u64) needs { Units } {
     let had = vm.str_bufs[buf].units.cap()
-    if vm.str_bufs[buf].units.len() + n <= had { return }
-    vm.str_bufs[buf].units.reserve(n)
+    let all = vm.str_bufs[buf].units.len() + n
+    if all <= had { return }
+    if had < LARGE_TEXT || !vm.resize_buf(buf, std.num.max(all, had * 2)) { vm.str_bufs[buf].units.reserve(n) }
     vm.allocs += (vm.str_bufs[buf].units.cap() - had) / 128
 }
 
@@ -507,13 +531,24 @@ pub fn Vm.trim_buf(mut vm: Vm, buf: u64, live: u64) needs { Io } {
     let room = if live == vm.str_bufs[buf].before.to_u64() { 0 } else { live }
     vm.str_bufs[buf].before = live.to_u32()
     let cap = (live + room + ROOM_FROM - 1) & ~(ROOM_FROM - 1)
-    if vm.str_bufs[buf].units.cap() < cap + ROOM_FROM || vm.jit.layout.packed == 0 { return }
-    // (`realloc` makes less of a block where it is. A vector is its address, its length and its room, and Blood has GUARD_BYTES behind it)
+    if vm.str_bufs[buf].units.cap() < cap + ROOM_FROM { return }
+    let _ = vm.resize_buf(buf, cap)
+}
+
+/// Gives buffer `buf` room for `cap` units, whether that is less or more than it has; false if that cannot be. `realloc` makes less of a block where it is, and
+/// moves the pages of a large one instead of copying them, so that the text is never there twice. Only for a buffer that has room: what lies in an image has none.
+@inline(never)
+priv fn Vm.resize_buf(mut vm: Vm, buf: u64, cap: u64) -> bool needs { Units } {
     let realloc = Native.dlsym(0, c"realloc")
-    if realloc == 0 { return }
+    // (a vector is its address, its length and its room, and Blood has GUARD_BYTES behind it)
     let at = Native.place_of_numbers(vm.str_bufs[buf].live[0..1], 1, 0, 0) - 24
+    if realloc == 0 || peek64(at + 8) != vm.str_bufs[buf].units.len() || peek64(at + 16) != vm.str_bufs[buf].units.cap() { return false }
     let p = Native.call2(realloc, peek64(at), cap * 2 + GUARD_BYTES)
-    if p != 0 { poke64(p + cap * 2, 0); poke64(at, p); poke64(at + 16, cap) }
+    if p == 0 { return false }
+    poke64(p + cap * 2, 0)
+    poke64(at, p)
+    poke64(at + 16, cap)
+    true
 }
 
 /// The string of all that is in buffer `buf` and of `b`, which is put there.
@@ -529,29 +564,27 @@ priv fn Vm.append(mut vm: Vm, buf: u32, b: u32) -> Value needs { Units } {
 
 /// Makes the units that `a` has for itself the start of a buffer, with room for `n` units and an eighth more: many texts get something short at their end once, and
 /// nothing after that. One that does grow gets more room the next time (`reserve_buf`).
-priv fn Vm.to_buffer(mut vm: Vm, a: u32, n: u64) -> u32 {
+priv fn Vm.to_buffer(mut vm: Vm, a: u32, n: u64) -> u32 needs { Units } {
     let i = a.to_u64()
     // (atoms are looked up by the units they have for themselves)
     let u = if vm.strs[i].atom { vm.strs[i].own.view_of().to_vec() } else { std.mem.take(mut vm.strs[i].own) }
-    if u.cap() < n {
+    let had = u.cap()
+    if had < n && had < LARGE_TEXT {
         let more: Vec<u16> = Vec.with_capacity(n + n / 8)
         more.append_copy(u)
         vm.allocs += more.cap() / 128
         u = more
     }
     let buf = vm.new_str_buf(move u)
+    if had < n && had >= LARGE_TEXT {
+        if !vm.resize_buf(buf.to_u64(), n + n / 8) { vm.str_bufs[buf.to_u64()].units.reserve(n - vm.str_len(a)) }
+        vm.allocs += (vm.str_bufs[buf.to_u64()].units.cap() - had) / 128
+    }
     if !vm.strs[i].atom { vm.strs[i].at = [buf, 0] }
     buf
 }
 
 priv fn Vm.link(mut vm: Vm, a: u32, b: u32) -> Value needs { Units } {
-    if (vm.jit.on || vm.jit.waits) && vm.jit.flat == 0 {
-        // machine code could not read it
-        let u: Vec<u16> = Vec.with_capacity(vm.str_len(a) + vm.str_len(b))
-        vm.append_str(mut u, a)
-        vm.append_str(mut u, b)
-        return vm.new_str(move u)
-    }
     let len = vm.strs[a.to_u64()].len + vm.strs[b.to_u64()].len
     let made = vm.add_str(JsStr { own: [], len, at: [a, b], atom: false, free: false })
     if made is .Str(s) { vm.str_links.push(s) }
@@ -562,7 +595,7 @@ priv fn Vm.link(mut vm: Vm, a: u32, b: u32) -> Value needs { Units } {
 pub fn Vm.part(mut vm: Vm, s: u32, from: u64, to: u64) -> Value needs { Units } {
     let n = to - from
     if n == vm.str_len(s) { return .Str(s) }
-    if n < PART_FROM || ((vm.jit.on || vm.jit.waits) && vm.jit.flat == 0) { return vm.new_str(vm.chars(s)[from..to].to_vec()) }
+    if n < PART_FROM { return vm.new_str(vm.chars(s)[from..to].to_vec()) }
     vm.count_flat()
     // (puts a link together)
     let _ = vm.chars(s)

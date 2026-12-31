@@ -37,6 +37,8 @@ const MANY = 'Array.from({ length: 10 }, (_, k) => ({ ["p" + k]: 1,';
 const OTHERS = {
   // (`g` is a part of all of them, and what it does here was not done when their code was made)
   'part of a hundred functions': `let s = 0; const H = [${Array.from({ length: 8 }, (_, k) => `(x) => x + ${k}`)}]; function g(x) { return x >= 1000 ? H[x & 7](x) : x; } const F = [${Array.from({ length: 100 }, (_, k) => `function (x) { return g(x) + ${k}; }`)}]; for (const f of F) for (let i = 0; i < 3000; i++) f(i & 511); function a(i) { s += F[i % 100](2000); }`,
+  // (the first object after there was no more room for one is the interpreter's: the rest of the literal need not be)
+  'literal without room': "const a = (() => { let s; class E { constructor(type, o = undefined) { if (arguments.length === 0) throw 1; s = { type: `${type}`, b: !!o?.b, c: !!o?.c, d: 1, e: null, f: 2 }; } } const O = { c: 1 }; return (i) => { new E('x', i < 8000 ? undefined : O); return s; }; })();",
   'values of nine objects': "const O = { t: { y: 0, z: 0 } }; for (const k of 'abcdefgh') O[k] = { z: 1 }; let s = 0; function g(a, b, c, d, e, f, h, j, t) { t.y = 1; return a; } function a(i) { s += O.a.z + O.b.z + O.c.z + O.d.z + O.e.z + O.f.z + O.g.z + O.h.z + O.t.z; return g(O.a, O.b, O.c, O.d, O.e, O.f, O.g, O.h, O.t); }",
   'write two kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { A[i & 1][i & 7] = i; }',
   'write four kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8), new Int32Array(8), new Uint16Array(8)]; function a(i) { A[i & 3][i & 7] = i; }',
@@ -118,6 +120,16 @@ const OTHERS = {
   'text.concat': 'let s; function a(i) { s = "a".concat(i, "b", true); }',
   'Array.from(arguments)': 'let s = 0; function g() { return Array.from(arguments); } function a(i) { s = g(i, 1, 2).length; }',
   'optional call': 'let s = 0; const O = { f() { return 1; } }; function a(i) { s += O.f?.() + (O.g?.() ?? 1); }',
+  // names that are inherited, and getters by key
+  'inherited in': `class A { get p() { return 1; } m() {} } class B extends A {} const L = [new A(), new B(), new A(), new B()]; let s = 0; function a(i) { if ('p' in L[i & 3]) s++; }`,
+  'inherited method in': `class A { m() {} } class B extends A {} const L = [new A(), new B(), {}, []]; let s = 0; function a(i) { if ('m' in L[i & 3]) s++; }`,
+  'symbol in': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } } class B extends A {} const L = [new A(), new B(), {}, []]; let s = 0; function a(i) { if (T in L[i & 3]) s++; }`,
+  'getter of the prototype': `const T = Symbol.toStringTag; class A { get [T]() { return 'A'; } get p() { return 1; } } class B extends A { get [T]() { return 'B'; } } let s; function a(i) { const o = (i & 1 ? A : B).prototype; s = o[T]; s = o.p; }`,
+  'getter by key': `const T = Symbol('t'), K = ['p', 'q', T, 'p']; class A { get p() { return 1; } get q() { return 2; } get [T]() { return 3; } } const o = new A(); let s = 0; function a(i) { s += o[K[i & 3]]; }`,
+  // small callbacks
+  ...Object.fromEntries(Object.entries({ filter: '(p) => p.a.id === 3', map: '(p) => p.id', some: '(p) => p.id === 99', every: '(p) => p.id !== 99', find: '(p) => p.id === 99', findIndex: '(p) => p.id === 99', forEach: '(p) => { s += p.id; }',
+    reduce: '(r, p) => r + p.id, 0', reduceRight: '(r, p) => r + p.id, 0' }).map(([m, f]) => [`small ${m}`, `const L = Array.from({ length: 20 }, (_, i) => ({ id: i, a: { id: i % 9 } })); let s = 0; function a(i) { L.${m}(${f}); }`])),
+  'reduce without a start': `const L = [1, 2, 3, 4, 5, 6, 7, 8]; let s = 0; function a(i) { s = L.reduce((x, y) => x + y) + L.reduceRight((x, y) => x + y); }`,
 };
 for (const [name, code] of Object.entries(OTHERS)) programs.set(name, code);
 

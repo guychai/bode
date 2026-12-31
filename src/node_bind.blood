@@ -516,13 +516,15 @@ pub fn Vm.read_whole(vm: Vm, path: [u8]) -> (i64, Vec<u8>) needs { Io } {
     let out: Vec<u8> = []
     let fd = sys_path(SP_OPEN, path, 0, 0)
     if fd < 0 { return (fd, out) }
-    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    // (most are small)
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
     let status: i64 = 0
     loop {
         let n = sys_read(fd.to_i32(), mut buf, -1)
         if n < 0 { status = n; break }
         if n == 0 { break }
         out.append_copy(buf.slice(0, n.to_u64()))
+        if n == 4096 { buf = Vec.filled(65536, 0u8) }
     }
     let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
     (status, out)
@@ -555,7 +557,7 @@ priv fn Vm.sys_process(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs 
             .Obj(a)
         },
         // [pid, ppid, uid, euid, gid, egid]
-        23 => vm.num_array([Libc.getpid().to_f64(), Libc.getppid().to_f64(), Libc.getuid().to_f64(), Libc.geteuid().to_f64(), Libc.getgid().to_f64(), Libc.getegid().to_f64()]),
+        23 => vm.num_array([Libc.getpid().to_f64(), Libc.getppid().to_f64(), Libc.getuid().to_f64(), Libc.geteuid().to_f64(), Libc.getgid().to_f64(), Libc.getegid().to_f64(), Native.getauxval(AT_SECURE).to_f64()]),
         24 => vm.num(Libc.umask(i0.to_u32()).to_i64()),
         25 => vm.num(sys_kill(i0.to_i32(), i1.to_i32())),
         26 => { if vm.in_thread() { fail vm.end_engine(i0, 0) }; vm.pool_end(); vm.jit_report(); vm.report_heap(); vm.sq_close_all(); vm.napi_stop(); vm.flush_out(); vm.tty_restore(); Libc.exit(i0.to_i32()); .Undef },
@@ -609,7 +611,7 @@ priv fn Vm.sys_process(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs 
             if idle { vm.sample_idle() }
             let first = vm.first_sleep(i1)
             let r = try Libc.poll(mut fds, first.to_i32())
-            if first != i1 && r is .Ok(0) { let ms = vm.give_back(first, i1); r = try Libc.poll(mut fds, ms.to_i32()) }
+            if first != i1 && r is .Ok(0) { let asks = fds.clone(); let ms = vm.give_back(first, i1, move asks); r = try Libc.poll(mut fds, ms.to_i32()) }
             if idle { vm.sample_idle() }
             vm.jit_turn()
             if r is .Err(e) { return vm.num(-(e.code.to_i64())) }
@@ -722,11 +724,15 @@ priv fn Vm.first_sleep(vm: Vm, ms: i64) -> i64 needs { Io } {
     if ms > 1 && vm.is_quiet() { 0 } else { ms }
 }
 
-/// It slept for `slept` of `ms`, and nothing happened. Returns how long it still may sleep.
-priv fn Vm.give_back(mut vm: Vm, slept: i64, ms: i64) -> i64 needs { Io } {
+/// It slept for `slept` of `ms`, and none of `fds` can be read. Returns how long it still may sleep.
+priv fn Vm.give_back(mut vm: Vm, slept: i64, ms: i64, move fds: Vec<PollFd>) -> i64 needs { Io } {
     let clock = std.time.Timer.start()
     // the stack still has numbers of what was in use before, and no built-in function works with anything now: only what the program can reach lives on
-    if vm.may_rest() { vm.rest() } else { vm.heap.exact = true; vm.collect(GC_AUTOMATIC) }
+    if vm.may_rest() {
+        vm.heap.asks = fds
+        vm.heap.ask_until = if ms > 0 { std.perf.now_ns() + ((ms - slept) * 1000000).cast_unsigned() } else { 0 }
+        vm.rest()
+    } else { vm.heap.exact = true; vm.collect(GC_AUTOMATIC) }
     if ms > 0 { std.num.max(ms - slept - clock.elapsed_ms().to_i64(), 0) } else { ms }
 }
 
@@ -741,7 +747,7 @@ priv fn Vm.epoll_wait(mut vm: Vm, base: u64, argc: u64) -> Value needs { Io } {
     let list = vm.int_arg(base, argc, 0).to_i32()
     let first = vm.first_sleep(ms)
     let r = try Libc.epoll_wait(list, mut events, EPOLL_MOST.to_i32(), first.to_i32())
-    if first != ms && r is .Ok(0) { ms = vm.give_back(first, ms); r = try Libc.epoll_wait(list, mut events, EPOLL_MOST.to_i32(), ms.to_i32()) }
+    if first != ms && r is .Ok(0) { let fds: Vec<PollFd> = [PollFd { fd: list, events: 1, revents: 0 }]; ms = vm.give_back(first, ms, move fds); r = try Libc.epoll_wait(list, mut events, EPOLL_MOST.to_i32(), ms.to_i32()) }
     if idle { vm.sample_idle() }
     vm.jit_turn()
     let n = match r { .Ok(n) => n.to_u64(), .Err(e) => { vm.node.ready = events; return vm.num(-(e.code.to_i64())) } }
@@ -905,7 +911,7 @@ pub fn Vm.compile_wrapper(mut vm: Vm, move src: Vec<u8>, name: str, params: str,
 /// Empty when that is not set or has no such module.
 priv fn Vm.dev_lib(vm: Vm, name: str) -> Vec<u8> needs { Io } {
     let dir = vm.env_var("BODE_DEV_LIB") ?? ""
-    if dir == "" { return [] }
+    if dir == "" || is_elevated() { return [] }
     let read = try std.sys.Fs.read("$dir/$name.js")
     if read is .Ok(b) { b } else { [] }
 }
@@ -1113,6 +1119,15 @@ pub fn Vm.throw_syntax_shown(mut vm: Vm, script: u32, pos: u32, to: u32, msg: st
         if st is .Ok(sv0) { if sv0 is .Str(h) { u.append_copy(vm.units(h)) } }
         let sv = vm.new_str(move u)
         vm.set_node_stack(vm.exc, sv)
+    }
+    // a debugger hears of a script that will never run now, not with the next one
+    if vm.dbg.on {
+        let thrown = vm.exc
+        let held = vm.handles.len()
+        vm.handles.push(thrown)
+        let _ = try vm.announce_scripts()
+        vm.handles.truncate(held)
+        vm.exc = thrown
     }
     t
 }

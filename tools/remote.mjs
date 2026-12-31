@@ -3,6 +3,7 @@
 // Without commands it only builds. --bin takes the bode of an earlier run, of this workflow or of tests.yml, and builds nothing; --base puts that of another run
 // beside it as ./base/bode, to compare. --show RUN waits for a run that was started before and prints it. --get fetches the binary and what the commands put into out/. It needs `gh`, and ends with 1 if anything failed.
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const o = { branch: '', bin: '', base: '', needs: '', lines: '60', get: '', show: '' }, commands = [];
@@ -12,6 +13,9 @@ for (let i = 0; i < a.length; i++) {
   else if (a[i].startsWith('--') && commands.length === 0) { console.error(`unknown option ${a[i]}`); process.exit(2); }
   else commands.push(a[i]);
 }
+// (everybody can read what is run there: a `$PWD` that the shell here has put in tells of this machine)
+const told = commands.find((c) => c.includes(os.homedir()));
+if (told !== undefined) { console.error(`a command names a folder of this machine, was a $ meant for the other one? ${told.slice(0, 200)}`); process.exit(2); }
 /** What a program prints. Tried again a few times if `again`, as the network fails now and then. */
 async function out(cmd, args, again = true) {
   for (let times = 1; ; times++) {

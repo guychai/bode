@@ -26,6 +26,8 @@ pub struct CallSite {
     origin: str = ""
     /// Made by eval or Function.
     evaluated: bool = false
+    /// The code of a script or an eval itself, no function in it.
+    whole: bool = false
     /// The text for a function of WebAssembly, else "".
     wasm: str = ""
 }
@@ -130,7 +132,8 @@ priv fn native_shown(id: u32, construct: bool) -> bool {
 pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) needs { Units } {
     let i = vm.frames.len()
     let k = vm.natives.len()
-    let skipping = until is .Obj(_)
+    // (as in V8, which looks for functions that a program has written or that are built in, and takes no notice of bound ones, proxies and other objects)
+    let skipping = until is .Obj(o) && (vm.objs[o.to_u64()].kind is .Closure { .. } || vm.objs[o.to_u64()].kind is .Native { .. })
     if skipping {
         // an `until` function that is not running hides every frame
         let found = false
@@ -378,6 +381,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
             top_level: vm.scripts[script.to_u64()].wrapper == proto,
             arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict, is_async: fl & RF_ASYNC != 0,
             origin: origin.clone(), evaluated: vm.scripts[script.to_u64()].evaluated, native: vm.scripts[script.to_u64()].builtin,
+            whole: vm.protos[pi].outer == NONE && vm.scripts[script.to_u64()].wrapper != proto,
         })
         i += RAW
     }
@@ -626,12 +630,15 @@ pub fn Vm.sites_array(mut vm: Vm, sites: Vec<CallSite>) -> Value needs { Units }
         let from = vm.function_realm(s.func.obj_id())
         let hidden = from != vm.realm && (vm.realms[from.to_u64()].shadow != NONE || vm.realms[vm.realm.to_u64()].shadow != NONE)
         vm.array_push(out, if hidden { .Undef } else { s.func })
-        vm.array_push(out, if hidden { .Undef } else { s.this_val })
+        // code in sloppy mode that was called without a receiver has the global object of its realm
+        let global: Value = .Obj(vm.realm_global(from))
+        let this = if s.this_val.is_nullish() && !s.strict && !s.native && s.wasm == "" { global } else { s.this_val }
+        vm.array_push(out, if hidden { .Undef } else { this })
         vm.array_push(out, vm.str_value(s.name))
         vm.array_push(out, vm.str_value(s.file))
         vm.array_push(out, .Num(s.line.to_f64()))
         vm.array_push(out, .Num(s.col.to_f64()))
-        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 }) | (if s.evaluated { 32u32 } else { 0 })
+        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 }) | (if s.evaluated { 32u32 } else { 0 }) | (if s.whole { 64u32 } else { 0 }) | (if this.is_nullish() || vm.same_value(this, global) { 128u32 } else { 0 })
         vm.array_push(out, .Num(fl.to_f64()))
         vm.array_push(out, vm.str_value(vm.site_text(s)))
         vm.array_push(out, vm.str_value(s.url))
@@ -876,12 +883,9 @@ pub fn Vm.stack_limit(mut vm: Vm) -> u64 { vm.wanted_frames() ?? 0 }
 
 /// How many frames an error is to keep. None if Error.stackTraceLimit is no number, or an accessor: errors then have no stack at all, not even its first line.
 priv fn Vm.wanted_frames(mut vm: Vm) -> Option<u64> {
-    if vm.node.limit_name == NONE {
-        vm.node.error_name = vm.intern_str("Error")
-        vm.node.limit_name = vm.intern_str("stackTraceLimit")
-    }
-    let .Obj(e) = vm.own_data_at(vm.global, .Atom(vm.node.error_name)) else { return .Some(10) }
-    match vm.peek_data(e, .Atom(vm.node.limit_name)) {
+    if vm.node.limit_name == NONE { vm.node.limit_name = vm.intern_str("stackTraceLimit") }
+    if vm.intr[I_ERROR] == NONE { return .Some(10) }
+    match vm.peek_data(vm.intr[I_ERROR], .Atom(vm.node.limit_name)) {
         .Num(n) => .Some(if n >= 1.0 { std.f64.min(n, 2147483647.0).to_u64() } else { 0 }),
         _ => .None,
     }
