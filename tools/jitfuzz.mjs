@@ -206,8 +206,17 @@ class Maker {
       + `${pad}  const go = (v, j) => { let t = 0, u, gone = 0, sum = 0; try { for (let i = ${r.of(['0', '0', '-2'])}; i < ${r.of(['v.length + 2', 'v.length + 1', '12', 'v.length'])}; i++) { ${Array.from({ length: 1 + r.int(4) }, use).join(' ')} } } catch (e) { gone = e.name; } return [t, String(u), gone, sum]; };\n`
       + `${pad}  for (let j = 0; j < ${r.of([40, 120, 400])}; j++) { const v = views[j % views.length], a = go(v, j); if (j % 19 < 2) log(a.join(), typeof v === "object" ? Object.values(v).join() : v); } }\n`;
   }
+  /** Numbers of all sizes, most with a fraction, as texts and back. */
+  decimals(d, pad) {
+    const r = this.r, n = () => r.of(['v', 'v', 'v', '-v', 'v / 3', 'v * 100', 'v + 0.1', 'j / 8', 'j', 'x', 'v * 2 ** (j % 70 - 35)', 'v / 1e6', 'Math.sqrt(j)', 'MIXED[j % 11]', 'NaN']);
+    const use = () => r.of([() => `t += \`${r.of(['', '<', 'a,'])}\${${n()}}${r.of(['', '>', ';'])}\`;`, () => `t = ${n()} + ${r.of(['"px"', 't', 's', '","'])};`, () => `t += ${n()};`, () => `t += String(${n()});`, () => `t = (${n()}).toString() + t;`, () => `bag[${n()}] = j;`, () => `h = hashed(h, ${n()});`, () => `h = hashed(h, [${n()}].join());`,
+      () => `t += (${n()})?.toFixed?.(j % 9);`, () => `t += Number(t.slice(-${1 + r.int(12)}));`, () => `t += (${n()} + "|" + ${n()});`, () => `h = (h + Number(String(${n()})) * 64) | 0;`, () => `if (j === ${r.int(200)}) { gc(); t += ${n()}; }`])();
+    const kind = r.of(['j / 8 + 0.125', 'j * 1.1', 'j / 7', '(j * 7919 % 1000) / 100', 'j % 5 ? j : j / 2', 'j % 9 === 8 ? 1e300 * j : j / 3', '2 ** (j % 90 - 30) / 3', 'j % 40 === 39 ? "7.5" : j / 4']);
+    return `${pad}{ const go = (n) => { let t = "", h = 0; const bag = {}; for (let j = 0; j < n; j++) { const v = ${kind}; try { ${use()} ${use()} ${use()} } catch (e) { t += e.name; } if (t.length > 200) { h = hashed(h, t); t = t.slice(0, 20); } } return [t, h, Object.keys(bag).join("|")]; }; for (const n of [3, 40, ${r.of([90, 400])}, 60]) log(...go(n)); }\n`;
+  }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
+    if (!KINDS && TEXTS && d < 2 && r.chance(0.2)) return this.decimals(d, pad);
     if (!KINDS && r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.25 : 0.01)) return this.madeViews(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
