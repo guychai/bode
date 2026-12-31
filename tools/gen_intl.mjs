@@ -33,32 +33,7 @@ const UNITS = ["acre", "bit", "byte", "celsius", "centimeter", "day", "degree", 
 const COMPOUND = ["kilometer-per-hour", "mile-per-hour", "meter-per-second", "liter-per-kilometer", "mile-per-gallon"];
 
 function numbers(L, found) {
-  const nf = (o) => new Intl.NumberFormat(L, { numberingSystem: "latn", ...o }), part = (f, n, type) => f.formatToParts(n).find((p) => p.type === type)?.value;
-  const plain = nf({}), symbols = [part(plain, 1.5, "decimal"), part(nf({ useGrouping: "always" }), 1234567, "group") ?? ",", part(plain, -1, "minusSign"), part(nf({ signDisplay: "always" }), 1, "plusSign"), part(nf({ style: "percent" }), 1, "percentSign"), part(plain, NaN, "nan")];
-  const sizes = plain.formatToParts(1234567890).filter((p) => p.type === "integer").map((p) => p.value.length);
-  const grouping = [sizes.at(-1), sizes.at(-2), plain.formatToParts(1234).some((p) => p.type === "group") ? 1 : 2];
-  const mark = (parts) => parts.map(({ type, value }) => (type === "integer" || type === "decimal" || type === "fraction" ? (type === "integer" ? "0" : "") : type === "currency" ? "¤" : type === "minusSign" ? "-" : type === "percentSign" ? "%" : value)).join("");
-  const percent = [1, -1].map((n) => mark(nf({ style: "percent" }).formatToParts(n)));
-  const money = {};
-  for (const [key, o] of Object.entries({ standard: {}, code: { currencyDisplay: "code" }, accounting: { currencySign: "accounting" }, accountingCode: { currencySign: "accounting", currencyDisplay: "code" } })) money[key] = [1, -1].map((n) => mark(nf({ style: "currency", currency: "XTS", ...o }).formatToParts(n)).replace("XTS", "¤"));
-  // a symbol that is not letters may stand closer
-  money.standard = [1, -1].map((n) => mark(nf({ style: "currency", currency: "EUR" }).formatToParts(n)));
-  money.accounting = [1, -1].map((n) => mark(nf({ style: "currency", currency: "EUR", currencySign: "accounting" }).formatToParts(n)));
-  const compact = {};
-  for (const compactDisplay of ["short", "long"]) {
-    const f = nf({ notation: "compact", compactDisplay });
-    compact[compactDisplay] = Array.from({ length: L.startsWith("ja") || L.startsWith("ko") ? 16 : 12 }, (_, i) => {
-      const e = i + 3, digits = part(f, 2 * 10 ** e, "integer").length, at = (n) => f.formatToParts(n * 10 ** (e - digits + 1)), rules = new Intl.PluralRules(L), these = {};
-      // numbers with as many digits as are shown, one for each category
-      for (let v = 10 ** (digits - 1); v < 10 ** digits; v++) these[rules.select(v)] ??= v;
-      if (digits === 1) these[rules.select(1.5)] ??= 1.5;
-      const has = (parts) => parts.some((q) => q.type === "integer"), whole = at(1);
-      const p = perCategory(these, (n) => around(has(at(n)) ? at(n) : at(1.5)));
-      // a number may have a word of its own, such as "mille"
-      if (!has(whole)) return [digits, p, around(whole)];
-      return [digits, p];
-    });
-  }
+  const nf = (o) => new Intl.NumberFormat(L, { numberingSystem: "latn", ...o });
   const units = {};
   for (const unitDisplay of ["long", "short", "narrow"]) units[unitDisplay] = Object.fromEntries([...UNITS, ...COMPOUND].map((unit) => [unit, perCategory(found, (n) => around(nf({ style: "unit", unit, unitDisplay }).formatToParts(n)))]));
   const per = {};
@@ -69,8 +44,7 @@ function numbers(L, found) {
     per[unitDisplay] = { "": made("byte").replace(low("byte"), "{1}") };
     for (const unit of UNITS) if (unit !== "acre" && made(unit) !== per[unitDisplay][""].replace("{1}", low(unit))) per[unitDisplay][unit] = made(unit);
   }
-  const range = nf({}).formatRange(1, 2).replace(/^\p{Nd}|\p{Nd}$/gu, ""), about = around(nf({}).formatRangeToParts(1, 1));
-  return { symbols, grouping, percent, money, compact, units, per, range, about };
+  return { units, per };
 }
 
 const CURRENCIES = Intl.supportedValuesOf("currency");
@@ -86,17 +60,17 @@ const OLD_CURRENCIES = named("currency", TRIPLES.map((x) => x.toUpperCase())).fi
 function display(L, found) {
   const list = (type, codes, more = {}) => { const d = new Intl.DisplayNames(L, { type, fallback: "none", ...more }); return codes.map((c) => { const v = d.of(c); return v === undefined ? "" : `${c}:${v}`; }).filter(Boolean).join("|"); };
   const shorter = (type, codes) => { const d = new Intl.DisplayNames(L, { type }), s = new Intl.DisplayNames(L, { type, style: "short" }); return list(type, codes.filter((c) => d.of(c) !== s.of(c)), { style: "short" }); };
-  const symbols = {};
-  for (const currencyDisplay of ["symbol", "narrowSymbol"]) symbols[currencyDisplay] = ALL_CURRENCIES.map((currency) => { const s = new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay, numberingSystem: "latn" }).formatToParts(1).find((p) => p.type === "currency").value; return s === currency ? "" : `${currency}:${s}`; }).filter(Boolean).join("|");
   // (only those that differ from the name)
   const plural = {}, plain = new Intl.DisplayNames(L, { type: "currency" });
-  for (const currency of ALL_CURRENCIES) { const p = perCategory(found, (n) => new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay: "name", numberingSystem: "latn" }).formatToParts(n).find((p) => p.type === "currency").value); if (p !== plain.of(currency)) plural[currency] = p; }
-  const wide = around(new Intl.NumberFormat(L, { style: "currency", currency: "EUR", currencyDisplay: "name" }).formatToParts(5).map((p) => (p.type === "currency" ? { type: "literal", value: "¤" } : p)));
+  const shown = (currency, n) => new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay: "name", numberingSystem: "latn", minimumFractionDigits: 0, maximumFractionDigits: 2 }).formatToParts(n).findLast((p) => p.type === "currency").value; // (a symbol may stand before the number, too)
+  // (without what else the language puts between the number and any name: "de " in Romanian)
+  const without = Object.fromEntries(Object.values(found).map((n) => [n, shown("QQQ", n).split("QQQ")])), bare = (text, [before, after]) => text.slice(before.length, text.length - after.length);
+  for (const currency of ALL_CURRENCIES) { const p = perCategory(found, (n) => bare(shown(currency, n), without[n])); if (p !== plain.of(currency)) plural[currency] = p; }
   const fields = {}, name = (type, code) => new Intl.DisplayNames(L, { type }).of(code), whole = name("language", "tr-Cyrl-FJ"), pieces = [["language", "tr"], ["script", "Cyrl"], ["region", "FJ"]].map(([t, c]) => name(t, c));
   // what stands between and after the names of language, script and region
   const compose = [whole.slice(pieces[0].length, whole.indexOf(pieces[1])), whole.slice(whole.indexOf(pieces[1]) + pieces[1].length, whole.indexOf(pieces[2])), whole.slice(whole.indexOf(pieces[2]) + pieces[2].length)];
   for (const style of ["long", "short", "narrow"]) fields[style] = Object.fromEntries(["era", "year", "quarter", "month", "weekOfYear", "weekday", "day", "dayPeriod", "hour", "minute", "second", "timeZoneName"].map((c) => [c, new Intl.DisplayNames(L, { type: "dateTimeField", style }).of(c)]));
-  return { regions: list("region", REGIONS), shortRegions: shorter("region", REGIONS), shortLanguages: shorter("language", LANGUAGES), languages: list("language", LANGUAGES), standardLanguages: list("language", LANGUAGES.filter((l) => l.includes("-")), { languageDisplay: "standard" }), scripts: list("script", SCRIPTS), currencies: list("currency", ALL_CURRENCIES), symbols, plural, wide, fields, compose, calendars: list("calendar", Intl.supportedValuesOf("calendar")) };
+  return { regions: list("region", REGIONS), shortRegions: shorter("region", REGIONS), shortLanguages: shorter("language", LANGUAGES), languages: list("language", LANGUAGES), standardLanguages: list("language", LANGUAGES.filter((l) => l.includes("-")), { languageDisplay: "standard" }), scripts: list("script", SCRIPTS), currencies: list("currency", ALL_CURRENCIES), plural, fields, compose, calendars: list("calendar", Intl.supportedValuesOf("calendar")) };
 }
 
 function lists(L) {
@@ -108,12 +82,13 @@ function lists(L) {
   }
   return all;
 }
+const RELATIVE = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"];
 function relative(L, found) {
   const all = {};
   for (const style of ["long", "short", "narrow"]) {
     all[style] = {};
     const always = new Intl.RelativeTimeFormat(L, { style, numberingSystem: "latn" }), auto = new Intl.RelativeTimeFormat(L, { style, numeric: "auto", numberingSystem: "latn" });
-    for (const unit of ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]) {
+    for (const unit of RELATIVE) {
       const words = {};
       for (const n of [-2, -1, 0, 1, 2]) { const p = auto.formatToParts(n, unit); if (p.length === 1 && p[0].type === "literal") words[n] = p[0].value; }
       all[style][unit] = [perCategory(found, (n) => around(always.formatToParts(-n, unit))), perCategory(found, (n) => around(always.formatToParts(n, unit))), words];
@@ -122,68 +97,18 @@ function relative(L, found) {
   return all;
 }
 
-// Time zones that names are asked for with, if they have them.
-const ZONES = { America_Eastern: "America/New_York", America_Central: "America/Chicago", America_Mountain: "America/Denver", America_Pacific: "America/Los_Angeles", Alaska: "America/Anchorage", Hawaii: "Pacific/Honolulu", Atlantic: "America/Halifax", Newfoundland: "America/St_Johns",
-  GMT: "Africa/Abidjan", Britain: "Europe/London", Ireland: "Europe/Dublin", Europe_Western: "Europe/Lisbon", Europe_Central: "Europe/Paris", Europe_Eastern: "Europe/Athens", Moscow: "Europe/Moscow", Turkey: "Europe/Istanbul", Israel: "Asia/Jerusalem", Arabian: "Asia/Riyadh", Gulf: "Asia/Dubai", Iran: "Asia/Tehran",
-  Pakistan: "Asia/Karachi", India: "Asia/Kolkata", Nepal: "Asia/Kathmandu", Bangladesh: "Asia/Dhaka", Indochina: "Asia/Bangkok", Indonesia_Western: "Asia/Jakarta", China: "Asia/Shanghai", Hong_Kong: "Asia/Hong_Kong", Taipei: "Asia/Taipei", Singapore: "Asia/Singapore", Philippines: "Asia/Manila", Japan: "Asia/Tokyo", Korea: "Asia/Seoul",
-  Australia_Western: "Australia/Perth", Australia_Central: "Australia/Adelaide", Australia_Eastern: "Australia/Sydney", New_Zealand: "Pacific/Auckland", Brasilia: "America/Sao_Paulo", Argentina: "America/Buenos_Aires", Chile: "America/Santiago", Colombia: "America/Bogota", Peru: "America/Lima",
-  Africa_Southern: "Africa/Johannesburg", Africa_Eastern: "Africa/Nairobi", Africa_Western: "Africa/Lagos", UTC: "UTC" };
 const zoneName = (L, timeZone, timeZoneName, t) => new Intl.DateTimeFormat(L, { timeZone, timeZoneName, hour: "numeric" }).formatToParts(t).find((p) => p.type === "timeZoneName").value;
-/** A zone and a time for each of the names in English that src/zone_data.blood has: today if it is still in use, or else its last day. */
-const titled = (() => {
-  const text = (name) => new RegExp(`${name}: [^=]*= b?"([^"]*)"`).exec(["names", "data"].map((f) => readFileSync(new URL(`../src/zone_${f}.blood`, import.meta.url), "utf8")).join(""))[1].replaceAll("\\\\", "\\");
-  const data = text("ZONE_DATA"), titles = text("ZONE_TITLES").split("|"), names = text("ZONE_NAMES").split(/[;|]/).map((z) => z.split(" ")[0]), found = new Map(), today = Date.UTC(2026, 0, 15, 12);
-  const order = [...new Set([...Object.values(ZONES), ...names])];
-  for (const zone of order) {
-    const format = new Intl.DateTimeFormat("en", { timeZone: zone, timeZoneName: "long" }), nameAt = (t) => format.formatToParts(t).find((p) => p.type === "timeZoneName").value;
-    for (const t of [today, Date.UTC(2026, 6, 15, 12)]) { const n = titles.indexOf(nameAt(t)); if (n > 0 && !found.has(n)) found.set(n, [zone, t]); }
-  }
-  for (const [k, zone] of names.entries()) {
-    let at = 0;
-    for (let i = 0; i < 4; i++) at += (data.charCodeAt(k * 4 + i) - 48) * 64 ** i;
-    const number = () => { let v = 0; for (let unit = 1; ; unit *= 32) { const d = data.charCodeAt(at++) - 48; v += (d & 31) * unit; if (d < 32) return v; } }, signed = () => { const v = number(); return v % 2 ? -(v - 1) / 2 : v / 2; };
-    for (let i = 0; i < 5; i++) number();
-    signed();
-    let title = number() >> 1, t = 0;
-    const pairs = Array.from({ length: number() }, () => [signed(), number() >> 1][1]), count = number();
-    for (let i = 0; i < count; i++) {
-      t = i === 0 ? signed() : t + number();
-      if (title > 0 && title !== 1 && (found.get(title)?.[1] ?? -Infinity) < t * 1000 && !(found.get(title)?.[1] >= today)) found.set(title, [zone, t * 1000 - 6e4]);
-      title = pairs[number()];
-    }
-  }
-
-  // (some are only what a Date says in English, as ICU has them for no time)
-  for (const [n, [zone, t]] of found) { const name = new Intl.DateTimeFormat("en", { timeZone: zone, timeZoneName: "long" }).formatToParts(t).find((p) => p.type === "timeZoneName").value; if (name !== titles[n]) throw new Error(`${zone} at ${t}: ${name} is not ${titles[n]}`); }
-  return [...found].sort((a, b) => a[0] - b[0]);
-})();
+/** How offsets are written; names of zones are in zones/, by gen_zone_names.mjs. */
 function zones(L) {
-  const gmt = [zoneName(L, "UTC", "shortOffset", 0).replace(/\p{Nd}/u, "0"), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), /\p{Nd}{2}(\P{Nd}*)\p{Nd}{2}/u.exec(zoneName(L, "Asia/Kolkata", "longOffset", 0))[1]], table = {};
+  const gmt = [zoneName(L, "UTC", "shortOffset", 0).replace(/\p{Nd}/u, "0"), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), /\p{Nd}{2}(\P{Nd}*)\p{Nd}{2}/u.exec(zoneName(L, "Asia/Kolkata", "longOffset", 0))[1]];
   const exact = zoneName(L, "Etc/GMT+5", "longOffset", 0).replace(/\p{Nd}{2}\P{Nd}*\p{Nd}{2}/u, "{0}");
   if (exact !== gmt[1]) gmt.push(exact); // (Hebrew: a mark more if there are minutes)
-  // by the number of the name in English: long, short, and those that don't say which time of the year it is
-  for (const [n, [zone, t]] of titled) {
-    const plain = ["shortOffset", "longOffset"].map((style) => zoneName(L, zone, style, t)), own = (style) => { const v = zoneName(L, zone, style, t); return plain.includes(v) ? 0 : v; };
-    table[n] = [own("long"), own("short"), ...["longGeneric", "shortGeneric"].map((style) => zoneName(L, zone, style, t))];
-  }
-  return { gmt, table };
-}
-
-// The rules for plurals are those of lib/internal/intl/plurals.js; each locale says which it has.
-const plurals = {};
-{ const m = { exports: plurals }; new Function("module", "exports", readFileSync(new URL("../lib/internal/intl/plurals.js", import.meta.url), "utf8"))(m, plurals); Object.assign(plurals, m.exports); }
-const decimal = (n) => { const [whole, rest = ""] = String(n).split("."), all = (whole + rest).replace(/^0+/, ""); return { digits: all.replace(/0+$/, ""), point: all === "" ? 0 : all.length - rest.length }; };
-const tried = [...Array(221).keys(), 1000, 1001, 2000, 21000, 10000, 100000, 1000000, 2000000, 1.5, 0.1, 0.2, 0.5, 1.1, 2.1, 1.2, 3.3, 0.11, 10.1, 11.1, 5.6, 0.01];
-function pluralRule(L, type) {
-  const rules = new Intl.PluralRules(L, { type }), want = tried.map((n) => rules.select(n));
-  for (const name of Object.keys(plurals[type])) if (tried.every((n, i) => plurals.select([, , name, name], decimal(n), 0, 0, type) === want[i])) return name;
-  throw new Error(`${L}: no rule for ${type} plurals`);
+  return { gmt };
 }
 
 function dataOf(L) {
   const found = samples(L), numbering = new Intl.NumberFormat(L).resolvedOptions().numberingSystem;
-  return { language: L === "pt-PT" ? L : L.split("-")[0], numberingSystem: numbering, colon: new Intl.DurationFormat(L, { style: "digital", numberingSystem: "latn" }).formatToParts({ hours: 1 }).find((p) => p.type === "literal").value, numbers: numbers(L, found), display: display(L, found), lists: lists(L), relative: relative(L, found), zones: zones(L),
-    plurals: [categories(L, "cardinal"), categories(L, "ordinal"), pluralRule(L, "cardinal"), pluralRule(L, "ordinal")] };
+  return { language: L === "pt-PT" ? L : L.split("-")[0], numberingSystem: numbering, colon: new Intl.DurationFormat(L, { style: "digital", numberingSystem: "latn" }).formatToParts({ hours: 1 }).find((p) => p.type === "literal").value, numbers: numbers(L, found), display: display(L, found), lists: lists(L), relative: relative(L, found), zones: zones(L) };
 }
 /** Lists such as "de:German|fr:French". */
 const isList = (text) => typeof text === "string" && text.split("|").every((p) => /^[\w-]+:/.test(p));
@@ -203,10 +128,10 @@ function difference(a, b) {
 const pack = (value) => { const bytes = Buffer.from(JSON.stringify(value)); return `${bytes.length}:${deflateRawSync(bytes, { level: 9 }).toString("base64")}`; };
 /** Whether formats of two locales look the same. */
 const print = (L) => {
-  const n = (o) => { const f = new Intl.NumberFormat(L, o); return [1234.5, 12345678.9, -1].map((v) => f.format(v)); }, d = (o) => new Intl.DateTimeFormat(L, { calendar: "gregory", ...o, timeZone: "UTC" }).format(1e12);
-  return JSON.stringify([n({}), n({ style: "percent" }), ...["EUR", "USD", "AUD", "CAD", "INR", "GBP"].map((currency) => n({ style: "currency", currency })), n({ notation: "compact" }), n({ notation: "compact", compactDisplay: "long" }), ...["full", "long", "medium", "short"].map((s) => d({ dateStyle: s, timeStyle: s })), d({}), d({ month: "short", year: "numeric" }),
-    d({ month: "short", day: "numeric" }), d({ month: "numeric", day: "numeric" }), d({ weekday: "short", month: "short", day: "numeric" }), d({ hour: "numeric", minute: "numeric" }), new Intl.NumberFormat(L).resolvedOptions().numberingSystem, new Intl.RelativeTimeFormat(L, { style: "short" }).format(-3, "month"),
-    ...["America/New_York", "Pacific/Honolulu", "Europe/Paris", "Asia/Kolkata", "Australia/Sydney"].flatMap((zone) => ["short", "long"].map((style) => zoneName(L, zone, style, 1e12)))]);
+  const names = (type) => new Intl.DisplayNames(L, { type }), regions = names("region"), currencies = names("currency"), languages = names("language");
+  const units = (unitDisplay) => [...UNITS, ...COMPOUND, "acre-per-byte"].map((unit) => { const f = new Intl.NumberFormat(L, { style: "unit", unit, unitDisplay, numberingSystem: "latn" }); return [f.format(1), f.format(5)]; });
+  return JSON.stringify([REGIONS.map((r) => regions.of(r)), ALL_CURRENCIES.map((c) => currencies.of(c)), LANGUAGES.map((l) => languages.of(l)), units("long"), units("short"), units("narrow"),
+    new Intl.NumberFormat(L).resolvedOptions().numberingSystem, ["long", "short", "narrow"].map((style) => { const f = new Intl.RelativeTimeFormat(L, { style, numeric: "auto", numberingSystem: "latn" }); return RELATIVE.map((unit) => [-3, -2, -1, 0, 1, 2, 3].map((n) => f.format(n, unit))); }), zones(L)]);
 };
 
 /** The locales there is data for, by language. */
@@ -292,8 +217,7 @@ function tags(all) {
     missing[name] = out.join(" ");
   }
   // languages of which nothing but the rules for plurals is known
-  const only = {};
-  for (const l of codes) if (!(l in all) && resolves("PluralRules", l)) only[l] = [categories(l, "cardinal"), categories(l, "ordinal"), pluralRule(l, "cardinal"), pluralRule(l, "ordinal")];
+  const only = codes.filter((l) => !(l in all) && resolves("PluralRules", l)).join(" ");
   const punctuation = tagsOf.filter((t) => new Intl.Collator(t).resolvedOptions().ignorePunctuation).join(" ");
   return { languages: text(languages), regions: text(regions), several: text(several), signs: text(signs), subdivisions: text(subdivisions), hours, hoursOwn: text(hoursOwn), weeks, rightToLeft: rightToLeft.toLowerCase(), collations, rootCollations: root, missing, plurals: only, punctuation,
     worldZones: new Intl.Locale("en-001").getTimeZones().join(" ") };

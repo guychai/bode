@@ -343,6 +343,7 @@ fn Conn.load_rows(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
     c.dbs[d].tabs = []
     c.dbs[d].names = Map.new()
     c.dbs[d].trigs = []
+    c.dbs[d].seen = Map.new()
     c.dbs[d].add_table(schema_table(d == 1))
     let i = c.dbs[d].bt
     c.dbs[d].cookie = c.bts[i].meta(1)?
@@ -377,6 +378,7 @@ fn Conn.load_rows(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
         } }
         more = c.bts[i].next(mut cur)?
     }
+    c.dbs[d].seen = Map.new()
     c.load_stats(d)?
 }
 /// One row of sqlite_schema.
@@ -390,13 +392,13 @@ pub fn Conn.schema_row(mut c: Conn, d: u64, row: Vec<Val>) needs { Sys } fails {
     let head = lower_name(sql)
     if head.starts_with("create") {
         if root < 0 || root > max { fail bad_schema(dbname, name, "invalid rootpage") }
-        c.define(d, name, root.to_u32(), sql) catch { e => fail if e.code < 0 || e.code == IOERR { e } else { bad_schema(dbname, name, e.msg) } }
+        c.define(d, name, root.to_u32(), sql, row[0].to_text(), row[2].to_text()) catch { e => fail if e.code < 0 || e.code == IOERR { e } else { bad_schema(dbname, name, e.msg) } }
     } else if sql != "" || name == "" { fail bad_schema(dbname, name, "") }
     else {
         // the index of a constraint
         match c.dbs[d].index(name) {
             .Some((t, i)) => {
-                if root < 2 || root > max { fail bad_schema(dbname, name, "invalid rootpage") }
+                if root < 2 || root > max || has_root(c.dbs[d].tabs[t.to_u64()], root.to_u32(), i.to_u64()) { fail bad_schema(dbname, name, "invalid rootpage") }
                 c.dbs[d].tabs[t.to_u64()].indexes[i.to_u64()].root = root.to_u32()
             },
             .None => fail bad_schema(dbname, name, "orphan index"),
@@ -405,13 +407,34 @@ pub fn Conn.schema_row(mut c: Conn, d: u64, row: Vec<Val>) needs { Sys } fails {
 }
 /// Files of old versions, with a format below 4, keep all indexes in ascending order, whatever their SQL says.
 fn ascending(mut x: Index) { for i in 0..x.cols.len() { x.cols[i].desc = false } }
-/// Takes the object into the schema that `sql` describes.
-pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { Sys } fails { SqlErr } {
+/// Whether another index of the table than number `but` has this root.
+fn has_root(t: Table, root: u32, but: u64) -> bool {
+    for i in 0..t.indexes.len() { if i != but && t.indexes[i].root == root { return true } }
+    false
+}
+/// While the schema is read: whether what a row of it says fits to its SQL, `kind` and `on` being its type and table and the
+/// others what the SQL says. SQLite has no words for it if not.
+fn Conn.fits(c: Conn, kind: str, name: str, on: str, kind2: str, name2: str, on2: str) fails { SqlErr } {
+    if kind == "" || (c.flag(CF_WRITABLE_SCHEMA) && !c.flag(CF_DEFENSIVE)) { return }
+    if !eq_name(kind, kind2) || !eq_name(name, name2) || !eq_name(on, on2) { fail logic_err("") }
+}
+/// Fails if there is a table, a view or an index with this name. `at`: where the name is in the SQL.
+fn Conn.is_new(c: Conn, d: u64, kind: str, name: str, sql: str, at: i32) fails { SqlErr } {
+    if kind == "" { return }
+    let k = c.dbs[d].table(name)
+    if k >= 0 { fail logic_err("${if c.dbs[d].tabs[k.to_u64()].kind == 'v' { "view" } else { "table" }} ${raw_name(sql, at, name)} already exists") }
+    if c.dbs[d].seen.contains("i ${lower_name(name)}") { fail logic_err("there is already an index named $name") }
+}
+/// Takes the object into the schema that `sql` describes. `kind` and `on`: the type and the table that its row in sqlite_schema has, if
+/// it is read from there.
+pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str, kind: str, on: str) needs { Sys } fails { SqlErr } {
     let p = Parser.on(sql, Ast {}, c.room)?
     p.schema = true
     let s = p.statement()?
     match move s {
         .CreateTable(t) => {
+            c.fits(kind, name, on, "table", p.a.text(t.name), p.a.text(t.name))?
+            c.is_new(d, kind, name, sql, t.at)?
             let x = build_table(mut p, t, false)?
             x.root = root
             x.name = name.clone()
@@ -422,6 +445,8 @@ pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { 
             c.dbs[d].add_table(move x)
         },
         .CreateView(v) => {
+            c.fits(kind, name, on, "view", p.a.text(v.name), p.a.text(v.name))?
+            c.is_new(d, kind, name, sql, v.at)?
             let x = Table { name: name.clone(), kind: 'v', sql: sql.clone() }
             if v.cols != 0 { for i in 0..p.a.len(v.cols) { x.view_cols.push(p.a.text(p.a.item(v.cols, i).name)) } }
             c.dbs[d].add_table(move x)
@@ -429,6 +454,13 @@ pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { 
         .CreateIndex(k) => {
             let t = c.dbs[d].table(p.a.text(k.table))
             if t < 0 { fail logic_err("no such table: ${c.dbs[d].name}.${p.a.text(k.table)}") }
+            if kind != "" {
+                c.fits(kind, name, on, "index", p.a.text(k.name), c.dbs[d].tabs[t.to_u64()].name)?
+                let low = "i ${lower_name(name)}"
+                if c.dbs[d].seen.contains(low) { fail logic_err("index $name already exists") }
+                if has_root(c.dbs[d].tabs[t.to_u64()], root, std.u64.MAX) { fail logic_err("invalid rootpage") }
+                c.dbs[d].seen.insert(low, true)
+            }
             // an index of which nothing is known is taken to have some rows
             if c.dbs[d].tabs[t.to_u64()].rows < 99 { c.dbs[d].tabs[t.to_u64()].rows = 99 }
             let x = build_index(p, c.dbs[d].tabs[t.to_u64()], k)?
@@ -451,9 +483,21 @@ pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { 
                     if c.dbs[1].table(n) < 0 { for k in 0..c.dbs.len() { if k != 1 { if !c.dbs[k].loaded { c.load(k)? }; if c.dbs[k].table(n) >= 0 { of = k.to_u32(); break } } } }
                 }
             }
+            if kind != "" {
+                if d != 1 {
+                    let k = c.dbs[d].table(p.a.text(t.table))
+                    if k < 0 { fail logic_err("no such table: ${c.dbs[d].name}.${p.a.text(t.table)}") }
+                    c.fits(kind, name, on, "trigger", p.a.text(t.name), c.dbs[d].tabs[k.to_u64()].name)?
+                }
+                let low = "t ${lower_name(name)}"
+                if c.dbs[d].seen.contains(low) { fail logic_err("trigger ${raw_name(sql, t.at, name)} already exists") }
+                c.dbs[d].seen.insert(low, true)
+            }
             c.dbs[d].trigs.push(Trigger { name: name.clone(), table: p.a.text(t.table), db: of, time: t.time, event: t.event, cols: move cols, sql: sql.clone() })
         },
         .CreateVirtual(v) => {
+            c.fits(kind, name, on, "table", p.a.text(v.name), p.a.text(v.name))?
+            c.is_new(d, kind, name, sql, v.at)?
             let x = Table { name: name.clone(), kind: 'x', sql: sql.clone(), module: p.a.text(v.module), args: v.args.clone() }
             c.dbs[d].add_table(move x)
         },

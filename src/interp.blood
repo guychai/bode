@@ -1154,7 +1154,99 @@ pub fn num_arith(op: Op, x: f64, y: f64) -> f64 {
 
 /// Executes one instruction of frame `fi`, whose saved `pc` is already past it. True when the
 /// interpreter loop ends, with its result in `vm.result`.
+///
+/// Here are those by which programs mostly call each other through built-in functions, getters and proxies: every level of such a recursion has the frame of this
+/// function on the native stack, so it is kept small.
 pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
+    let pi = vm.frames[fi].proto.to_u64()
+    match op {
+        .GetProp(a) => { vm.recode(fi, pc, .GetPropSeen(a)); vm.op_get_prop(NONE, a)? },
+        .GetPropSeen(atom) => {
+            let ic = vm.new_ic()
+            vm.recode(fi, pc, if atom == A_LENGTH { Op.GetLengthIc { atom, ic } } else { Op.GetPropIc { atom, ic } })
+            if atom != A_LENGTH && pc > 0 { vm.fuse_prop((vm.frames[fi].code + pc).to_u64(), ic) }
+            vm.op_get_prop(ic, atom)?
+        },
+        .GetPropIc { atom, ic } | .GetLengthIc { atom, ic } => vm.op_get_prop(ic, atom)?,
+        .GetPropKeep(a) => { vm.recode(fi, pc, .GetPropKeepSeen(a)); vm.op_get_keep(NONE, a)? },
+        .GetPropKeepSeen(atom) => {
+            let ic = vm.new_ic()
+            let next = vm.code[(vm.frames[fi].code + pc + 1).to_u64()]
+            vm.recode(fi, pc, if next is .Swap { Op.GetMethodIc { atom, ic } } else { Op.GetPropKeepIc { atom, ic } })
+            vm.op_get_keep(ic, atom)?
+        },
+        .GetPropKeepIc { atom, ic } | .GetMethodIc { atom, ic } => vm.op_get_keep(ic, atom)?,
+        .SetProp(a) | .SetPropSeen(a) => {
+            let v = vm.pop()
+            let o = vm.pop()
+            let ic: u32 = NONE
+            if op is .SetProp(_) { vm.recode(fi, pc, .SetPropSeen(a)) } else {
+                ic = vm.new_ic()
+                vm.recode(fi, pc, .SetPropIc { atom: a, ic })
+            }
+            if ic == NONE { let k = vm.key_of_atom(a); vm.put_value(o, k, v, vm.protos[pi].strict)?; vm.stack.push(v) } else { vm.op_set_prop(fi, pc, ic, o, a, v)? }
+        },
+        .SetPropIc { atom, ic } => {
+            let v = vm.pop()
+            let o = vm.pop()
+            if vm.add_cached(ic, o, atom, v) { vm.stack.push(v) } else { vm.op_set_prop(fi, pc, ic, o, atom, v)? }
+        },
+        .GetElem => {
+            let key = vm.pop()
+            let o = vm.pop()
+            let v = vm.get_elem_here(o, key)?
+            vm.stack.push(v)
+        },
+        .GetElemKeep => {
+            let key = vm.pop()
+            let o = vm.top()
+            let v = vm.get_elem_here(o, key)?
+            vm.stack.push(v)
+        },
+        .SetElem => {
+            let v = vm.pop()
+            let key = vm.pop()
+            let o = vm.pop()
+            vm.set_elem(o, key, v, vm.protos[pi].strict)?
+            vm.stack.push(v)
+        },
+        .Call(argc) => {
+            let base = vm.stack.len() - argc.to_u64() - 2
+            if vm.stack[base] is .Obj(f) {
+                if vm.objs[f.to_u64()].kind is .Native { id, .. } && stand_place(id) != 255 {
+                    let g = vm.stand_in(f, id, base, argc.to_u64())
+                    if g != NONE { vm.stack[base] = .Obj(g) }
+                } else if vm.objs[f.to_u64()].kind is .Native { id, realm, .. } && id == N_GENERATOR && realm.to_u32() == vm.realm && vm.gen_ready(vm.stack[base + 1], .Obj(f)) {
+                    let v = if argc > 0 { vm.stack[base + 2] } else { Value.Undef }
+                    let it = vm.stack[base + 1]
+                    vm.stack.truncate(base + 2)
+                    vm.gen_enter(it, v, AS_RESULT)
+                    return false
+                }
+            }
+            vm.call_op(base, argc.to_u64(), false, .Undef)?
+        },
+        .New(argc) => {
+            let base = vm.stack.len() - argc.to_u64() - 2
+            let f = vm.stack[base]
+            let g = if f is .Obj(o) && o == vm.intr[I_PROMISE] { vm.stand_in_promise(base, argc.to_u64()) } else { NONE }
+            if g != NONE {
+                vm.stack[base] = .Obj(g)
+                vm.stack[base + 1] = .Undef
+                vm.call_op(base, argc.to_u64(), false, .Undef)?
+            } else {
+                if !vm.is_constructor(f) { fail vm.throw_callee(f, true) }
+                vm.call_op(base, argc.to_u64(), true, f)?
+            }
+        },
+        _ => return vm.exec_other(op, fi, pc)?,
+    }
+    false
+}
+
+/// The same for all others. Its frame has room for what any of them needs.
+@inline(never)
+priv fn Vm.exec_other(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
     let pi = vm.frames[fi].proto.to_u64()
     match op {
         .Nop => {},
@@ -1349,56 +1441,6 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let v = vm.top()
             if v.is_nullish() { fail vm.throw_destructure(v) }
         },
-        .GetProp(a) => { vm.recode(fi, pc, .GetPropSeen(a)); vm.op_get_prop(NONE, a)? },
-        .GetPropSeen(atom) => {
-            let ic = vm.new_ic()
-            vm.recode(fi, pc, if atom == A_LENGTH { Op.GetLengthIc { atom, ic } } else { Op.GetPropIc { atom, ic } })
-            if atom != A_LENGTH && pc > 0 { vm.fuse_prop((vm.frames[fi].code + pc).to_u64(), ic) }
-            vm.op_get_prop(ic, atom)?
-        },
-        .GetPropIc { atom, ic } | .GetLengthIc { atom, ic } => vm.op_get_prop(ic, atom)?,
-        .GetPropKeep(a) => { vm.recode(fi, pc, .GetPropKeepSeen(a)); vm.op_get_keep(NONE, a)? },
-        .GetPropKeepSeen(atom) => {
-            let ic = vm.new_ic()
-            let next = vm.code[(vm.frames[fi].code + pc + 1).to_u64()]
-            vm.recode(fi, pc, if next is .Swap { Op.GetMethodIc { atom, ic } } else { Op.GetPropKeepIc { atom, ic } })
-            vm.op_get_keep(ic, atom)?
-        },
-        .GetPropKeepIc { atom, ic } | .GetMethodIc { atom, ic } => vm.op_get_keep(ic, atom)?,
-        .SetProp(a) | .SetPropSeen(a) => {
-            let v = vm.pop()
-            let o = vm.pop()
-            let ic: u32 = NONE
-            if op is .SetProp(_) { vm.recode(fi, pc, .SetPropSeen(a)) } else {
-                ic = vm.new_ic()
-                vm.recode(fi, pc, .SetPropIc { atom: a, ic })
-            }
-            if ic == NONE { let k = vm.key_of_atom(a); vm.put_value(o, k, v, vm.protos[pi].strict)?; vm.stack.push(v) } else { vm.op_set_prop(fi, pc, ic, o, a, v)? }
-        },
-        .SetPropIc { atom, ic } => {
-            let v = vm.pop()
-            let o = vm.pop()
-            if vm.add_cached(ic, o, atom, v) { vm.stack.push(v) } else { vm.op_set_prop(fi, pc, ic, o, atom, v)? }
-        },
-        .GetElem => {
-            let key = vm.pop()
-            let o = vm.pop()
-            let v = vm.get_elem_here(o, key)?
-            vm.stack.push(v)
-        },
-        .GetElemKeep => {
-            let key = vm.pop()
-            let o = vm.top()
-            let v = vm.get_elem_here(o, key)?
-            vm.stack.push(v)
-        },
-        .SetElem => {
-            let v = vm.pop()
-            let key = vm.pop()
-            let o = vm.pop()
-            vm.set_elem(o, key, v, vm.protos[pi].strict)?
-            vm.stack.push(v)
-        },
         .DeleteProp(a) => {
             let o = vm.pop()
             let k = vm.key_of_atom(a)
@@ -1431,6 +1473,12 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let .Obj(a) = vm.top() else { return false }
             vm.array_push(a, v)
         },
+        .ArrayFlat => {
+            let n = vm.stack.len()
+            let (v, .Obj(a)) = (vm.stack[n - 1], vm.stack[n - 2]) else { return false }
+            vm.flat_push(a, v)?
+            vm.stack.truncate(n - 1)
+        },
         .ArrayHole => {
             let .Obj(a) = vm.top() else { return false }
             vm.array_push(a, .Empty)
@@ -1439,7 +1487,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let src = vm.pop()
             let .Obj(a) = vm.top() else { return false }
             // (machine code made before this function had met one)
-            if vm.gen_kind(src) == GK_GEN && pc > 0 && vm.plain_op(vm.frames[fi].code + pc - 1) is .Jmp(_) { vm.jit_met_spread() }
+            if (vm.gen_kind(src) == GK_GEN || !(vm.match_next_of(src) is .Empty)) && pc > 0 && vm.plain_op(vm.frames[fi].code + pc - 1) is .Jmp(_) { vm.jit_met_spread() }
             vm.spread_into(a, src)?
         },
         .SpreadSteps { plain: t, own } => {
@@ -1453,7 +1501,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                 vm.frames[fi].pc = own
                 return false
             }
-            let next = if vm.gen_kind(vm.top()) == GK_GEN && !vm.dbg.on && !vm.prof.cpu { vm.gen_next_of(vm.top().obj_id()) } else { Value.Empty }
+            let next = if vm.dbg.on || vm.prof.cpu { Value.Empty } else if vm.gen_kind(vm.top()) == GK_GEN { vm.gen_next_of(vm.top().obj_id()) } else { vm.match_next_of(vm.top()) }
             if next is .Empty { vm.frames[fi].pc = t } else {
                 vm.jit_met_spread()
                 vm.stack.push(next)
@@ -1768,35 +1816,6 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                 vm.stack.push(a)
             }
             vm.call_op(base, argc, false, .Undef)?
-        },
-        .Call(argc) => {
-            let base = vm.stack.len() - argc.to_u64() - 2
-            if vm.stack[base] is .Obj(f) {
-                if vm.objs[f.to_u64()].kind is .Native { id, .. } && stand_place(id) != 255 {
-                    let g = vm.stand_in(f, id, base, argc.to_u64())
-                    if g != NONE { vm.stack[base] = .Obj(g) }
-                } else if vm.objs[f.to_u64()].kind is .Native { id, realm, .. } && id == N_GENERATOR && realm.to_u32() == vm.realm && vm.gen_ready(vm.stack[base + 1], .Obj(f)) {
-                    let v = if argc > 0 { vm.stack[base + 2] } else { Value.Undef }
-                    let it = vm.stack[base + 1]
-                    vm.stack.truncate(base + 2)
-                    vm.gen_enter(it, v, AS_RESULT)
-                    return false
-                }
-            }
-            vm.call_op(base, argc.to_u64(), false, .Undef)?
-        },
-        .New(argc) => {
-            let base = vm.stack.len() - argc.to_u64() - 2
-            let f = vm.stack[base]
-            let g = if f is .Obj(o) && o == vm.intr[I_PROMISE] { vm.stand_in_promise(base, argc.to_u64()) } else { NONE }
-            if g != NONE {
-                vm.stack[base] = .Obj(g)
-                vm.stack[base + 1] = .Undef
-                vm.call_op(base, argc.to_u64(), false, .Undef)?
-            } else {
-                if !vm.is_constructor(f) { fail vm.throw_callee(f, true) }
-                vm.call_op(base, argc.to_u64(), true, f)?
-            }
         },
         .CallSpread | .NewSpread => {
             let arr = vm.pop()
@@ -2120,10 +2139,13 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             vm.stack.push(.Bool(r))
         },
         .SetGlobalProbed(a) => {
-            let v = vm.pop()
-            if vm.pop() is .Bool(false) { fail vm.throw_reference("${vm.str_to_utf8(a)} is not defined") }
+            let n = vm.stack.len()
+            let v = vm.stack[n - 1]
+            if vm.stack[n - 2] is .Bool(false) { fail vm.throw_reference("${vm.str_to_utf8(a)} is not defined") }
+            // (it stays on the stack while traps may run)
             vm.set_global(a, v, true)?
-            vm.stack.push(v)
+            vm.stack[n - 2] = v
+            vm.stack.truncate(n - 1)
         },
         .LoadMappedArguments(id) => { let a = vm.make_mapped_arguments(id); vm.stack.push(a) },
         .ToElemKey => {
@@ -3077,6 +3099,16 @@ priv fn Vm.compare(mut vm: Vm, op: Op, a: Value, b: Value) -> bool needs { Io } 
 
 pub fn Vm.instance_of(mut vm: Vm, v: Value, target: Value) -> bool needs { Io } fails { Throw } {
     if !(target is .Obj(_)) { fail vm.throw_type("Right-hand side of 'instanceof' is not an object") }
+    let hmark = vm.handles.len()
+    vm.handles.push(v)
+    vm.handles.push(target)
+    let r = try vm.instance_of_held(v, target)
+    vm.handles.truncate(hmark)
+    r?
+}
+
+/// The same with both on `vm.handles`, where what is found on the way is put, too: nothing else may refer to it while getters and traps run.
+priv fn Vm.instance_of_held(mut vm: Vm, v: Value, target: Value) -> bool needs { Io } fails { Throw } {
     let h = vm.get_v(target, .Sym(SYM_HAS_INSTANCE))?
     if !h.is_nullish() {
         if vm.builtin_id(h) == N_FUNCTION + 6 { return vm.ordinary_has_instance(target, v)? }
@@ -3099,11 +3131,20 @@ pub fn Vm.ordinary_has_instance(mut vm: Vm, c: Value, v: Value) -> bool needs { 
     let .Obj(o) = v else { return false }
     let p = vm.get(co, .Atom(A_PROTOTYPE))?
     let .Obj(po) = p else { fail vm.throw_type("Function has non-object prototype '${vm.describe(p)}' in instanceof check") }
+    let hmark = vm.handles.len()
+    vm.handles.push(p)
+    let r = try vm.is_proto_above(o, po)
+    vm.handles.truncate(hmark)
+    r?
+}
+
+/// Whether `p` is among the prototypes of `o`. Traps of proxies may be asked.
+priv fn Vm.is_proto_above(mut vm: Vm, o: u32, p: u32) -> bool needs { Io } fails { Throw } {
     let passed: u32 = 0
     let cur = vm.proto_above(o, mut passed)?
     loop {
-        let .Obj(c2) = cur else { return false }
-        if c2 == po { return true }
-        cur = vm.proto_above(c2, mut passed)?
+        let .Obj(c) = cur else { return false }
+        if c == p { return true }
+        cur = vm.proto_above(c, mut passed)?
     }
 }

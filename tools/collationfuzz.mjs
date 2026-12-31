@@ -10,6 +10,8 @@
 // - The place of each character among all others: of all there are for the root, else of the scripts that languages have rules for.
 // - Random texts of a few characters of a few scripts, with marks, whole and taken apart, most of them made from each other; with all options in turn.
 // - That the order is one: compare(b, a) is the opposite of compare(a, b), and of three texts none is before itself.
+//
+// One difference is Node's and stays: see SLIP. Such pairs are counted, and the last line says how many there were.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -28,6 +30,14 @@ const SETS = [
 ];
 // (Not those above U+FFFF: where several of them follow a letter that begins a contraction, ICU gives an order of its own to them.)
 const MARKS = [range(0x300, 0x362), ['\u0301', '\u0300', '\u0308', '\u030a', '\u0327', '\u0323', '\u031b', '\u0302', '\u0306', '\u030c', '\u0328', '\u0338'], ['\u0f71', '\u0f72', '\u0f74', '\u0f80', '\u0f39'], ['\u3099', '\u309a'], ['\u0345', '\u0342', '\u0313', '\u0314'], ['\u20dd', '\u20d0', '\u0483', '\u05b0', '\u0651', '\u093c', '\u09bc', '\u0e48']];
+
+/**
+ * Where ICU contradicts itself, in Japanese: two texts begin alike up to a voicing mark, and an iteration mark or ー follows in one of them. It then looks back for the character before,
+ * over the mark, and goes on from a wrong place: "\u309aヾb" is before "\u309aヾa" when the latter is taken apart, and not when both are.
+ * Left out is only a pair with these characters where bode's answers are an order and Node's are none, or where bode says what Node itself says of both texts taken apart,
+ * or without the mark that it stumbles over.
+ */
+const SLIP = /[\u3099\u309a](?=[\u309d\u309e\u30fc-\u30fe])/;
 
 function dice(seed) {
   let s = seed | 0;
@@ -85,14 +95,17 @@ function child(locale, seed, count, one) {
       const [r, s, t, back] = [compare(x, y), compare(y, z), compare(x, z), compare(y, x)].map(sign), wrong = r + back !== 0 || (r === s && t !== r) || (r === 0 && s !== t);
       const again = at % 4 === 0 ? sign(x.localeCompare(y, locale, o)) : r;
       h = [r, s, t, wrong ? 1 : 0, again].reduce(mixed, h);
-      if (one !== undefined) for (const [p, q, n] of [[x, y, r], [y, z, s], [x, z, t]]) console.log(`${JSON.stringify(o)} ${show(p)} | ${show(q)}\t${n}${wrong ? ' and no order' : ''}`);
+      if (one === undefined) continue;
+      const apart = (p, q) => (SLIP.test(x + '|' + y + '|' + z) ? '\t' + [(t) => t.normalize('NFD'), (t) => t.replace(SLIP, '')].map((f) => sign(compare(f(p), f(q)))) : '');
+      for (const [p, q, n] of [[x, y, r], [y, z, s], [x, z, t]]) console.log(`${JSON.stringify(o)} ${show(p)} | ${show(q)}\t${n}${wrong ? ' and no order' : ''}${apart(p, q)}`);
+      if (at % 4 === 0) console.log(`localeCompare with ${JSON.stringify(o)} ${show(x)} | ${show(y)}\t${again}${apart(x, y)}`);
     }
     if (one === undefined) console.log(`pairs ${at} ${h}`);
   }
 }
 
 const args = process.argv.slice(2);
-if (args[0] === '--child') { child(args[1], +args[2], +args[3], args[4]); process.exit(0); }
+if (args[0] === '--child') { child(args[1], +args[2], +args[3], args[4]); await new Promise((written) => process.stdout.write('', written)); process.exit(0); }
 
 const o = { count: 20000, seed: 1, bin: './bode', node: process.execPath, jobs: 2, show: 5 }, wanted = [];
 for (let i = 0; i < args.length; i++) {
@@ -107,33 +120,41 @@ const run = (bin, locale, one) => new Promise((resolve) => {
   p.on('close', (code, signal) => resolve(code === 0 ? Buffer.concat(out).toString().trimEnd().split('\n') : [`failed (${signal ?? code}) ${Buffer.concat(err).toString().trim().split('\n').slice(0, 5).join(' ')}`]));
 });
 const waiting = wanted.length ? wanted : LANGUAGES.flatMap((l) => [l, ...(l === 'root' ? ['en-u-co-emoji', 'en-u-co-eor'] : new Intl.Locale(l).getCollations().filter((c) => c !== 'emoji' && c !== 'eor').map((c) => `${l}-u-co-${c}`))]);
-let bad = 0, tried = 0;
+let bad = 0, tried = 0, slips = 0;
 await Promise.all(Array.from({ length: o.jobs }, async () => {
   for (let locale; (locale = waiting.shift()) !== undefined;) {
     const [ours, theirs] = [await run(o.bin, locale), await run(o.node, locale)];
     tried++;
     if (theirs[0].startsWith('failed')) throw new Error(`Node ${theirs[0]}`);
+    if (ours.length !== theirs.length && !ours[0].startsWith('failed')) ours.unshift(`failed: ${ours.length} lines of ${theirs.length}`);
     const where = theirs.map((t, i) => (t === ours[i] ? '' : t.split(' ').slice(0, 2).join(' '))).filter((t) => t !== '');
     if (where.length === 0) continue;
-    bad++;
+    let real = ours[0].startsWith('failed') || where.length > 12;
     const lines = [`${locale}: ${ours[0].startsWith('failed') ? ours[0] : `${where.filter((w) => w.startsWith('place')).length} blocks of characters and ${where.filter((w) => w.startsWith('pairs')).length} of texts differ`}`];
     // (a character that is somewhere else moves all behind it, so the first ones say most)
     for (const kind of ['place', 'pairs']) {
-      let shown = 0;
+      let shown = 0, same = [];
       for (const one of where.filter((w) => w.startsWith(kind)).slice(0, 12)) {
         if (shown >= o.show) break;
         const [x, y] = [await run(o.bin, locale, one), await run(o.node, locale, one)];
+        if (x.join('\n') === y.join('\n')) { same.push(one); real = true; continue; }
         for (let i = 0; i < y.length && shown < o.show; i++) {
           if (x[i] === y[i]) continue;
-          const [[what, a], [, b]] = [(x[i] ?? '\t').split('\t'), y[i].split('\t')];
+          const [[what, a], [, b, apart]] = [(x[i] ?? '\t').split('\t'), y[i].split('\t')];
+          if (kind === 'pairs' && apart !== undefined && (apart.split(',').includes(a) || (b.endsWith('no order') && !a.endsWith('no order')))) { slips++; continue; }
+          real = true;
           if (kind === 'place' && a.split(', after ')[1] === b.split(', after ')[1]) continue;
           shown++;
           lines.push(`  ${what}: ${a}, in Node ${b} (${one})`);
         }
       }
+      // (then what was compared before them counts, which must never be)
+      if (same.length > 0) lines.push(`  the same as in Node when they are asked for alone: ${same.join(', ')}`);
     }
+    if (!real) continue;
+    bad++;
     console.log(lines.join('\n'));
   }
 }));
-console.log(`${tried} ways to sort, ${bad} with differences`);
+console.log(`${tried} ways to sort, ${bad} with differences (seed ${o.seed}, ${o.count} pairs each)${slips ? `; ${slips} times Node contradicts itself (SLIP)` : ''}`);
 process.exit(bad ? 1 : 0);

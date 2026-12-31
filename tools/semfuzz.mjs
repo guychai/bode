@@ -358,10 +358,10 @@ const STAYS = [
     for (const e of x) if (e === y[k]) k++;
     return !a.includes('Class extends value') || k === y.length;
   },
-  // V8 closes an iterator that failed itself (`next`, `done`, `value` or what they give) in `yield*` and `for await` of an async function and in Iterator.concat. By the standard only what goes
-  // wrong with a value that came closes it (test262: Iterator/concat/underlying-iterator-not-closed-when-step-throws.js, and `? IteratorStepValue`, AsyncFromSyncIteratorContinuation in the text)
+  // V8 closes an iterator that failed itself (`next`, `done`, `value` or what they give) in `yield*` and `for await` of an async function in Iterator.concat and Object.fromEntries. By the standard only what goes
+  // wrong with a value that came closes it (test262: Iterator/concat/underlying-iterator-not-closed-when-step-throws.js, Object/fromEntries/iterator-not-closed-for-throwing-done-accessor.js, and `? IteratorStepValue`, AsyncFromSyncIteratorContinuation in the text)
   (a, b, text) => {
-    if (!/yield\*|for await|Iterator\.concat/.test(text)) return false;
+    if (!/yield\*|for await|Iterator\.concat|Object\.fromEntries/.test(text)) return false;
     const x = entries(a.replaceAll('get return=', 'return=got:')), y = entries(b.replaceAll('get return=', 'return=got:'));
     let k = 0, last = '';
     for (const e of x) {
@@ -379,7 +379,7 @@ const STAYS = [
   // So a proxy there, and what `Symbol.unscopables` names, are asked in another order and number
   (a, b, text) => {
     if (!/has\(t, k\)|unscopables/.test(text)) return false;
-    const other = (line) => entries(line).filter((e) => !/^(has|unscopable)=/.test(e)).join(' ');
+    const other = (line) => entries(line).filter((e) => !/^(has|unscopable)=|^get=Symbol\(Symbol\.unscopables\)/.test(e)).join(' ');
     return other(a) === other(b);
   },
   // a variable that is read or assigned too early: where its name passes a `with` or what a sloppy `eval` has declared, V8 says that it is not defined, though it is

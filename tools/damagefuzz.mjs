@@ -152,8 +152,11 @@ function small(r) {
 }
 
 const KINDS = { message, wasm, inflate, brotli, zstd, decode, json, url, date, temporal, locale, small };
+/** Texts of Temporal that V8 takes against the standard: any last character in the name of a zone. See "Strings" under "Temporal" in docs/ARCHITECTURE.md. */
+const stays = (source, node, bode) => (/Temporal\.\w+\.from\(/.test(source) && /\[!?[A-Za-z._][^\]=]*[^\]=\w.+-]\]/.test(source) && !node.startsWith('"!"') && /^"!" RangeError<Temporal error: (Invalid IANA|Expected) time zone character after '\/'\.>$/.test(bode) ? 'the last character of a zone' : undefined);
 const chosen = Object.keys(KINDS).filter((k) => !only || only.split(',').includes(k));
 await compare({
   name: 'damagefuzz', head: "globalThis.v8 = require('node:v8'); globalThis.zlib = require('node:zlib');",
+  stays,
   sources: (seed, cases) => { const r = new Random(seed); return Array.from({ length: cases }, () => KINDS[r.of(chosen)](r)); },
 });

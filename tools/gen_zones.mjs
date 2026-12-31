@@ -68,8 +68,7 @@ function ruleOf(names) {
   }
   throw new Error(`no file of the system for ${names[0]}`);
 }
-// (src/temporal_zone.blood counts on the first two names; the others are in order, as the locales of lib/internal/intl have them by their numbers: when there
-// are new ones, tools/gen_intl.mjs has to run, too)
+// (src/temporal_zone.blood counts on the first two names; the others are in order)
 const rules = [""], titles = ["", "Greenwich Mean Time"];
 const named = (name) => indexIn(titles, /^GMT[-+]/.test(name) ? "" : name);
 /** What Node says of a zone from the first until the last time: [second, offset, number of the name, doubled, plus 1 in summer time] for each change of one of them, the same for each offset in the years to come, and the two names of Date. */
