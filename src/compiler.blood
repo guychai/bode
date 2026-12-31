@@ -105,6 +105,11 @@ pub struct FnState {
     /// Code length and position at the start of a statement whose first operation is reported there.
     first_at: u32 = 4294967295
     first_pos: u32 = 0
+    /// The position that V8 noted last: that of the statement for its first instruction, then those of reads of names and properties, calls, `new` and operators.
+    /// A call of a name that there is not is reported there (`at_mark`).
+    mark: u32 = 4294967295
+    /// Is the next instruction the first of its statement?
+    mark_first: bool = false
     /// Local holding the dispose scope of the innermost block with `using` declarations.
     dispose_slot: u32 = 4294967295
     /// Top-level script code: var/function declarations become global object properties.
@@ -279,10 +284,28 @@ pub fn Compiler.emit(mut c: Compiler, op: Op) -> u32 {
             c.fns[fi].pos.push(p)
         }
     }
+    if c.fns[fi].mark_first { c.fns[fi].mark_first = false } else if is_marked(op) { c.fns[fi].mark = p }
     c.fns[fi].code.push(op)
     c.fns[fi].pos.push(p)
     (c.fns[fi].code.len() - 1).to_u32()
 }
+
+/// Instructions for which V8 notes a position.
+priv fn is_marked(op: Op) -> bool {
+    match op {
+        .GetProp(_) | .GetPropKeep(_) | .GetElem | .GetElemKeep | .SetProp(_) | .SetElem | .Call(_) | .CallSpread | .CallWithArgs | .New(_) | .NewSpread
+        | .Add | .Sub | .Mul | .Div | .Mod | .Exp | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Sar | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe | .In | .InstanceOf
+        | .Neg | .Plus | .BitNot => true,
+        _ => false,
+    }
+}
+/// A statement begins, or what V8 takes for one, which it reports at `pos`.
+pub fn Compiler.marks_from(mut c: Compiler, pos: u32) { let fi = c.f(); c.fns[fi].mark = pos; c.fns[fi].mark_first = true }
+pub fn Compiler.put_pos(mut c: Compiler, pos: u32) { let fi = c.f(); c.fns[fi].cur_pos = pos }
+/// Notes a position.
+pub fn Compiler.mark_at(mut c: Compiler, pos: u32) { let fi = c.f(); c.fns[fi].mark = pos; c.fns[fi].mark_first = false }
+/// Goes to the position noted last.
+pub fn Compiler.at_mark(mut c: Compiler) { let fi = c.f(); if c.fns[fi].mark != NONE { c.fns[fi].cur_pos = c.fns[fi].mark } }
 
 /// Whether the code at hand is strict.
 pub fn Compiler.strict_here(c: Compiler) -> bool { let fi = c.f(); c.fns[fi].strict || c.fns[fi].head }
@@ -836,7 +859,7 @@ pub fn Compiler.new_fn(mut c: Compiler, fnode: u32, proto_idx: u32) {
     c.fns.push(FnState {
         code: [], pos: [], nlocals: 0, scope_base: c.scopes.len(), captured, ctl: [], finallies: [],
         patches: [], labels: [], pending_labels: [], fnode, proto_idx, strict: f.strict,
-        is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, is_script_top: false,
+        is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, mark: if f.paren != 0 { f.paren } else { f.start }, is_script_top: false,
         has_eval, cv: NONE, once, depth: f.depth,
     })
 }
@@ -1211,6 +1234,8 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
     let labels = std.mem.take(mut c.fns[c.f()].pending_labels)
     let fi = c.f()
     c.fns[fi].first_at = NONE
+    let from = c.fns[fi].cur_pos
+    if !(c.node(s) is .ClassDecl(_)) { c.marks_from(from) }
     if c.debug { c.stop_at_stmt(s) }
     if c.node(s) is .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .With { .. } { c.begins_statement(c.fns[fi].cur_pos) }
     match c.node(s) {
@@ -1911,6 +1936,7 @@ pub fn Compiler.begins_statement(mut c: Compiler, pos: u32) {
     let fi = c.fns.len() - 1
     c.fns[fi].first_pos = pos
     c.fns[fi].first_at = c.here()
+    c.marks_from(pos)
 }
 
 /// What we have done so far for an expression V8 does later: `was_first` tells whether that began a statement, as what comes next then does.
@@ -1940,7 +1966,9 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         .Ident(id) => {
             let nm = c.atom(id)
             c.at_statement()
+            let first = c.fns[c.f()].mark_first
             c.emit_get_name(nm, false)
+            if !first { let fi = c.f(); c.fns[fi].mark = c.fns[fi].cur_pos }
         },
         .Paren(inner) => c.compile_expr(inner)?,
         .Regex { body, flags } => { let _ = c.emit(Op.Regex { body: c.atom(body), flags: c.atom(flags) }) },
@@ -1976,6 +2004,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
                 let el = c.item(l, i)
                 if el == NONE { let _ = c.emit(Op.ArrayHole); continue }
                 if c.node(el) is .Spread(inner) {
+                    if i > 0 { c.mark_at(start_of(c.ast.nodes, inner)) }
                     c.compile_spread(inner, c.ast.nodes[inner.to_u64()].pos)?
                     c.set_pos(e)
                     continue
@@ -2013,7 +2042,10 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .Assign { op, target, value } => c.compile_assign(op, target, value)?,
         .Seq(l) => {
-            for i in 0..l.len { if i + 1 < l.len { c.compile_unused(c.item(l, i))? } else { c.compile_expr(c.item(l, i))? } }
+            for i in 0..l.len {
+                if i > 0 { c.mark_at(start_of(c.ast.nodes, c.item(l, i))) }
+                if i + 1 < l.len { c.compile_unused(c.item(l, i))? } else { c.compile_expr(c.item(l, i))? }
+            }
         },
         .Member { obj, name, .. } => {
             if c.fns[c.fns.len() - 1].args_direct && c.is_args_read(e) { let _ = c.emit(Op.ArgCount); return }
@@ -2672,7 +2704,8 @@ priv fn Compiler.compile_callee_at(mut c: Compiler, callee: u32) needs { Stack }
         },
         .Ident(id) => {
             c.at_statement()
-            c.emit_name_callee(c.atom(id))
+            c.at_mark()
+            c.emit_name_callee(c.atom(id), c.ast.nodes[cn.to_u64()].pos)
         },
         .OptChain(inner) => {
             // (a?.b)(): the chain's this value is kept
@@ -2823,7 +2856,7 @@ priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: V
             let _ = c.emit(Op.GetElemKeep)
             let _ = c.emit(Op.Swap)
         },
-        .Ident(id) => c.emit_name_callee(c.atom(id)),
+        .Ident(id) => { c.at_mark(); c.emit_name_callee(c.atom(id), c.ast.nodes[c.unparen(callee).to_u64()].pos) },
         _ => {
             c.compile_chain_part(callee, mut exits, mut exits2)?
             let _ = c.emit(Op.Undef)
@@ -2865,6 +2898,8 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
                 let _ = c.emit(Op.SetProtoLit)
                 continue
             }
+            // (plain values are in V8's template of the object)
+            if !(c.node(value) is .Num { .. } | .Str(_) | .Null | .True | .False) { c.mark_at(start_of(c.ast.nodes, value)) }
             c.compile_expr(value)?
             let _ = c.emit(Op.DefineProp(k))
             continue

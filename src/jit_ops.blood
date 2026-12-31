@@ -236,6 +236,11 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
         .BigInt(a) => vm.jit_big_literal(mut c, a),
         .GetEnvConst { hops, slot, .. } => vm.jit_get_const(mut c, hops, slot),
+        .ToObject => if c.guess(n - 1) == TY_OBJ && c.need(n - 1, TY_OBJ) { next } else { c.step() },
+        .DynProbe { hops, name } => vm.jit_probe(mut c, hops, name),
+        .DynGet { target, .. } => if c.makes_undef(n - 1) { c.pop(); next } else { c.step_found(target, 1) },
+        .DynCallee { target, .. } => if c.makes_undef(n - 1) { c.pop(); next } else { c.step_found(target, 2) },
+        .DynSet { target, .. } => if c.makes_undef(n - 2) { c.drop_under(1); next } else { c.step_either(target) },
         .GetImport { cell, .. } => vm.jit_get_import(mut c, cell),
         .SetEnv { hops, slot } => { c.set_env(hops, slot, false); next },
         .SetEnvChecked { hops, slot, .. } => { c.set_env(hops, slot, true); next },
@@ -1585,6 +1590,84 @@ priv fn Vm.jit_get_env(mut vm: Vm, mut c: Jc, hops: u32, slot: u32, checked: boo
     c.pc + 1
 }
 
+/// Whether slot `i` certainly has undefined.
+priv fn Jc.is_undef(c: Jc, i: u64) -> bool { c.slots[i].ty == TY_UNDEF }
+
+/// The same after a look, if that is likely: a piece of code that begins between a look and a read finds undefined on the stack.
+priv fn Jc.makes_undef(mut c: Jc, i: u64) -> bool { c.is_undef(i) || (c.guess(i) == TY_UNDEF && c.noted(JR_TYPE) == 0 && c.need(i, TY_UNDEF)) }
+
+/// A name inside of `with`: looks whether the object of the scope `hops` up has it. The table of places tells that, and where the value is, so what reads it
+/// (`DynGet`, which comes next) is done here too. Where the object does not have it, undefined stays on the stack, and the code goes on to look elsewhere.
+/// Proxies, getters, and objects that say what is not to be seen (`Symbol.unscopables`) are for the interpreter.
+priv fn Vm.jit_probe(mut vm: Vm, mut c: Jc, hops: u32, name: u32) -> u32 needs { Units } {
+    // (an object is there if a scope further inside has the name)
+    if !c.makes_undef(c.top()) { return c.step() }
+    c.pop()
+    c.push_k(.Undef)
+    let at = c.at.start + c.pc.to_u64() + 1
+    let ahead = vm.jit_op_at(at)
+    while ahead is .DynProbe { .. } { at += 1; ahead = vm.jit_op_at(at) }
+    let (target, calls) = match ahead { .DynGet { target, .. } => (target, false), .DynCallee { target, .. } => (target, true), _ => (NONE, false) }
+    // what it has now, if the scope is there already
+    let e = c.at.env
+    let made = c.at.scopes.len().to_u32()
+    if hops < made { e = NONE }
+    for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
+    let seen = Value.Empty
+    if e != NONE && vm.prop_count(e.to_u64()) > 0 { seen = vm.env_get(e, 0) }
+    let sample = if seen is .Obj(o) { vm.jit_sample(o, .Atom(name)) } else { Value.Empty }
+    let left = c.noted(JR_SHAPE)
+    if target == NONE && left > 0 { return c.step() }
+    let hits = target != NONE && (!(sample is .Empty) || left > 0)
+    let l = c.l
+    let r = c.scope(hops)
+    let from = c.value_at(r, 0)
+    let is_with = c.value_at(r, 1)
+    let p = c.take()
+    let d = if calls { c.take() } else { p }
+    let slow = c.other_way()
+    c.fills()
+    let out = if hits { NONE } else { c.side(JR_SHAPE) }
+    c.cell_is(from, TY_OBJ)
+    c.a.jcc(CC_NE, slow)
+    // (and not that of variables which `eval` made)
+    c.cell_is(is_with, TY_BOOL)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(is_with, 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RAX, from)
+    c.a.times(RCX, RAX, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.imm(RCX, name.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    if !hits { c.a.jcc(CC_NE, out); return c.pc + 1 }
+    let absent = c.a.label()
+    c.way(absent, c.pc + 1, 0)
+    c.a.jcc(CC_E, absent)
+    c.a.mov(p, RAX)
+    c.a.load32(RAX, from)
+    c.a.imm(RCX, vm.jit_place_name(.Sym(SYM_UNSCOPABLES)).to_i64())
+    c.a.call_to(c.get_any)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    c.a.jcc(CC_NE, slow)
+    if calls { c.a.load32(d, from) }
+    c.pop()
+    c.push_cell(TY_SOME, p, 0, sample)
+    if name == A_LENGTH { let t = c.top(); c.box_up(t) }
+    if calls {
+        c.push_reg(TY_OBJ, d)
+        let t = c.top()
+        c.slots[t].hint = seen
+    }
+    target
+}
+
 /// What is known of a number in variable `slot` of the scope `id`.
 priv fn Jc.known_var(c: Jc, id: u32, slot: u32) -> Option<Fact> {
     for f in c.facts { if (f.kind == CA_VAR_NUM || f.kind == CA_VAR_DBL) && f.slot == id && f.v == slot { return .Some(f) } }
@@ -2017,6 +2100,8 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
     if key is .Atom(_) && vm.jit_is_proxy(c, i) { return vm.jit_proxy_get(mut c, i, .Str(a), 0, keep) }
     if key is .Atom(_) && (t == TY_UNKNOWN || t == TY_OBJ) && c.has_many() && !vm.jit_finds_getter(c, i, a) { return vm.jit_get_any(mut c, a, keep) }
     if t == TY_UNKNOWN { return c.unknown() }
+    // (numbers, strings and boolean values among others: the table knows their prototypes, too)
+    if key is .Atom(_) && a != A_LENGTH && c.noted(JR_TYPE) >= 4 && (t == TY_NUM || t == TY_INT || t == TY_STR || t == TY_BOOL) { return vm.jit_get_any(mut c, a, keep) }
     if c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 4 { return c.step() }
     let l = c.l
     if !(key is .Atom(_)) { return c.step() }
@@ -2056,13 +2141,14 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
         let .Some((h, idx)) = vm.locate(o, a) else { return c.step() }
         if !c.need(i, TY_OBJ) { return c.step() }
         let d = c.object_at(i)
-        vm.jit_need_look(mut c, i, d, shape)
+        vm.jit_need_known(mut c, i, d, shape, if h == NONE && idx != IC_ABSENT { KNOWN_PLACES } else { KNOWN_ALL })
         if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_getter(mut c, d, if h == NONE { o } else { h }, h == NONE, idx & ~IC_ACCESSOR, keep) }
         if idx == IC_ABSENT { c.need_epoch(); if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
         if h == NONE {
             if vm.jit_is_fixed(o, idx, a) && (c.slots[i].at == AT_CONST || c.noted(JR_SHAPE) == 0) {
                 // a method of the library, as Math.floor: it is what it is until a program changes it
-                vm.jit_need_same(mut c, i, o)
+                vm.watch_places(o)
+                c.need_this(i, o)
                 if vm.jit_pin(o, idx) { if !keep { c.pop() }; c.push_k(vm.prop_value(o.to_u64(), idx.to_u64())); return c.pc + 1 }
             }
             let from = c.value_at(d, vm.jit_place_of(o, idx))
@@ -3091,7 +3177,7 @@ priv fn Vm.jit_set_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64) -> u32 needs { 
 }
 
 /// Whether objects of the class on top have its `prototype` among their prototypes, as far as `instanceof` does what it always does.
-priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
+priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     let k = c.top()
     let i = k - 1
     let t = c.guess(i)
@@ -3100,7 +3186,9 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     // values of more than one type, which are looked at each time. (Copies of a function in others may each be left once before they are made anew)
     let mixed = c.noted(JR_TYPE) > 0 && c.slots[i].ty <= TY_SOME && c.slots[i].at != AT_CONST && c.slots[i].at != AT_REG
     // (and a class gets another shape when its first objects are made)
-    if f == NONE || c.noted(JR_SHAPE) >= 7 || c.noted(JR_TYPE) >= (if mixed { 7 } else { 3 }) || (t <= TY_SOME && !mixed) || t == TY_EMPTY { return c.step() }
+    // more than one class, or none that this code is made for
+    if f != NONE && c.noted(JR_SHAPE) >= 4 { return vm.jit_instance_any(mut c) }
+    if f == NONE || c.noted(JR_TYPE) >= (if mixed { 7 } else { 3 }) || (t <= TY_SOME && !mixed) || t == TY_EMPTY { return c.step() }
     if !(vm.objs[f.to_u64()].kind is .Closure { .. } | .Native { .. }) { return c.step() }
     // Symbol.hasInstance is that of Function.prototype
     let cur = f
@@ -3113,7 +3201,8 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
         }
         let .Obj(next) = vm.proto_at(cur.to_u64()) else { return c.step() }
         if !(vm.objs[next.to_u64()].kind is .Closure { .. } | .Native { .. } | .Ordinary) { return c.step() }
-        vm.watch(next)
+        // (only that: libraries put things on Error, from which many classes inherit)
+        vm.watch_for(next, .Sym(SYM_HAS_INSTANCE), false)
         cur = next
     }
     let shape = vm.shape_of(f)
@@ -3173,6 +3262,80 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     c.pops(2)
     c.push_reg(TY_BOOL, e)
     c.pc + 1
+}
+
+/// The same for whatever class is on top: the shared table tells its `Symbol.hasInstance`, which has to be the usual one, and its `prototype`.
+priv fn Vm.jit_instance_any(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+    let k = c.top()
+    let i = k - 1
+    let usual = vm.usual_has_instance()
+    if usual == NONE || (c.slots[k].ty > TY_SOME && c.slots[k].ty != TY_OBJ) { return c.step() }
+    let l = c.l
+    let e = c.take()
+    let slow = c.other_way()
+    c.fills()
+    let (no, done, next, native) = (c.a.label(), c.a.label(), c.a.label(), c.a.label())
+    c.any_object(k, slow)
+    // (what is no function can have the shape of one, and a bound one asks its target)
+    c.a.times(RCX, RAX, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_closure.to_u8())
+    c.a.jcc(CC_E, native)
+    c.a.cmp8_mi(mem_x(R13, RCX, 0, l.o_kind.to_i32()), l.k_native.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.bind(native)
+    c.a.imm(RCX, (NAME_SYMBOL | SYM_HAS_INSTANCE).to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    is_cell(mut c.a, mem(RAX, 0), l.obj)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp32_mi(mem(RAX, 0), usual.cast_signed())
+    c.a.jcc(CC_NE, slow)
+    c.object_number(k, RAX)
+    c.a.imm(RCX, A_PROTOTYPE.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    // (without an object there it throws, but only for an object on the left: the interpreter knows)
+    is_cell(mut c.a, mem(RAX, 0), l.obj)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RCX, mem(RAX, 0))
+    if c.slots[i].ty <= TY_SOME {
+        // (`compare_tag` may need rax, and nothing else)
+        c.compare_tag(i, l.obj.to_u8())
+        c.a.jcc(CC_NE, no)
+    }
+    if c.slots[i].ty <= TY_SOME || c.slots[i].ty == TY_OBJ {
+        c.object_number(i, RAX)
+        c.a.bind(next)
+        c.a.times(RDX, RAX, l.obj_size.to_i32())
+        c.a.cmp8_mi(mem_x(R13, RDX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+        c.a.jcc(CC_E, slow)
+        c.a.load32(RAX, mem_x(R13, RDX, 0, l.o_proto.to_i32()))
+        c.a.cmp32_i(RAX, RAW_PROTO.cast_signed())
+        c.a.jcc(CC_AE, no)
+        c.a.cmp32(RAX, RCX)
+        c.a.jcc(CC_NE, next)
+        c.a.imm(e, 1)
+        c.a.jmp(done)
+    }
+    c.a.bind(no)
+    c.a.imm(e, 0)
+    c.a.bind(done)
+    c.pops(2)
+    c.push_reg(TY_BOOL, e)
+    c.pc + 1
+}
+
+/// `Function.prototype[Symbol.hasInstance]`, which nobody can change.
+priv fn Vm.usual_has_instance(vm: Vm) -> u32 {
+    let p = vm.intr[I_FUNCTION_PROTO]
+    if p == NONE { return NONE }
+    let at = vm.find_prop(p, .Sym(SYM_HAS_INSTANCE))
+    if at == NONE { return NONE }
+    let q = vm.prop_at(p.to_u64(), at.to_u64())
+    if q.flags & (F_ACCESSOR | F_WRITABLE) != 0 || vm.builtin_id(q.value) != N_FUNCTION + 6 { return NONE }
+    q.value.obj_id()
 }
 
 /// Where `super.x` begins to look: the prototype of the object that the running method was defined on.
@@ -3402,8 +3565,8 @@ pub fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
 /// Whether `jit_native` has machine code for native function `id`, if it is given what that is for.
 priv fn done_in_place(id: u32) -> bool {
     (id >= N_STRING && id <= N_STRING + 40) || (id >= N_MATH && id <= N_MATH + 46) || (id > N_MAP && id < N_MAP + 60) || (id >= N_NUMBER && id <= N_NUMBER + 10) || id == N_NUMBER + 12 || id == N_REGEXP + 10 || id == N_REGEXP + 11 || id == N_GENERATOR
-        || id == N_OBJECT + 1 || id == N_OBJECT + 20 || id == N_OBJECT + 28 || id == N_OBJECT + 29 || id == N_OBJECT + 30 || id == N_OBJECT + 41 || id == N_OBJECT + 38 || id == N_GLOBAL + 3 || id == N_GLOBAL + 5
-        || id == N_ARRAY + 1 || id == N_ARRAY + 3 || id == N_ARRAY + 10 || id == N_ARRAY + 15 || id == N_ARRAY + 17 || id == N_ARRAY + 32 || id == N_ARRAY + 36
+        || id == N_OBJECT + 1 || id == N_OBJECT + 20 || id == N_OBJECT + 22 || id == N_OBJECT + 28 || id == N_OBJECT + 29 || id == N_OBJECT + 30 || id == N_OBJECT + 41 || id == N_OBJECT + 38 || id == N_GLOBAL + 3 || id == N_GLOBAL + 5
+        || id == N_ARRAY + 1 || id == N_ARRAY + 3 || id == N_ARRAY + 10 || id == N_ARRAY + 15 || id == N_ARRAY + 17 || id == N_ARRAY + 30 || id == N_ARRAY + 32 || id == N_ARRAY + 36
 }
 
 /// A call of bound function `f` that is made of a native one and has no arguments of its own, as `Function.prototype.call.bind(g)`: the same instruction calls
@@ -3713,15 +3876,18 @@ priv fn Vm.jit_call_through(mut vm: Vm, mut c: Jc, base: u64, argc: u64, by: u32
     vm.jit_go_on(mut c, fun, f, argc - 1)
 }
 
-/// The same of `slice` of arrays, and of `fill`, `set`, `slice` and `subarray` of typed ones, by the ways of `jit_native`: these look at nothing below the function, so that it can stay where it is until
+/// Whether native function `id` gives an iterator of the list, map or set that it is called with (`Vm.jit_make_view`).
+priv fn makes_view(id: u32) -> bool { id == N_ARRAY + 37 || id == N_ARRAY + 38 || id == N_ARRAY + 39 || (id > N_MAP + 6 && id < N_MAP + 10) || id == N_MAP + 26 || id == N_MAP + 27 }
+
+/// The same of `slice` of arrays, of what gives an iterator (TypeScript writes `for (x of y)` as `y[Symbol.iterator]` and `.call(y)`), and of `fill`, `set`, `slice` and `subarray` of typed ones, by the ways of `jit_native`: these look at nothing below the function, so that it can stay where it is until
 /// the result is there. What leaves them begins this instruction again, or has the interpreter do all of it.
 priv fn Vm.jit_call_in_place(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 needs { Units } {
     let f = c.object(base + 1)
     if f == NONE || c.extra > 0 || c.guess(base + 1) != TY_OBJ { return NONE }
     let Kind.Native { id, realm, .. } = vm.objs[f.to_u64()].kind else { return NONE }
-    if realm.to_u32() != vm.realm || !(id == N_ARRAY + 14 || id == N_TYPED + 34 || id == N_TYPED + 50 || id == N_TYPED + 51 || id == N_TYPED + 54) { return NONE }
+    if realm.to_u32() != vm.realm || !(id == N_ARRAY + 14 || id == N_TYPED + 34 || id == N_TYPED + 50 || id == N_TYPED + 51 || id == N_TYPED + 54 || (argc == 1 && makes_view(id))) { return NONE }
     if c.noted(JR_COLD) < 2 { for i in base + 2..c.slots.len() { if c.guess(i) == TY_UNKNOWN { return c.unknown() } } }
-    if c.noted(JR_COLD) < 2 && id == N_ARRAY + 14 && c.guess(base + 2) == TY_OBJ && c.object(base + 2) == NONE && c.fact(CA_ARRAY, c.identity(base + 2)) is .None { return c.unknown() }
+    if c.noted(JR_COLD) < 2 && (id == N_ARRAY + 14 || makes_view(id)) && c.guess(base + 2) == TY_OBJ && c.object(base + 2) == NONE && c.fact(CA_ARRAY, c.identity(base + 2)) is .None { return c.unknown() }
     if !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) { return NONE }
     let next = vm.jit_native(mut c, base + 1, argc - 1, f, id)
     if next != NONE && !c.failed { c.drop_under(1) }
@@ -4289,7 +4455,7 @@ priv fn Vm.jit_tag_of(mut vm: Vm, mut c: Jc, base: u64) -> u32 needs { Units } {
     }
     if !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) || !c.need_native(base + 1, N_OBJECT + 4) || !c.need(i, if is_num(t) { TY_NUM } else { t }) { return NONE }
     let name = match t { TY_UNDEF => A_IS_UNDEFINED, TY_NULL => A_IS_NULL, TY_BOOL => A_IS_BOOLEAN, TY_STR => A_IS_STRING, TY_OBJ => vm.tag_name(o), _ => A_IS_NUMBER }
-    if !nothing { if t != TY_OBJ { vm.watch(p) }; c.need_epoch() }
+    if !nothing { if t != TY_OBJ { vm.watch_for(p, .Sym(SYM_TO_STRING_TAG), false) }; c.need_epoch() }
     if t == TY_OBJ {
         let l = c.l
         let d = c.object_at(i)
@@ -4507,6 +4673,8 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if (id == N_ARRAY + 15 || id == N_ARRAY + 17) && argc == 1 { return vm.jit_search(mut c, base, id) }
     if id == N_ARRAY + 11 && argc == 0 { return vm.jit_take_last(mut c, base, id) }
     if id == N_ARRAY + 31 && argc == 0 { return vm.jit_take_first(mut c, base, id) }
+    if id == N_ARRAY + 30 && argc == 0 { return vm.jit_reverse(mut c, base, id) }
+    if id == N_OBJECT + 22 && argc == 1 { return vm.jit_create(mut c, base, id) }
     if (id == N_OBJECT + 28 || id == N_OBJECT + 29) && argc == 1 { return vm.jit_keys(mut c, base, id) }
     if id == N_OBJECT + 30 && argc == 1 { return vm.jit_entries(mut c, base, id) }
     if (id == N_OBJECT + 20 || id == N_REFLECT + 6) && argc == 1 { return vm.jit_proto_of(mut c, base, id) }
@@ -4538,7 +4706,7 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         return if r != NONE || c.failed { r } else { vm.jit_apply(mut c, base, base + 2, id, c.pc) }
     }
     if argc == 0 && (id == N_ARRAY_ITER_NEXT || id == N_STRING_ITER_NEXT || id == N_MAP_ITER_NEXT || id == N_SET_ITER_NEXT) { return vm.jit_view_next(mut c, base, id) }
-    if argc == 0 && (id == N_ARRAY + 37 || id == N_ARRAY + 38 || id == N_ARRAY + 39 || (id > N_MAP + 6 && id < N_MAP + 10) || id == N_MAP + 26 || id == N_MAP + 27) { return vm.jit_make_view(mut c, base, id) }
+    if argc == 0 && makes_view(id) { return vm.jit_make_view(mut c, base, id) }
     if id > N_MAP && id < N_MAP + 60 { return vm.jit_map_method(mut c, base, argc, id) }
     if id < N_MATH || id > N_MATH + 46 { return NONE }
     let k = id - N_MATH
