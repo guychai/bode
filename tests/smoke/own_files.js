@@ -20,10 +20,10 @@ fs.mkdirSync(folder);
 const ca = file('ca.pem', authority), blob = path.join(dir, 'blob');
 file('certs/one.pem', authority);
 
-/** Runs a program. */
+/** Runs a program. Both places of certificates are empty unless `env` says something else: what is not in it is where the system has them. */
 function run(args, env = {}) {
   const { NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, SSL_CERT_DIR, ...rest } = process.env;
-  const r = spawnSync(process.execPath, args, { encoding: 'utf8', env: { ...rest, ...env } });
+  const r = spawnSync(process.execPath, args, { encoding: 'utf8', env: { ...rest, SSL_CERT_FILE: '', SSL_CERT_DIR: '', ...env } });
   assert.strictEqual(r.status, 0, `${args.join(' ')}\n${r.stdout}${r.stderr}`);
   return JSON.parse(r.stdout);
 }
@@ -38,9 +38,10 @@ else { if (name) process.env[name] = value; console.log(JSON.stringify(look()));
 const limited = ['--permission', '--allow-worker', `--allow-fs-read=${count}`];
 
 // ---- certificates
-const [ofSystem] = run([count]);
-assert.deepStrictEqual(run([...limited, count]), [ofSystem, 0]);
-assert.deepStrictEqual(run([...limited, count], { NODE_EXTRA_CA_CERTS: ca }), [ofSystem, 1]);
+const places = { SSL_CERT_FILE: undefined, SSL_CERT_DIR: undefined }, [ofSystem] = run([count], places);
+assert.deepStrictEqual(run([...limited, count], places), [ofSystem, 0]);
+assert.deepStrictEqual(run([...limited, count]), [0, 0]);
+assert.deepStrictEqual(run([...limited, count], { ...places, NODE_EXTRA_CA_CERTS: ca }), [ofSystem, 1]);
 assert.deepStrictEqual(run([...limited, count], { SSL_CERT_FILE: ca }), [1, 0]);
 assert.deepStrictEqual(run([...limited, count], { SSL_CERT_DIR: folder }), [1, 0]);
 // the same names, but given by the program: they count, and only with a permission

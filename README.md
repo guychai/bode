@@ -24,7 +24,7 @@ Pre-alpha: do not run anything important on it.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb, swc, onnxruntime and polars.
   `tools/suitetest.mjs` runs the test suites of some 180 packages themselves, of noble-curves only the quick part, as large BigInts are slower than in Node.
-  They end as with Node, except that one test of parse5 is too slow for its limit; what differs for a reason is in `tests/suites/stays.txt`.
+  They end as with Node; what differs for a reason is in `tests/suites/stays.txt`.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
@@ -44,13 +44,17 @@ Pre-alpha: do not run anything important on it.
 
 ## Build
 
-[mise](https://mise.jdx.dev) installs the versions of Blood and Node that `mise.toml` names; without it, any Blood of that version will do.
+On Linux (x86-64) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
+older ones cannot read the profile that bode is built by, and `tools/build.sh` does without it then and says so. [mise](https://mise.jdx.dev) installs the versions of Blood and
+Node that `mise.toml` names; without it, any Blood of that version will do.
 
 ```sh
 mise trust && mise install && eval "$(mise env -s bash)"
 tools/build.sh       # produces ./bode
 ./bode file.js
 ```
+
+The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
 
 ## test262
 
@@ -75,7 +79,7 @@ They are expected in `third_party/node/test`, a checkout of Node v26.15.1.
 
 ## License and credits
 
-bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data;
+bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data and Mozilla's root certificates;
 the terms of these are in [NOTICE](NOTICE).
 
 Created in [T3 Code](https://t3.codes).
