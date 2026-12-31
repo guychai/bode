@@ -396,7 +396,7 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 **Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
 `new Map(list)` and `new Set(list)` of an array are filled in machine code (`jit_new_filled`), but only in memory that is there already: what the interpreter fills gives memory to the next 16 as well
 (`warm_maps`), and a place without any is not taken, or half of them would stay without for ever. What goes wrong in the middle, as a pair that is none, begins anew in the interpreter: nobody has seen the first map.
-Those that are filled one by one get memory ahead as well, once three in a row were not left empty (`coll_append_by`), in the order in which they are taken. `WeakMap` and `WeakSet` without a list are made there too
+For those that are filled one by one this does not pay: it only saves time until the first ones have died, and costs some after that. `WeakMap` and `WeakSet` without a list are made there too
 (`jit_new_coll`); as they have the kind of a map, whatever asks for a map by its kind must also ask whether it is weak (`need_coll`).
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
