@@ -68,6 +68,8 @@ later('options for a connection of ones own', () => new Promise((resolve) => {
 later('blob.stream(), a chunk for each part', async () => { const sizes = []; for await (const chunk of new Blob(['a', 'b'.repeat(70_000)]).stream()) sizes.push(chunk.length); return sizes; });
 now('a blob of a symbol', () => new Blob(['a', Symbol('b')]));
 
+now('dgram, connect to null', () => { const s = require('dgram').createSocket('udp4'); try { s.connect(1, null); } finally { s.close(); } });
+
 // zlib
 for (const f of ['createZstdCompress', 'createZstdDecompress']) {
   for (const v of ['x', null, 1.5, -1, 0]) now(`${f}, pledgedSrcSize ${v}`, () => typeof zlib[f]({ pledgedSrcSize: v }));
