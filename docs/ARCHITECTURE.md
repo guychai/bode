@@ -1357,7 +1357,10 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 Error numbers and rights are those of uvwasi, with these differences on purpose:
 
 - Every part of a path is looked at, so a symbolic link cannot lead out of a preopened directory. In
-  Node a link to a directory can, and so can a last part that is opened without following links.
+  Node a link to a directory can, and so can a last part that is opened without following links. A path is
+  walked by descriptors: each directory is opened in the one before without following links, and the call itself
+  takes the last directory and one name (`openat` and the like). So an open directory stays what it is when the program
+  renames it and puts a link in its place, and nobody can put one there between the look and the call.
 - Times of files are exact, and `poll_oneoff` answers for ordinary files, absolute times and files that are not open.
 
 ## Test runner, watch mode, coverage
