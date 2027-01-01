@@ -2196,6 +2196,8 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
   run three times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
+- *Old code is left for good* (`jit_leave_old`). The exit that makes a function start over is often in one that is a part of it, which gets a frame then. That returned to the old code, and a loop there
+  went on in it for as long as it ran: the main loop of a program, for example. So the interpreter takes over where such frames return, and the loop is entered again. `tests/smoke/long_loops.js`.
 
 Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
 functions in the piece stays with its owner (`JitFun.bodies`), so that the way's code joins the versions that exist. Three things differ from a way in the function itself. The frames to be made are
