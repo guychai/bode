@@ -2364,6 +2364,7 @@ room is used up lose its own returns, where what it called got its frame late: t
 interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
 An exit without a piece that goes on being taken says that the function meets something else now than what its pieces were made for. After `RENEW_AFTER` times the function starts over (`jit_renew`) with all
 that was noted of it, up to `RENEWS` times, each after twice as many. (In a server for GraphQL such exits were only reached after some ten thousand requests.)
+`BODE_JIT=sides:N` and `renew:N` set other numbers of pieces and exits: `node tools/jitfuzz.mjs --jit sides:2,renew:2` has functions start over all the time.
 
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
 register that is written between the label and the jump to it may be one that the noted state still counts on.
