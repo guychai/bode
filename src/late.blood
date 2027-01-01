@@ -1,0 +1,387 @@
+/// Variables that functions share, but that need no scope while the function around runs.
+///
+/// A variable that a nested function uses lives in an object, its scope, which is made where the block begins. Most of these are made for nothing: in graphql two
+/// of five, in tsc and prettier two of three and more, as the function that needs them stands on a path that is seldom taken (an error, a promise, a message).
+/// So a variable that nobody writes to once a function has it stays a local one, and **the function gets a scope of its own with the values, where it is made**
+/// (`Compiler.compile_closure`). To all that is compiled inside, that is a scope like others, with constants.
+///
+/// `find_late` goes through a function in the order in which it runs, which is not always that of its text, and is careful: what it cannot tell stays as it was. A variable is late if
+/// - each write comes before each function that uses it, also the one that gives it its first value, so that there is nothing to report as too early;
+/// - no nested function writes to it, and no class, `eval` or `with` has to do with it;
+/// - no loop inside of its block makes the functions: they would get one scope each instead of one for all.
+///
+/// It goes by names, as `captured_names` does: two variables with one name in a function are both late or both not. And a block gives up its scope
+/// only if that makes none more on the usual path, and fewer on some: one function is made with its variables, or some few, all of them on a condition, or one behind a place where
+/// the block may have ended. The parser marks the functions that stand so (`FuncNode.seldom`): where none does there is no search, as it costs more than all else here.
+namespace bode
+
+/// What is left to do, with a node or a function: see `find_late`.
+priv const LW_NODE: u8 = 0
+/// The names in a pattern get values; those of a `var` may be hidden by a parameter of `catch`.
+priv const LW_WRITE: u8 = 1
+priv const LW_VAR: u8 = 2
+priv const LW_SITE: u8 = 3
+priv const LW_NAMED: u8 = 4
+priv const LW_BLOCK: u8 = 5
+priv const LW_BLOCK_END: u8 = 6
+priv const LW_LOOP: u8 = 7
+priv const LW_LOOP_END: u8 = 8
+priv const LW_ARM: u8 = 9
+priv const LW_ARM_END: u8 = 10
+priv const LW_CATCH: u8 = 11
+
+/// Functions on conditions for which a block may give up its scope: each gets one of its own.
+priv const LATE_SITES: u32 = 3
+
+@derive(Copy)
+priv struct LateName { name: u32, block: u32, before: u32, seen: bool }
+
+@derive(Copy)
+priv struct LateBlock {
+    first: u32, loops: u32, arms: u32, last: u32 = 0
+    /// How many functions are made with its variables, and the first of them.
+    sites: u32 = 0
+    one: u32 = NONE
+    two: u32 = NONE
+    three: u32 = NONE
+    /// One of them without a condition.
+    always: bool = false
+    /// `LateWalk.exits` where it began, and whether there were more when the first of them was made: then that may not come to pass.
+    exits: u32 = 0
+    early: bool = false
+    /// It keeps its scope, whatever comes.
+    dead: bool = false
+}
+
+priv struct LateWalk {
+    names: Vec<LateName> = []
+    at: Map<u32, u32> = Map.new()
+    blocks: Vec<LateBlock> = []
+    bad: Set<u32> = Set.new()
+    late: Vec<u32> = []
+    loops: u32 = 0
+    arms: u32 = 0
+    site: u32 = 0
+    /// The function's own variables, outside of all blocks, keep their scope.
+    over: bool = false
+    /// Ends on a condition so far, by `return`, `throw` or `continue`.
+    exits: u32 = 0
+}
+
+/// Opens a block with those of `names` that nested functions use.
+priv fn LateWalk.open(mut w: LateWalk, captured: Set<u32>, arguments: u32, names: Vec<u32>) {
+    let b = w.blocks.len().to_u32()
+    w.blocks.push(LateBlock { first: w.names.len().to_u32(), loops: w.loops, arms: w.arms, exits: w.exits })
+    for name in names {
+        if !captured.contains(name) { continue }
+        if name == arguments { let _ = w.bad.insert(name) }
+        let before = w.at.lookup(name) ?? NONE
+        if before != NONE && w.names[before.to_u64()].block == b { continue }
+        w.at.insert(name, w.names.len().to_u32())
+        w.names.push(LateName { name, block: b, before, seen: false })
+    }
+}
+
+/// Ends a block. Only now, when all else is in order, the functions made with its variables are asked what they write to.
+priv fn Compiler.late_close(mut c: Compiler, mut w: LateWalk) {
+    let b = w.blocks.pop() ?? LateBlock { first: 0, loops: 0, arms: 0 }
+    let first = b.first.to_u64()
+    // (one that is made each time needs a scope each time)
+    let good = !b.dead && (!b.always || b.early)
+    if good { for i in first..w.names.len() { if w.bad.contains(w.names[i].name) { good = false; break } } }
+    if good && b.sites > 0 {
+        for fi in [b.one, b.two, b.three] {
+            if fi == NONE { continue }
+            let i = c.find_written(fi)
+            for nm in c.names.sets[i] { if w.at.lookup(c.plain_name(nm)) is .Some(j) && j.to_u64() >= first { good = false } }
+        }
+    }
+    while w.names.len() > first {
+        let n = w.names.pop() ?? LateName { name: NONE, block: 0, before: NONE, seen: false }
+        if n.before == NONE { let _ = w.at.remove(n.name) } else { w.at.insert(n.name, n.before) }
+        if good { w.late.push(n.name) } else { let _ = w.bad.insert(n.name) }
+    }
+}
+
+priv fn LateWalk.keeps(mut w: LateWalk, block: u64) { w.blocks[block].dead = true; if block == 0 { w.over = true } }
+
+/// Function `fi`, which uses `name`, is made here.
+priv fn LateWalk.uses(mut w: LateWalk, name: u32, fi: u32) {
+    let .Some(i) = w.at.lookup(name) else { return }
+    let b = w.names[i.to_u64()].block.to_u64()
+    if w.blocks[b].dead { return }
+    w.names[i.to_u64()].seen = true
+    if w.loops > w.blocks[b].loops { w.keeps(b); return }
+    if w.blocks[b].last != w.site {
+        w.blocks[b].last = w.site
+        if w.blocks[b].sites == 0 { w.blocks[b].early = w.exits > w.blocks[b].exits }
+        match w.blocks[b].sites { 0 => w.blocks[b].one = fi, 1 => w.blocks[b].two = fi, _ => w.blocks[b].three = fi }
+        w.blocks[b].sites += 1
+        if w.arms == w.blocks[b].arms { w.blocks[b].always = true }
+        let n = w.blocks[b].sites
+        if n > LATE_SITES || (n > 1 && w.blocks[b].always) { w.keeps(b) }
+    }
+}
+
+priv fn LateWalk.writes(mut w: LateWalk, name: u32, is_var: bool) {
+    let .Some(i) = w.at.lookup(name) else { return }
+    let n = w.names[i.to_u64()]
+    if n.seen || (is_var && n.block != 0) { w.keeps(n.block.to_u64()) }
+}
+
+/// Names that a pattern, or the target of an assignment, writes to.
+pub fn Compiler.written_ids(c: Compiler, n: u32, mut out: Vec<u32>) {
+    let work: Vec<u32> = [n]
+    while work.len() > 0 {
+        let at = work.pop() ?? NONE
+        if at == NONE { continue }
+        match c.node(at) {
+            .Ident(id) => out.push(id),
+            .Paren(e) | .Spread(e) => work.push(e),
+            .Assign { target, .. } => work.push(target),
+            .Array(l) | .Object(l) => c.push_list(l, mut work),
+            .Prop { value, .. } => work.push(value),
+            _ => {},
+        }
+    }
+}
+
+/// Finds which of the names that function `fi` does not bind itself it may write to, or a function in it. A name that a block in it binds as well counts like the one outside.
+/// Few functions are ever asked (`late_close`), so each is only looked at then, and once.
+priv fn Compiler.find_written(mut c: Compiler, fi: u32) -> u64 {
+    c.find_names(fi)
+    let at = fi.to_u64()
+    if c.names.fns[at].sets != 0 { return c.names.fns[at].sets.to_u64() - 1 }
+    let f = c.ast.funcs[at]
+    let ids: Vec<u32> = []
+    let others: Vec<u32> = []
+    let work: Vec<u32> = [f.expr_body]
+    c.push_list(f.params, mut work)
+    c.push_list(f.body, mut work)
+    while work.try_pop() is .Some(n) {
+        if n == NONE { continue }
+        match c.node(n) {
+            .Func(inner) | .FuncDecl(inner) => { let i = c.find_written(inner); others.append_copy(c.names.sets[i]) },
+            .Class(ci) | .ClassDecl(ci) => c.class_inner_names(ci, mut others),
+            .Assign { target, .. } => { c.written_ids(target, mut ids); c.children(n, mut work) },
+            .Update { arg, .. } => { c.written_ids(arg, mut ids); c.children(n, mut work) },
+            .ForIn { left, .. } | .ForOf { left, .. } | .ForAwait { left, .. } => { c.written_ids(left, mut ids); c.children(n, mut work) },
+            _ => c.children(n, mut work),
+        }
+    }
+    for id in ids { others.push(NM_FIRST + id * 2) }
+    c.names.sets.push(c.names.common(c.names.fns[at].free, others))
+    c.names.fns[at].sets = c.names.sets.len().to_u32()
+    c.names.sets.len() - 1
+}
+
+/// The name that stands for `nm` in lists of names, or NONE if it is a private or special one.
+@inline
+priv fn Compiler.plain_name(c: Compiler, nm: u32) -> u32 { if nm < NM_FIRST || nm % 2 == 1 { NONE } else { c.atom((nm - NM_FIRST) / 2) } }
+
+/// The function declarations of a list of statements, which are made when its block begins.
+priv fn Compiler.late_functions(c: Compiler, l: List, mut next: Vec<(u8, u32)>) {
+    for i in 0..l.len {
+        let d = c.labelled_fn(c.item(l, i))
+        if d != NONE { if c.node(d) is .FuncDecl(fi) { next.push((LW_SITE, fi)); next.push((LW_NAMED, c.ast.funcs[fi.to_u64()].name)) } }
+    }
+}
+
+priv fn Compiler.late_statements(c: Compiler, l: List, mut next: Vec<(u8, u32)>) {
+    for i in 0..l.len { let s = c.item(l, i); if c.labelled_fn(s) == NONE { next.push((LW_NODE, s)) } }
+}
+
+priv fn Compiler.late_list(c: Compiler, l: List, mut next: Vec<(u8, u32)>) { c.late_functions(l, mut next); c.late_statements(l, mut next) }
+
+priv fn Compiler.late_block_names(c: Compiler, l: List) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    c.block_ids(l, mut ids)
+    let out: Vec<u32> = []
+    for id in ids { out.push(c.atom(id)) }
+    out
+}
+
+/// Names that the head of a loop declares for each round, without `var`.
+priv fn Compiler.late_head_names(c: Compiler, left: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if left != NONE {
+        if c.node(left) is .VarDecl { kind, decls } && kind != DECL_VAR {
+            for j in 0..decls.len { if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut out) } }
+        }
+    }
+    out
+}
+
+/// The late variables of function `fi`, whose names nested functions use.
+pub fn Compiler.find_late(mut c: Compiler, fi: u32) -> Set<u32> {
+    let none: Set<u32> = Set.new()
+    let st = c.f()
+    if c.fns[st].once || c.fns[st].has_eval || !c.names.fns[fi.to_u64()].shares || c.fns[st].captured.contains(NONE) { return none }
+    let f = c.ast.funcs[fi.to_u64()]
+    if f.kind == FK_CLASS_FIELD_INIT || f.body_at != 0 { return none }
+    for s in c.scopes { if s.dyn != DYN_NONE { return none } }
+    let blocks = c.names.fns[fi.to_u64()].blocks
+    // (the code of a module or program runs once: only scopes that its loops make are worth a search)
+    if (fi == c.ast.top || f.start < c.starts) && !(blocks && f.has_loop) { return none }
+    let w = LateWalk {}
+    let own: Vec<u32> = []
+    for i in 0..f.params.len { c.pattern_names(c.item(f.params, i), mut own) }
+    if f.is_named_expr { own.push(c.atom(f.name)) }
+    c.collect_var_names(f.body, mut own)
+    own.append_copy(c.late_block_names(f.body))
+    if !f.strict { for s in c.annexb_functions(f.body) { let _ = w.bad.insert(c.fn_decl_name(s)) } }
+    w.open(c.fns[st].captured, c.atom(KW_ARGUMENTS), own)
+    let next: Vec<(u8, u32)> = []
+    if !f.simple_params { for i in 0..f.params.len { let p = c.item(f.params, i); next.push((LW_NODE, p)); next.push((LW_WRITE, p)) } }
+    c.late_list(f.body, mut next)
+    next.push((LW_NODE, f.expr_body))
+    let work: Vec<(u8, u32)> = []
+    let kids: Vec<u32> = []
+    loop {
+        while next.len() > 0 { if next.try_pop() is .Some(x) { work.push(x) } }
+        let .Some((what, n)) = work.try_pop() else { break }
+        // (no block in it has anything to share, and its own scope stays)
+        if w.over && !blocks { return none }
+        if what == LW_BLOCK_END { c.late_close(mut w); continue }
+        if what == LW_LOOP { w.loops += 1; continue }
+        if what == LW_LOOP_END { w.loops -= 1; continue }
+        if what == LW_ARM { w.arms += 1; continue }
+        if what == LW_ARM_END { w.arms -= 1; continue }
+        if what == LW_CATCH { let names: Vec<u32> = []; c.pattern_names(n, mut names); w.open(c.fns[st].captured, c.atom(KW_ARGUMENTS), names); continue }
+        if n == NONE { continue }
+        if what == LW_SITE { c.late_site(n, mut w); continue }
+        if what == LW_NAMED { w.writes(c.atom(n), false); continue }
+        if what == LW_BLOCK { w.open(c.fns[st].captured, c.atom(KW_ARGUMENTS), c.late_head_names(n)); continue }
+        if what == LW_WRITE || what == LW_VAR {
+            if c.node(n) is .Ident(id) { w.writes(c.atom(id), what == LW_VAR); continue }
+            let ids: Vec<u32> = []
+            c.written_ids(n, mut ids)
+            for id in ids { w.writes(c.atom(id), what == LW_VAR) }
+            continue
+        }
+        match c.node(n) {
+            .Func(nfi) => c.late_site(nfi, mut w),
+            // (as a statement of its own after `if`; those in lists come with them)
+            .FuncDecl(nfi) => { for nm in c.names.fns[nfi.to_u64()].free { let _ = w.bad.insert(c.plain_name(nm)) }; let _ = w.bad.insert(c.atom(c.ast.funcs[nfi.to_u64()].name)) },
+            .Class(ci) | .ClassDecl(ci) => {
+                let names: Vec<u32> = []
+                c.class_inner_names(ci, mut names)
+                for nm in names { let _ = w.bad.insert(c.plain_name(nm)) }
+                let name = c.ast.classes[ci.to_u64()].name
+                if c.node(n) is .ClassDecl(_) && name != NONE { w.writes(c.atom(name), false) }
+            },
+            .With { .. } => return none,
+            .Return(e) | .Throw(e) => { if w.arms > 0 { w.exits += 1 }; next.push((LW_NODE, e)) },
+            .Continue(_) => { if w.arms > 0 { w.exits += 1 } },
+            .Block(l) => { w.open(c.fns[st].captured, c.atom(KW_ARGUMENTS), c.late_block_names(l)); c.late_list(l, mut next); next.push((LW_BLOCK_END, n)) },
+            .VarDecl { kind, decls } => {
+                for j in 0..decls.len {
+                    let .Declarator { target, init } = c.node(c.item(decls, j)) else { continue }
+                    next.push((LW_NODE, init))
+                    next.push((LW_NODE, target))
+                    if kind != DECL_VAR { next.push((LW_WRITE, target)) } else if init != NONE { next.push((LW_VAR, target)) }
+                }
+            },
+            .Assign { target, value, .. } => {
+                // (what stands in a pattern, keys and defaults and where it puts things, comes after the value; the object and the key of a single place come before it)
+                if c.node(target) is .Array(_) | .Object(_) { next.push((LW_NODE, value)); next.push((LW_NODE, target)) } else { next.push((LW_NODE, target)); next.push((LW_NODE, value)) }
+                next.push((LW_WRITE, target))
+            },
+            .Update { arg, .. } => { next.push((LW_NODE, arg)); next.push((LW_WRITE, arg)) },
+            .If { cond, cons, alt } | .Cond { cond, cons, alt } => {
+                next.push((LW_NODE, cond))
+                for arm in [cons, alt] { if arm != NONE { next.push((LW_ARM, n)); next.push((LW_NODE, arm)); next.push((LW_ARM_END, n)) } }
+            },
+            .Logical { l, r, .. } => { next.push((LW_NODE, l)); next.push((LW_ARM, n)); next.push((LW_NODE, r)); next.push((LW_ARM_END, n)) },
+            .For { init, body, ends } => {
+                let (cond, update) = c.ast.two(ends)
+                w.open(c.fns[st].captured, c.atom(KW_ARGUMENTS), c.late_head_names(init))
+                for (k, x) in [(LW_NODE, init), (LW_LOOP, n), (LW_NODE, cond), (LW_NODE, body), (LW_NODE, update), (LW_LOOP_END, n), (LW_BLOCK_END, n)] { next.push((k, x)) }
+            },
+            .While { cond, body } | .DoWhile { body, cond } => { for (k, x) in [(LW_LOOP, n), (LW_NODE, cond), (LW_NODE, body), (LW_LOOP_END, n)] { next.push((k, x)) } },
+            .ForIn { left, right, body } | .ForOf { left, right, body } | .ForAwait { left, right, body } => {
+                let target = c.for_target(left)
+                let own = target != left
+                let is_var = own && c.node(left) is .VarDecl { kind: DECL_VAR, .. }
+                if c.node(left) is .VarDecl { decls, .. } { if c.node(c.item(decls, 0)) is .Declarator { init, .. } { next.push((LW_NODE, init)) } }
+                // (on the right side the names are there already, but have no values: a write after it finds who uses them)
+                w.open(c.fns[st].captured, c.atom(KW_ARGUMENTS), c.late_head_names(left))
+                for (k, x) in [(LW_NODE, right), (if is_var { LW_VAR } else { LW_WRITE }, target), (LW_BLOCK_END, n), (LW_LOOP, n), (LW_BLOCK, left), (LW_NODE, target), (if is_var { LW_VAR } else { LW_WRITE }, target), (LW_NODE, body), (LW_BLOCK_END, n), (LW_LOOP_END, n)] { next.push((k, x)) }
+            },
+            .Try { block, handler, ends } => {
+                let (param, finalizer) = c.ast.two(ends)
+                next.push((LW_NODE, block))
+                next.push((LW_ARM, n))
+                for (k, x) in [(LW_CATCH, param), (LW_NODE, param), (LW_WRITE, param), (LW_NODE, handler)] { next.push((k, x)) }
+                for (k, x) in [(LW_BLOCK_END, n), (LW_ARM_END, n), (LW_NODE, finalizer)] { next.push((k, x)) }
+            },
+            .Switch { disc, cases } => {
+                // The cases are one block, whose functions are made when it begins. Then come the conditions, one after the other up to the one that matches, also past a `default`
+                // before it, and only then statements. (A case may be entered past the declarations of those before it.)
+                next.push((LW_NODE, disc))
+                for i in 0..cases.len {
+                    let .Case { body, .. } = c.node(c.item(cases, i)) else { continue }
+                    for name in c.late_block_names(body) { let _ = w.bad.insert(name) }
+                    c.late_functions(body, mut next)
+                }
+                for i in 0..cases.len { if c.node(c.item(cases, i)) is .Case { cond, .. } { next.push((LW_NODE, cond)) } }
+                for i in 0..cases.len {
+                    let .Case { body, .. } = c.node(c.item(cases, i)) else { continue }
+                    next.push((LW_ARM, n))
+                    c.late_statements(body, mut next)
+                    next.push((LW_ARM_END, n))
+                }
+            },
+            _ => {
+                c.children(n, mut kids)
+                while kids.try_pop() is .Some(k) { if k != NONE { work.push((LW_NODE, k)) } }
+            },
+        }
+    }
+    c.late_close(mut w)
+    let out: Set<u32> = Set.new()
+    for name in w.late { if !w.bad.contains(name) { let _ = out.insert(name) } }
+    out
+}
+
+/// Function `fi` is made here.
+priv fn Compiler.late_site(mut c: Compiler, fi: u32, mut w: LateWalk) {
+    c.find_names(fi)
+    w.site += 1
+    for nm in c.names.fns[fi.to_u64()].free { let name = c.plain_name(nm); if name != NONE { w.uses(name, fi) } }
+}
+
+/// Makes function `fi`: compiles it, or lets it wait, and puts a closure on the stack. If it uses variables that are late, they get a scope, for this function alone.
+pub fn Compiler.compile_closure(mut c: Compiler, fi: u32) needs { Stack } fails { SyntaxError } {
+    let taken: Vec<(u32, u32)> = []
+    if c.fns[c.f()].late.len() > 0 {
+        c.find_names(fi)
+        for nm in c.names.fns[fi.to_u64()].free {
+            let name = c.plain_name(nm)
+            // (others that it uses are in scopes)
+            if name != NONE { if c.resolve(name) is .Local { slot, .. } { taken.push((name, slot)) } }
+        }
+    }
+    if taken.len() == 0 {
+        let p = c.compile_function(fi)?
+        let _ = c.emit(Op.MakeClosure(p))
+        return
+    }
+    let n = taken.len().to_u32()
+    let _ = c.emit(Op.PushEnv(n))
+    // (for a debugger it is the scope of a function, as if that had returned)
+    c.push_scope(true)
+    let si = c.scopes.len() - 1
+    c.scopes[si].has_env = true
+    c.scopes[si].env_size = n
+    for i in 0..n {
+        let (name, from) = taken[i.to_u64()]
+        let _ = c.emit(Op.GetLocal(from))
+        let _ = c.emit(Op.PutEnv { hops: 0, slot: i })
+        c.scopes[si].bindings.push(Binding { name, kind: BK_CONST, is_env: true, slot: i })
+    }
+    let p = c.compile_function(fi)?
+    let _ = c.emit(Op.MakeClosure(p))
+    let _ = c.emit(Op.PopEnv)
+    c.close_scope()
+}
