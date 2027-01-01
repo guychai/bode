@@ -40,6 +40,19 @@ for (let i = 0; i < 3000; i++) for (const w of words) { number(w); together(w); 
 if (all() !== first) console.log('differs when hot', all());
 for (let i = 0; i < 3000; i++) for (const w of i % 2 ? made : others) { number(w); together(w); changing(w, w); both(w, 'a'); any(w); }
 if (all() !== first) console.log('differs after made texts', all());
+// (texts that were never compared before, equal to names of the program: those in `made` are old acquaintances by now)
+const ways = [(w) => `${w}!`.slice(0, -1), (w) => [...w].join(''), (w) => w.slice(0, 1) + w.slice(1), (w) => JSON.parse(JSON.stringify(w)), (w) => ` ${w} `.trim(), (w) => Buffer.from(w).toString()];
+const wrong = new Set();
+for (let i = 0; i < 6000; i++) {
+  const k = i % words.length, w = words[k], make = ways[i % ways.length], what = `${make} ${w}`;
+  if (number(make(w)) !== k) wrong.add(`number ${what}`);
+  if (together(make(w)) !== together(w)) wrong.add(`together ${what}`);
+  if (changing(make(w), make('li')) !== changing(w, 'li')) wrong.add(`changing ${what}`);
+  if (both(make(w), make('ul')) !== both(w, 'ul')) wrong.add(`both ${what}`);
+  if (any(make(w)) !== any(w)) wrong.add(`any ${what}`);
+  if (loop([make(w), make('a')]) !== loop([w, 'a'])) wrong.add(`loop ${what}`);
+}
+console.log([...wrong].sort().join('\n') || 'fresh texts as the others');
 console.log(first);
 for (let i = 0; i < 2000; i++) any(words[i % 8]);
 console.log([12, null, undefined, true, 12n, 'li', made[3], 'x', made[8], '12', made[11], { toString: () => '12' }, Symbol('li')].map(any).join());
