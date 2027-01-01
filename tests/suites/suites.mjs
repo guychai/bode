@@ -472,7 +472,7 @@ export const SUITES = {
   browserslist: { version: '4.30.0', repo: 'browserslist/browserslist', commit: 'e5211cf6a883778a8e5ce509056954743542fa58', run: [['marks', 'node', 'node_modules/uvu/bin.js', 'test', '.test.js']], marks: UVU_MARKS },
   joi: { version: '18.3.2', repo: 'hapijs/joi', commit: '7cfb3ce20017a4289f7efdcd8803625d4be889df', run: [['printed', 'node', 'node_modules/@hapi/lab/bin/lab', '-a', '@hapi/code', '-r', 'tap', '-m', '10000']] },
   // (45,000 tests in ten minutes, with Node too; tools/packagetest.mjs has webpack itself)
-  webpack: { off: true, version: '5.114.4', repo: 'webpack/webpack', commit: 'f9e0b4a2f7f594520604fd76e6ca3c1850b0393d', run: [['jest', '--testMatch=<rootDir>/test/unitCases/**/*.unittest.js']], limit: 600 },
+  webpack: { off: true, version: '5.114.4', repo: 'webpack/webpack', commit: 'f9e0b4a2f7f594520604fd76e6ca3c1850b0393d', run: [['jest', '--testMatch=<rootDir>/test/unitCases/**/*.unittest.js']], limit: 1500 },
   // (without the tests of migrations: its version of mock-fs does not start with Node 26)
   knex: { version: '3.3.0', repo: 'knex/knex', commit: 'e25d54bcb707714a17f5a5744eba5c4246bb4d1d', prepare: [['npm', 'run', 'build:ts']], run: [['mocha', '--exit', '-t', '10000', 'test/unit/{query,util,client,schema,dialects}/*.js', 'test/unit/schema-builder/{extensions,postgres,cockroachdb,redshift,sqlite3,oracle,mssql,oracledb}.js']] },
   bunyan: { version: '1.8.15', repo: 'trentm/node-bunyan', commit: '7be79fb8f6a81f556faaab89d55f04ca33b0791a', run: [['printed', 'sh', '-c', 'npx tap test/*.test.js --reporter=tap']] },
