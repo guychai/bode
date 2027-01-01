@@ -37,6 +37,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `epochs.blood` | The numbers by which caches and machine code learn that something has changed, one for each group of realms |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
+| `late.blood` | Captured variables that are registers all the same: a function gets a scope of its own with their values |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Functions compiled at their first call |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
@@ -252,6 +253,11 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
+- **Late scopes** (`late.blood`). Of all scopes that graphql, tsc and prettier made, 40, 68 and 81 % never had a function: it stood on a path that was not taken, an error or a
+  promise. So a captured variable that nobody writes to once a function has it is a register like others, and where a function is made that uses such variables, that gets a scope of its own
+  with their values (`compile_closure`). To it they are constants. `find_late` decides before a function is compiled, by the order of its text; loops, classes, `eval`, `with`,
+  `arguments` and the first value count as well, and what it cannot tell stays in an environment. A block gives up its scope only if that makes no more of them on the usual path. A function
+  with a seldom closure in it takes 0.5 to 3.4 ns instead of 7.6 to 15.4. `tools/scopefuzz.mjs --closures` compares such functions with Node.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`

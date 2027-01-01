@@ -142,6 +142,7 @@ node tools/urlfuzz.mjs                                    # random URLs, host na
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 node tools/scopefuzz.mjs --count 100                      # hot functions with sloppy `eval`, `with`, `arguments` and closures whose scopes change late, likewise; after changes of scopes, names or `arguments`
+node tools/scopefuzz.mjs --closures --count 100           # the same without `eval` and `with`: functions that share variables in all kinds of ways; after changes of late.blood, names.blood or how variables are compiled
 node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 
