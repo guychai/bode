@@ -2596,7 +2596,10 @@ goes; only when `WITHHELD_MOST` wait does it go for that. It also goes when most
 Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`) or 500 contexts are gone, and their numbers are used again. Those that machine code has stay whole (`jit_keep_shapes`): whoever
 writes a shape into code takes it from `Jc.told`, calls `Jc.knows`, or adds a fact with it, and `BODE_JIT=check` ends the program at one that nobody told. Not those that begin with a prototype that is gone, as no object can get one again: of these only the numbers wait until the code goes, and so
 does every number that looks like one in the bytes of the code. (To keep those shapes as well made memory grow with each context.) All numbers of shapes have the same upper bits (`SHAPE_MARK`), which hardly any other bytes of code do: most
-of what was found without these were no shapes at all. `place(s)` is where a shape is in `Shapes.info`. Whoever keeps shapes in a table for machine code has to
+of what was found without these were no shapes at all. `place(s)` is where a shape is in `Shapes.info`. The assembler notes each number that it writes and that looks like a shape
+(`Asm.marked`), and the check goes through these, as single bytes may be anything: 44 is the upper byte of the mark and a common number behind an address. `tests/smoke/shape_numbers.js` gives numbers out again
+under code that stays hot. To see that both still notice something, break it on purpose: leave `Jc.knows` out of `Jc.stamp` (what code gives to objects that it makes), or out of `Jc.told` and `Jc.add_fact` (what it compares).
+Each has to end that test with `BODE_JIT=check`, and the second one goes wrong with `BODE_JIT=always BODE_GC=shapes,3000` even without the check. `BODE_GC=log` tells how long each trim took. Whoever keeps shapes in a table for machine code has to
 take those out of it in `trim_shapes` that are not `live`, as `jit_trim_places` and the inline caches do: what was learned of the others stays. `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
