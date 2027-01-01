@@ -103,9 +103,12 @@ const before = new Set(Reflect.ownKeys(globalThis));
 const note = (what, v) => { if (seen.length < 200) seen.push(what + '=' + show(v)); };
 process.on('unhandledRejection', (e) => note('unhandled', e));
 const print = console.log;
+const realEval = eval;
 globalThis.runCases = async (texts) => {
   const lines = [];
   for (let k = 0; k < texts.length; k++) {
+    // (a case may have put something else there, and where it ends with an error before that, all after it would differ)
+    globalThis.eval = realEval;
     seen.length = 0;
     let f;
     try { f = (0, eval)(texts[k]); } catch (e) { say('text', e); }
