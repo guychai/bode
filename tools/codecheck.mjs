@@ -25,6 +25,8 @@ const RESULTS = {
 const NEVER_READ = [[/^(set|set key|set text|set index|map .*|set add|fill a .*)$/, 'r8 r9 r10']];
 /** Where saving a register is taken out to see whether that is told, and which. */
 const BROKEN = [['grow', 'rsi'], ['grow', 'r8'], ['list', 'rbp'], ['same', 'rdi'], ['digits', 'rsi']];
+/** So much code of a program is looked at, in bytes: more does not fit into the memory of this one. What is left out is told. */
+const MOST = 4 << 20;
 const PROOF = path.join(SMOKE, 'kinds_of_values.js');
 
 const o = { bin: path.join(ROOT, 'bode'), jobs: Math.min(4, os.cpus().length), jit: 'heat:50', changes: false, timeout: 120000 }, names = [];
@@ -81,7 +83,7 @@ function decode(text) {
   const jump = /^(j\w+|call) +0x([0-9a-f]+)$/.exec(text);
   if (jump) { const conditional = jump[1] !== 'jmp' && jump[1] !== 'call'; return { op: jump[1], reads: conditional ? FLAGS : 0, writes: 0, ops: [], to: jump[2].length > 9 ? -1 : parseInt(jump[2], 16) }; }
   let d = known.get(text);
-  if (!d) known.set(text, d = read(text));
+  if (!d) { if (known.size > 200000) known.clear(); known.set(text, d = read(text)); }
   return d;
 }
 function read(text) {
@@ -170,7 +172,8 @@ function understand(text, code, base) {
     } else if ((m = /^jit: shared (\d+) (.*)/.exec(line))) { const at = Number(m[1]) - base; if (at > 0 && at < code.length && !shared.has(at)) shared.set(at, m[2]); }
     else if ((m = /^jit: (.*)#(\d+) at \d+ of \d+ from (\d+) in (.*)/.exec(line))) protos.set(m[2], { name: m[1] || 'a function', from: Number(m[3]), file: m[4] });
   }
-  return { code, base, shared, pieces, protos, end };
+  const some = pieces.filter((q) => q.at + q.size <= end + MOST);
+  return { code: code.subarray(0, end + MOST), base, shared, pieces: some, protos, end, partly: some.length < pieces.length };
 }
 
 /** The instructions of `bytes` from `from` to `to`, as `[offset, text]`. */
@@ -438,7 +441,7 @@ async function part(files) {
     const p = await codeOf(file);
     if (typeof p === 'string') { process.send({ file, why: p }); continue; }
     const shared = sharedOf(p), code = made(p, shared), r = wrong(code, lives(code, shared.also(p, code)), shared);
-    process.send({ file, calls: r.calls, broken: p.broken ?? 0, pieces: p.pieces.length, found: r.found.map((f) => `${told(p, f)}`) });
+    process.send({ file, calls: r.calls, broken: p.broken ?? 0, partly: p.partly, pieces: p.pieces.length, found: r.found.map((f) => `${told(p, f)}`) });
   }
   fs.rmSync(LOADED, { recursive: true, force: true });
 }
@@ -461,7 +464,8 @@ async function main() {
   const own = wrong(shared.code, shared.live, shared);
   for (const f of own.found) { failed = true; console.log(`${shared.name(f.at)} (${placeOf(shared.name(f.at))}): ${f.name} changes ${f.reg}, and \`${f.by?.text}\` reads it`); }
   fs.rmSync(LOADED, { recursive: true, force: true });
-  let calls = own.calls, pieces = 0, broken = 0, none = [], next = 0;
+  const none = [];
+  let calls = own.calls, pieces = 0, broken = 0, partly = 0, next = 0;
   const told = new Map();
   await Promise.all(Array.from({ length: Math.min(o.jobs, files.length) }, (_, k) => new Promise((resolve) => {
     const child = fork(import.meta.filename, process.argv.slice(2), { env: { ...process.env, CODECHECK_PART: '1' } });
@@ -469,7 +473,7 @@ async function main() {
     child.on('message', (r) => {
       next++;
       if (r.why) { none.push(`${path.basename(r.file)} ${r.why}`); return; }
-      calls += r.calls; pieces += r.pieces; broken += r.broken;
+      calls += r.calls; pieces += r.pieces; broken += r.broken; if (r.partly) partly++;
       for (const f of r.found) { failed = true; if (!told.has(f)) { told.set(f, 1); if (told.size <= 100) console.log(`${path.basename(r.file)}: ${f}`); } }
     });
     child.on('exit', (code) => { if (code !== 0) { failed = true; console.log(`a part ended with ${code}`); } resolve(); });
@@ -477,7 +481,7 @@ async function main() {
   if (next < files.length) { failed = true; console.log(`${files.length - next} programs were not looked at`); }
   // (a few end without a word, or stop their process themselves)
   if (none.length * 20 > files.length + 20) { failed = true; }
-  console.log(`${files.length - none.length} programs, ${pieces} pieces of code, ${calls} calls, ${told.size + own.found.length} wrong${broken > 0 ? `; ${broken} pieces could not be read` : ''}${none.length > 0 ? `; without code: ${none.join(', ')}` : ''}`);
+  console.log(`${next - none.length} programs${partly > 0 ? ` (${partly} only in part, as they have more than ${MOST >> 20} MB of code)` : ''}, ${pieces} pieces of code, ${calls} calls, ${told.size + own.found.length} wrong${broken > 0 ? `; ${broken} pieces could not be read` : ''}${none.length > 0 ? `; without code: ${none.join(', ')}` : ''}`);
   if (failed) process.exitCode = 1;
 }
 if (process.env.CODECHECK_PART) process.once('message', (files) => part(files).then(() => process.exit(0))); else await main();
