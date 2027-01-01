@@ -48,12 +48,13 @@ const HOST = path.join(ROOT, "tools/test262_host.js");
 
 function parseArgs(argv) {
   const o = { paths: [], shard: null, out: null, merge: [], jobs: os.cpus().length, timeout: 10000, bin: path.join(ROOT, "bode"),
-    save: false, compare: false, verbose: false, failures: false, times: 1 };
+    save: false, compare: false, verbose: false, failures: false, times: 1, seconds: Infinity };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--jobs" || a === "-j") o.jobs = +argv[++i];
     else if (a === "--timeout") o.timeout = +argv[++i];
     else if (a === "--times") o.times = +argv[++i];
+    else if (a === "--seconds") o.seconds = +argv[++i];
     else if (a === "--bin") o.bin = path.resolve(argv[++i]);
     else if (a === "--save") o.save = true;
     else if (a === "--compare") o.compare = true;
@@ -173,7 +174,7 @@ async function main() {
     // A slice must not overwrite the whole-suite baseline.
     if (o.save) { console.error("--save needs a whole run: use --out per shard, then --merge ... --save"); process.exit(2); }
   }
-  // --times N: everything N times, for what goes wrong once in many; what failed once has failed.
+  // --times N: everything N times, for what goes wrong once in many; what failed once has failed. --seconds N: and no new ones after that time.
   if (o.times > 1) { const once = files.slice(); for (let i = 1; i < o.times; i++) files.push(...once); }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bode262-"));
   const results = new Map(); // test path -> {status, why}
@@ -181,7 +182,7 @@ async function main() {
   const start = Date.now();
 
   async function work(wid) {
-    while (next < files.length) {
+    while (next < files.length && Date.now() - start < o.seconds * 1000) {
       const rel = files[next++];
       if (results.get(rel)?.status === "fail") { finished++; continue; }
       const src = fs.readFileSync(path.join(TEST_DIR, rel), "utf8");
@@ -232,6 +233,7 @@ async function main() {
     }
   }
   await Promise.all(Array.from({ length: o.jobs }, (_, i) => work(i)));
+  if (o.times > 1) console.log(`${finished} times a test was run`);
   if (o.merge.length) {
     // Refuse a partial set: every shard of the same split must be present exactly once.
     const parts = o.merge.map(f => JSON.parse(fs.readFileSync(f, "utf8")));
