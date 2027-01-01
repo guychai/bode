@@ -227,6 +227,10 @@ SHA-3 2.1 times as long as in a build for v3. By the first it writes `rol`. Meas
 What the compiler adds from elsewhere must be as old: conversions of half-precision numbers came from the `libgcc` of the building system, which some systems build for v3, so they are our own (`half_bits`, `half_value`).
 `tools/cputest.sh` looks at all instructions of the binary, and starts it on an emulated Nehalem.
 
+Measured again on 2027-01-01, with all that the table has as machine code of our own in both builds (run 53189796160; EPYC 9V74 and two Xeons). `programs.mjs`: +0.2 % and -0.1 %, where a copy of one and the same binary
+was off by as much; `servers.mjs` and `apps.mjs`: within chance. Cryptography with the processor's instructions or machine code of our own, JSON, base64 and zlib: 1.0 to 1.08. What still takes longer, on the EPYC: searching a
+megabyte for one character 1.4 to 1.6 (10 µs more), Camellia and ARIA 1.34, BLAKE2b and SM4 1.2, hexadecimal digits 1.1.
+
 **What one installs.** `tools/pack.sh` lays out a build as Node's tarballs are, so that what knows those knows this. `bin/node` is the program and `bin/bode` the link: `process.execPath`
 is the file behind all links, npm and others look at its name, and `npm install -g` goes to the folder above it. `process.config.variables.node_prefix` is that folder as well, and with
 `use_prefix_to_find_headers` node-gyp takes the headers there without asking the network, as long as `include/node/node_version.h` has the version of `process.version`; from a bare `./bode` it fetches them
