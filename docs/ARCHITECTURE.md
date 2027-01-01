@@ -2095,7 +2095,8 @@ property, a prototype's, none, a getter or setter, the length of a typed array, 
 A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
 call gives would stand in its place. Where a program wants the value, as in `return o[k] = v` and `a.x = b.y = v`, and `v` is a constant or a variable that no other function sees, the compiler
 therefore lets the assignment be followed by `Pop` and `v` once more (`Compiler.asks_again`).
-It is a cache of 4,096 places without chains, where an entry may also lie one place further on: two with the same place
+It is a cache of 4,096 places without chains, and of 16,384 from when entries have pushed each other out that often (`jit_more_places`): compilers need more than ten
+thousand, and other programs do not pay for them. An entry may also lie one place further on: two with the same place
 would throw each other out again and again. Of those there, one of other objects goes first: `o instanceof C` asks
 for two names of `C` in turn, and with neighbouring places these threw each other out for every second class, by the number of its shape. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
 (`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
@@ -2352,7 +2353,8 @@ a way comes back. Use it where both cases will go on happening. An instruction w
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
 A function has room for 60 pieces behind side exits, large ones for some more. One that is a part of many others would use that up for all of them, so that a piece which begins in a frame that was
-made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Where there is no piece, the
+made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Nor does a function whose
+room is used up lose its own returns, where what it called got its frame late: they have one piece for each place as well. Where there is no piece, the
 interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
 
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
@@ -2549,7 +2551,8 @@ What an allocation still costs, and what would change that, is in `docs/ALLOCATI
 
 **Dead maps and sets** with few entries (`FEW_ENTRIES`) are wiped by the sweep itself, in machine code (`sweep_map`) as in Blood (`map_release`), so that the next ones get place, entries and
 hash table while these are still in the caches. WORDS_WARM counts them: `cool_maps` gives the memory back that nobody has taken by the next collection. Kinds that need more, as `k_owners` says, are
-noted, and freed at the next stop (`free_late`).
+noted, and freed at the next stop (`free_late`). `clear()` of a map or set does the same with one that lives (`MAP_CLEAR`, `wipe_store`): most that are cleared
+in large programs are empty or have a handful of entries.
 
 **Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
 prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
