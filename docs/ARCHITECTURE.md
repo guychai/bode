@@ -247,7 +247,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   of two units too, as soon as it has met one (`jit_pair_step`).
   `[a, b] = [b, a]` as a statement and `const [a, b] = [x, y]` make no array either (`compile_taken_apart`): the values stay on the stack. `TakeApart` asks whether anybody could tell, and the code that
   does it by the book follows for programs that have changed how arrays are gone through.
-- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one. A loop has three values on the stack, the object, that list and its place in it, so that nothing is made for it, and a generator keeps them as any others. Machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (proxies, typed arrays) get a list of their own each time.
   Instances of old classes (`Old.prototype.method = function…`) and what `Object.create` makes have enumerable names above them. After eight loops over objects of one prototype, with nothing changed on the
