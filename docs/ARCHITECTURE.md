@@ -2535,14 +2535,15 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
 register has it, the number of a fact) may be wrong afterwards, unless it is pinned or looked up again, and rax, xmm0 and the flags may be overwritten. All this costs nothing while there are free
-registers, so a mistake shows only in programs with many values alive: until January 2027 six of them stayed unseen through all suites. The rules:
+registers, so a mistake shows only in programs with many values alive: until January 2027 nine of them stayed unseen through all suites. The rules:
 
 - Whatever is needed in registers is taken first, then the exit is made (`side`, `other_way`, `way`), then comes the code that jumps to it. An exit says what the registers held when it was made.
 - No register is taken between two jumps to the same label of an instruction, or between a jump and its label, as only one of the two ways would put the old value away.
 - Nothing stays in rax, xmm0 or the flags over a take.
 
-`BODE_JIT=check` and `spoil` find what breaks them when the code is made, whatever the program does then, and end the process (`Asm.took`). Where it is right all the same, as the register is
-written to only after the last such jump, `Asm.still` says so, with the reason beside it. What was read from the state and not looked up again is found by `BODE_JIT=greedy,spoil`, as it goes wrong in
+`BODE_JIT=check` and `spoil` find what breaks them when the code is made, whatever the program does then, and end the process (`Asm.took`). No place needs an exception. Each of the eight mistakes
+of that kind that were found in January 2027, put back alone, ends smoke tests that are older than the check, but for one in `bind`, which needed a new one. Not noticed is a value in rax for shared
+code when a register is taken between the two, and what a jump back brings. What was read from the state and not looked up again is found by `BODE_JIT=greedy,spoil`, as it goes wrong in
 most programs: `greedy` takes registers from other values although there are free ones, mostly the one that was used last, and `spoil` overwrites the register and the three above. `tight:N` leaves N
 registers of each kind (6 without a number; with 5, 30 of 100 pieces of code cannot be made) and finds less.
 
