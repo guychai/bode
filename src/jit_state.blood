@@ -93,7 +93,7 @@ pub struct Slot {
 pub const CA_ADDR: u8 = 0
 /// The object has shape `v`.
 pub const CA_SHAPE: u8 = 1
-/// It is an array: `r1` the address of its elements, `r2` how many there are.
+/// It is an array: `r1` the address of its elements, `r2` how many there are, or NO_REG when only CA_AWAY has that.
 pub const CA_ELEMS: u8 = 2
 /// It is a typed array of elements of kind `v`: `r1` the address of the first, `r2` how many there are, or NO_REG when only CA_BESIDE has that.
 pub const CA_BYTES: u8 = 3
@@ -152,6 +152,10 @@ pub const CA_FROM: u8 = 26
 pub const CA_GROWS: u8 = 27
 /// It is an array whose length can be written, and so can its elements: no frozen one.
 pub const CA_WRITES: u8 = 28
+/// The two numbers of CA_ELEMS are also in memory, in pair `v` of WORDS_BESIDE, as with CA_BESIDE. It holds as long as CA_ELEMS would.
+pub const CA_AWAY: u8 = 29
+/// It is an array that has an element, and no hole, at the index in `r2`. It holds as long as CA_ELEMS would, and only until paths meet: there nobody compares registers.
+pub const CA_IN: u8 = 30
 /// Among the facts of ways that are still to be made (`WayTable`): this one is not so any more.
 pub const CA_GONE: u8 = 255
 
@@ -191,6 +195,9 @@ pub fn Fact.says(f: Fact, g: Fact) -> bool {
 
 /// Whether it says where the elements of a typed array are, or the units of a text and how many there are.
 pub fn Fact.is_place(f: Fact) -> bool { f.kind == CA_BYTES || f.kind == CA_BESIDE || f.kind == CA_UNITS }
+
+/// Whether it says something of an array that is over when that gets more or fewer elements.
+pub fn Fact.is_length(f: Fact) -> bool { f.kind == CA_ELEMS || f.kind == CA_AWAY || f.kind == CA_WHOLE || f.kind == CA_IN }
 
 /// One translation of the code from `pc` on, for slots as given.
 @derive(Copy)
@@ -792,6 +799,12 @@ pub fn Jc.take(mut c: Jc) -> u8 {
     for r in POOL {
         if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); c.a.whole(r); return r }
     }
+    // an index that no value is any more: nobody can ask for that element again
+    for i in 0..c.facts.len() {
+        if c.facts[i].kind != CA_IN { continue }
+        let r = c.facts[i].r2
+        if c.pins & reg_bit(r) == 0 && c.as_index(r) == c.rc[r.to_u64()] { c.forget_index(r); c.pin(r); c.a.whole(r); return r }
+    }
     let best = NO_REG
     let least: u32 = 0
     let prices = c.prices()
@@ -807,6 +820,10 @@ pub fn Jc.take(mut c: Jc) -> u8 {
     c.a.whole(best)
     best
 }
+
+/// How many of the users of register `r` are facts that there is an element at this index (CA_IN). These give way to everything else.
+pub fn Jc.as_index(c: Jc, r: u8) -> u8 { let n: u8 = 0; for f in c.facts { if f.kind == CA_IN && f.r2 == r { n += 1 } }; n }
+pub fn Jc.forget_index(mut c: Jc, r: u8) { let i: u64 = 0; while i < c.facts.len() { if c.facts[i].kind == CA_IN && c.facts[i].r2 == r { c.drop_fact(i) } else { i += 1 } } }
 
 pub fn Jc.take_x(mut c: Jc) -> u8 {
     for r in FIRST_XMM..16 {
@@ -840,7 +857,10 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
     while i < c.facts.len() {
         let f = c.facts[i]
         if f.r1 != r && f.r2 != r { i += 1; continue }
-        if f.kind == CA_BYTES && c.put_beside(f) && f.r2 == r { c.let_go(r); c.facts[i].r2 = NO_REG; i += 1 } else { c.drop_fact(i) }
+        let put = (f.kind == CA_BYTES || (f.kind == CA_ELEMS && c.comes_again())) && c.put_beside(f)
+        // (that may have cost another one its place)
+        while c.facts[i] != f { i -= 1 }
+        if put && f.r2 == r { c.let_go(r); c.facts[i].r2 = NO_REG; i += 1 } else { c.drop_fact(i) }
     }
     let x = if r < 16 { c.idle_x() } else { NO_REG }
     let aside = false
@@ -907,30 +927,48 @@ pub fn Jc.put_raw(mut c: Jc, i: u64, wide: bool) {
     }
 }
 
-/// Puts what CA_BYTES says into memory too, unless it is there. False if there is no room for that.
+/// Of CA_BYTES or CA_ELEMS: the fact that says the same of two words in memory.
+@inline
+priv fn beside_of(kind: u8) -> u8 { if kind == CA_BYTES { CA_BESIDE } else { CA_AWAY } }
+
+/// Puts what CA_BYTES or CA_ELEMS says into memory too, unless it is there. False if there is no room for that.
 priv fn Jc.put_beside(mut c: Jc, f: Fact) -> bool {
-    if c.fact(CA_BESIDE, f.slot) is .Some(_) { return true }
+    let kind = beside_of(f.kind)
+    if c.fact(kind, f.slot) is .Some(_) { return true }
     let taken: u32 = 0
-    for g in c.facts { if g.kind == CA_BESIDE { taken = taken | (1u32 << (g.v & 7)) } }
+    for g in c.facts { if g.kind == CA_BESIDE || g.kind == CA_AWAY { taken = taken | (1u32 << (g.v & 7)) } }
     let k: u32 = 0
     while k < BESIDE_PAIRS && taken & (1u32 << k) != 0 { k += 1 }
+    if k == BESIDE_PAIRS && kind == CA_BESIDE {
+        // where a typed array has its bytes is dearer to find out
+        for i in 0..c.facts.len() {
+            let g = c.facts[i]
+            if g.kind != CA_AWAY || (c.fact(CA_ELEMS, g.slot) is .Some(e) && e.r2 == NO_REG) { continue }
+            k = g.v & 7
+            c.drop_fact(i)
+            break
+        }
+    }
     if k == BESIDE_PAIRS || f.r2 == NO_REG || f.slot == NONE { return false }
     let at = mem(R15, (WORDS_BESIDE + k.to_i32() * 2) * 8)
     c.a.store64(at, f.r1)
     c.a.store64(at.plus(8), f.r2)
-    c.add_fact(Fact { kind: CA_BESIDE, slot: f.slot, v: (f.v << 3) | k, r1: NO_REG, r2: NO_REG })
+    c.add_fact(Fact { kind, slot: f.slot, v: (f.v << 3) | k, r1: NO_REG, r2: NO_REG })
     true
 }
 
-/// Where the number of elements is that CA_BESIDE says something about; the address is before it.
+/// Where the number of elements is that CA_BESIDE or CA_AWAY says something about; the address is before it.
 @inline
 pub fn beside(f: Fact) -> Mem { mem(R15, (WORDS_BESIDE + (f.v & 7).to_i32() * 2) * 8 + 8) }
 
 /// What is known of the bytes of the object with this name, a typed array of this kind: the address of the first one, in a register, and the number of elements,
 /// in another one if `all`, else perhaps NO_REG.
-pub fn Jc.known_bytes(mut c: Jc, id: u32, kind: u32, all: bool) -> Option<(u8, u8)> {
+pub fn Jc.known_bytes(mut c: Jc, id: u32, kind: u32, all: bool) -> Option<(u8, u8)> { c.known_pair(CA_BYTES, id, kind, all) }
+
+/// The same for `has`, CA_BYTES or, with a `kind` of 0, CA_ELEMS.
+pub fn Jc.known_pair(mut c: Jc, has: u8, id: u32, kind: u32, all: bool) -> Option<(u8, u8)> {
     let at = NONE.to_u64()
-    for i in 0..c.facts.len() { if c.facts[i].kind == CA_BYTES && c.facts[i].slot == id { at = i; break } }
+    for i in 0..c.facts.len() { if c.facts[i].kind == has && c.facts[i].slot == id { at = i; break } }
     if at != NONE.to_u64() {
         let f = c.facts[at]
         if f.v != kind { return .None }
@@ -938,15 +976,15 @@ pub fn Jc.known_bytes(mut c: Jc, id: u32, kind: u32, all: bool) -> Option<(u8, u
         if f.r2 != NO_REG { c.pin(f.r2) }
         if f.r2 != NO_REG || !all { return .Some((f.r1, f.r2)) }
     }
-    let .Some(g) = c.fact(CA_BESIDE, id) else { return .None }
+    let .Some(g) = c.fact(beside_of(has), id) else { return .None }
     if g.v >> 3 != kind { return .None }
     let p = NO_REG
     if at == NONE.to_u64() { p = c.take(); c.a.load64(p, beside(g).plus(-8)) } else { p = c.facts[at].r1 }
     let n = NO_REG
     if all { n = c.take(); c.a.load64(n, beside(g)) }
     // (taking registers may have moved it)
-    for i in 0..c.facts.len() { if c.facts[i].kind == CA_BYTES && c.facts[i].slot == id { c.drop_fact(i); break } }
-    c.add_fact(Fact { kind: CA_BYTES, slot: id, v: kind, r1: p, r2: n })
+    for i in 0..c.facts.len() { if c.facts[i].kind == has && c.facts[i].slot == id { c.drop_fact(i); break } }
+    c.add_fact(Fact { kind: has, slot: id, v: kind, r1: p, r2: n })
     .Some((p, n))
 }
 
@@ -971,6 +1009,7 @@ pub fn Jc.need_element(mut c: Jc, id: u32, n: u8, k: u32) {
 /// Where the number of elements is while no register has it.
 pub fn Jc.length_beside(mut c: Jc, id: u32) -> Mem {
     if c.fact(CA_BESIDE, id) is .Some(g) { return beside(g) }
+    if c.fact(CA_AWAY, id) is .Some(g) { return beside(g) }
     c.give_up(14)
     mem(R15, WORDS_BESIDE * 8)
 }
@@ -1049,7 +1088,21 @@ pub fn Jc.fact(c: Jc, kind: u8, slot: u32) -> Option<Fact> {
 /// Forgets how many elements arrays have, and where these are: one of them may get more or less.
 pub fn Jc.drop_lengths(mut c: Jc) {
     let i: u64 = 0
-    while i < c.facts.len() { if c.facts[i].kind == CA_ELEMS || c.facts[i].kind == CA_WHOLE || c.facts[i].kind == CA_LIST { c.drop_fact(i) } else { i += 1 } }
+    while i < c.facts.len() { if c.facts[i].is_length() || c.facts[i].kind == CA_LIST { c.drop_fact(i) } else { i += 1 } }
+}
+
+/// The array with this name has got one element more: how many that are is known, in register `n`, and where they are, in `p`. Others may be the same array.
+pub fn Jc.has_grown(mut c: Jc, id: u32, p: u8, n: u8) {
+    let j: u64 = 0
+    while j < c.facts.len() {
+        let f = c.facts[j]
+        if f.kind == CA_LIST || f.kind == CA_AWAY || (f.is_length() && f.slot != id) { c.drop_fact(j); continue }
+        if f.kind == CA_ELEMS {
+            if f.r1 != p { c.hold(p); c.let_go(f.r1); c.facts[j].r1 = p }
+            if f.r2 != n { c.hold(n); if f.r2 != NO_REG { c.let_go(f.r2) }; c.facts[j].r2 = n }
+        }
+        j += 1
+    }
 }
 
 /// Forgets what properties hold: those with number `v` of whatever object, or all if that is NONE.
@@ -1071,6 +1124,7 @@ pub fn Jc.part_held(mut c: Jc) {
     let i: u64 = 0
     while i < c.facts.len() {
         let f = c.facts[i]
+        if f.kind == CA_IN { c.drop_fact(i); continue }
         let shared = false
         if f.kind >= CA_NUM && f.r1 != NO_REG { for j in 0..c.facts.len() { if j != i && (c.facts[j].r1 == f.r1 || c.facts[j].r2 == f.r1) { shared = true } } }
         if shared { c.drop_fact(i) } else { i += 1 }
@@ -1459,8 +1513,8 @@ pub fn Jc.copied(mut c: Jc, i: u64) -> Slot {
     s2
 }
 
-/// Whether it is known where the bytes of this object are, a typed array: mostly nobody asks for more than those.
-priv fn Jc.has_place(c: Jc, id: u32) -> bool { for f in c.facts { if f.slot == id && f.is_place() { return true } }; false }
+/// Whether it is known where the bytes of this object are, a typed array, or the elements of an array: mostly nobody asks for more than those.
+priv fn Jc.has_place(c: Jc, id: u32) -> bool { for f in c.facts { if f.slot == id && (f.is_place() || f.kind == CA_ELEMS || f.kind == CA_AWAY) { return true } }; false }
 
 /// Pushes a copy of slot `i`. A local whose type is known goes into a register first, where both can use it.
 pub fn Jc.push_copy_of(mut c: Jc, i: u64) {
@@ -1568,7 +1622,11 @@ pub fn Jc.becomes(mut c: Jc, i: u64, s: Slot) {
 /// where the result goes at once. From here on the local is undefined, which nobody gets to see.
 pub fn Jc.takes_over(mut c: Jc, i: u64, r: u8) -> bool {
     let x = c.slots[i].from.to_u64()
-    if i < c.fixed() || c.goes != x || x <= c.at.low || x >= c.fixed() || c.rc[r.to_u64()] != 2 || c.register(i) != r || c.register(x) != r || c.has_unmade() { return false }
+    if i < c.fixed() || c.goes != x || x <= c.at.low || x >= c.fixed() || c.rc[r.to_u64()] < 2 || c.register(i) != r || c.register(x) != r || c.has_unmade() { return false }
+    if c.rc[r.to_u64()] > 2 {
+        if c.rc[r.to_u64()] - c.as_index(r) != 2 { return false }
+        c.forget_index(r)
+    }
     c.unlink(x)
     c.forget(x.to_u32())
     c.release(x)

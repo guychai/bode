@@ -2434,6 +2434,7 @@ with `always,check`, since the checks are code as well. So it can fail there wit
 | `seen` | What is on top is what that property holds |
 | ADDR, ELEMS, BYTES, UNITS, ENV | The registers have the address and the length; ELEMS is an array, BYTES a typed array of that kind and with a fixed length |
 | SHAPE, SAME, FUN, ARRAY, PLAIN, COLL | The object has this shape, is this object, a closure of this function and realm, an array, an ordinary object, a map or set or iterator of this kind |
+| AWAY, IN | The two words in memory have the address and the length of the array; it has an element, and no hole, at the index in the register |
 | WHOLE, LIST | The array is as long as it has elements; for LIST just so many, none missing, with the room that is promised |
 | OPEN | The object is extensible, no prototype that something depends on, and has the room |
 | NUM, HAS | The property is that integer, also in the register; it is that object |
@@ -2593,6 +2594,13 @@ than there are registers. So `put_beside` writes both into `vm.jit.words` when t
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
 What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+**Elements of arrays in tight loops.** A multiply loop over two lists has more values than registers, and it used to work out where the elements are at each of its four accesses. In a loop
+`CA_ELEMS` now goes the way of `CA_BYTES`: `evict` writes the two numbers beside (`CA_AWAY`, in the same pairs, of which a typed array can take one away), a later access loads the address and
+compares the length in memory. Other than with typed arrays all of that is over when any array may have got more or fewer elements (`drop_lengths`, `has_grown`; `Fact.is_length` says which
+facts these are). `CA_IN` says that a list has an element, and no hole, at the index in a register: the second look in `list[i] & a; list[i] >> b` and the store in `list[i] += x` compare
+nothing. It ends where paths meet, as nobody compares registers there. `jit_read_as` looks at what comes after a read: if only the lower 32 bits count, or the number meets an integer or is an
+index itself, it is converted straight out of memory. What is no number there is NaN to the processor, so that this needs no look at the tag.
 
 Programs read past the end of typed arrays, as parsers do that look at the next byte. Such a read left machine code, and after three of them that place never came back to it. Where it happened twice,
 the code now makes undefined itself (`jit_get_outside`), a store outside goes past the store, and the shared code for places that meet many kinds of objects reads every kind of typed array
