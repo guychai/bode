@@ -2170,14 +2170,16 @@ What would be in the frame has another place until then. A scope that such a fun
 `Jc.set_scope`): all that could collect garbage or run other machine code makes the frames first. Handlers of `try` are noted with the depth they belong to (`Try.level`). Where either changes, the
 frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
-How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
-compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
+How much one piece of code may have of other functions is limited twice. Usually functions of up to 15 instructions, five calls deep and 900 instructions in all; more would cost programs that run a lot of code for a short time, as
+compilers do, up to a fifth of their time, for what is a part of ten callers is made ten times. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
 Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
+A step between the two, with 130 instructions after some thousand calls, was tried: to make functions anew is so expensive that tsc took 18 % more time with a step after 10,000 calls, and 4 % more after 30,000. A function
+grows at most twice and never goes back, but when the memory for code is full again and again (`jit_shrink`): then all begin small and need twice as many calls.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
-- *Large and seldom called* (`jit_seldom`): more than `INLINE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
+- *Large and seldom called* (`jit_seldom`): more than `LARGE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
   If it turns out to be called often after all, the function may grow a second time.
 - *Found unfit* (`JitFun.fits`): needing its frame at the first try may only mean that little was known then. The verdict is looked at again, twice at most, when a function grows.
 - *Once more within itself*: streams that are piped into each other call the same functions for the next one, from within those for the first. So what has grown may have one more of a
