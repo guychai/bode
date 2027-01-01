@@ -779,11 +779,12 @@ priv fn Jc.whole_arith(mut c: Jc, op: Op, a: u64, b: u64, bits: u8) -> u32 {
         let x = c.reg(a)
         let y = c.reg(b)
         let d = c.take()
-        let out = c.side(JR_RANGE)
-        let fine = c.a.label()
+        // (so few bits that it fits)
         c.a.mov(d, x)
         c.a.imul(d, y)
-        c.a.jcc(CC_O, out)
+        if c.slots[a].under != 0 && c.slots[b].under != 0 { return c.done_int(2, d, bits) }
+        let out = c.side(JR_RANGE)
+        let fine = c.a.label()
         c.a.test(d, d)
         c.a.jcc(CC_NE, fine)
         c.a.mov(RAX, x)
@@ -2618,7 +2619,7 @@ priv fn Vm.jit_setter(mut vm: Vm, mut c: Jc, i: u64, o: u32, shape: u32, a: u32)
 /// Address and number of the elements of the array in slot `i`.
 pub fn Jc.elements(mut c: Jc, i: u64) -> (u8, u8) {
     let id = c.known_as(i)
-    if c.fact(CA_ELEMS, id) is .Some(f) { c.pin(f.r1); c.pin(f.r2); return (f.r1, f.r2) }
+    if c.known_pair(CA_ELEMS, id, 0, true) is .Some(at) { return at }
     let l = c.l
     let d = c.object_at(i)
     c.need_kind(i, d, l.k_array, CA_ARRAY)
@@ -2628,6 +2629,56 @@ pub fn Jc.elements(mut c: Jc, i: u64) -> (u8, u8) {
     c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
     c.add_fact(Fact { kind: CA_ELEMS, slot: id, v: 0, r1: p, r2: n })
     (p, n)
+}
+
+/// Where an element of an array is: that of index `r` of those at `p`. There are `n`, or if that is NO_REG as many as the array `id` has beside; `sure` if it is there,
+/// and no hole.
+@derive(Copy)
+pub struct ElemAt { p: u8, n: u8, r: u8, sure: bool, id: u32 }
+
+/// The registers for the element at index `k`, a slot with an integer, of the array in slot `i`.
+priv fn Jc.elem_at(mut c: Jc, i: u64, k: u64) -> ElemAt {
+    let id = c.known_as(i)
+    let (p, n) = match c.known_pair(CA_ELEMS, id, 0, false) { .Some(at) => at, .None => c.elements(i) }
+    let r = c.reg(k)
+    let sure = false
+    for f in c.facts { if f.kind == CA_IN && f.slot == id && f.r2 == r { sure = true } }
+    ElemAt { p, n, r, sure, id }
+}
+
+/// Goes to `none` if there are not so many.
+priv fn Jc.need_elem(mut c: Jc, e: ElemAt, none: u32) {
+    if e.n != NO_REG { c.a.cmp(e.r, e.n) } else { c.a.cmp_m(e.r, c.length_beside(e.id)) }
+    c.a.jcc(CC_AE, none)
+}
+
+/// Array `i` has an element at index `k`, and no hole. In `list[k] += x` and `list[k] & a; list[k] >> b` that is not looked at twice.
+priv fn Jc.is_within(mut c: Jc, i: u64, k: u64) {
+    if c.slots[k].at != AT_REG || !c.comes_again() { return }
+    let (id, r) = (c.identity(i), c.slots[k].reg)
+    if id == NONE { return }
+    for x in 0..c.facts.len() { let f = c.facts[x]; if f.kind == CA_IN && f.slot == id { if f.r2 == r { return }; c.drop_fact(x); break } }
+    c.add_fact(Fact { kind: CA_IN, slot: id, v: 0, r1: NO_REG, r2: r })
+}
+
+/// What the next instruction makes of a number that the present one reads from a list.
+priv const READ_PLAIN: u8 = 0
+/// Its lower 32 bits are all that counts: what the interpreter gets at an exit before that is these, which gives the same.
+priv const READ_BITS: u8 = 1
+/// It meets an integer, or is an index.
+priv const READ_WHOLE: u8 = 2
+
+/// That, for slot `i`, the array, whose place the number will take.
+priv fn Vm.jit_read_as(vm: Vm, c: Jc, i: u64) -> u8 {
+    let at = c.pc.to_u64() + 1
+    if c.noted(JR_RANGE) > 0 || c.noted(JR_TYPE) > 0 || at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return READ_PLAIN }
+    match vm.jit_op_at(c.at.start + at) {
+        .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => READ_BITS,
+        .Num(_) => if c.f.ways[at + 1] < 2 && vm.jit_op_at(c.at.start + at + 1) is .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr { READ_BITS } else { READ_PLAIN },
+        .Add | .Sub | .Mul => if i > c.fixed() && c.slots[i - 1].ty == TY_INT && c.in_general(i - 1) { READ_WHOLE } else { READ_PLAIN },
+        .GetElem => READ_WHOLE,
+        _ => READ_PLAIN,
+    }
 }
 
 /// Whether machine code can work on the elements of typed array `o`.
@@ -2819,9 +2870,32 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units 
             if c.slots[k].hint is .Num(x) { if x >= 0.0 && x.to_u64() < have { sample = vm.objs[o.to_u64()].elems[x.to_u64()].get() } }
             if sample is .Empty && have > 0 { sample = vm.objs[o.to_u64()].elems[have / 2].get() }
             if sample is .Empty { return vm.jit_get_key(mut c, keep) }
-            let (p, n) = c.elements(i)
-            let r = c.index(k, n)
-            vm.jit_take_elem(mut c, p, r, 0, sample, if keep { 1 } else { 2 })
+            let as_what = if !keep && sample is .Num(x) && small_int(x) { vm.jit_read_as(c, i) } else { READ_PLAIN }
+            let e = c.elem_at(i, k)
+            if !e.sure { let out = c.side(JR_HOLE); c.need_elem(e, out) }
+            if as_what == READ_PLAIN {
+                c.is_within(i, k)
+                return vm.jit_take_elem(mut c, e.p, e.r, 0, sample, if keep { 1 } else { 2 })
+            }
+            let at = mem_x(e.p, e.r, 3, 0)
+            // straight out of memory: what is no number there is NaN to the processor, and that is no integer
+            let out = c.side(JR_TYPE)
+            let d = c.take()
+            if as_what == READ_BITS { c.a.to_int_m(d, at); c.a.cmp_i(d, 1); c.a.jcc(CC_O, out) }
+            else {
+                c.a.to_int_m(RAX, at)
+                c.a.extend32(d, RAX)
+                c.a.from_int(0, d)
+                c.a.fbits(RAX, 0)
+                c.a.cmp_m(RAX, at)
+                c.a.jcc(CC_NE, out)
+            }
+            c.is_within(i, k)
+            c.pops(2)
+            if as_what == READ_BITS { c.push_half(d, 31) } else { c.push_int(d, 31) }
+            let top = c.top()
+            c.slots[top].hint = sample
+            c.pc + 1
         },
         .TypedArray { .. } => {
             if !vm.jit_can_view(o) { return c.step() }
@@ -2933,19 +3007,20 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
                 c.a.jcc(CC_NE, shut)
                 c.add_fact(Fact { kind: CA_WRITES, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
             }
-            let (p, n) = c.elements(i)
-            // one more than there are, or a hole: that is for the shared code
-            let r = c.reg(k)
-            let slow = c.other_way()
-            if c.at.base == 0 { c.way_does(WAY_APPEND) }
-            c.a.cmp(r, n)
-            c.a.jcc(CC_AE, slow)
-            let at = mem_x(p, r, 3, 0)
-            slow = c.other_way()
-            if c.at.base == 0 { c.way_does(WAY_APPEND) }
-            c.cell_is(at, TY_EMPTY)
-            c.a.jcc(CC_E, slow)
+            let e = c.elem_at(i, k)
+            let at = mem_x(e.p, e.r, 3, 0)
+            if !e.sure {
+                // one more than there are, or a hole: that is for the shared code
+                let slow = c.other_way()
+                if c.at.base == 0 { c.way_does(WAY_APPEND) }
+                c.need_elem(e, slow)
+                slow = c.other_way()
+                if c.at.base == 0 { c.way_does(WAY_APPEND) }
+                c.cell_is(at, TY_EMPTY)
+                c.a.jcc(CC_E, slow)
+            }
             c.store_beside(at, v)
+            c.is_within(i, k)
             c.assigned(2, dropped)
         },
         .TypedArray { .. } => {
