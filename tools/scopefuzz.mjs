@@ -83,10 +83,17 @@ async function one(seed) {
   if (o.case !== null) console.log(text);
   const all = [];
   for (const e of engines) all.push(await ask(e, file));
-  // (a function that calls itself without end counts how much stack there is: then Node with less of it says something else than Node)
-  const deep = !all.includes(null) && all.some((t) => t !== all[0]) && await ask(['', o.node, {}, '--stack-size=600'], file) !== all[0];
+  // (a function that calls itself without end counts how much stack there is: what Node with less of it says otherwise is not compared, the rest is, down to the number of each round)
+  if (!all.includes(null) && all.some((t) => t !== all[0])) {
+    const pieces = (t) => t.split(/(?<=[\n,;])/), usual = pieces(all[0]), less = pieces(await ask(['', o.node, {}, '--stack-size=600'], file) ?? '');
+    const tells = usual.map((x, i) => x !== less[i]), apart = tells.filter(Boolean).length;
+    if (apart) {
+      const others = all.slice(1).map(pieces);
+      const wrong = less.length === usual.length && others.some((t) => t.length !== usual.length || t.some((x, i) => !tells[i] && x !== usual[i]));
+      if (!wrong) { left++; fs.rmSync(file); console.log(`  seed ${seed} tells how much stack there is: ${less.length === usual.length ? `${apart} of ${usual.length} pieces` : 'all of it'} not compared`); return; }
+    }
+  }
   fs.rmSync(file);
-  if (deep) { left++; console.log(`  left out: seed ${seed}, where Node says something else with less stack`); return; }
   // (slow for Node too, or for this machine)
   if (all.includes(null)) { left++; console.log(`  too slow: seed ${seed} with ${engines.filter((_, i) => all[i] === null).map(([name]) => name).join(', ')}`); return; }
   done++;
