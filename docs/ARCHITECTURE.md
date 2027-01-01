@@ -99,6 +99,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
   and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
+- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
+  fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
@@ -652,6 +655,8 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 
 - `yield*` and `for await` in async functions over an iterator that is not async, `Iterator.concat` and `Object.fromEntries`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
 - `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
+- `f.apply(x, list)` and Reflect.apply read `length` of a typed array as of any other object. V8 takes as many elements as there are, whatever its `length` was made to say (`tests/smoke/typed_arguments_length.js`).
+- A sealed array stays sealed when one of its elements is made read-only. V8 then takes the others for configurable, and lets them be deleted. `tools/jitfuzz.mjs` leaves that out.
 - An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
 - What a class extends is looked at before the keys of its members are evaluated, not after.
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
@@ -2015,6 +2020,9 @@ code, `Jc.opened` those that are unpacked. Do not keep places in one of the pack
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
 it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
 
+**Older forms of a function are not worth collecting one by one.** At the peak of terser's test suite, with its sandbox, 60.5 MB of code were there in 105,398 pieces, and only 0.8 MB of them (1,495 pieces) could
+be reached from no present form of a function; without the sandbox 0.9 of 26.3 MB. What takes the room is paths of the forms that run: 200 of 1,215 functions had 47.9 MB.
+
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
@@ -2091,7 +2099,8 @@ property, a prototype's, none, a getter or setter, the length of a typed array, 
 A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
 call gives would stand in its place. Where a program wants the value, as in `return o[k] = v` and `a.x = b.y = v`, and `v` is a constant or a variable that no other function sees, the compiler
 therefore lets the assignment be followed by `Pop` and `v` once more (`Compiler.asks_again`).
-It is a cache of 4,096 places without chains, where an entry may also lie one place further on: two with the same place
+It is a cache of 4,096 places without chains, and of 16,384 from when entries have pushed each other out that often (`jit_more_places`): compilers need more than ten
+thousand, and other programs do not pay for them. An entry may also lie one place further on: two with the same place
 would throw each other out again and again. Of those there, one of other objects goes first: `o instanceof C` asks
 for two names of `C` in turn, and with neighbouring places these threw each other out for every second class, by the number of its shape. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
 (`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
@@ -2249,6 +2258,12 @@ To pin a property gives the prototype another shape, so that stores by the old o
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
 A way that found nothing between an object and its method, such as `Symbol.toPrimitive` before the object's own `toString`, has to look at the epoch as well: the object's
 shape says nothing about its prototypes. And a pin on a getter is one on that getter: another one may take its place, which is why its value is compared or pinned, too.
+Built-in getters that have no machine code of their own (`flags` of regular expressions, `description` of symbols, `buffer` of a memory, `__proto__`) are called each time, as built-in methods are (`jit_get_out`):
+what they gave before is never kept, and they look at the receiver themselves. Only which function that is rests on a pin. The getter that `caller` and `arguments` of functions share is for the interpreter, as it cannot tell which is asked for.
+A known difference: **`f.arguments` of a sloppy function that is running**, read by another function. V8 shows all arguments and the parameters as they are now. Here arguments beyond the parameters
+can be missing, and a parameter that was given another value has sometimes that and, once the function is hot, mostly the one that was passed: machine code does not write a local home that nobody reads later. To repair it, `jit_scan`
+would have to count parameters as read to the end in functions that somebody asked, but also in each copy of them in the code of callers, and frames that are at work at the first question have to be told apart
+by the code that they are in. `arguments` inside of the function itself is right in all cases.
 `tools/worldfuzz.mjs` changes such things in the middle of expressions.
 
 **Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
@@ -2342,7 +2357,8 @@ a way comes back. Use it where both cases will go on happening. An instruction w
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
 A function has room for 60 pieces behind side exits, large ones for some more. One that is a part of many others would use that up for all of them, so that a piece which begins in a frame that was
-made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Where there is no piece, the
+made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Nor does a function whose
+room is used up lose its own returns, where what it called got its frame late: they have one piece for each place as well. Where there is no piece, the
 interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
 
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
@@ -2539,7 +2555,8 @@ What an allocation still costs, and what would change that, is in `docs/ALLOCATI
 
 **Dead maps and sets** with few entries (`FEW_ENTRIES`) are wiped by the sweep itself, in machine code (`sweep_map`) as in Blood (`map_release`), so that the next ones get place, entries and
 hash table while these are still in the caches. WORDS_WARM counts them: `cool_maps` gives the memory back that nobody has taken by the next collection. Kinds that need more, as `k_owners` says, are
-noted, and freed at the next stop (`free_late`).
+noted, and freed at the next stop (`free_late`). `clear()` of a map or set does the same with one that lives (`MAP_CLEAR`, `wipe_store`): most that are cleared
+in large programs are empty or have a handful of entries.
 
 **Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
 prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while

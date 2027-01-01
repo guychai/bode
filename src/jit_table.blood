@@ -9,7 +9,11 @@
 /// the object, or with BESIDE added from that of its `elems`, and `vm.epoch`; the shape after adding.
 namespace bode
 
+/// Entries of the table at first, and once live ones have pushed each other out that often: programs such as compilers have more than ten thousand that they need.
 const PLACES: u64 = 4096
+const PLACES_MOST: u64 = 16384
+/// One less than how many there are, for machine code.
+const WORDS_PLACES: i32 = 655
 /// Bytes of an entry, and what one begins with that is empty.
 const PLACE_SIZE: i32 = 32
 const NO_PLACE: u64 = 0xFFFFFFFFFFFFFFFF
@@ -76,7 +80,7 @@ pub const WORDS_GETTER: i32 = 86
 
 /// Reading and assigning the same property have different places.
 @overflow(wrap)
-priv fn place_of(shape: u32, name: u32) -> u64 { ((shape.wrapping_mul(PLACE_MIX.cast_unsigned()) ^ name ^ (name >> 31) * PLACE_SETS).to_u64() & (PLACES - 1)) * 4 }
+priv fn Vm.place_of(vm: Vm, shape: u32, name: u32) -> u64 { ((shape.wrapping_mul(PLACE_MIX.cast_unsigned()) ^ name ^ (name >> 31) * PLACE_SETS).to_u64() & vm.jit.words[WORDS_PLACES.to_u64()]) * 4 }
 const PLACE_SETS: u32 = 0x555
 
 priv fn place_key(name: u32) -> PropKey {
@@ -110,7 +114,7 @@ pub fn Vm.jit_place_name(vm: Vm, k: Value) -> u32 needs { Units } {
 }
 
 /// As `Vm.locate_key`, for an index: only through objects that have such properties like any other. An array has them when it is sealed, for example.
-priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> {
+priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey, adds: bool) -> Option<(u32, u32)> {
     if vm.objs[o.to_u64()].kind is .Array { .. } {
         let at = vm.find_prop(o, key)
         return if at == NONE || vm.prop_flags(o.to_u64(), at.to_u64()) & F_ACCESSOR != 0 { .None } else { .Some((NONE, at)) }
@@ -125,8 +129,9 @@ priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> 
             return .Some((if cur == o { NONE } else { cur }, at))
         }
         let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Some((NONE, IC_ABSENT)) }
-        // (a change of a number counts, whoever asked for it)
-        vm.watch_lightly(next, group_bit(vm.realm))
+        // Who adds one does not mind others that are ordinary, and hears of one that is not however lightly it watches. Whoever relies on where one is, or on it that there is none, says so:
+        // no name says that somebody asked for a number.
+        if adds { vm.watch_lightly(next, group_bit(vm.realm)) } else if vm.find_prop(next, key) != NONE { vm.watch_places(next) } else if vm.stays_unfilled(next) { vm.watch(next) } else { return .None }
         cur = next
     }
 }
@@ -240,15 +245,32 @@ priv fn Vm.jit_shared_run(vm: Vm, mut a: Asm, sets: bool, ask: u32) {
 pub fn Vm.jit_clear_places(mut vm: Vm) {
     if vm.jit.runs.len() == 0 { vm.jit.runs = Vec.filled(RUNS * 4, 0u64) } else { for i in 0..RUNS * 4 { vm.jit.runs[i] = 0 } }
     vm.jit.words[WORDS_ARRAY.to_u64()] = NO_ARRAY
-    if vm.jit.places.len() == 0 { vm.jit.places = Vec.filled((PLACES + 1) * 4, NO_PLACE); return }
-    for i in 0..PLACES + 1 { vm.jit.places[i * 4] = NO_PLACE }
+    if vm.jit.places.len() == 0 {
+        // (pages that nobody writes to take no memory)
+        vm.jit.places = Vec.with_capacity((PLACES_MOST + 1) * 4)
+        vm.jit_more_places(PLACES)
+        return
+    }
+    vm.jit_empty_places()
 }
 
+/// The table has `n` entries from here on, and nothing in them. It stays where it is.
+priv fn Vm.jit_more_places(mut vm: Vm, n: u64) {
+    // (one more, as an entry may be behind its place)
+    if vm.jit.places.cap() < (n + 1) * 4 { return }
+    while vm.jit.places.len() < (n + 1) * 4 { vm.jit.places.push(NO_PLACE) }
+    vm.jit.words[WORDS_PLACES.to_u64()] = n - 1
+    vm.jit_empty_places()
+}
+
+priv fn Vm.jit_empty_places(mut vm: Vm) { for i in 0..vm.jit.places.len() / 4 { vm.jit.places[i * 4] = NO_PLACE } }
+
 /// Where the entry `key` is to be, whose place is `i`: there or behind it. Two that have the same place would otherwise throw each other out again and again.
-priv fn Vm.jit_place_for(vm: Vm, i: u64, key: u64) -> u64 {
+priv fn Vm.jit_place_for(mut vm: Vm, i: u64, key: u64) -> u64 {
     let j = i + 4
     for at in [i, j] { if vm.jit.places[at] == key { return at } }
     for at in [i, j] { if vm.jit.places[at] == NO_PLACE { return at } }
+    vm.jit.crowded += 1
     // Not another one of the same objects, if there is a choice: who asks for both of them in turn would find neither, for as long as something else is in the place before.
     let shape = key & 0xFFFFFFFF
     let (near, far) = (vm.jit.places[i] & 0xFFFFFFFF == shape, vm.jit.places[j] & 0xFFFFFFFF == shape)
@@ -295,7 +317,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     if shape <= DICT_SHAPE || (a & (NAME_INDEX | NAME_SYMBOL) == 0 && !(vm.key_of_atom(a) is .Atom(_))) { return false }
     let name = if sets { a | NAME_SET } else { a }
     let (kind, holder, at, after): (u32, u32, u32, u32) = if a == A_LENGTH && !sets && vm.objs[oi].kind is .Array { .. } { (PL_LENGTH, 0, 0, 0) } else if a == A_LENGTH && !sets && vm.has_typed_length(o) { (PL_TYPED, 0, 0, 0) } else {
-        let .Some((h, idx)) = (if a == NAME_TEXT { vm.text_place(o) } else if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else { vm.locate_lightly(o, place_key(a), sets) }) else { return false }
+        let .Some((h, idx)) = (if a == NAME_TEXT { vm.text_place(o) } else if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a), sets) } else { vm.locate_lightly(o, place_key(a), sets) }) else { return false }
         if sets {
             let own = h == NONE && idx != IC_ABSENT
             if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 {
@@ -337,7 +359,8 @@ priv fn Vm.jit_fill_place(mut vm: Vm, o: u32, shape: u32, name: u32, kind: u32, 
     let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if (kind == PL_OWN || kind == PL_OWN_YET) && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
     if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER) { holder = home.to_u32() }
     let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if (kind == PL_OWN || kind == PL_OWN_YET) || kind == PL_LIST { home } else { 0 })
-    let i = vm.jit_place_for(place_of(shape, name), shape.to_u64() | (name.to_u64() << 32))
+    if vm.jit.crowded > PLACES && vm.jit.words[WORDS_PLACES.to_u64()] < PLACES_MOST - 1 { vm.jit_more_places(PLACES_MOST) }
+    let i = vm.jit_place_for(vm.place_of(shape, name), shape.to_u64() | (name.to_u64() << 32))
     vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
     vm.jit.places[i + 1] = holder.to_u64() | (kind.to_u64() << 32)
     vm.jit.places[i + 2] = place | (vm.epoch.to_u64() << 32)
@@ -505,7 +528,7 @@ priv fn Vm.jit_shared_own(vm: Vm, mut a: Asm, table: u64) {
     a.mov(RDX, RSI)
     a.imul_i(RDX, RDX, PLACE_MIX)
     a.xor32(RDX, RCX)
-    a.and32_i(RDX, (PLACES - 1).to_i32())
+    a.and32_m(RDX, mem(R15, WORDS_PLACES * 8))
     a.shl_i(RDX, 5)
     a.shl_i(RCX, 32)
     a.or64(RCX, RSI)
@@ -1118,7 +1141,7 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     a.imul_i(RDX, RDX, PLACE_MIX)
     a.xor32(RDX, RCX)
     if sets { a.xor32_i(RDX, PLACE_SETS.to_i32()) }
-    a.and32_i(RDX, (PLACES - 1).to_i32())
+    a.and32_m(RDX, mem(R15, WORDS_PLACES * 8))
     a.shl_i(RDX, 5)
     a.shl_i(RCX, 32)
     a.or64(RCX, RSI)
