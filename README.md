@@ -35,7 +35,7 @@ Pre-alpha: do not run anything important on it.
 - **Missing:** the rarer parts of V8's C++ API for addons, and OpenSSL's functions, which a few of them (nodegit) take from the binary.
 - **Different:** each worker thread has a thread pool of its own.
 - **Speed**, against Node on one x86-64 machine: bode starts in a third of the time (`-e 0`: 10 ms, Node 26). Large programs such as
-  TypeScript's checker, ESLint, webpack and Jest take 0.6 to 1.1 times Node's CPU time, but up to twice its elapsed time, as bode does on one
+  TypeScript's checker, ESLint, webpack and Jest take 0.6 to 0.8 times Node's CPU time, but up to 1.6 times its elapsed time, as bode does on one
   thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Small servers take 0.8 to 1.6 times Node's CPU
   time for a request, whole applications such as those of NestJS, Apollo and React 1.1 to 1.9 times ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
   and the median takes 1.8 times as long; furthest behind are `Buffer.alloc`, comparing strings, regular expressions and
