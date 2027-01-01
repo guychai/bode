@@ -28,3 +28,28 @@ for (const seed of seeds) {
   if (seed % 970 === 0 || seeds.indexOf(seed) < 3) console.log(seed, want);
 }
 console.log(seeds.length, 'programs', wrong, 'wrong');
+
+// The same with stores into the lists: what is stored is there, and nowhere else. (By the first three a typed array was changed that none of them stores into, by the third with the right result.)
+const stores = [129, 301, 1849];
+for (let i = 1; i <= 300; i++) stores.push(i * 89);
+wrong = 0;
+for (const seed of stores) {
+  let x = seed * 7919 + 1; const r = (n) => { x = Math.imul(x, 1103515245) + 12345 & 0x7fffffff; return (x >>> 8) % n; };
+  const T = 7 + r(4), L = 1 + r(3), names = [], decl = [], kinds = ['Uint8Array', 'Int32Array', 'Uint16Array', 'Int8Array', 'Float64Array'];
+  for (let i = 0; i < T; i++) { names.push('t' + i); decl.push(`new ${kinds[r(5)]}(${20 + i}).map((_, k) => k * ${i + 3} % 97)`); }
+  for (let i = 0; i < L; i++) { names.push('l' + i); decl.push(`Array.from({ length: ${9 + i * 20} }, (_, k) => k * ${i + 5})`); }
+  const V = 2 + r(6), vs = Array.from({ length: V }, (_, i) => 'a' + i), use = (n) => { let s = ''; while (n-- > 0) s += `a${r(V)} = a${r(V)} ${['+', '^', '|'][r(3)]} a${r(V)} & 1023; `; return s; };
+  const at = () => ['i', 'i', 'i', '1', '(i & 3)'][r(5)], put = () => `a${r(V)}`, get = (o) => `${put()} += ${o}[${at()}]; `, set = (o) => `${o}[${at()}] = ${put()}; `;
+  const list = (i, last) => ((last ? r(3) > 0 : r(6) === 0) ? set(`l${i}`) : get(`l${i}`)) + use(r(2)), view = (i) => get(`t${i}`) + use(r(3));
+  let body = ''; const all = (last) => { for (let i = 0; i < L; i++) body += list(i, last); };
+  for (let p = 1 + r(2); p > 0; p--) { all(false); const order = Array.from({ length: T }, (_, i) => i); if (r(2)) for (let i = T - 1; i > 0; i--) { const j = r(i + 1); [order[i], order[j]] = [order[j], order[i]]; } for (const i of order) body += view(i); body += use(r(6)); }
+  all(true); for (let k = r(4); k > 0; k--) body += view(r(T));
+  body = `let s = 0, ${vs.map((v, i) => `${v} = ${i}`).join(', ')}; for (let i = 0; i < 8; i++) { ${body} s = s + ${vs.join(' + ')} | 0; ${vs.map((v) => `${v} &= 1023;`).join(' ')} } return [s, ${vs.join()}].join();`;
+  const make = new Function(`return [${decl.join(', ')}]`), cold = make(), want = new Function(...names, `${body} // ${seed}`)(...cold), left = cold.map(String), f = new Function(...names, body);
+  for (let n = 0; n < 110; n++) {
+    const lists = make(), have = f(...lists), changed = names.filter((_, i) => String(lists[i]) !== left[i]);
+    if (have !== want || changed.length > 0) { wrong++; console.log(seed, n, have === want ? 'the same result' : `${have} instead of ${want}`, 'and other contents:', changed.join()); break; }
+  }
+  if (seed % 890 === 0 || stores.indexOf(seed) < 3) console.log(seed, want, left.slice(-1)[0]);
+}
+console.log(stores.length, 'programs that store', wrong, 'wrong');
