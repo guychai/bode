@@ -47,6 +47,8 @@ pub struct Heap {
     retired: Vec<u32> = []
     retired_by: Vec<u8> = []
     retired_at: Epochs = Epochs {}
+    /// The places of dead ones that only caches know (KNOWN_NAMES): these are emptied when there are many, which outdates no machine code.
+    faint: Vec<u32> = []
     /// Closures whose numbers machine code compares before it calls them, and those of them that died: their places are not taken again while there is that code.
     called: Vec<u32> = []
     is_called: Set<u32> = Set.new()
@@ -181,7 +183,7 @@ pub fn Vm.objects_in_use(vm: Vm) -> u64 {
     let next = at.wrapping_add(GROUP)
     let n: u64 = if at == NO_GROUP { 0 } else { next - std.u64.popcount(vm.jit.words[WORDS_OPEN]) }
     for g in next / GROUP..vm.heap.marks.len() { n += std.u64.popcount(vm.heap.marks[g]) }
-    n - std.num.min(n, vm.heap.retired.len() + vm.heap.buried.len() + vm.asleep.holes)
+    n - std.num.min(n, vm.heap.retired.len() + vm.heap.faint.len() + vm.heap.buried.len() + vm.asleep.holes)
 }
 
 // ---------------------------------------------------------------- taking places
@@ -333,12 +335,14 @@ pub fn Vm.heap_stop(mut vm: Vm) needs { Io } {
     if vm.heap.log { let took = vm.gc_clock() - start; vm.heap.stops += took; vm.heap.longest = std.num.max(vm.heap.longest, took) }
 }
 
-/// What caches and machine code know of a watched object: what it says about names that were `asked` for (`Vm.watch_for`),
+/// What is known of a watched object, and by whom: what it says about names that were `asked` for, only by the caches that `Vm.empty_caches` empties (`Vm.watch_lightly`),
 pub const KNOWN_NAMES: u8 = 0
+/// the same, and by machine code or whoever else did not say that it is such a cache (`Vm.watch_for`),
+pub const KNOWN_CODE: u8 = 1
 /// also where its properties are, so that it may get others but not lose any,
-pub const KNOWN_PLACES: u8 = 1
+pub const KNOWN_PLACES: u8 = 2
 /// or also that it has no others.
-pub const KNOWN_ALL: u8 = 2
+pub const KNOWN_ALL: u8 = 3
 
 /// From now on a change of object `o` outdates what caches and machine code know (shape.blood).
 pub fn Vm.watch(mut vm: Vm, o: u32) { vm.watch_as(o, KNOWN_ALL) }
@@ -365,6 +369,13 @@ pub fn Vm.forget_called(mut vm: Vm) {
 
 /// The same for a change of its prototype, or of a property whose name was `asked` for, and what is known in `groups` of realms.
 pub fn Vm.watch_names(mut vm: Vm, o: u32, groups: u8) {
+    vm.watch_lightly(o, groups)
+    if vm.objs[o.to_u64()].known < KNOWN_CODE { vm.objs[o.to_u64()].known = KNOWN_CODE }
+}
+
+/// The same for who notes that in an inline cache or in the table of places, and nowhere else: when `o` is dead, these are emptied before its place is taken again. Nobody
+/// else may use this: what is not emptied there would take the next object in that place for this one.
+pub fn Vm.watch_lightly(mut vm: Vm, o: u32, groups: u8) {
     let had = vm.objs[o.to_u64()].watched
     if had & groups == groups { return }
     vm.objs[o.to_u64()].watched = had | groups
@@ -458,7 +469,9 @@ priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
         let o = vm.heap.watched[k]
         if vm.is_marked(o.to_u64()) { vm.heap.watched[n] = o; n += 1; continue }
         let by = vm.objs[o.to_u64()].watched
+        let faint = vm.objs[o.to_u64()].known < KNOWN_CODE
         vm.free_obj(o.to_u64())
+        if faint { vm.heap.faint.push(o); continue }
         vm.heap.retired.push(o)
         vm.heap.retired_by.push(by)
         main += (by & 1).to_u64()
@@ -473,11 +486,25 @@ priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
         vm.heap.retired_by = Vec.filled(n, 1u8)
     }
     vm.heap.retired_at = vm.epochs
+    // (tests let them go each time, so that their places are taken soon)
+    if vm.heap.faint.len() > (if vm.heap.overwrite { 0u64 } else { RETIRED_MOST }) {
+        vm.empty_caches()
+        vm.heap.faint.clear()
+    }
+    for o in vm.heap.faint { vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32() }
     for o in vm.heap.buried {
         if !(vm.objs[o.to_u64()].kind is .Free) { vm.free_obj(o.to_u64()) }
         vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32()
     }
     for o in vm.heap.retired { vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32() }
+}
+
+/// Forgets all that was noted about objects that are only watched lightly. Programs that make objects from objects that are new each time (`Object.create(new Schema())`) leave
+/// tens of thousands of dead prototypes behind, which were met by caches, and as good as never by machine code.
+@inline(never)
+priv fn Vm.empty_caches(mut vm: Vm) {
+    for i in 0..vm.ics.len() { vm.ics[i] = EMPTY_IC }
+    if vm.jit.places.len() > 0 { vm.jit_clear_places() }
 }
 
 /// Before marking.
@@ -849,6 +876,7 @@ priv const NOBODY: u32 = 0x7FFFFFF0
 @inline(never)
 priv fn Vm.overwrite_dead(mut vm: Vm) needs { Io } {
     let gone = vm.heap.retired.clone()
+    for o in vm.heap.faint { gone.push(o) }
     for o in vm.heap.buried { gone.push(o) }
     for o in gone {
         vm.objs[o.to_u64()].vals = [Cell.of(.Obj(NOBODY)), Cell.of(.Obj(NOBODY)), Cell.of(.Obj(NOBODY))]

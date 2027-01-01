@@ -101,7 +101,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
 - **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
   fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
-  took 2 to 13 % longer on two processors of AMD (on two others not), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
@@ -458,6 +458,23 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 - **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until all groups of realms that watched it have a new epoch, so what caches and
   machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
   large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
+- **Who may still hold the number of a dead watched object, and how each is told** before its place is taken again:
+
+  | Holder | Knows it by | Is told by |
+  |---|---|---|
+  | Pieces of machine code, of any context, and the functions that are parts of them | a number or a shape in the code, in facts of ways and exits | the epoch of its group, which the code compares (`Jc.need_epoch`); whoever translates watches with `watch`, `watch_for`, `watch_places` or `watch_names` |
+  | The table of places (`vm.jit.places`), one for all contexts | shape of the receiver, number of the holder | the epoch in each entry, and `Vm.empty_caches` |
+  | Inline caches (`vm.ics`), one for all contexts | the same | the epoch in each entry, and `Vm.empty_caches` |
+  | What natives and the engine found out about a chain (`raw_kinds`, `chain_index_free`, `promise_as_made`, the words that machine code compares for them) | number of the first prototype | the epoch beside it |
+  | Lists of names for `for…in` and for copies of objects (`key_lists.blood`) | shape, number of the first prototype | the epoch beside it; the quick ones are emptied before each collection |
+  | Closures that machine code calls by number (`note_called`) | their number | nothing: their places wait until that code is gone (`buried`) |
+  | Frames, also those that are not made yet, and generators | the object itself | nothing: it lives |
+
+  The epoch throws away machine code, which is right for the first line only. So an object has in `known` whether anybody but the two tables in the middle has asked (`KNOWN_CODE`). If not, its place waits in
+  `vm.heap.faint`, and when more than 8192 do, `Vm.empty_caches` empties both tables, and no code is lost. Libraries make an object from a new one each time (`Object.create(new Schema())`, as vnopts does for each option):
+  when that counted like the rest, prettier's test suite threw away all its machine code every few seconds, and took 1.9 times the time of Node. **Not to say anything is safe:** every `watch…` counts as machine code, and only who
+  writes to nothing but these two tables may use `watch_lightly` or `locate_lightly`. Whoever adds a third table has to empty it there. With `BODE_GC=dead,N` the places go back at every collection;
+  `tests/smoke/dead_prototypes.js` takes them again at once.
 - **What one realm changes is nothing to the others** (`epochs.blood`). `vm.epoch` is the number of the realm at work, and `switch_realm` exchanges it like the global object. Realms are in
   eight groups, the program's own alone in the first; no two groups ever have the same number, so whatever is noted with a number was noted by code of that group. `Obj.watched` has a bit for each
   group whose code asked, and a change of the object is a new number for those only. So who watches an object must do so while the realm of its code is at work, and who
