@@ -1,7 +1,7 @@
 // Finds what leaves machine code each time and never gets better code: such a fault gives right values and only takes time, so that no other test sees it.
 //   node tools/exittest.mjs [--bin PATH] [--list] [TEXT...]
 // Small functions run many times with BODE_JIT=log, which counts how often each place is left and tells when a function is given up. tests/exits/stays.txt has those that are left in at least one of ten
-// rounds, each under its reason. One that is not in there is a failure, and so is one in there that is gone.
+// rounds or outdate all machine code of the program again and again, each under its reason. One that is not in there is a failure, and so is one in there that is gone.
 // --list prints them as they stand in that file, with TEXT only for the functions whose name contains it.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -13,6 +13,8 @@ let bin = resolve(root, 'bode'), list = false;
 while (args.length) { const a = args.shift(); if (a === '--bin') bin = resolve(args.shift()); else if (a === '--list') list = true; else texts.push(a); }
 
 const ROUNDS = 30000;
+/** So often a function may outdate all machine code of the program. */
+const CHANGES = 10;
 // (the table of places grows while this one runs, and each entry is missed once before: in the usual rounds that alone is half of what is allowed. 600 prototypes with 8 names
 // are more than the 4,096 entries that it starts with, so fewer would not test that it grows)
 const LONGER = { 'names of 600 prototypes': 10 * ROUNDS };
@@ -153,6 +155,9 @@ const OTHERS = {
   // small library functions, and what they are called with
   'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
   'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
+  // (objects that others inherit from are filled by number after that, as protobufjs does for each enumeration, now and then the same one)
+  'Object.create(new object that is filled)': 'let s = 0; function a(i) { const up = {}, o = Object.create(up); up[i & 7] = i; up.x = 1; s += o.x; }',
+  'Object.create(object that is filled)': 'let s = 0; const up = { x: 1 }; function a(i) { const o = Object.create(up); if (i % 1000 === 999) up[i] = i; o.y = 1; s += o.x; }',
   'Object.create(others)': 'let s = 0; const P = Array.from({ length: 20 }, (_, x) => ({ x })); function a(i) { s += Object.create(P[i % 20]).x; }',
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
   'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
@@ -203,6 +208,8 @@ const one = (name) => new Promise((done) => {
     // (which built-in function was called is told by a number that means nothing)
     const places = [...log.matchAll(/^ {2}(\d+) (step|type|cold|range|shape|slow|root|hole) (.*) in .*#\d+ at \d+$/gm)].filter((m) => Number(m[1]) >= rounds / 10);
     if (/^jit: could not/m.test(log)) places.unshift(['', '', 'given', 'up']);
+    // (what each of them makes and changes is its own, so that nothing may be thrown away for it again and again)
+    if (Number(/^jit: .* (\d+) changes/m.exec(log)?.[1] ?? 0) >= CHANGES) places.unshift(['', '', 'outdates', 'all code']);
     out.set(name, [...new Set(places.map((m) => `${name}: ${m[2]} ${m[3].replace(/^Call of \d+$/, 'Call of a built-in').replace(/^Call to .*/, 'Call')}`))]);
     done();
   });
