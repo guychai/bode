@@ -2144,7 +2144,7 @@ either. Of most functions there is only ever one closure (`FuncProto.closures`, 
 compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
 functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
 door; a function without code has a door that leads to the interpreter. A door belongs to one realm, as code does: contexts that ran the same script share its functions, and a caller of one context must
-not get into code of another one, which has that one's prototypes in it.
+not get into code of another one, which has that one's prototypes in it. So each realm has doors of its own.
 The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
 
 The interpreter honours `Frame.ret`
@@ -2292,6 +2292,15 @@ list of the arguments that is made in place, and without one a call of what it s
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
 `tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
+Contexts that ran the same script share its functions, and machine code has objects of one realm in it: each realm has code of its own for them (`JitState.realms`, a `RealmCode` each). Machine
+code finds the table of functions through the Vm at each call, so the one of the realm at work is in `JitState.table`, and `jit_switch` puts another one there when another realm goes to work. That
+is all it does, since programs call back and forth between contexts: `fun_of`, `doors` and `warmth` stay where they are. What was learned about a function (`grown`, `mended` and others) holds for all
+realms, and `funs`, exits and ways are lists that all share, so that a collection, a dropped prototype or a changed shape has one place to look at. Only the tables are apart: `jit_outdate`
+(a debugger, a profile, a time limit, code that got too much) empties that of the realm at work and lets go of all others, `jit_forget_protos` takes functions that are gone out of all, and `jit_forget_realm` gives that of a context
+back, whose code counts as dead from then on. All contexts share one area for code; when it is full, all is dropped, as ever. Images, snapshots and copies of workers begin without any table, so whoever
+reads one sets `vm.realm` without `jit_switch`. A context has no table before it has run some 300 calls (`warmth`), as most never do; the pages of a table that nobody writes to take no memory.
+Test runners that make a context for each file of tests, as jest does, run the same modules in all. `tools/bench/contexts.mjs` measures one context after the other, contexts that take turns, many
+that stay, and what a call into another one costs.
 
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and where to go on (`WORDS_AFTER`), and tell the rest in the number of the
 exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, back into machine code, next native, with nothing between them that one of them does not need. The table of exits is not asked,
