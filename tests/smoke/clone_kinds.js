@@ -73,4 +73,9 @@ lc[1].resize(8); console.log(lc[0].length, lc[1].maxByteLength, structuredClone(
 for (const bytes of ['ff0f5201612201', 'ff0f522201285f00', 'ff0f5222016103', 'ff0f52220161c000', 'ff0f5a11', 'ff0f5a01', 'ff0f5a06010203', 'ff0f72724d2e', 'ff0f726d2201612e', 'ff0f72732201612e', 'ff0f722e', 'ff0f7363040061006200', 'ff0f6103490249024002' + '03', 'ff0f6103490249024001' + '03', 'ff0f6103490a490240010' + '3', 'ff0f61ffffffff0f4000ffffffff0f', 'ff0f41032d49022d240003']) {
   console.log(bytes, attempt(() => show(v8.deserialize(Buffer.from(bytes, 'hex')))));
 }
+// next to something that only the library can write
+for (const x of [/a.b/s, /x/dimuy, at(new TypeError('t', { cause: /s/gs })), [1, , Object('s')], 1n << 99n]) {
+  const { port1: a, port2: b } = new MessageChannel(), { v } = structuredClone({ v: x, a }, { transfer: [a] });
+  console.log(show(v), flags(Object(v)), v instanceof RegExp && (v.exec('a\nb'), RegExp.lastMatch)); b.close();
+}
 port1.close();
