@@ -99,3 +99,8 @@ for (const way of [(f, d) => Object.defineProperty(f, 'prototype', d), (f, d) =>
         }
     }
 }
+// the same where the function has properties of its own
+for (const close of [Object.seal, Object.freeze, Object.preventExtensions]) for (const more of [{}, { k1: 1, k5: 2 }, { get g() { return 1; } }, { 4: 4, [Symbol.for('s')]: 1 }]) {
+    let line = ''; for (let i = 0; i < 60; i++) { const f = Object.defineProperties(function named(x) { }, Object.getOwnPropertyDescriptors(more)); close(f); const d = Object.getOwnPropertyDescriptor(f, 'prototype'); line = [Object.isSealed(f), Object.isExtensible(f), d.writable, d.configurable, d.value.constructor === f, Reflect.ownKeys(f).map(String)].join(); }
+    console.log(line);
+}
