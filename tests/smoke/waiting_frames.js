@@ -10,6 +10,11 @@ const note = (o) => { refs.push(new WeakRef(o)); return o; };
 const gate = () => new Promise((done) => { open.push(done); });
 const make = (i) => ({ i, big: [i, i + 1] });
 const use = (o) => o.i + o.big.length;
+// small enough to become a part of who calls it: with a variable of its own that it empties, with one that it leaves, and with one of the caller's
+const inner = (i) => { let x = note(make(i)); const n = use(x); x = null; return n; };
+const leaves = (i) => { const x = note(make(i)); const y = x.big; return use(x) + y.length - 2; };
+const takes = (x, y) => { const n = use(x); x = y; return n; };
+const plain = (i) => { let k = i; k = k + 1; return k - 1; };
 
 const waits = {
   async 'set to null'(i) { let x = note(make(i)); const n = use(x); x = null; await gate(); return n; },
@@ -22,13 +27,28 @@ const waits = {
   async 'with a type that changes'(i) { let x = note(make(i)); let n = use(x); x = null; n += (i % 3 === 0 ? 1 : i % 3 === 1 ? 'a' : 1.5).toString().length; await gate(); return n; },
   async 'after try'(i) { let x = note(make(i)); let n = 0; try { n = use(x); } finally { n++; } x = null; await gate(); return n; },
   async 'after a call that takes time'(i) { let x = note(make(i)); const n = use(x); x = null; [3, 1, 2].sort((a, b) => a - b); await gate(); return n; },
+  async 'variable of a small function'(i) { const n = inner(i); await gate(); return n; },
+  async 'left in a small function'(i) { const n = leaves(i); await gate(); return n; },
+  async 'handed to a small function'(i) { let x = note(make(i)); const n = takes(x, i); x = null; await gate(); return n; },
+  async 'then a small function'(i) { let x = note(make(i)); let n = use(x); x = null; n += plain(i) - i; await gate(); return n; },
+  async 'operands'(i) { const n = Math.max(use(note(make(i))), use(note(make(i))), 1); await gate(); return n; },
+  async 'operands that stay'(i) { let x = note(make(i)); const n = use(x); const all = [n, (x = null, 0), await gate()]; return all[0]; },
+  async 'after a throw'(i) { let x = note(make(i)); let n = 0; try { n = use(x); if (i % 2) throw 1; } catch { n += 2; } x = null; await gate(); return n; },
+  async 'after one that was refused'(i) { let x = note(make(i)); let n = use(x); try { await Promise.reject(1); } catch (e) { n += e; } x = null; await gate(); return n; },
 };
 
 // the same with `yield`: what waits is the generator
 const yields = {
   *'yield'(i) { let x = note(make(i)); const n = use(x); x = null; yield n; yield n + 1; return n; },
   *'yield in a loop'(i) { for (let k = 0; k < 3; k++) { let x = note(make(i)); const n = use(x); x = 0; yield n; } },
+  *'yield of a small function'(i) { const n = inner(i) + leaves(i); yield n; yield n; },
   *'yield*'(i) { let x = note(make(i)); const n = use(x); x = null; yield* [n, n]; },
+};
+// left at the first `yield` by `return` and by `throw`, and waiting at another one then
+const left = {
+  *'left by return'(i) { let x = note(make(i)); const n = use(x); try { yield 0; } finally { x = null; yield n; } },
+  *'left by throw'(i) { let x = note(make(i)); let n = use(x); try { yield 0; } catch (e) { n += e; } x = null; yield n; yield n; },
+  *'over by return'(i) { const x = note(make(i)); yield use(x); yield use(x); },
 };
 const asyncs = {
   async *'yield of an async generator'(i) { let x = note(make(i)); const n = use(x); x = null; yield n; yield n; },
@@ -60,6 +80,29 @@ const ROUNDS = 400;
     const kept = alive();
     for (const g of all) for (const v of g) sum += v;
     say(name, kept, sum);
+  }
+  for (const [name, f] of Object.entries(left)) {
+    const all = [];
+    refs = [];
+    let sum = 0;
+    for (let i = 0; i < ROUNDS; i++) { const g = f(i); g.next(); sum += (name === 'left by throw' ? g.throw(1) : g.return(7)).value; all.push(g); }
+    await collect();
+    const kept = alive();
+    for (const g of all) for (const v of g) sum += v;
+    say(name, kept, sum);
+  }
+  // `for await` waits for what comes next while its variables are empty
+  {
+    const all = [];
+    refs = [];
+    const from = async function* (i) { yield i; await gate(); yield 1; };
+    const loop = async (i) => { let n = 0, x = note(make(i)); for await (const v of from(i)) { n += v; if (x) n += use(x); x = null; } return n; };
+    for (let i = 0; i < ROUNDS; i++) { all.push(loop(i)); if (i % 8 === 0) await null; }
+    await collect();
+    const kept = alive();
+    for (const go of open) go();
+    open = [];
+    say('for await', kept, (await Promise.all(all)).reduce((a, b) => a + b, 0));
   }
   for (const [name, f] of Object.entries(asyncs)) {
     const all = [], first = [];
