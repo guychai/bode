@@ -56,7 +56,7 @@ class Random {
 }
 
 const NUMBERS = ['0', '-0', '1', '-1', '2', '3', '7', '10', '31', '32', '33', '100', '255', '256', '1000', '65535', '65536', '0.5', '-0.5', '1.5', '-2.5', '0.1', '1e10', '-1e10',
-  '2147483647', '2147483648', '-2147483648', '-2147483649', '4294967295', '4294967296', '9007199254740991', '9007199254740992', '-9007199254740991', '1e300', '-1e300', '5e-324', '1e21',
+  '2147483647', '2147483648', '-2147483648', '738197904', '-2147483649', '4294967295', '4294967296', '9007199254740991', '9007199254740992', '-9007199254740991', '1e300', '-1e300', '5e-324', '1e21',
   'NaN', 'Infinity', '-Infinity', '1073741824', '1073741823', '-1073741824', '46341', '9223372036854775807', '18446744073709551616'];
 const SMALL = ['0', '1', '2', '3', '4', '5', '7', '8', '-1'];
 const OTHERS = ['undefined', 'null', 'true', 'false', '""', '"a"', '"12"', '"x1y"', '[]', '[3]', '{}', '{ valueOf() { return 5; } }', '3n'];
@@ -1017,15 +1017,15 @@ ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally 
     const odd = r.of(['', '', `if (j === ${r.of([20, 45])}) w = new ${kind()}(n);`, `if (j === 30) w = new (class Mine extends K {})(w);`, `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }));`, 'if (j === 33) w.buffer.transfer();', 'if (j === 33) w.constructor = { [Symbol.species]: K };', 'if (j === 33) w = Buffer.from(new ArrayBuffer(40), 8, 8).fill("abcdefgh");', 'if (j === 33) w.x = 1;', `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }), 8, 1); if (j === 40) w.buffer.resize(4);`]);
     return `${pad}if (views++ < 25) { const K = ${k}, n = ${n}; let w = new K(n), sum = 0; for (let i = 0; i < n; i++) w[i] = K.name[0] === "B" ? BigInt(i * 77 - 9) : i * 77 - 9.5; for (let j = 0; j < ${r.of([10, 60, 150])}; j++) { ${odd} tame(w); let t = "", e = 0; try { const m = ${make()}; e = m.byteLength; t = m.constructor.name + m.length + "," + (m.buffer.byteLength > 60000 ? "pooled" : m.byteOffset) + "," + m.buffer.byteLength + (m.buffer === w.buffer); if (m.length > 0) { t += m[0] + "," + m[m.length - 1] + m.length; m[0] = tame(m)[m.length >> 1]; t += w[0]; } } catch (err) { t = err.message; } for (let i = 0; i < t.length; i++) sum = (Math.imul(sum, 31) + t.charCodeAt(i) + e) | 0; if (${r.of(['j < 3', 'j === 59', 'false'])}) log(t); } log(sum); c += sum & 1; }\n`;
   }
-  /** More typed arrays and lists in one loop than there are registers and places for, in an order that comes again, with numbers between them that want registers too. */
+  /** More typed arrays and lists in one loop than there are registers and places for, in an order that comes again, with numbers between them that want registers too; what they hold at the end counts as well. */
   manyPlaces(d, pad) {
     const r = this.r, T = 6 + r.int(5), L = 1 + r.int(4), V = 2 + r.int(6), v = () => `a${r.int(V)}`, at = () => r.of(['i', 'i', 'i', '1', 'i & 3', '7 - i']);
     const use = (n) => Array.from({ length: n }, () => `${v()} = ${v()} ${r.of(['+', '^', '|'])} ${v()} & 1023; `).join(''), order = Array.from({ length: T }, (_, i) => i);
     for (let i = T - 1; i > 0; i--) { const j = r.int(i + 1); [order[i], order[j]] = [order[j], order[i]]; }
-    const one = (o) => r.chance(0.12) ? `${o}[${at()}] = ${v()}; ` : `${v()} += ${o}[${at()}]; `, lists = () => Array.from({ length: L }, (_, i) => one(`l[${i}]`) + use(r.int(2))).join(''), views = () => order.map((i) => one(`t[${i}]`) + use(r.int(3))).join('');
+    const one = (o) => r.chance(o[0] === 'l' ? 0.3 : 0.08) ? `${o}[${at()}] = ${v()}; ` : `${v()} += ${o}[${at()}]; `, lists = () => Array.from({ length: L }, (_, i) => one(`l[${i}]`) + use(r.int(2))).join(''), views = () => order.map((i) => one(`t[${i}]`) + use(r.int(3))).join('');
     const name = (s) => s.replace(/\b([lt])\[(\d+)\]\[/g, '$1$2['), body = name(lists() + views() + use(r.int(6)) + (r.chance(0.5) ? views() : '') + lists() + (r.chance(0.5) ? `${v()} += l0[i + 20] === undefined ? 1 : 5; ` : ''));
     const names = [...order.map((_, i) => `t${i}`), ...Array.from({ length: L }, (_, i) => `l${i}`)].join(', '), vs = Array.from({ length: V }, (_, i) => `a${i}`);
-    return `${pad}if (views++ < 25) { const go = (${names}) => { let ${vs.map((x, i) => `${x} = ${i}`).join(', ')}; for (let i = 0; i < 8; i++) { ${body}${vs.map((x) => `${x} &= 1023;`).join(' ')} } return ${vs.join(' * 3 + ')}; }; const of = [${order.map((_, i) => `new ${r.of(['Uint8Array', 'Int32Array', 'Uint16Array', 'Int8Array', 'Float64Array'])}(${20 + i}).fill(${i * 7 + 1})`).join(', ')}, ${Array.from({ length: L }, (_, i) => `Array.from({ length: ${9 + i} }, (_, k) => k * ${i + 5})`).join(', ')}]; let sum = 0; for (let j = 0; j < 150; j++) sum = (sum * 31 + go(...of)) | 0; log(sum, of.map((o) => o.join()).join("|").length); c += sum & 1; }\n`;
+    return `${pad}if (views++ < 25) { const go = (${names}) => { let ${vs.map((x, i) => `${x} = ${i}`).join(', ')}; for (let i = 0; i < 8; i++) { ${body}${vs.map((x) => `${x} &= 1023;`).join(' ')} } return ${vs.join(' * 3 + ')}; }; const of = [${order.map((_, i) => `new ${r.of(['Uint8Array', 'Int32Array', 'Uint16Array', 'Int8Array', 'Float64Array'])}(${20 + i}).fill(${i * 7 + 1})`).join(', ')}, ${Array.from({ length: L }, (_, i) => `Array.from({ length: ${9 + i} }, (_, k) => k * ${i + 5})`).join(', ')}]; let sum = 0; for (let j = 0; j < 150; j++) sum = (sum * 31 + go(...of)) | 0; log(sum, of.map((o) => o.join()).join("|")); c += sum & 1; }\n`;
   }
   hashing(d, pad) {
     const r = this.r, n = r.of([6, 12, 20, 26]), v = () => `h${r.int(n)}`, view = () => r.of(['p', 'p', 'q', 'q', 'w', 'WORDS[2]']);
@@ -1043,7 +1043,8 @@ ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally 
     const more = r.chance(0.3) ? Array.from({ length: r.of([70, 90, 120]) }, (_, i) => `m${i}`) : [];
     // (half of the time a function of its own: which variables are read later is only known of the first 63 of a function)
     const [head, tail] = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
-    return `${pad}${head} let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1'])}`).join()}${more.map((m, i) => `, ${m} = c + ${i}`).join('')}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()});${more.length ? ` log(${more.join()});` : ''} log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); ${tail}\n`;
+    // (what begins with 0x2C looks like the number of a shape: BODE_JIT=check once took it for one)
+    return `${pad}${head} let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1', `0x2C000000 + ${r.int(900)}`])}`).join()}${more.map((m, i) => `, ${m} = c + ${i}`).join('')}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()});${more.length ? ` log(${more.join()});` : ''} log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); ${tail}\n`;
   }
   /** Functions that return small objects which are taken apart at once, and objects that never leave the function: what goes wrong on the way, and what else sees them. */
   pairs(d, pad) {
