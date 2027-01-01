@@ -2052,8 +2052,7 @@ moment, and checked. Where paths meet, `goto` takes a version whose expectations
 limit; the last one expects nothing. Paths that begin after a step of the interpreter in the middle of an instruction's fast way (`other_way`) meet at the next
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
-begin like that (`LATE_VERSIONS`). One that comes after all of these and fits none gets two more (`LATEST_VERSIONS`): for what it knows, mostly next to nothing, and for what its first round finds out.
-Until January 2027 it went round in the version that expects nothing, and from there with nothing known into the loops after it: a copy of `sort` stayed there for lists that are partly in order.
+begin like that (`LATE_VERSIONS`).
 
 *What is not compared there must depend on the place in the code alone.* `fit` compares slots, facts and how many handlers are open, and `conform` brings them into the form that the version
 expects. Nobody asks about anything else, so it has to be the same on all paths to an instruction: how many scopes the function has made, where the slots of its callers are, and since 0.0.3
