@@ -80,6 +80,8 @@ function sandbox({ exe, tree, keep, network, env = {}, out, copies }) {
   if (exe !== NODE && process.env.BODE_DEV_LIB) { a.push('--ro-bind', process.env.BODE_DEV_LIB, '/lib-of-bode'); env = { ...env, BODE_DEV_LIB: '/lib-of-bode' }; }
   const all = { PATH: `${work}/node_modules/.bin:/opt/node/bin:/usr/bin:/bin`, HOME: '/home/test', USER: 'test', LANG: 'C.UTF-8', TZ: 'UTC', CI: '1', NO_COLOR: '1', SHELL: '/bin/sh',
     npm_config_nodedir: '/opt/node', npm_config_update_notifier: 'false', ...env };
+  if (out) for (const k of ['BODE_SWITCHES', 'BODE_JIT', 'BODE_HEAP', 'BODE_GC']) if (process.env[k]) all[k] = process.env[k];
+  if (out && process.env.SUITE_OPTIONS) all.NODE_OPTIONS = `${all.NODE_OPTIONS ?? ''} ${process.env.SUITE_OPTIONS}`;
   for (const [k, v] of Object.entries(all)) a.push('--setenv', k, String(v));
   a.push('--chdir', work);
   return a;
