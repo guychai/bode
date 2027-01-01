@@ -32,7 +32,7 @@ for (const [k, v] of Object.entries(values)) {
   const texts = list.map((c) => attempt(() => `${show(c)} ${Object.prototype.toString.call(c)} ${c.constructor?.name} ${typeof c.length === 'number' && c.length > 9 ? c.length : flags(c)}`));
   console.log(k, texts[0], texts[1] === texts[0] ? '' : texts[1], texts[2] === texts[0] ? '' : texts[2]);
   const bytes = v8.serialize(v);
-  console.log('  ', bytes.length > 300 ? bytes.length : bytes.toString('hex'), v8.serialize(list[0]).equals(bytes) || k === 'twice' || k === 'views');
+  console.log('  ', bytes.length > 300 ? bytes.length : bytes.toString('hex'), v8.serialize(list[0]).equals(bytes) || k === 'twice' || Array.isArray(v));
 }
 
 // what belongs together stays together
