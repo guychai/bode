@@ -2,9 +2,16 @@
 // Hot code relies on what prototypes say about an index. Whoever changes that, in whatever way and from wherever, has to tell it: each change is looked for right after it, in code that is hot by then.
 const vm = require('vm'), out = [], say = (...a) => out.push(a.join(' '));
 const ctx = vm.createContext({ });
+// first of all, as code stops to rely on the absence of indexes once prototypes got some a few times
+for (const [state, change] of [['absent', (t) => { t[3] = 'new'; }], ['gap', (t) => { Object.defineProperty(t, 3, { get() { return 'got'; } }); }]]) {
+  const t = { base: 1 }; if (state === 'gap') { t[1] = 'one'; t[2] = 'two'; t[5] = 'five'; }
+  const x = { o: Object.setPrototypeOf((function () { return arguments; })(7, 8), t) }, f = new Function('x', 'let r; for (let i = 2; i < 4; i++) r = x.o[i]; return String(r);');
+  let was; for (let i = 0; i < 5000; i++) was = f(x);
+  change(t); say('first', state, was, f(x), f(x));
+}
 const makers = {
   empty: (t) => Object.create(t), named: (t) => { const o = Object.create(t); o.a = 1; return o; }, array: (t) => Object.setPrototypeOf([0, 1], t), list: (t) => { const o = Object.create(t); for (let i = 0; i < 40; i++) o[i + 50] = i; return o; },
-  deep: (t) => Object.create(Object.create(t, { own: { value: 1 } })), func: (t) => Object.setPrototypeOf(() => 1, t),
+  deep: (t) => Object.create(Object.create(t, { own: { value: 1 } })), func: (t) => Object.setPrototypeOf(() => 1, t), args: (t) => Object.setPrototypeOf((function () { return arguments; })(7, 8), t), over: (t) => Object.create(Object.setPrototypeOf((function () { return arguments; })(), t)),
 };
 // (each way has functions of its own, as one that saw all kinds of objects would rely on less)
 const hot = () => ({
@@ -48,10 +55,11 @@ const alone = {
   put: 'const o = x.make(x.t); try { o[3] = "own"; } catch { return "!"; } return o[3] + Object.hasOwn(o, 3);', fill: 'const o = x.make(x.t); let r = ""; for (let i = 0; i < 5; i++) { try { o[i] = i; r += o[i]; } catch { r += "!"; } } return r;',
   own: 'return String(Object.hasOwn(x.o, 3)) + x.o.base;', array: 'const l = [0, 1]; if (x.list) Object.setPrototypeOf(l, x.t); return String(l[3]);',
 };
-for (const maker of ['empty', 'named', 'deep', 'list']) for (const [state, ways] of Object.entries(changesFrom)) for (const [reader, body] of Object.entries(alone)) {
+changesFrom.gap = changesFrom.absent;
+for (const maker of ['empty', 'named', 'deep', 'list', 'args', 'over']) for (const [state, ways] of Object.entries(changesFrom)) for (const [reader, body] of Object.entries(alone)) {
   const row = [];
   for (const [w, change] of Object.entries(ways)) {
-    const t = { base: 1 }; if (state === 'there') { t[1] = 'one'; t[2] = 'two'; t[3] = 'three'; t[5] = 'five'; }
+    const t = { base: 1 }; if (state !== 'absent') { t[1] = 'one'; t[2] = 'two'; if (state === 'there') t[3] = 'three'; t[5] = 'five'; }
     const make = makers[maker], x = { o: make(t), t, make, list: true }, f = new Function('x', '"use strict"; ' + body);
     let was; for (let i = 0; i < 150; i++) was = f(x);
     change(t); const now = f(x); let same = true; for (let i = 0; i < 20; i++) if (f(x) !== now) same = false;
