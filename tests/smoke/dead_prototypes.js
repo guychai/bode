@@ -70,26 +70,31 @@ rounds(94, 110, 200, true, (r) => r % 6);
 {
   const COPIES = 512;
   const text = `({
-    first: [(n) => ({ a: n, b: -n }), (n) => ({ b: -n, a: n }), (n) => ({ c: -5, a: n }), (n) => ({ get a() { return n; }, c: -6 })],
+    first: [(n) => ({ a: n, b: -n }), (n) => ({ b: -n, a: n }), (n) => ({ c: -5, a: n }), (n) => ({ get a() { return n; }, c: -6 }),
+      // An assignment to c adds it to the object, or calls a setter, or does nothing. (Each makes as many objects as the others, or places would not match.)
+      (n) => ({ a: n, set d(v) { this.took = v; }, get d() { return this.took * 2; } }), (n) => ({ a: n, set c(v) { this.took = v; }, get c() { return this.took * 2; } }),
+      (n) => { const p = { a: n, set d(v) { this.took = v; }, get d() { return this.took * 2; } }; Object.defineProperty(p, 'c', { value: -7 }); return p; }],
     readers: Array.from({ length: ${COPIES} }, (_, i) => Function('o', 'return o.a /* ' + i + ' */')),
     lacks: Array.from({ length: ${COPIES} }, (_, i) => Function('o', 'return o.b /* ' + i + ' */')),
     puts: Array.from({ length: ${COPIES} }, (_, i) => Function('o', 'o.c = 1; return o.c /* ' + i + ' */')),
   })`;
   const users = [vm.runInThisContext(text), vm.runInNewContext(text)];
-  const wants = [(n) => -n, (n) => -n, () => undefined, () => undefined];
-  const round = (r, many, user) => {
-    const kind = (r >> 1) % 4, make = users[0].first[kind], want = wants[kind];
+  const wants = [(n) => -n, (n) => -n, () => undefined, () => undefined, () => undefined, () => undefined, () => undefined], given = [1, 1, 1, 1, 1, 2, -7];
+  const round = (r, many, user, from, kinds) => {
+    const kind = from + (r >> 1) % kinds, make = users[0].first[kind], want = wants[kind];
     for (let i = 0; i < many; i++) {
       const o = Object.create(make(i)), k = i % COPIES;
       expect(user.readers[k](o), i, 'a', r);
       expect(user.lacks[k](o), want(i), 'b', r);
-      expect(user.puts[k](o), 1, 'c', r);
+      expect(user.puts[k](o), given[kind], 'c', r);
     }
     gc();
   };
   for (const user of users) {
-    for (let r = 0; r < 40; r++) round(r, COPIES, user);
-    for (let r = 0; r < 12; r++) round(r, 9000, user);
+    for (const [from, kinds] of [[0, 4], [4, 3]]) {
+      for (let r = 0; r < 10 * kinds; r++) round(r, COPIES, user, from, kinds);
+      for (let r = 0; r < 3 * kinds; r++) round(r, 9000, user, from, kinds);
+    }
   }
 }
 
