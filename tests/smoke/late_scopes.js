@@ -73,6 +73,35 @@ Object.assign(all, {
 });
 // (sloppy, as this file is: functions in blocks are variables of the function around as well)
 all['a function in a block'] = () => { const r = [typeof g]; { r.push(g()); function g() { return 1; } } r.push((() => g())()); return r; };
+// What runs first decides, not what comes first in the text.
+Object.assign(all, {
+  'switch, default before a condition that makes it': (n) => { let a = 1, f; switch (n) { default: a = 2; break; case (n > 0 ? (f = () => a, 99) : 98): a = 3; } return f ? [f(), a] : a; },
+  'switch, case before, falls through': (n) => { let a = 1, f; switch (n) { case 9: a = 7; default: a = 2; break; case (n & 1 ? (f = () => a, 99) : 98): } return f ? [f(), a] : a; },
+  'switch, function of a later case': (n) => { let a = 1; switch (n) { case 0: case 1: a = 2; return [g(), a]; case 2: function g() { return a; } return [g(), a]; } return a; },
+  'strict, function of a later case': (n) => { 'use strict'; let a = 1; switch (n) { case 0: case 1: a = 2; return [g(), a]; case 2: function g() { return a; } return [g(), a]; } return a; },
+  'pattern, write in the target': (n) => { let a = 1, f; const o = {}; [o[a = 2]] = n & 1 ? (f = () => a, [5]) : [6]; return f ? [f(), a] : a; },
+  'pattern, computed key': (n) => { let a = 1, f, q; ({ [a = 'k']: q } = n & 1 ? (f = () => a, { k: 1 }) : { k: 2 }); return f ? [f(), a, q] : [a, q]; },
+  'pattern, default in the target': (n) => { let a = 1, f, q; [q = (a = 4)] = n & 1 ? (f = () => a, []) : []; return f ? [f(), a, q] : [a, q]; },
+  'object pattern, member target': (n) => { let a = 1, f; const o = {}; ({ x: o[a = 3] } = n & 1 ? (f = () => a, { x: 1 }) : { x: 2 }); return f ? [f(), a] : a; },
+  'block function, called before': (n) => { let a = 1; { if (n & 1) { a = 2; return [g(), a]; } function g() { return a; } } return a; },
+  'strict block function': (n) => { 'use strict'; let a = 1; if (n < 4) { a = n; const r = g(); function g() { return a; } return [r, a]; } return a; },
+  'labelled function': (n) => { let a = 1; if (n & 1) { a = 2; l: function g() { return a; } a = 3; return g(); } return a; },
+  'optional call': (n) => { let a = 1, f; const o = n & 1 ? { m(g) { f = g; } } : null; o?.m(() => a); a = 2; return f ? f() : a; },
+  'compound': (n) => { let a = 1, f; a += n & 1 ? (f = () => a, 1) : 5; return f ? [f(), a] : a; },
+  'logical assignment': (n) => { let a = null, f; a ??= n & 1 ? (f = () => a, 1) : 5; return f ? [f(), a] : a; },
+  'generator': (n) => { const g = (function* () { let a = 1, f; f = n & 1 ? () => a : null; a = yield f?.(); return f ? f() : a; })(); g.next(); return g.next(7).value; },
+  'do while': (n) => { let i = 0, f, a = 0; do { if (i === 1) f = () => a; a = i; } while (i++ < n); return f ? f() : a; },
+  'finally, returns': (n) => { let a = 1; const r = (() => { let b = n; try { if (n & 1) return () => b; } finally { b = 8; } })(); return r ? r() : a; },
+  'catch, goes on': (n) => { let a = 1, f; try { if (n & 1) { f = () => a; throw 1; } a = 2; } catch { a = 3; } return f ? [f(), a] : a; },
+  'labelled block': (n) => { let a = 1, f; l: { if (n & 1) break l; a = 2; f = () => a; } return f ? f() : a; },
+  'parameter default writes': (n) => ((a, b = n & 1 ? () => a : 0, c = (a = 9)) => b ? [b(), a] : a)(1),
+  'tagged, call order': (n) => { let a = 1, f; const id = (...x) => x.length; id(a = 2, n & 1 ? (f = () => a) : 0, a = 3); return f ? f() : a; },
+  'object literal order': (n) => { let a = 1, f; const o = { [a = 'z']: n & 1 ? (f = () => a) : 0, y: a = 'w' }; return f ? f() : a; },
+  'for, head writes': (n) => { let f; for (let i = 0, a = (n & 1 ? (f = () => i, 1) : 2); i < 3; i++); return f ? f() : 'x'; },
+  'assignment to a member, target last': (n) => { let a = 1, f; const o = {}; o[a = 2] = n & 1 ? (f = () => a) : 0; return f ? f() : a; },
+  'comma, class beside': (n) => { let a = n; if (n & 1) { class C { static { a = 50; } } return (() => a)(); } return a; },
+  'for of, pattern target': (n) => { let a = 1, f; const o = {}; for ([o[a = 2]] of n & 1 ? (f = () => a, [[1]]) : [[1]]); return f ? f() : a; },
+});
 for (const name in all) { const f = all[name]; for (let i = 0; i < 400; i++) { if (i < 8 || i === 399) say(name, () => f(i)); else try { f(i); out.length = Math.min(out.length, 1e5); } catch {} } }
 console.log([...new Set(out)].join('\n'));
 (async () => {
