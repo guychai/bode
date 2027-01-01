@@ -15,6 +15,8 @@
 // processor time of a request (the least of the rounds, of the process with all its threads) and the requests in a second (the most); and requests at fixed moments, over 64 connections, for the time to an
 // answer (all rounds together). That counts from the moment when a request was due, so that a server that stands still does not hide what waits. Memory is what is the process's own (see memory.mjs), the
 // most of it and after --idle seconds without requests. Before all that the answers are compared with those of the last binary.
+// Each round begins with another binary. Even so a difference in memory counts only beside that of two copies of one binary in the same list: in a fixed order the first one
+// needed 5 to 9 % more than an equal one behind it.
 //
 // The packages are installed into third_party/apps (not committed), without their install scripts.
 import { spawn, spawnSync } from 'node:child_process';
@@ -28,6 +30,8 @@ import { copies } from './copies.mjs';
 import { COLUMNS, layers } from './layers.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '../..'), FROM = path.join(ROOT, 'tools/bench/apps'), DIR = path.join(ROOT, 'third_party/apps');
+/** The same list, beginning with number `r`. */
+const inTurn = (list, r) => list.map((_, i) => list[(i + r) % list.length]);
 const names = [], bins = [], o = { seconds: 2, rounds: 4, starts: 5, idle: 10, share: 0.5, profile: 0, layers: 0 };
 let each = false;
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
@@ -230,7 +234,7 @@ for (const name of Object.keys(APPS).filter((n) => names.length === 0 || names.i
     continue;
   }
   const starts = bins.map(() => []);
-  for (let k = 0; k <= o.starts; k++) for (const [b, bin] of bins.entries()) {
+  for (let k = 0; k <= o.starts; k++) for (const [b, bin] of inTurn([...bins.entries()], k)) {
     const s = await start(bin, name);
     await enter(s, 1);
     await s.users[0].do(0);
@@ -246,12 +250,12 @@ for (const name of Object.keys(APPS).filter((n) => names.length === 0 || names.i
     for (const [b, l] of answers.entries()) l.forEach((text, i) => { if (text !== answers.at(-1)[i]) { wrong++; console.log(`${name}: ${bins[b]} answers request ${app.same[i]} otherwise:\n${text.slice(0, 600)}\nand not\n${answers.at(-1)[i].slice(0, 600)}`); } });
   }
   for (const s of servers) { await rush(s, o.seconds * 2); s.cpu = Infinity; s.rate = 0; s.times = []; }
-  for (let r = 0; r < o.rounds; r++) for (const s of servers) { const got = await rush(s, o.seconds); s.cpu = Math.min(s.cpu, got.cpu); s.rate = Math.max(s.rate, got.rate); }
+  for (let r = 0; r < o.rounds; r++) for (const s of inTurn(servers, r)) { const got = await rush(s, o.seconds); s.cpu = Math.min(s.cpu, got.cpu); s.rate = Math.max(s.rate, got.rate); }
   row('CPU of a request, us', servers.map((s) => s.cpu));
   row('requests a second', servers.map((s) => s.rate));
   const rate = Math.min(...servers.map((s) => s.rate)) * o.share;
   for (const s of servers) { await enter(s, 64); await steady(s, 1, rate, []); }
-  for (let r = 0; r < o.rounds; r++) for (const s of servers) await steady(s, o.seconds, rate, s.times);
+  for (let r = 0; r < o.rounds; r++) for (const s of inTurn(servers, r)) await steady(s, o.seconds, rate, s.times);
   for (const s of servers) s.times.sort((a, b) => a - b);
   for (const p of [0.5, 0.99]) row(`${p * 100}th at ${rate.toFixed(0)}/s, ms`, servers.map((s) => s.times[Math.floor(s.times.length * p)]));
   await sleep(o.idle * 1000);
