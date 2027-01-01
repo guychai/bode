@@ -12,6 +12,16 @@ say('symbol', hot((s) => s.description, Symbol('one')), hot((s) => s.description
 say('buffer', hot((b) => `${b.maxByteLength} ${b.resizable} ${b.detached}`, room), hot((m) => m.buffer.byteLength, memory));
 say('proto', hot((o) => o.__proto__ === Object.prototype, { a: 1 }), hot((o) => o.__proto__ === Array.prototype, [1]), hot((o) => o.__proto__ === String.prototype, 'x'), hot((o) => o.__proto__ === Number.prototype, 5), hot((o) => o.__proto__ === Boolean.prototype, true));
 
+// symbols: getters, methods, what is not there, and a place that gets something else late
+{
+  const f = (s) => `${s.toString()} ${s.nothing} ${s.valueOf() === s} ${s.description}`, g = (s) => { const t = s; return [t.description, t.missing].join(); };
+  say('of a symbol', hot(f, Symbol('q')), f(Symbol.iterator), f({ description: 'object', toString: () => 'o' }), f('text'), f(1n), hot(f, Symbol('r')), hot(g, Symbol('v')), safe(g)(undefined));
+  Symbol.prototype.nothing = 5;
+  const late = f(Symbol('q'));
+  delete Symbol.prototype.nothing;
+  say('of a symbol', late, f(Symbol('q')));
+}
+
 // one that gives something else each time
 {
   const f = (m) => m.buffer.byteLength;
