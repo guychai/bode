@@ -24,3 +24,15 @@ for (const n of [2, 3, 20, 65, 300]) for (const k in kinds) for (const make of [
   for (let i = 0; i < 40; i++) for (const t of [sum(sorts(l, (x, y) => x > y ? 1 : x < y ? -1 : 0)), sum(sorts(l, (x, y) => x - y)), i % 20 === 19 ? sum(sorts(l.slice(), (x, y) => x - y, n >> 1)) : 0]) if (!said.includes(t)) said.push(t);
   console.log(n, k, ...said);
 }
+// lists that are partly in order, which the loops of a sort come to on many paths: each with a function of its own, and the same one for all
+{
+  const kinds = { threes: (i) => i * 37 % 101, falls: (i) => -i * 37 % 101, saw: (i) => i % 50, steps: (i) => i >> 5, mixed: (i) => i & 64 ? i : Math.imul(i, 7919) % 1009, halves: (i) => i * 37 % 101 / 2, late: (i) => i < 900 ? i : -i };
+  const ordered = (a, by) => a.every((x, i) => i === 0 || by(a[i - 1], x) <= 0), all = (x, y) => x - y;
+  for (const k in kinds) for (const n of [3, 40, 63, 64, 100, 1000, 1999]) {
+    const a = Array.from({ length: n }, (_, i) => kinds[k](i)), by = new Function('x', 'y', 'return x - y'), sum = a.reduce((p, x) => p + x);
+    let good = 0;
+    for (let r = 0; r < 20000 / n; r++) { const b = a.slice().sort(r & 1 ? by : all); if (b.length === n && ordered(b, all) && b.reduce((p, x) => p + x) === sum) good++; }
+    const o = a.map((v, i) => ({ v, i })).sort((x, y) => x.v - y.v);
+    console.log(k, n, good, ordered(o, (x, y) => x.v - y.v || x.i - y.i));
+  }
+}
