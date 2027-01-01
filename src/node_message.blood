@@ -1,7 +1,7 @@
 /// Values as messages: V8's serialization format (version 15) written and read natively.
 ///
 /// `lib/internal/serdes.js` is the definition; this does the usual cases with the same bytes. A value that needs more
-/// (accessors, proxies, errors, wrapped primitives, holes, host objects, shared memory, deep nesting) is refused as a whole,
+/// (accessors, proxies, host objects, shared memory, lists with names, deep nesting) is refused as a whole,
 /// before anything about it could be noticed, and the library writes it, or says why that cannot be done. Reading works alike:
 /// whatever is not expected is left to the library.
 namespace bode
@@ -94,6 +94,12 @@ fn MessageWriter.seen(w: MessageWriter, o: u32) -> u32 {
     NONE
 }
 
+/// Before code of the program may run: what was written is held, for its numbers.
+fn MessageWriter.hold(mut w: MessageWriter, mut vm: Vm) {
+    for i in w.held..w.from.len() { vm.handles.push(.Obj(w.from[i])) }
+    w.held = w.from.len()
+}
+
 /// Gives the next number to an object.
 fn MessageWriter.note(mut w: MessageWriter, o: u32) needs { Io } {
     let n = w.from.len()
@@ -127,15 +133,53 @@ fn Vm.write_text(vm: Vm, mut w: MessageWriter, s: u32) needs { Io } {
     for c in u { w.out.push((c & 0xFF).to_u8()); w.out.push((c >> 8).to_u8()) }
 }
 
-/// An integer of up to 64 bits.
-fn Vm.write_bigint(vm: Vm, mut w: MessageWriter, b: u32) -> bool {
+/// The names of errors that the format knows, with their tags, and their prototypes.
+const ERROR_KINDS: [(str, u8, u64); 6] = [("EvalError", 0x45, I_EVAL_ERROR_PROTO), ("RangeError", 0x52, I_RANGE_ERROR_PROTO), ("ReferenceError", 0x46, I_REFERENCE_ERROR_PROTO),
+    ("SyntaxError", 0x53, I_SYNTAX_ERROR_PROTO), ("TypeError", 0x54, I_TYPE_ERROR_PROTO), ("URIError", 0x55, I_URI_ERROR_PROTO)]
+
+/// What follows the tag of a BigInt: its sign and how many bytes it has, and these.
+fn Vm.write_bigint(vm: Vm, mut w: MessageWriter, b: u32) needs { Io } {
     let x = vm.big(b)
-    if x.w.len() > 1 { return false }
-    let n = if x.w.len() == 0 { 0u64 } else { x.w[0] }
-    w.byte(0x5A)
-    if n == 0 { w.varint(0); return true }
-    w.varint(if x.neg { 17 } else { 16 })
-    w.word(n)
+    let n = x.w.len()
+    if !w.room(n * 8 + 16) { return }
+    w.varint(n * 16 + (if x.neg { 1 } else { 0 }))
+    for i in 0..n { w.word(x.w[i]) }
+}
+
+/// The bit of the format for each flag of a RegExp, in the order of `d g i m s u v y`.
+const FLAG_BITS: [u64; 8] = [128, 1, 2, 4, 32, 16, 256, 8]
+const FLAG_LETTERS: [u8] = "dgimsuvy"
+
+/// Writes an error: the kind that its name tells, and its message, stack and cause. False if a getter or something else of the program would have a say in it.
+fn Vm.write_error(mut vm: Vm, mut w: MessageWriter, o: u32, depth: u64) -> bool needs { Io } fails { Throw } {
+    let i = o.to_u64()
+    let .Str(name) = vm.peek_data(o, .Atom(A_NAME)) else { return false }
+    let (m, s, c) = (vm.find_prop(o, .Atom(A_MESSAGE)), vm.find_prop(o, .Atom(A_STACK)), vm.find_prop(o, .Atom(A_CAUSE)))
+    let message: Value = if m == NONE { .Empty } else { vm.prop_value(i, m.to_u64()) }
+    if !(message is .Empty | .Str(_)) || m != NONE && vm.prop_flags(i, m.to_u64()) & F_ACCESSOR != 0 { return false }
+    if c != NONE && vm.prop_flags(i, c.to_u64()) & F_ACCESSOR != 0 { return false }
+    let has_cause = c != NONE
+    let stack: Value = .Undef
+    if s != NONE {
+        if vm.prop_flags(i, s.to_u64()) & F_ACCESSOR == 0 { stack = vm.prop_value(i, s.to_u64()) } else if !vm.has_own_stack(o) { return false } else {
+            // (putting it together may call the program's Error.prepareStackTrace, once for each error)
+            w.hold(mut vm)
+            stack = vm.node_stack(.Obj(o))?
+        }
+    }
+    w.byte(0x72)
+    let tag: u8 = 0
+    for (k, t, _) in ERROR_KINDS { if are_units(vm.chars(name), k) { tag = t } }
+    if tag != 0 { w.byte(tag) }
+    if message is .Str(x) { w.byte(0x6D); vm.write_text(mut w, x) }
+    if stack is .Str(x) { w.byte(0x73); vm.write_text(mut w, x) }
+    if has_cause {
+        let at = vm.find_prop(o, .Atom(A_CAUSE))
+        if at == NONE || vm.prop_flags(i, at.to_u64()) & F_ACCESSOR != 0 { return false }
+        w.byte(0x63)
+        if !vm.write_value(mut w, vm.prop_value(i, at.to_u64()), depth + 1)? { return false }
+    }
+    w.byte(0x2E)
     true
 }
 
@@ -158,8 +202,7 @@ fn Vm.write_foreign(mut vm: Vm, mut w: MessageWriter, v: Value, proto: Value) ->
         if vm.objs[p.to_u64()].kind is .Proxy { .. } { return true }
         up = vm.proto_at(p.to_u64())
     }
-    for i in w.held..w.from.len() { vm.handles.push(.Obj(w.from[i])) }
-    w.held = w.from.len()
+    w.hold(mut vm)
     let r = vm.call(w.is_host, .Undef, [v])?
     vm.to_boolean(r)
 }
@@ -173,7 +216,7 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
         .Bool(b) => { w.byte(if b { 0x54 } else { 0x46 }); return true },
         .Undef => { w.byte(0x5F); return true },
         .Null => { w.byte(0x30); return true },
-        .BigInt(b) => return vm.write_bigint(mut w, b),
+        .BigInt(b) => { w.byte(0x5A); vm.write_bigint(mut w, b); return !w.full },
         .Obj(o) => o,
         _ => return false,
     }
@@ -227,9 +270,30 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
         },
         .Array { len, .. } => {
             let n = len.to_u64()
-            if vm.prop_count(i) != 0 || n != vm.objs[i].elems.len() { return false }
+            let all = vm.objs[i].elems.len()
+            if vm.prop_count(i) != 0 || all > n { return false }
             // (an array of a class of the program is still an array)
             if !vm.same_value(proto, vm.proto_of(I_ARRAY_PROTO)) && vm.write_foreign(mut w, v, proto)? { return false }
+            let holes = all < n
+            for k in 0..all { if vm.objs[i].elems[k].get() is .Empty { holes = true; break } }
+            if holes {
+                // what is there, with its number
+                w.byte(0x61)
+                w.varint(n)
+                let count: u64 = 0
+                for k in 0..all {
+                    if k >= vm.objs[i].elems.len() { return false }
+                    let x = vm.objs[i].elems[k].get()
+                    if x is .Empty { continue }
+                    w.number(k.to_f64())
+                    if !vm.write_value(mut w, x, depth + 1)? { return false }
+                    count += 1
+                }
+                w.byte(0x40)
+                w.varint(count)
+                w.varint(n)
+                return !w.full
+            }
             w.byte(0x41)
             w.varint(n)
             for k in 0..n {
@@ -245,6 +309,32 @@ fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> boo
             if !vm.same_value(proto, vm.proto_of(I_DATE_PROTO)) { return false }
             w.byte(0x44)
             w.word(std.f64.to_bits(t))
+        },
+        .Primitive(x) => {
+            let slot = match x { .Sym(_) => return false, .Bool(_) => I_BOOLEAN_PROTO, .Num(_) => I_NUMBER_PROTO, .Str(_) => I_STRING_PROTO, _ => I_BIGINT_PROTO }
+            if !vm.same_value(proto, vm.proto_of(slot)) && vm.write_foreign(mut w, v, proto)? { return false }
+            match x {
+                .Bool(b) => w.byte(if b { 0x79 } else { 0x78 }),
+                .Num(n) => { w.byte(0x6E); w.word(std.f64.to_bits(n)) },
+                .Str(s) => { w.byte(0x73); vm.write_text(mut w, s) },
+                .BigInt(b) => { w.byte(0x7A); vm.write_bigint(mut w, b) },
+                _ => return false,
+            }
+        },
+        .RegExp { source, .. } => {
+            let (prog, flags) = vm.rx_slots(v)
+            if prog == NONE || !vm.same_value(proto, vm.proto_of(I_REGEXP_PROTO)) && vm.write_foreign(mut w, v, proto)? { return false }
+            w.byte(0x52)
+            let .Str(s) = vm.new_str(rx_escape_source(vm.chars(source))) else { return false }
+            vm.write_text(mut w, s)
+            let bits: u64 = 0
+            for k in 0..8u64 { if flags >> k.to_u32() & 1 != 0 { bits = bits | FLAG_BITS[k] } }
+            w.varint(bits)
+        },
+        .Error(_) => {
+            let plain = vm.same_value(proto, vm.proto_of(I_ERROR_PROTO))
+            for (_, _, slot) in ERROR_KINDS { plain = plain || vm.same_value(proto, vm.proto_of(slot)) }
+            if !vm.node.on || !plain && vm.write_foreign(mut w, v, proto)? || !vm.write_error(mut w, o, depth)? { return false }
         },
         .MapData { is_set, weak, .. } => {
             if weak || !vm.same_value(proto, vm.proto_of(if is_set { I_SET_PROTO } else { I_MAP_PROTO })) { return false }
@@ -365,6 +455,16 @@ fn Vm.next_word(vm: Vm, mut r: MessageReader) -> u64 {
     vm.raw_load(r.slot, r.at - 8, 8, true)
 }
 
+/// A BigInt whose tag was read. Whole words only: others were not written by us or V8.
+fn Vm.next_bigint(mut vm: Vm, mut r: MessageReader) -> Value needs { Io } {
+    let bits = vm.next_varint(mut r)
+    let n = bits >> 1
+    if !r.ok || bits == 1 || n & 7 != 0 || n > r.end - r.at || !r.room(n) { r.ok = false; return .Undef }
+    let words: Vec<u64> = Vec.with_capacity(n / 8)
+    for _ in 0..n / 8 { words.push(vm.next_word(mut r)) }
+    vm.bigint_value(Big.of(bits & 1 != 0, move words))
+}
+
 /// The units of text whose tag was read.
 fn Vm.next_text(vm: Vm, mut r: MessageReader, tag: u8) -> Vec<u16> needs { Io } {
     let n = vm.next_varint(mut r)
@@ -438,14 +538,7 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
         },
         0x4E => .Num(double_of(vm.next_word(mut r))),
         0x22 | 0x63 => { let u = vm.next_text(mut r, tag); vm.new_str(move u) },
-        0x5A => {
-            let bits = vm.next_varint(mut r)
-            if bits > 17 || bits == 1 || bits & 14 != 0 { r.ok = false; return .Undef }
-            if bits == 0 { return vm.bigint_value(Big.zero()) }
-            let n = Big.from_u64(vm.next_word(mut r))
-            let made = vm.new_bigint(n)
-            .BigInt(if bits & 1 != 0 { vm.bigint_neg(made) } else { made })
-        },
+        0x5A => vm.next_bigint(mut r),
         0x5E => {
             let i = vm.next_varint(mut r)
             if i >= r.objects.len() { r.ok = false; return .Undef }
@@ -481,6 +574,29 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
             if vm.next_varint(mut r) != count { r.ok = false }
             .Obj(o)
         },
+        0x61 => {
+            // (one with a large number for its size, or with names, is for the library)
+            let n = vm.next_varint(mut r)
+            if !r.ok || n > 0xFFFFFFFF { r.ok = false; return .Undef }
+            let most = std.num.min(n, (r.end - r.at) * 8)
+            let a = vm.new_array([])
+            r.objects.push(.Obj(a))
+            let elems: Vec<Value> = []
+            let count: u64 = 0
+            while r.ok && vm.peek_tag(r) != 0x40 {
+                let k = if vm.next_tag(mut r) == 0x49 { vm.next_varint(mut r) } else { 1 }
+                if k & 1 != 0 || k >> 1 < elems.len() || k >> 1 >= most || !r.room((k / 2 - elems.len() + 1) * 32) { r.ok = false; return .Undef }
+                while elems.len() < k >> 1 { elems.push(.Empty) }
+                elems.push(vm.read_value(mut r, depth + 1))
+                count += 1
+            }
+            if !r.ok { return .Undef }
+            vm.allocs += elems.len() / 16
+            vm.store_elems(a.to_u64(), move elems)
+            vm.store_kind(a.to_u64(), move Kind.Array { len: n.to_u32(), len_writable: true })
+            if vm.next_tag(mut r) != 0x40 || vm.next_varint(mut r) != count || vm.next_varint(mut r) != n { r.ok = false }
+            .Obj(a)
+        },
         0x41 => {
             let n = vm.next_varint(mut r)
             if n > r.end - r.at { r.ok = false }
@@ -490,8 +606,9 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
             r.objects.push(.Obj(a))
             let elems: Vec<Value> = Vec.with_capacity(n)
             for _ in 0..n {
-                if vm.peek_tag(r) == 0x2D { r.ok = false }
                 if !r.ok { return .Undef }
+                // (a hole)
+                if vm.peek_tag(r) == 0x2D { let _ = vm.next_tag(mut r); elems.push(.Empty); continue }
                 elems.push(vm.read_value(mut r, depth + 1))
             }
             vm.allocs += n / 16
@@ -507,6 +624,49 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
             let d = Value.Obj(vm.alloc(Kind.Date(t + 0.0), vm.proto_of(I_DATE_PROTO), CLASS_DATE))
             r.objects.push(d)
             d
+        },
+        0x79 | 0x78 | 0x6E | 0x7A | 0x73 => {
+            let x: Value = match tag {
+                0x6E => .Num(double_of(vm.next_word(mut r))),
+                0x7A => vm.next_bigint(mut r),
+                0x73 => { let t = vm.next_tag(mut r); let u = vm.next_text(mut r, t); vm.new_str(move u) },
+                _ => .Bool(tag == 0x79),
+            }
+            if !r.ok { return .Undef }
+            let (slot, class) = match x { .Num(_) => (I_NUMBER_PROTO, CLASS_NUMBER), .BigInt(_) => (I_BIGINT_PROTO, CLASS_BIGINT), .Str(_) => (I_STRING_PROTO, CLASS_STRING), _ => (I_BOOLEAN_PROTO, CLASS_BOOLEAN) }
+            let o = Value.Obj(vm.alloc(Kind.Primitive(x), vm.proto_of(slot), class))
+            r.objects.push(o)
+            o
+        },
+        0x52 => {
+            let t = vm.next_tag(mut r)
+            let source = vm.next_text(mut r, t)
+            let bits = vm.next_varint(mut r)
+            if !r.ok || bits & ~0x1BF != 0 { r.ok = false; return .Undef }
+            let flags: Vec<u16> = []
+            for k in 0..8u64 { if bits & FLAG_BITS[k] != 0 { flags.push(FLAG_LETTERS[k].to_u16()) } }
+            let (s, f) = (vm.new_str(move source), vm.new_str(move flags))
+            // what is wrong in it is for the library to say
+            match try vm.regexp_given(s, f) { .Ok(o) => { r.objects.push(o); o }, .Err(_) => { r.ok = false; .Undef } }
+        },
+        0x72 => {
+            let (proto, message, stack) = (I_ERROR_PROTO, Value.Empty, Value.Undef)
+            let t = vm.next_byte(mut r)
+            for (_, k, slot) in ERROR_KINDS { if k == t { proto = slot } }
+            if proto != I_ERROR_PROTO { t = vm.next_byte(mut r) }
+            if t == 0x6D { let k = vm.next_tag(mut r); let u = vm.next_text(mut r, k); message = vm.new_str(move u); t = vm.next_byte(mut r) }
+            if t == 0x73 { let k = vm.next_tag(mut r); let u = vm.next_text(mut r, k); stack = vm.new_str(move u); t = vm.next_byte(mut r) }
+            if !r.ok || !vm.node.on { r.ok = false; return .Undef }
+            let o = vm.error_given(vm.proto_of(proto), message, stack)
+            r.objects.push(.Obj(o))
+            if t == 0x63 {
+                let x = vm.read_value(mut r, depth + 1)
+                if !r.ok { return .Undef }
+                vm.put(o, .Atom(A_CAUSE), x, F_HIDDEN)
+                t = vm.next_byte(mut r)
+            }
+            if t != 0x2E { r.ok = false }
+            .Obj(o)
         },
         0x3B | 0x27 => {
             let is_set = tag == 0x27
@@ -626,6 +786,10 @@ pub fn Vm.sys_message(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         },
         // hasRoom(bytes): whether there is memory for so many and some to spare
         232 => .Bool(can_spare(vm.int_arg(base, argc, 0).to_u64())),
+        // givenError(prototype, stack, [message]): an error from elsewhere, whose stack is that text
+        237 => .Obj(vm.error_given(a0, if argc > 2 { vm.arg(base, argc, 2) } else { .Empty }, vm.arg(base, argc, 1))),
+        // givenRegExp(source, flags): one that matches for the program, and not for the library
+        238 => vm.regexp_given(a0, vm.arg(base, argc, 1))?,
         _ => .Undef,
     }
 }
