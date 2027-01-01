@@ -80,7 +80,8 @@ class Talker {
   ask(i) { return i % 8 === 7 ? this.socket.emitWithAck('history', { count: 20 }) : this.socket.emitWithAck('say', { at: i, text: 'what was said here is not of great importance, but it goes to all in the room '.repeat(4) }); }
 }
 
-const target = spawn(process.execPath, [path.join(DIR, 'target.js')], { stdio: ['ignore', 'pipe', 'inherit'] }), [behind] = await once(target.stdout, 'data');
+// (it keeps its connections too: else it ends idle ones after 6 s, which is how long a server waits for its next turn, and a request that is just then sent on one fails, with Node as well)
+const target = spawn(process.execPath, ['--require', path.join(DIR, 'keep.js'), path.join(DIR, 'target.js')], { stdio: ['ignore', 'pipe', 'inherit'] }), [behind] = await once(target.stdout, 'data');
 const now = () => performance.now(), read = (pid, what) => { try { return fs.readFileSync(`/proc/${pid}/${what}`, 'latin1'); } catch { return ''; } };
 /** Processor time in ms, of all threads. */
 const cpu = (pid) => { const f = read(pid, 'stat').replace(/^.*\) /, '').split(' '); return (Number(f[11]) + Number(f[12])) * 10; };
