@@ -21,6 +21,9 @@ const ways = {
   text: (l) => { let s = 0; for (let i = 0; i < l.length; i++) s = (s + (l[i] * l[i] + '1' | 0)) | 0; return s; },
   noted: (l) => { let s = 0, t = 0, n = 0; for (let i = 0; i < l.length; i++) { s = ((t = l[i] * -5) + s) | 0; if (Object.is(t, -0)) n++; } return `${s} ${n}`; },
   turn: (l) => { let s = 0; for (let i = 0; i < l.length; i++) s += 1 / (l[i] * l[1] + -0) > 0 ? 1 : 2; return s; },
+  two: (l) => { let s = 0; for (let i = 0; i < l.length; i++) s = (s + l[i] * l[l.length - 1 - i]) | 0; return s; },
+  first: (l) => { let s = 0; for (let i = 0; i < l.length; i++) s = (l[i] * 7 + s) | 0; return s; },
+  taken: (l) => { let s = 0; for (let i = 0; i < l.length; i++) s = (l[i] * l[1] - s) | 0; return s; },
   pairs: (l) => { const all = []; for (let i = 0; i < l.length; i++) all.push({ a: l[i], b: l[l.length - 1 - i] }); let s = 0; for (const o of all) s = (s + o.a * o.b) | 0; for (const o of all) s ^= (o.a * o.b + 5) >> 2; return s; },
   field: (l) => { const o = { n: 0 }; let s = 0; for (let i = 0; i < l.length; i++) { o.n = l[i]; s = (s + o.n * 7) | 0; } return s; },
 };
