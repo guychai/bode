@@ -508,7 +508,7 @@ short functions that call the next one. Node makes neither these frames nor many
 
 A page of `pages` takes 311 µs without its server, Node about 200 (2027-01-01). Samples of both, side by side: writing the 1,400 pieces costs about the same in both, 50 to 60 µs. What takes longer is the work on the elements:
 `renderElement` 39 µs to 16, `retryNode` 27 to 11, `createElement` 26 to 12, `renderChildrenArray` 15 to 3. That is calls, frames, the entry of large functions and objects, and no single fault. Measured alone, most pieces
-that React is made of take as long as in Node or less: `exec` of a regular expression, `encodeInto`, `subarray`, `Map.get`, `hasOwnProperty.call`. `for…in` does not: it takes 10 ns more to begin, half of it for the object that holds its place.
+that React is made of take as long as in Node or less: `exec` of a regular expression, `encodeInto`, `subarray`, `Map.get`, `hasOwnProperty.call`. `for…in` does not: it took 10 ns more to begin, half of it for an object that held its place, which is gone now.
 
 One thing stood out, and is repaired: 9 % were comparisons, mostly of a name with the many texts of a `switch`. From the second one on the code knows that the name is an atom, so each is one comparison of numbers: 40 cases take 10 ns instead of 21
 (Node 11), and a page 6 % less.
