@@ -19,7 +19,9 @@ function lengthOf(b) {
   return b.length >= 5 && b.toString('latin1', b.length - 5) === '0\r\n\r\n' ? b.length : -1;
 }
 export class Client {
-  constructor(port) { this.socket = net.connect(port, '127.0.0.1').setNoDelay(true); this.had = []; this.size = 0; this.need = 0; this.socket.on('data', (d) => this.take(d)); this.socket.on('error', (e) => this.fail?.(e)); this.socket.on('close', () => this.fail?.(new Error('the server closed a connection'))); }
+  constructor(port) { this.socket = net.connect(port, '127.0.0.1').setNoDelay(true); this.had = []; this.size = 0; this.need = 0; this.socket.on('data', (d) => this.take(d)); this.socket.on('error', (e) => this.end(e)); this.socket.on('close', () => this.end(new Error('the server closed a connection'))); }
+  /** Also between two requests: the next one would wait for ever. */
+  end(e) { this.ended ??= e; this.fail?.(e); }
   take(d) {
     this.had.push(d); this.size += d.length;
     if (this.size < this.need) return;
@@ -30,5 +32,5 @@ export class Client {
     if (b[9] !== 50 && b[9] !== 51) { this.fail(new Error(b.toString('latin1', 0, 200))); return; }
     this.done(b);
   }
-  ask(text) { return new Promise((done, fail) => { this.done = done; this.fail = fail; this.need = 0; this.socket.write(text); }); }
+  ask(text) { return new Promise((done, fail) => { this.done = done; this.fail = fail; this.need = 0; if (this.ended) fail(this.ended); else this.socket.write(text); }); }
 }

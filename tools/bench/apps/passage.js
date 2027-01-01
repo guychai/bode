@@ -4,4 +4,4 @@ const proxy = require('http-proxy').createProxyServer({ target: `http://127.0.0.
 proxy.on('proxyReq', (out) => out.setHeader('X-Passed', 'yes'));
 proxy.on('proxyRes', (answer) => { answer.headers['x-by'] = 'passage'; });
 const { listen } = require('./data');
-listen(require('node:http').createServer((req, res) => proxy.web(req, res, {}, () => res.destroy())));
+listen(require('node:http').createServer((req, res) => proxy.web(req, res, {}, (e) => { if (res.headersSent) res.destroy(e); else { res.statusCode = 502; res.end(String(e.stack)); } })));

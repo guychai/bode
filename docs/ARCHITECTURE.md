@@ -508,7 +508,9 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   JavaScript (`I_JS_BUILTINS`) are compiled once, and each other realm gets a closure of the same function. Whoever adds something to `init_realm` pays for it with each context: count with a tracer, not with a clock.
 - **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do, and what looks for `Symbol.hasInstance`, a tag or a `then` that is not there: then a property whose name nobody
   asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
-  all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
+  all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go.
+  Code that only relies on which object it is, as `Object.create(p)` with a `p` known to be the same, uses `vm.watch_names(p, …)`: it may be given whatever nobody asked it for. Tables that others inherit from are filled by number after that, and protobufjs makes
+  one for each enumeration: as long as its first `Object.create` watched all of the table, a program that loads .proto files lost all its machine code again and again. `tools/exittest.mjs` fails where a small function outdates all code more than ten times. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 - **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
@@ -2184,7 +2186,7 @@ for each request.
 
 **Classes made anew** by a factory or a mixin have one code, but each has a prototype, and so shapes, of its own. Once `CLASSES_MANY` of them were met (`jit_made_anew`), the machine code
 for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_any`), and a place that makes objects of any class asks for its code then too (`make_from`).
-`Object.create` of another prototype each time does the same (`make_like`); if nobody has asked for that shape yet, the object has none at first, as one made by the interpreter.
+`Object.create` of a prototype that is not known to be the same each time does the same (`make_like`): that it was this one the last time does not count; if nobody has asked for that shape yet, the object has none at first, as one made by the interpreter.
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
@@ -2381,6 +2383,11 @@ A function has room for 60 pieces behind side exits, large ones for some more. O
 made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Nor does a function whose
 room is used up lose its own returns, where what it called got its frame late: they have one piece for each place as well. Where there is no piece, the
 interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
+An exit without a piece that goes on being taken says that the function meets something else now than what its pieces were made for. After `RENEW_AFTER` times the function starts over (`jit_renew`) with all
+that was noted of it, up to `RENEWS` times, each after twice as many. (In a server for GraphQL such exits were only reached after some ten thousand requests.)
+Code goes on growing in a server whose few central functions see all that it has, as the executor of graphql sees each field of each type: after 20,000 requests nearly half of its 7.5 MB are pieces behind side exits and a third are ways, most of them in ten functions. That is no
+fault of one place, making it costs 5 µs of each request and less from then on, and the limits above end it.
+`BODE_JIT=sides:N` and `renew:N` set other numbers of pieces and exits: `node tools/jitfuzz.mjs --jit sides:2,renew:2` has functions start over all the time.
 
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
 register that is written between the label and the jump to it may be one that the noted state still counts on.
@@ -2410,6 +2417,10 @@ so.
 **A difference on purpose: an exported `const` that is assigned too early.** `x = 1`, or a pattern with `x` in it, before `export const x = 0` has run is a `ReferenceError` in bode, as the standard has it
 (`SetMutableBinding` looks first whether the binding has a value), and in Node 26 the `TypeError` that comes after the declaration. `x += 1`, `x++` and reads are a `ReferenceError` in both, and so is `x = 1` where the module
 does not export `x`. `tools/modulefuzz.mjs` reads a `const` before it assigns to it.
+
+**A difference on purpose: `eval` with two faults.** Where the text both declares a name that clashes with a lexical one of the block around it and has a syntax error, as in
+`{ function f() {} eval('function f() {}\nwith 0 {}'); }`, both programs throw a `SyntaxError`. V8 sees the clash while it parses and names whichever fault comes first in the text; bode parses all of it first, as the
+standard has it (`PerformEval`, and then `EvalDeclarationInstantiation`), and names the syntax error.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
