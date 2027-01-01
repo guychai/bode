@@ -52,9 +52,9 @@ On Linux on x86-64, with a processor that has AVX2 and glibc 2.28 or newer (Debi
 [Releases](https://github.com/guychai/bode/releases), unpack it where you like, and put its `bin` into `PATH`:
 
 ```sh
-curl -fLO https://github.com/guychai/bode/releases/download/v0.0.2/bode-v0.0.2-linux-x64.tar.xz
-tar -xJf bode-v0.0.2-linux-x64.tar.xz
-export PATH="$PWD/bode-v0.0.2-linux-x64/bin:$PATH"
+curl -fLO https://github.com/guychai/bode/releases/download/v0.0.3/bode-v0.0.3-linux-x64.tar.xz
+tar -xJf bode-v0.0.3-linux-x64.tar.xz
+export PATH="$PWD/bode-v0.0.3-linux-x64/bin:$PATH"
 bode file.js
 ```
 
