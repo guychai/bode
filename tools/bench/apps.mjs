@@ -86,6 +86,12 @@ const now = () => performance.now(), read = (pid, what) => { try { return fs.rea
 const cpu = (pid) => { const f = read(pid, 'stat').replace(/^.*\) /, '').split(' '); return (Number(f[11]) + Number(f[12])) * 10; };
 const own = (pid) => ['Pss_Anon', 'Pss_Shmem'].reduce((sum, k) => sum + Number(new RegExp(`^${k}:\\s+(\\d+) kB`, 'm').exec(read(pid, 'smaps_rollup'))?.[1] ?? 0) / 1024, 0);
 
+const running = new Set([target]);
+// (when a request fails, this program ends with its error; servers that stay would hold its output open, and it would look as if it stood still)
+process.on('exit', () => { for (const child of running) child.kill('SIGKILL'); });
+process.on('uncaughtException', (e) => { console.error(e); process.exit(1); });
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => process.exit(1));
+
 let quiet = false;
 async function start(bin, name, options = [], sampler = null) {
   const [exe, ...vars] = files.get(bin).split(','), env = { ...process.env, NODE_ENV: 'production' };
@@ -94,6 +100,8 @@ async function start(bin, name, options = [], sampler = null) {
   const args = [exe, ...options, '--require', path.join(DIR, 'keep.js'), path.join(DIR, `${name}.js`), String(behind).trim()];
   if (sampler) args.unshift(...sampler.command);
   const from = now(), child = spawn(args[0], args.slice(1), { env, stdio: ['ignore', 'pipe', sampler?.log ?? (quiet ? 'ignore' : 'inherit')] });
+  running.add(child);
+  child.once('exit', () => running.delete(child));
   quiet = true; // what it warns of, it does each time
   const [port] = await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw new Error(`${bin} ${name}: it ended`); })]);
   return { bin, name, child, port: Number(port), from, users: [] };
@@ -106,7 +114,7 @@ async function enter(s, count) {
     await app.enter?.(u);
     if (app.chat) { u.do = (i) => u.ask(i); continue; }
     const mix = app.mix(u);
-    u.do = (i) => u.ask(mix[i % mix.length]);
+    u.do = async (i) => { try { return await u.ask(mix[i % mix.length]); } catch (e) { throw new Error(`${s.bin} ${s.name}, request ${i % mix.length} of the mix, pid ${s.child.pid}`, { cause: e }); } };
   }
 }
 const leave = async (s) => { s.child.kill('SIGKILL'); for (const u of s.users) { u.fail = undefined; if (APPS[s.name].chat) u.socket.disconnect(); else u.socket.destroy(); } await once(s.child, 'exit'); };
