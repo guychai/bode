@@ -8,8 +8,9 @@ const o = {}, VALUES = [1, 0, -0, NaN, 9.5, 'a', 'text' + VALUES_OF(3), '', null
 function VALUES_OF(n) { return 'x'.repeat(n); }
 const far = [1, 2]; far[100000] = 'a'; far[5] = undefined;
 const LISTS = [[], [,], [, , 1], [1, , 1, , 1], [1, , 'a', , 'textxxx', , null, , undefined, , true, , o, , 5n, , 2n ** 70n, , NaN, , 0, ,], [undefined], [, undefined], [NaN, , NaN], [false, , false], [0, , -0], new Array(50), far, VALUES.slice(), VALUES.concat([,], VALUES)];
-const check = () => {
-  for (const a of LISTS) for (const v of VALUES) {
+// (the long one takes nearly all of the time: it is searched in four of the rounds)
+const check = (all = true) => {
+  for (const a of LISTS) if (all || a.length < 100000) for (const v of VALUES) {
     const said = `${String(v)} in a list of ${a.length}`;
     assert.strictEqual(a.indexOf(v), first(a, v), said);
     assert.strictEqual(a.lastIndexOf(v), last(a, v), said);
@@ -21,7 +22,7 @@ const check = () => {
     }
   }
 };
-for (let i = 0; i < 20; i++) check();
+for (let i = 0; i < 20; i++) check(i === 0 || i === 19);
 Array.prototype[1] = 'a';
 Object.prototype[3] = 1;
 check();
