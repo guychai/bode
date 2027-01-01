@@ -1994,6 +1994,9 @@ code, `Jc.opened` those that are unpacked. Do not keep places in one of the pack
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
 it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
 
+**Older forms of a function are not worth collecting one by one.** At the peak of terser's test suite, with its sandbox, 60.5 MB of code were there in 105,398 pieces, and only 0.8 MB of them (1,495 pieces) could
+be reached from no present form of a function; without the sandbox 0.9 of 26.3 MB. What takes the room is paths of the forms that run: 200 of 1,215 functions had 47.9 MB.
+
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
