@@ -794,6 +794,8 @@ pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
         if e.grows && counts { c.grows = e.owner }
         if counts { vm.jit_count_mend(mut c, e) }
         vm.jit_find_root(mut c, e.pc)
+        // (a method that gives its object more properties: the shape from before the call is a wrong guess after it)
+        if e.why == JR_SHAPE && (e.op is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. }) { c.pc = e.pc; vm.jit_note_look(mut c, 0) }
         vm.jit_translate(mut c, e.pc)
         let solid = c.solid
         let fits = vm.jit_fits_where(c)
@@ -905,7 +907,7 @@ pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
             c.a.bind(begin)
             let (step, how, fills, to) = (l.step, l.how, l.fills, l.to)
             c.take_operands(l.pops, l.undef, !step && how == WAY_TEXT)
-            if how == WAY_LOOK { c.fresh = true; vm.jit_note_look(mut c) }
+            if how == WAY_LOOK { c.fresh = true; vm.jit_note_look(mut c, 1) }
             vm.jit.pinned.clear()
             if step { c.check(CHECK_STEP); vm.jit_step_way(mut c, how, fills) } else { vm.jit_path(mut c, to) }
             vm.jit_ways(mut c)
@@ -1356,11 +1358,11 @@ priv fn Vm.jit_loops_partial(mut vm: Vm, l: Later) {
 /// arguments that are no locals.
 priv fn Jc.place_in_frame(c: Jc, i: u64) -> u32 { if i == c.at.this_at { 0 } else if i > c.at.low { (i - c.at.low).to_u32() } else { NONE } }
 
-/// Keeps what the values are at the instruction that `c` begins with, for those who compile it later.
-priv fn Vm.jit_note_look(mut vm: Vm, mut c: Jc) {
+/// Keeps what the values are at the instruction that `c` begins with, for those who compile it later. `looks` is 0 if the code did not ask for it, but had guessed wrong.
+priv fn Vm.jit_note_look(mut vm: Vm, mut c: Jc, looks: u32) {
     let sums = vm.jit_op_at(c.at.start + c.pc.to_u64()) is .Add | .Sub | .Mul | .Div
     let key = went_key(c.f.proto, c.pc)
-    let slots: Vec<(u32, Value)> = []
+    let slots: Vec<(u32, Value, u32)> = []
     for i in c.at.base..c.slots.len() {
         let place = c.place_in_frame(i)
         if place == NONE { continue }
@@ -1368,24 +1370,37 @@ priv fn Vm.jit_note_look(mut vm: Vm, mut c: Jc) {
         if s.at == AT_CONST || (s.ty > TY_SOME && s.ty != TY_OBJ) { continue }
         // (a number that a call gives is cheaper as a double, if it is only to be calculated with)
         if sums && i >= c.fixed() && s.from == NONE && s.hint is .Num(_) { c.slots[i].hint = .Num(0.5); s.hint = .Num(0.5) }
-        match s.hint { .Obj(_) | .Num(_) | .Str(_) | .Bool(_) | .BigInt(_) | .Undef | .Null => slots.push((place, s.hint)), _ => {} }
+        match s.hint { .Obj(o) => slots.push((place, s.hint, vm.shape_of(o))), .Num(_) | .Str(_) | .Bool(_) | .BigInt(_) | .Undef | .Null => slots.push((place, s.hint, NONE)), _ => {} }
     }
     let times: u32 = 0
     let had = try vm.jit.looks.get(key)
     if had is .Ok(l) { times = l.times }
-    vm.jit.looks.insert(key, Look { slots, times: times + 1 })
+    vm.jit.looks.insert(key, Look { slots, times: times + looks })
 }
 
 /// What was seen at the present instruction, for the slots of which nothing is known.
-priv fn Vm.jit_recall(vm: Vm, mut c: Jc) {
+priv fn Vm.jit_recall(mut vm: Vm, mut c: Jc) {
     let .Ok(l) = try vm.jit.looks.get(went_key(c.f.proto, c.pc)) else { return }
     let all = true
-    for (at, v) in l.slots {
+    for (at, v, shape) in l.slots {
         let i = if at == 0 { c.at.this_at } else { c.at.low + at.to_u64() }
         if v is .Empty { all = false; continue }
-        if i < c.slots.len() && c.slots[i].at != AT_CONST && c.slots[i].hint is .Empty { c.slots[i].hint = v }
+        if i >= c.slots.len() || c.slots[i].at == AT_CONST { continue }
+        if c.slots[i].hint is .Empty { c.slots[i].hint = v }
+        if v is .Obj(o) { if shape != vm.shape_of(o) { vm.jit_recall_shape(mut c, i, o, shape) } }
     }
     c.looked = all || l.times >= LOOKS_MOST
+}
+
+/// The object in slot `i` had `shape` when it was looked at, and `o`, which was the example then, has another one by now.
+priv fn Vm.jit_recall_shape(mut vm: Vm, mut c: Jc, i: u64, o: u32, shape: u32) {
+    if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ { return }
+    let id = c.identity(i)
+    if id != NONE && c.fact(CA_SHAPE, id) is .Some(_) { return }
+    if c.entry_of(shape) == NONE && vm.jit_learn_shape(mut c, o, shape) == NONE { return }
+    if id == NONE { id = c.name_it(i) }
+    for j in 0..c.facts.len() { if c.facts[j].kind == CA_WAS && c.facts[j].slot == id { c.drop_fact(j); break } }
+    c.add_fact(Fact { kind: CA_WAS, slot: id, v: shape, r1: NO_REG, r2: NO_REG })
 }
 
 /// After marking: what is dead is no example any more.
@@ -1394,9 +1409,9 @@ pub fn Vm.jit_forget_looks(mut vm: Vm) {
     for key in vm.jit.looks.keys() {
         let l = vm.jit.looks.remove(key) ?? Look { slots: [], times: 0 }
         for i in 0..l.slots.len() {
-            let (at, v) = l.slots[i]
-            if v is .Obj(o) { if !vm.is_marked(o.to_u64()) { l.slots[i] = (at, .Empty) } }
-            if v is .Str(s) { if !vm.text_marked(s) { l.slots[i] = (at, .Str(A_EMPTY)) } }
+            let (at, v, shape) = l.slots[i]
+            if v is .Obj(o) { if !vm.is_marked(o.to_u64()) { l.slots[i] = (at, .Empty, NONE) } }
+            if v is .Str(s) { if !vm.text_marked(s) { l.slots[i] = (at, .Str(A_EMPTY), shape) } }
         }
         vm.jit.looks.insert(key, l)
     }
@@ -1489,7 +1504,7 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
     }
     if is_loop {
         for f in c.facts {
-            let there = f.kind == CA_ROOM || f.kind == CA_ROOT
+            let there = f.kind == CA_ROOM || f.kind == CA_ROOT || (f.kind == CA_WAS && !is_unnamed(f.slot))
             for g in c.f.states[v].facts { if g.says(f) { there = true } }
             if !there { k += 2 }
         }
@@ -1505,6 +1520,13 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
         }
     }
     k
+}
+
+/// All facts but the guesses about variables, which are nothing that two paths have to agree on.
+priv fn Jc.sure_facts(c: Jc) -> Vec<Fact> {
+    let l: Vec<Fact> = Vec.with_capacity(c.facts.len())
+    for f in c.facts { if f.kind != CA_WAS || is_unnamed(f.slot) { l.push(f) } }
+    l
 }
 
 /// Whether slot `i` has an element of a Uint32Array, and gets others in the loop that begins here.
@@ -1643,12 +1665,12 @@ priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
         slots.push(Expected { k, ty: c.slots[i].ty, bits: c.slots[i].bits, at: c.slots[i].at, reg: c.slots[i].reg, dirty: c.slots[i].dirty, room: c.slots[i].room })
     }
     c.f.versions.push(Version { pc, next: c.f.heads[pc.to_u64()], address: 0, label, open: c.f.states.len().to_u32(), general: last_one })
-    c.f.states.push(State { version: (c.f.versions.len() - 1).to_u32(), slots, facts: c.facts.clone(), tries: c.tries.clone() })
+    c.f.states.push(State { version: (c.f.versions.len() - 1).to_u32(), slots, facts: c.sure_facts(), tries: c.tries.clone() })
     c.f.heads[pc.to_u64()] = (c.f.versions.len() - 1).to_u32()
     if is_loop {
         if c.at.body == 0 { c.head = c.f.heads[pc.to_u64()] }
         c.at.round = c.rounds.len().to_u32()
-        c.rounds.push(c.facts.clone())
+        c.rounds.push(c.sure_facts())
     }
     if c.at.body != 0 { c.made.push((c.at.body, c.f.heads[pc.to_u64()])) }
     c.moves += 1

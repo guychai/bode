@@ -2212,6 +2212,10 @@ that led to such a place only know the loop up to there and are *partial*: later
 loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
 only made once a loop has no room for more and for a path that fits none of its versions, as whoever gets into that one stays there.
 
+What was seen is an example, and most examples are new objects that get more fields soon: a constructor that calls something before its last field is made again when the example has all of them. So the
+shape of that moment is kept with it (`Look`), and what a piece knew of the shape of `this` or of a local that it has filled stays a guess after a call (`CA_WAS`, `Jc.flush`). Such a guess is compared like any
+other. It is nothing that the versions of a loop have to agree on. If the called function gives the object more fields, the guess is wrong, and the shape that was met is kept for the next time.
+
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
