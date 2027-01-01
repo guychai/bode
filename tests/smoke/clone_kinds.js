@@ -32,7 +32,7 @@ for (const [k, v] of Object.entries(values)) {
   const texts = list.map((c) => attempt(() => `${show(c)} ${Object.prototype.toString.call(c)} ${c.constructor?.name} ${typeof c.length === 'number' && c.length > 9 ? c.length : flags(c)}`));
   console.log(k, texts[0], texts[1] === texts[0] ? '' : texts[1], texts[2] === texts[0] ? '' : texts[2]);
   const bytes = v8.serialize(v);
-  console.log('  ', bytes.length > 300 ? bytes.length : bytes.toString('hex'), v8.serialize(list[0]).equals(bytes) || k === 'twice' || ArrayBuffer.isView(v));
+  console.log('  ', bytes.length > 300 ? bytes.length : bytes.toString('hex'), v8.serialize(list[0]).equals(bytes) || k === 'twice' || k === 'views');
 }
 
 // what belongs together stays together
@@ -58,6 +58,7 @@ const e3 = at(new Error('3')); Object.defineProperty(e3, 'cause', { get() { seen
 const e4 = new Error('4'); Object.defineProperty(e4, 'stack', { get() { seen.push('stack'); return 'mine'; } });
 const e5 = at(new Error('5')); e5.name = { toString() { seen.push('text'); return 'RangeError'; } };
 for (const e of [e1, e2, e3, e4, e5]) { const x = structuredClone(e); console.log(x.constructor.name, x.message, x.stack, x.cause, seen.splice(0).join()); }
+for (const how of [(e) => delete e.cause, (e) => { e.cause = 2; }]) { const e = new Error('q', { cause: 1 }); Object.defineProperty(e, 'stack', { get() { how(e); return 'S'; } }); console.log(v8.serialize(e).toString('hex')); }
 const e6 = new Error('6'), e7 = new Error('7'), e8 = new Error('8');
 Error.prepareStackTrace = (e, sites) => { seen.push(e.message, Array.isArray(sites)); if (e === e7) throw new Error('no'); return e === e8 ? 8 : 'prepared'; };
 console.log(structuredClone([e6, e6])[1].stack, e6.stack, attempt(() => structuredClone(e7)), structuredClone(e8).stack, seen.join());
