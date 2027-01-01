@@ -99,6 +99,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
   and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
+- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 times as
+  fast to fill, 3 times as small, and RSA with jsbn's numbers 4 times as fast. But fresh objects with 5 to 20 indexes, of which programs make far more, took 6 to 14 % longer, and the interpreter 3 % longer on a
+  program full of lists, after two repairs: each place that adds or reads an index has one question more. It is worth another try only if small objects do not pay for it.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
