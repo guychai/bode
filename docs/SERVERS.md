@@ -503,3 +503,12 @@ They take 3.4 and 4.5 times as long as in Node, and were looked at from outside 
 
 A subscription to one value takes 875 ns, Node 258, and one more value through an operator about 290, Node 40. `validateSync` of an object with a list takes 7.7 µs, Node 1.7, and makes 237 objects. What is 13 % there is what an inlined function costs that makes a real call: its frame is written then, and RxJS is made of
 short functions that call the next one. Node makes neither these frames nor many of the objects, as its compiler puts the whole chain into one function.
+
+# React once more
+
+A page of `pages` takes 311 µs without its server, Node about 200 (2027-01-01). Samples of both, side by side: writing the 1,400 pieces costs about the same in both, 50 to 60 µs. What takes longer is the work on the elements:
+`renderElement` 39 µs to 16, `retryNode` 27 to 11, `createElement` 26 to 12, `renderChildrenArray` 15 to 3. That is calls, frames, the entry of large functions and objects, and no single fault. Measured alone, most pieces
+that React is made of take as long as in Node or less: `exec` of a regular expression, `encodeInto`, `subarray`, `Map.get`, `hasOwnProperty.call`. `for…in` does not: it takes 10 ns more to begin, half of it for the object that holds its place.
+
+One thing stood out, and is repaired: 9 % were comparisons, mostly of a name with the many texts of a `switch`. From the second one on the code knows that the name is an atom, so each is one comparison of numbers: 40 cases take 10 ns instead of 21
+(Node 11), and a page 6 % less.

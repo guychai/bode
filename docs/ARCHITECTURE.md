@@ -2658,6 +2658,9 @@ So does one that has met values of too many types, or a variable that callbacks 
 What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
 `isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
 
+**A text that is compared with texts of the program** (`switch`, chains of `===`) is first looked at for itself, then, if the same variable comes a second time, for whether it is an atom (`CA_ATOM`). Two atoms are the same
+text only if they have the same number, so each further case is one comparison. A text that was made while the program ran leaves machine code there once, and is then compared by length and content as before.
+
 **Places in typed arrays.** To find where the elements of a typed array are takes a dozen checks. What they gave is a fact, `CA_BYTES`, in two registers, and hash functions have more numbers
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
