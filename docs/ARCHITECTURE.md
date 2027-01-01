@@ -99,12 +99,17 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
   and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
-- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
+  A way of its own for loops that fill such an array from 0 was left out after a count: of 21 large programs and servers most make fewer than 50 of them in a run, sass the most with 283. Only immutable and its like would gain.
+- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (a kind of its own) made 1,000 of them 6 to 8 times as
   fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
-  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more. And `for…in` over 100 dense
+  indexes took 21 to 29 ns a key with the value read, instead of 10 to 13 (Node 16 to 18): names that are in no shape have to be looked at one by one.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
+- Ordinary objects with four to six values, and scopes with as many variables, have those after the third in the part of `kind` that these two kinds do not use (`JitLayout.o_near`), in the same way, where
+  machine code made them: a block of memory for each took as long as the object. `Vm.store_kind` moves them out first. Machine code may rely on that room (`CA_OPEN`) only until the interpreter did
+  something, as `vm.objs` may have moved: then `elems` of an object without values there is an address from before.
 - A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
   is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
@@ -383,7 +388,9 @@ take very different amounts:
   in its functions mean the values of that time (`Vm.keep_globals`).
 - **The library's methods** (`kept.blood`): neither does it notice when a program replaces or removes a built-in method, such as `Map.prototype.get` or `Object.keys`. All of them are pinned at
   the same moment, as those are that machine code relies on; the first change of one puts what was there aside, and from then on the library's functions, and built-in functions that they
-  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing. What a program *adds* to `Object.prototype` does reach the library: tables that are
+  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing.
+  It goes through its own lists, maps and sets with the iterators of the start, too (`library_iterates`), and never asks these for a `return`, which only a program can have given them. So `const [a, b] = list` is
+  as good in `lib/` as `const { 0: a, 1: b } = list` (`tests/smoke/library_lists.js`). What a program *adds* to `Object.prototype` does reach the library: tables that are
   asked with a program's keys, and objects of options, therefore have `__proto__: null`. Classes that are written in JavaScript are not protected, as programs patch those of Node, too.
   Functions that modules export are taken when the library is loaded (`const { setTimeout } = require('timers')`), except where programs count on Node looking them up each time, as `exec()` does with
   `child_process.execFile`; the smoke test `replaced_functions` has these.
@@ -437,10 +444,16 @@ of fresh values across a call into JS must push them onto `vm.handles`.** When t
 want to see something die that was in use just now, and is still on the stack. Then only the frames of built-in functions that wait for a callback are
 looked at: `NativeCall.from` says where such a function begins on the stack, and `run_in` notes where JavaScript begins to run for it, in the interpreter or in
 machine code. So **operators, which are no built-in functions, must keep what they hold on `vm.handles` or `vm.stack`**: what an assignment brings to a
-proxy, or the prototypes that `for…in` goes through. `holds_nothing` is for the function that runs the jobs. `tools/holdtest.mjs` calls all built-in functions
+proxy, or the prototypes that `for…in` goes through. `tools/holdtest.mjs` calls all built-in functions
 with arguments that nothing else holds, and collects in each callback.
 `tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
 handles after the native returns. A native that makes much without calling JavaScript, as `join` does with nested lists, has to ask itself (`vm.maybe_gc()`).
+
+A collection that the program did not ask for looks at the whole stack, but for objects it leaves out the frames that rest (`frames_at_rest`): those of the outermost run
+of the interpreter, and of the runs that the event loop's runner of jobs begins (`Vm.rests`). All that the interpreter works with lies on `vm.stack` where a collection begins and where an
+instruction calls a function, while its frames are large and keep values of instructions that are long over, for as long as the function runs. One such value held the syntax trees
+of prettier, and its peak was 190 MB or 270, by chance. Further in nothing rests: a built-in function or an operator that waits there may have an object in a register, and that
+lies in whichever frame below was the first to need the register. So `forEach`, `sort` and accessors see to what they leave only when they return. `tests/smoke/stale_values.js` looks at it.
 
 ### The dead
 
@@ -488,7 +501,9 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   JavaScript (`I_JS_BUILTINS`) are compiled once, and each other realm gets a closure of the same function. Whoever adds something to `init_realm` pays for it with each context: count with a tracer, not with a clock.
 - **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do, and what looks for `Symbol.hasInstance`, a tag or a `then` that is not there: then a property whose name nobody
   asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
-  all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
+  all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go.
+  Code that only relies on which object it is, as `Object.create(p)` with a `p` known to be the same, uses `vm.watch_names(p, …)`: it may be given whatever nobody asked it for. Tables that others inherit from are filled by number after that, and protobufjs makes
+  one for each enumeration: as long as its first `Object.create` watched all of the table, a program that loads .proto files lost all its machine code again and again. `tools/exittest.mjs` fails where a small function outdates all code more than ten times. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 - **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
@@ -2164,7 +2179,7 @@ for each request.
 
 **Classes made anew** by a factory or a mixin have one code, but each has a prototype, and so shapes, of its own. Once `CLASSES_MANY` of them were met (`jit_made_anew`), the machine code
 for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_any`), and a place that makes objects of any class asks for its code then too (`make_from`).
-`Object.create` of another prototype each time does the same (`make_like`); if nobody has asked for that shape yet, the object has none at first, as one made by the interpreter.
+`Object.create` of a prototype that is not known to be the same each time does the same (`make_like`): that it was this one the last time does not count; if nobody has asked for that shape yet, the object has none at first, as one made by the interpreter.
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
@@ -2201,7 +2216,7 @@ turns out to need its frame each time is made again without this.
 
 What would be in the frame has another place until then. A scope that such a function makes, for variables that its closures keep, is named by a word for each depth of calls (`WORDS_SCOPES`,
 `Jc.set_scope`): all that could collect garbage or run other machine code makes the frames first. Handlers of `try` are noted with the depth they belong to (`Try.level`). Where either changes, the
-frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
+frames to be made are other ones from there on (`renew_build`). Back in the scope of its closure the function gives up the word, so that a path that never wrote it can join there. Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
 How much one piece of code may have of other functions is limited twice. Usually functions of up to 15 instructions, five calls deep and 900 instructions in all; more would cost programs that run a lot of code for a short time, as
 compilers do, up to a fifth of their time, for what is a part of ten callers is made ten times. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
@@ -2361,6 +2376,11 @@ A function has room for 60 pieces behind side exits, large ones for some more. O
 made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Nor does a function whose
 room is used up lose its own returns, where what it called got its frame late: they have one piece for each place as well. Where there is no piece, the
 interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
+An exit without a piece that goes on being taken says that the function meets something else now than what its pieces were made for. After `RENEW_AFTER` times the function starts over (`jit_renew`) with all
+that was noted of it, up to `RENEWS` times, each after twice as many. (In a server for GraphQL such exits were only reached after some ten thousand requests.)
+Code goes on growing in a server whose few central functions see all that it has, as the executor of graphql sees each field of each type: after 20,000 requests nearly half of its 7.5 MB are pieces behind side exits and a third are ways, most of them in ten functions. That is no
+fault of one place, making it costs 5 µs of each request and less from then on, and the limits above end it.
+`BODE_JIT=sides:N` and `renew:N` set other numbers of pieces and exits: `node tools/jitfuzz.mjs --jit sides:2,renew:2` has functions start over all the time.
 
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
 register that is written between the label and the jump to it may be one that the noted state still counts on.
@@ -2390,6 +2410,10 @@ so.
 **A difference on purpose: an exported `const` that is assigned too early.** `x = 1`, or a pattern with `x` in it, before `export const x = 0` has run is a `ReferenceError` in bode, as the standard has it
 (`SetMutableBinding` looks first whether the binding has a value), and in Node 26 the `TypeError` that comes after the declaration. `x += 1`, `x++` and reads are a `ReferenceError` in both, and so is `x = 1` where the module
 does not export `x`. `tools/modulefuzz.mjs` reads a `const` before it assigns to it.
+
+**A difference on purpose: `eval` with two faults.** Where the text both declares a name that clashes with a lexical one of the block around it and has a syntax error, as in
+`{ function f() {} eval('function f() {}\nwith 0 {}'); }`, both programs throw a `SyntaxError`. V8 sees the clash while it parses and names whichever fault comes first in the text; bode parses all of it first, as the
+standard has it (`PerformEval`, and then `EvalDeclarationInstantiation`), and names the syntax error.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
@@ -2513,6 +2537,7 @@ machine code can make `next` a part of the loop, and the result object needs no 
 `done` or `value`. An element that a pattern leaves out (`[a, , b]`) is stepped over without a read of `value` (`skips_element`). When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
 generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
 objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
+For the natives that stays so: one element takes 98 to 166 ns there and 26 to 59 in Node, but large programs hardly ever give them such an object, and it would need another kind of stand-in.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
@@ -2616,9 +2641,15 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 When a script is gone, the numbers of its functions go to others. A number that machine code of a living script has in it (`vm.jit.known`) is withheld (`vm.jit.withheld`) and not given again until all machine code
 goes; only when `WITHHELD_MOST` wait does it go for that. It also goes when most of it, and 1 MB, is code of functions that are gone, or of realms that are (`vm.jit.dead`). `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
 Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`) or 500 contexts are gone, and their numbers are used again. Those that machine code has stay whole (`jit_keep_shapes`): whoever
-writes a shape into code calls `Jc.knows`, or adds a fact with it. Not those that begin with a prototype that is gone, as no object can get one again: of these only the numbers wait until the code goes, and so
-does every number that looks like one in the bytes of the code. (To keep those shapes as well made memory grow with each context: most are no shapes at all.) Whoever keeps shapes in a table for machine code has to
-empty that in `trim_shapes`. `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
+writes a shape into code takes it from `Jc.told`, calls `Jc.knows`, or adds a fact with it, and `BODE_JIT=check` ends the program at one that nobody told. Not those that begin with a prototype that is gone, as no object can get one again: of these only the numbers wait until the code goes, and so
+does every number that looks like one in the bytes of the code. (To keep those shapes as well made memory grow with each context.) All numbers of shapes have the same upper bits (`SHAPE_MARK`), which hardly any other bytes of code do: most
+of what was found without these were no shapes at all. `place(s)` is where a shape is in `Shapes.info`. The assembler notes each number that it writes and that looks like a shape
+(`Asm.marked`), and the check goes through these, as single bytes may be anything: 44 is the upper byte of the mark and a common number behind an address. `tests/smoke/shape_numbers.js` gives numbers out again
+under code that stays hot. To see that both still notice something, break it on purpose: leave `Jc.knows` out of `Jc.stamp` (what code gives to objects that it makes), or out of `Jc.told` and `Jc.add_fact` (what it compares).
+Each has to end that test with `BODE_JIT=check`, and the second one goes wrong with `BODE_JIT=always BODE_GC=shapes,3000` even without the check. `BODE_GC=log` tells how long each trim took. Whoever keeps shapes in a table for machine code has to
+take those out of it in `trim_shapes` that are not `live`, as `jit_trim_places` and the inline caches do: what was learned of the others stays. `tests/smoke/shape_places.js` is the test of that
+(a trim that stopped at the first part of the table of places crashed it; neither `gc()` nor objects with prototypes of their own will do there, as both empty the table). `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
+A trim takes some 20 ms in such a program, and what 500 contexts leave behind some 1 MB: to do it more often is not worth it.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
@@ -2658,7 +2689,8 @@ One that machine code has just made has no object to look at while compiling: it
 as for the halves of 64 bits, it is one as well.
 
 **Sums with elements.** An element of an array is read as a double. Where one that was an integer meets an integer, it becomes one at once (`Jc.loaded_small`), unless that failed at this place before: in
-`sum = sum + list[i] | 0` each round would otherwise wait until the sum of the one before has been turned into a double and back.
+`sum = sum + list[i] | 0` each round would otherwise wait until the sum of the one before has been turned into a double and back. So is a product that such a sum takes in, `sum = sum + a[i] * b[i] | 0`, with `>>> 0`,
+`& mask` and the like too (`jit_meets_int`): 1.2 ns a round instead of 4.3. Where no sum waits, as in `(a[i] * b[i] + c) >> 8`, products stay doubles: to turn both factors first took 7.3 ns instead of 4.3.
 
 **Typed arrays that are as long as their buffer** take their length from there (`jit_bytes`, `jit_shared_typed`): only a call can change it, and after a call nothing is known of the elements any more.
 

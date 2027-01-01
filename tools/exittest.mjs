@@ -1,7 +1,7 @@
 // Finds what leaves machine code each time and never gets better code: such a fault gives right values and only takes time, so that no other test sees it.
 //   node tools/exittest.mjs [--bin PATH] [--list] [TEXT...]
 // Small functions run many times with BODE_JIT=log, which counts how often each place is left and tells when a function is given up. tests/exits/stays.txt has those that are left in at least one of ten
-// rounds, each under its reason. One that is not in there is a failure, and so is one in there that is gone.
+// rounds or outdate all machine code of the program again and again, each under its reason. One that is not in there is a failure, and so is one in there that is gone.
 // --list prints them as they stand in that file, with TEXT only for the functions whose name contains it.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -13,6 +13,8 @@ let bin = resolve(root, 'bode'), list = false;
 while (args.length) { const a = args.shift(); if (a === '--bin') bin = resolve(args.shift()); else if (a === '--list') list = true; else texts.push(a); }
 
 const ROUNDS = 30000;
+/** So often a function may outdate all machine code of the program. */
+const CHANGES = 10;
 // (the table of places grows while this one runs, and each entry is missed once before: in the usual rounds that alone is half of what is allowed. 600 prototypes with 8 names
 // are more than the 4,096 entries that it starts with, so fewer would not test that it grows)
 const LONGER = { 'names of 600 prototypes': 10 * ROUNDS };
@@ -44,6 +46,10 @@ const OTHERS = {
   'literal without room': "const a = (() => { let s; class E { constructor(type, o = undefined) { if (arguments.length === 0) throw 1; s = { type: `${type}`, b: !!o?.b, c: !!o?.c, d: 1, e: null, f: 2 }; } } const O = { c: 1 }; return (i) => { new E('x', i < 8000 ? undefined : O); return s; }; })();",
   // (the field of a new object is null when the code for the sum is made, the second time after 300,000 calls)
   'sum with a field that was null': "let s = 0; class T { constructor() { this.after = 10; this.start = null; } } const clock = { read() { try { return [5].reduce((a, b) => a + b, 1); } finally { } } }; function go(t) { t.start = clock.read(); return t.start + t.after; } function a(i) { for (let k = 0; k < 30; k++) s += go(new T()) > 5 ? 1 : 0; }",
+  // (the place has seen 24 shapes before the first text comes)
+  'property of all kinds': 'const has = (x) => x && typeof x.then === "function"; let s = 0; for (let k = 0; k < 24; k++) { const o = { ["p" + k]: 1, z: k }; for (let i = 0; i < 3000; i++) if (has(o)) s++; } const V = ["abc", 5, true, { q: 1 }, { r: 1 }, [1], "x", { t: 1 }]; function a(i) { if (has(V[i & 7])) s++; }',
+  // (each of 70 places meets two shapes, which takes more pieces than a function has room for, and then something comes that none of them is for)
+  'function without room for pieces': `const f = new Function('o', 'k', 'let s = 0; ${Array.from({ length: 70 }, (_, k) => `if (k === ${k}) s += o.a${k} ?? 1;`).join(' ')} return s + o.z;'); const T = Array.from({ length: 70 }, (_, k) => [{ ['a' + k]: 1, z: 1 }, { q: 1, ['a' + k]: 'x', z: 2 }]); let s = 0; (() => { for (let i = 0; i < 300000; i++) s += f(T[i % 70][(i / 70 | 0) % 2], i % 70).length ?? 0; })(); const L = { y: 1, x: 2, z: 5 }; function a(i) { s += f(L, 99); }`,
   'tag of bytes, buffers and maps': 'const V = [new Uint8Array(3), new ArrayBuffer(2)], M = new Map(); let s = 0; const tag = (v) => Object.prototype.toString.call(v); function a(i) { s += tag(V[i & 1]).length + Object.prototype.toString.call(M).length; }',
   // (two names of the same class must not push each other out of the table of places)
   'instanceof with classes made anew': 'const make = () => { class M { constructor(k) { this.k = k; } } return class extends M {}; }, L = []; let s = 0; for (let i = 0; i < 3000; i++) { const C = make(), o = new C(1); for (let k = 0; k < 20; k++) if (o instanceof C) s++; if (i >= 2936) L.push([C, o]); } function a(i) { const l = L[i & 63]; if (l[1] instanceof l[0]) s++; }',
@@ -149,6 +155,11 @@ const OTHERS = {
   // small library functions, and what they are called with
   'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
   'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
+  // (objects that others inherit from are filled by number after that, as protobufjs does for each enumeration, now and then the same one)
+  'Object.create(new object that is filled)': 'let s = 0; function a(i) { const up = { x: 1 }, o = Object.create(up); up[i & 7] = i; s += o[i & 7]; }',
+  // (and by name, which the function asks for itself: whatever it knew when its code was made is no longer so when it is done)
+  'Object.create(new object that gets a name)': 'let s = 0; function a(i) { const up = {}, o = Object.create(up); up.x = 1; s += o.x; }',
+  'Object.create(object that is filled)': 'let s = 0; const up = { x: 1 }; function a(i) { const o = Object.create(up); if (i % 1000 === 999) up[i] = i; o.y = 1; s += o.x; }',
   'Object.create(others)': 'let s = 0; const P = Array.from({ length: 20 }, (_, x) => ({ x })); function a(i) { s += Object.create(P[i % 20]).x; }',
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
   'reverse of nothing': 'let s = 0; function a(i) { const l = [1, 2].filter((x) => x > 5); l.reverse(); s += l.length; }',
@@ -199,6 +210,8 @@ const one = (name) => new Promise((done) => {
     // (which built-in function was called is told by a number that means nothing)
     const places = [...log.matchAll(/^ {2}(\d+) (step|type|cold|range|shape|slow|root|hole) (.*) in .*#\d+ at \d+$/gm)].filter((m) => Number(m[1]) >= rounds / 10);
     if (/^jit: could not/m.test(log)) places.unshift(['', '', 'given', 'up']);
+    // (what each of them makes and changes is its own, so that nothing may be thrown away for it again and again)
+    if (Number(/^jit: .* (\d+) changes/m.exec(log)?.[1] ?? 0) >= CHANGES) places.unshift(['', '', 'outdates', 'all code']);
     out.set(name, [...new Set(places.map((m) => `${name}: ${m[2]} ${m[3].replace(/^Call of \d+$/, 'Call of a built-in').replace(/^Call to .*/, 'Call')}`))]);
     done();
   });

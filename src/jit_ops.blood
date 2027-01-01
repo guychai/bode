@@ -75,6 +75,12 @@ pub fn Jc.unknown(mut c: Jc) -> u32 {
     NONE
 }
 
+/// Whether there was no function in slot `f`, or no list in slot `list` with its arguments, when this was compiled.
+priv fn Jc.is_unseen(c: Jc, f: u64, list: u64) -> bool {
+    let g = c.guess(list)
+    c.guess(f) == TY_UNKNOWN || g == TY_UNKNOWN || (g == TY_OBJ && c.object(list) == NONE && c.fact(CA_LIST, c.identity(list)) is .None)
+}
+
 /// The same for an instruction that has to go on: slot `i`, about which nothing is known, is taken for a value of type `ty`, and the interpreter does the
 /// instruction for all others.
 pub fn Jc.presume(mut c: Jc, i: u64, ty: u8) {
@@ -113,6 +119,20 @@ priv fn Jc.prefer_ints(c: Jc, a: u64, b: u64) -> bool {
 priv fn Jc.loaded_small(c: Jc, i: u64) -> bool {
     let s = c.slots[i]
     s.at == AT_XMM && s.ty == TY_NUM && c.noted(JR_RANGE) == 0 && s.hint is .Num(x) && small_int(x)
+}
+
+/// Whether the product of slots `a` and `b`, which meets an integer next (`Vm.jit_meets_int`), can be one: both have been integers when this was compiled, and their product one of 32 bits.
+priv fn Jc.small_factors(c: Jc, a: u64, b: u64) -> bool {
+    let (x, y) = (c.small_factor(a), c.small_factor(b))
+    x >= 0.0 && y >= 0.0 && x * y < 2147483648.0
+}
+
+/// How large it was, 1 if that is not known, and less than 0 if it is not for `small_factors`.
+priv fn Jc.small_factor(c: Jc, i: u64) -> f64 {
+    if c.const_int(i) is .Some(k) { return std.f64.abs(k.to_f64()) }
+    let s = c.slots[i]
+    if !(s.ty == TY_INT && s.bits <= 31) && !c.loaded_small(i) && !c.has_small(i) { return -1.0 }
+    if s.hint is .Num(x) { std.f64.abs(x) } else { 1.0 }
 }
 
 /// Whether slot `i` is in a general register, whole or not.
@@ -203,7 +223,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .LoadThis => { if c.at.this_id != NONE { c.lexical_this(); return next }; let i = c.at.this_at; if !c.not_empty(i) { return c.step() }; c.push_copy_of(i); next },
         .LoadNewTarget => { if c.at.base != 0 { return c.new_target() }; c.push_mem(TY_SOME, R12, c.l.f_nt.to_i32(), vm.frames[vm.frames.len() - 1].new_target); next },
         .CallSpread => {
-            if c.guess(n - 1) == TY_OBJ && c.object(n - 1) == NONE && c.fact(CA_LIST, c.identity(n - 1)) is .None && c.noted(JR_COLD) < 2 { return c.unknown() }
+            if c.noted(JR_COLD) < 2 && c.is_unseen(n - 3, n - 1) { return c.unknown() }
             let r = vm.jit_push_all(mut c, n - 3, n - 1, true, c.pc)
             if r != NONE || c.failed { return r }
             r = vm.jit_most_of(mut c, n - 3, NONE, n - 3, n - 1, c.pc)
@@ -329,10 +349,10 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .GetElemKeep => vm.jit_get_elem(mut c, true),
         .SetElem => vm.jit_set_elem(mut c),
         .DefineElem => vm.jit_define_elem(mut c),
-        .Add => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { c.arith(true) } },
-        .Sub => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true) } },
-        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { return r }; r = vm.jit_quotient(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true) } },
-        .Mul | .Mod => { vm.jit_times(mut c, n - 2, n - 1); let signs = !(c.op is .Mul) || vm.jit_sign_counts(c, n - 2); c.arith(signs) },
+        .Add => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { c.arith(true, false) } },
+        .Sub => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true, false) } },
+        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { return r }; r = vm.jit_quotient(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true, false) } },
+        .Mul | .Mod => { vm.jit_times(mut c, n - 2, n - 1); let meets = c.op is .Mul && vm.jit_meets_int(c, n - 2); let signs = !(c.op is .Mul) || (!meets && vm.jit_sign_counts(c, n - 2)); c.arith(signs, meets) },
         .Exp => c.power(),
         .Shl | .Shr => { let r = vm.jit_rotated(mut c); if r != NONE { r } else { c.bits() } },
         .BitAnd | .BitOr | .BitXor | .Sar => c.bits(),
@@ -593,13 +613,62 @@ priv fn Vm.jit_sign_counts(vm: Vm, c: Jc, a: u64) -> bool {
     if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return true }
     match vm.jit_op_at(c.at.start + at) {
         .Add | .Sub => !(a > c.fixed() && c.slots[a - 1].ty == TY_INT),
-        .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => false,
-        .Num(_) => c.f.ways[at + 1] >= 2 || !(vm.jit_op_at(c.at.start + at + 1) is .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr),
-        _ => true,
+        _ => !vm.jit_cuts(c, at),
     }
 }
 
-priv fn Jc.arith(mut c: Jc, signs: bool) -> u32 {
+/// Whether a product in place of slot `a` is added to an integer in a register, or taken from one, and only the lower 32 bits of that are taken in the end, as in `sum = sum + list[i] * 7 | 0`.
+/// Then it has to be an integer itself: it costs no less as a double, but the sum would have to become one for it, and go back, before the next round can begin. Where no sum waits, a product of
+/// doubles is cheaper, as what is read from lists and objects would have to be looked at and turned first.
+priv fn Vm.jit_meets_int(vm: Vm, c: Jc, a: u64) -> bool {
+    let at = c.pc.to_u64() + 1
+    if at + 2 >= c.f.ways.len() || c.f.ways[at] >= 2 { return false }
+    let other = match vm.jit_op_at(c.at.start + at) {
+        .Add | .Sub => if a > c.fixed() { a - 1 } else { return false },
+        .GetLocal(s) => {
+            if c.f.ways[at + 1] >= 2 || !(vm.jit_op_at(c.at.start + at + 1) is .Add | .Sub) { return false }
+            c.local(s)
+        },
+        _ => return false,
+    }
+    other < c.slots.len() && c.slots[other].ty == TY_INT && c.in_general(other) && vm.jit_is_cut(c)
+}
+
+/// Whether nothing is done with a product but to add it to others, or take others from it, until only the lower 32 bits of the sum are taken: as in `(a * b + list[i] * c) >> 8`. Then it does
+/// not count either whether it is -0. What is done meanwhile with other values is looked through as long as it is what such sums are made of.
+priv fn Vm.jit_is_cut(vm: Vm, c: Jc) -> bool {
+    let at = c.pc.to_u64() + 1
+    // how many values lie on it
+    let over = 0u64
+    for _ in 0..CUT_FAR {
+        if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return false }
+        match vm.jit_op_at(c.at.start + at) {
+            .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr => { if over <= 1 { return true }; over -= 1 },
+            .BitNot => { if over == 0 { return true } },
+            .Add | .Sub => { if over > 0 { over -= 1 } },
+            .Mul | .GetElem => { if over < 2 { return false }; over -= 1 },
+            .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } => { if over == 0 { return false } },
+            .Num(_) | .GetLocal(_) | .GetLocalChecked { .. } | .GetEnv { .. } | .GetEnvChecked { .. } | .GetEnvConst { .. } | .GetArg(_) | .LoadThis => over += 1,
+            _ => return false,
+        }
+        at += 1
+    }
+    false
+}
+const CUT_FAR: u64 = 24
+
+/// Whether the instruction at `at`, or the one after a constant there, takes the lower 32 bits of what is on the stack.
+priv fn Vm.jit_cuts(vm: Vm, c: Jc, at: u64) -> bool {
+    if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return false }
+    match vm.jit_op_at(c.at.start + at) {
+        .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => true,
+        .Num(_) => c.f.ways[at + 1] < 2 && (vm.jit_op_at(c.at.start + at + 1) is .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr),
+        _ => false,
+    }
+}
+
+/// `signs`: see `jit_sign_counts`; `meets`: see `jit_meets_int`.
+priv fn Jc.arith(mut c: Jc, signs: bool, meets: bool) -> u32 {
     let b = c.top()
     let a = b - 1
     let (ta, tb) = (c.guess(a), c.guess(b))
@@ -630,12 +699,15 @@ priv fn Jc.arith(mut c: Jc, signs: bool) -> u32 {
         } }
     }
     if op is .Mod { return c.remainder() }
-    if !(op is .Div) && c.prefer_ints(a, b) && !(op is .Mul && c.noted(JR_RANGE) > 0) {
+    let small = meets && c.small_factors(a, b) && c.noted(JR_RANGE) == 0
+    if small && c.slots[a].ty != TY_INT && c.slots[b].ty != TY_INT { return c.product_to_int(a, b) }
+    if !(op is .Div) && (c.prefer_ints(a, b) || small) && !(op is .Mul && c.noted(JR_RANGE) > 0) {
         if !c.need_int(a) || !c.need_int(b) { return c.step() }
         let (ba, bb) = (std.num.max(c.slots[a].bits, 1), std.num.max(c.slots[b].bits, 1))
         let bits = if op is .Mul { ba + bb } else { std.num.max(ba, bb) + 1 }
         if c.const_int(b) is .Some(v) { if op is .Add { bits = c.with_one(a, v, bits) } else if op is .Sub { bits = c.with_one(a, -v, bits) } }
         if bits <= INT_BITS { return c.whole_arith(op, a, b, up_to(bits), signs) }
+        if small { return c.small_product(a, b) }
     }
     if !c.need(a, TY_NUM) || !c.need(b, TY_NUM) { return c.step() }
     if op is .Div && c.slots[b].at == AT_CONST {
@@ -785,6 +857,38 @@ priv fn Vm.jit_quotient(vm: Vm, mut c: Jc) -> u32 {
     if !positive { c.a.xor64(d, s); if !floor { c.a.sub(d, s) } }
     // (n - 1 bits less, and one more for what is rounded away from 0)
     if floor { c.done_int(2, d, if bits >= n { bits - n + 1 } else { 1 }) } else { c.done_half(2, d, 31) }
+}
+
+/// The product of two doubles as an integer of 32 bits, or this leaves. (-0 is 0: see `jit_meets_int`.)
+priv fn Jc.product_to_int(mut c: Jc, a: u64, b: u64) -> u32 {
+    if !c.need(a, TY_NUM) || !c.need(b, TY_NUM) { return c.step() }
+    let x = c.xmm(a)
+    let y = c.xmm(b)
+    let d = c.take()
+    let p = c.take_x()
+    let out = c.side(JR_RANGE)
+    c.a.fmov(p, x)
+    c.a.fmul(p, y)
+    c.a.to_int(RAX, p)
+    c.a.extend32(d, RAX)
+    c.a.from_int(0, d)
+    c.a.fcompare(false, 0, p)
+    c.a.jcc(CC_NE, out)
+    c.a.jcc(CC_P, out)
+    c.done_int(2, d, 31)
+}
+
+/// A product of integers that has 32 bits, or this leaves.
+priv fn Jc.small_product(mut c: Jc, a: u64, b: u64) -> u32 {
+    let x = c.reg(a)
+    let y = c.reg(b)
+    let d = c.take()
+    let out = c.side(JR_RANGE)
+    c.a.mov(d, x)
+    c.a.imul32(d, y)
+    c.a.jcc(CC_O, out)
+    c.a.extend32(d, d)
+    c.done_int(2, d, 31)
 }
 
 /// Adds, subtracts or multiplies integers whose result has at most `bits` bits. `signs` if a product that is -0 is not as good as 0.
@@ -1927,6 +2031,12 @@ priv fn Vm.jit_is_fixed(vm: Vm, o: u32, at: u32, a: u32) -> bool {
     flags & F_PINNED != 0
 }
 
+/// Whether `o` is no function of another realm than the one at work. What the program does with a new context it does with the next one too: code for the `Error` of one of them alone,
+/// as the library reads `global.Error.prototype` of each, was of no use, and the scripts of test runners that give such a function a method outdated all code of the program for it.
+priv fn Vm.jit_is_at_home(vm: Vm, o: u32) -> bool {
+    match vm.objs[o.to_u64()].kind { .Native { realm, .. } => realm.to_u32() == vm.realm, _ => true }
+}
+
 /// `typeof` of a name that nobody has declared: it stays unknown as long as the global object neither gets another property nor loses one.
 priv fn Vm.jit_no_global(mut vm: Vm, mut c: Jc, g: u32, name: u32) -> u32 needs { Units } {
     vm.own_shape(g, false)
@@ -2088,7 +2198,7 @@ pub fn Jc.need_shape(mut c: Jc, i: u64, d: u8, shape: u32) {
 
 /// Goes to `out` unless the object `id`, at address `d`, has this shape.
 pub fn Jc.compare_shape(mut c: Jc, id: u32, d: u8, shape: u32, out: u32) {
-    c.a.cmp32_mi(mem(d, c.l.o_shape.to_i32()), shape.cast_signed())
+    c.a.cmp32_mi(mem(d, c.l.o_shape.to_i32()), c.told(shape))
     c.a.jcc(CC_NE, out)
     for k in 0..c.facts.len() { if c.facts[k].kind == CA_SHAPE && c.facts[k].slot == id { c.drop_fact(k); break } }
     c.add_fact(Fact { kind: CA_SHAPE, slot: id, v: shape, r1: NO_REG, r2: NO_REG })
@@ -2111,11 +2221,14 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
     let key = vm.key_of_atom(a)
     if vm.is_kept(c.f.proto, key) { return c.step() }
     if key is .Atom(_) && vm.jit_is_proxy(c, i) { return vm.jit_proxy_get(mut c, i, .Str(a), 0, keep) }
+    if key is .Atom(_) && t == TY_OBJ { let r = vm.jit_get_of_gen(mut c, a, keep); if r != NONE || c.failed { return r } }
     if key is .Atom(_) && (t == TY_UNKNOWN || t == TY_OBJ) && c.has_many() && !vm.jit_finds_getter(c, i, a) { return vm.jit_get_any(mut c, a, keep, 0) }
     if t == TY_UNKNOWN { return c.unknown() }
-    // (numbers, strings and boolean values among others: the table knows their prototypes, too)
-    if key is .Atom(_) && a != A_LENGTH && c.noted(JR_TYPE) >= 4 && (t == TY_NUM || t == TY_INT || t == TY_STR || t == TY_BOOL) { return vm.jit_get_any(mut c, a, keep, 0) }
-    if c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 4 { return c.step() }
+    if c.noted(JR_SHAPE) >= 4 || c.noted(JR_TYPE) >= 4 {
+        // (numbers, strings and boolean values among others, or among objects of many shapes: the table knows their prototypes, too)
+        let any = key is .Atom(_) && a != A_LENGTH && (t == TY_NUM || t == TY_INT || t == TY_STR || t == TY_BOOL || c.slots[i].ty <= TY_SOME)
+        return if any { vm.jit_get_any(mut c, a, keep, 0) } else { c.step() }
+    }
     let l = c.l
     if !(key is .Atom(_)) { return c.step() }
     if a == A_LENGTH && !keep { let r = vm.jit_length(mut c); if r != NONE { return r } }
@@ -2158,7 +2271,7 @@ pub fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs {
         if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_getter(mut c, d, if h == NONE { o } else { h }, h == NONE, idx & ~IC_ACCESSOR, keep) }
         if idx == IC_ABSENT { c.need_epoch(); if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
         if h == NONE {
-            if vm.jit_is_fixed(o, idx, a) && (c.slots[i].at == AT_CONST || c.noted(JR_SHAPE) == 0) {
+            if vm.jit_is_fixed(o, idx, a) && (c.slots[i].at == AT_CONST || (c.noted(JR_SHAPE) == 0 && vm.jit_is_at_home(o))) {
                 // a method of the library, as Math.floor: it is what it is until a program changes it
                 vm.watch_places(o)
                 c.need_this(i, o)
@@ -2267,7 +2380,7 @@ priv fn Vm.jit_need_placed(mut vm: Vm, mut c: Jc, i: u64, o: u32, a: u32, at: u3
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), kind.to_u8())
     c.a.jcc(CC_NE, out)
     c.a.load32(e, mem(d, l.o_shape.to_i32()))
-    c.a.and32_i(e, (~DICT_BIT).cast_signed())
+    c.a.and32_i(e, SHAPE_PLACE.to_i32())
     c.a.shl_i(e, 4)
     c.a.add_m(e, mem(R15, l.v_shapes))
     c.a.cmp32_mi(mem(e, 0), table.cast_signed())
@@ -3805,7 +3918,7 @@ pub fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
             if realm.to_u32() != vm.realm { return if c.extra > 0 || !calls_only(id) { c.step() } else { c.call_out(argc, c.native) } }
             // how many there are in a list just made is seen when it runs
             let list = if id == N_FUNCTION_APPLY && argc == 2 { base + 3 } else if id == N_REFLECT && argc == 3 { base + 4 } else { 0 }
-            if list != 0 && c.guess(list) == TY_OBJ && c.object(list) == NONE && c.fact(CA_LIST, c.identity(list)) is .None && c.noted(JR_COLD) < 2 { return c.unknown() }
+            if list != 0 && c.noted(JR_COLD) < 2 && c.is_unseen(list - 2, list) { return c.unknown() }
             // what these are asked about decides how
             let about = if id == N_ARRAY + 1 || id == N_OBJECT + 41 { base + 2 } else if id == N_OBJECT + 1 { base + 1 } else { base }
             if about != base && about < c.slots.len() && c.noted(JR_COLD) < 2 {
@@ -4834,12 +4947,13 @@ priv fn Vm.jit_part_of_day(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32)
 priv fn day_shift(by: i64) -> u8 { if by == 1000 { 40 } else if by == 60000 { 46 } else { 50 } }
 priv fn day_factor(by: i64) -> i32 { ((1i64 << day_shift(by).to_i64()) / by + 1).to_i32() }
 
-/// `Object(x)` of an object, and `valueOf` or `toString` of a value that is that already: what was given is the result.
-priv fn Jc.given_back(mut c: Jc, base: u64, id: u32) -> u32 {
+/// `Object(x)` of an object, and `valueOf` or `toString` of a value that is that already, whatever arguments it gets: what was given is the result.
+priv fn Jc.given_back(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let i = if id == N_OBJECT { base + 2 } else { base + 1 }
     let t = if id == N_OBJECT { TY_OBJ } else if id == N_NUMBER + 11 { TY_NUM } else if id == N_BOOLEAN + 2 { TY_BOOL } else { TY_STR }
     let g = c.guess(i)
     if (if is_num(g) { TY_NUM } else { g }) != t || !c.need_native(base, id) || !c.need(i, t) { return NONE }
+    c.pops(base + argc + 1 - i)
     c.drop_under(i - base)
     c.pc + 1
 }
@@ -4965,7 +5079,7 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         c.pop()
         return c.pc + 1
     }
-    if (id == N_OBJECT && argc == 1) || (argc == 0 && (id == N_STRING + 10 || id == N_STRING + 11 || id == N_NUMBER + 11 || id == N_BOOLEAN + 2)) { return c.given_back(base, id) }
+    if (id == N_OBJECT && argc == 1) || id == N_STRING + 10 || id == N_STRING + 11 || id == N_NUMBER + 11 || id == N_BOOLEAN + 2 { return c.given_back(base, argc, id) }
     if id == N_STRING + 13 {
         if argc != 1 || c.guess(base + 1) != TY_STR || !c.has_index(x) { return NONE }
         if !c.need_native(base, id) || !c.need(base + 1, TY_STR) || !c.need_int(x) { return NONE }
