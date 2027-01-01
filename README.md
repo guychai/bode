@@ -48,7 +48,7 @@ Pre-alpha: do not run anything important on it.
 
 ## Install
 
-On Linux on x86-64, with a processor from about 2009 on and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8). Take the archive from
+On Linux on x86-64 with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8). Version 0.0.3 needs a processor with AVX2 (from about 2013 on); versions after it run on those from about 2009 on. Take the archive from
 [Releases](https://github.com/guychai/bode/releases), unpack it where you like, and put its `bin` into `PATH`:
 
 ```sh
