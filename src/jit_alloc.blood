@@ -135,7 +135,7 @@ pub fn room_for(bytes: u64) -> u64 {
 /// Bytes behind each block that belong to Blood.
 pub const GUARD_BYTES: u64 = 8
 
-/// Takes an object and `bytes` of memory, which is 0 or a result of `room_for`. After it rsi is the object's number, rbx its address and rbp that of the memory; rdi is
+/// Takes an object and `bytes` of memory, which is 0, IN_KIND or a result of `room_for`. After it rsi is the object's number, rbx its address and rbp that of the memory; rdi is
 /// lost too, all other registers for values stay. Where that fails, the interpreter does the instruction.
 pub fn Jc.allocate(mut c: Jc, bytes: u64) {
     for r in [RSI, RBX, RBP, RDI] { if c.rc[r.to_u64()] > 0 { c.evict(r) } }
@@ -149,13 +149,15 @@ pub fn Jc.allocate(mut c: Jc, bytes: u64) {
     c.a.mov(RSI, RAX)
     // (written by the shared code)
     for r in [RSI, RBX, RBP, RDI] { c.a.whole(r) }
+    if bytes == IN_KIND { c.a.lea(RBP, mem(RBX, c.l.o_near.to_i32())) }
     for r in [RSI, RBX, RBP] { c.pin(r) }
 }
 
 /// How much memory the shared code is to take: rdx and rsi for it.
 priv fn Jc.want(mut c: Jc, bytes: u64) {
-    c.a.imm(RDX, if bytes == 0 { 0 } else { (bytes + GUARD_BYTES).to_i64() })
-    if bytes != 0 { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
+    let own = bytes != 0 && bytes != IN_KIND
+    c.a.imm(RDX, if own { (bytes + GUARD_BYTES).to_i64() } else { 0 })
+    if own { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
 }
 
 /// Shape, class and flags of the object just made.
@@ -172,7 +174,7 @@ pub fn Jc.stamp(mut c: Jc, shape: u32, class: u8) {
 pub fn Jc.give_room(mut c: Jc, at: u32, len: u64, bytes: u64, size: u64) {
     c.a.store64(mem(RBX, at.to_i32()), RBP)
     c.a.store64_i(mem(RBX, at.to_i32() + 8), len.to_i32())
-    c.a.store64_i(mem(RBX, at.to_i32() + 16), (bytes / size).to_i32())
+    c.a.store64_i(mem(RBX, at.to_i32() + 16), if bytes == IN_KIND { 0 } else { (bytes / size).to_i32() })
 }
 
 /// The prototype of the object just made, `p` or null for NONE, and how many properties it has. Changes rax.
@@ -185,8 +187,30 @@ pub fn Jc.set_proto(mut c: Jc, p: u32, count: u32) {
     c.a.store64(at, RAX)
 }
 
-/// Bytes for the values of `n` properties that are not in the object itself: 0, or a result of `room_for`.
-fn room_beside(n: u64) -> u64 { if n <= NEAR { 0 } else { room_for((n - NEAR) * 8) } }
+/// Stands for the cells in the part of `kind` that ordinary objects and scopes do not use, instead of memory of its own (`Vm.elems_out`).
+const IN_KIND: u64 = 24
+
+/// Bytes for the values of `n` properties that are not among the first ones: 0, IN_KIND or a result of `room_for`. Only for ordinary objects and scopes.
+fn room_beside(n: u64) -> u64 { if n <= NEAR { 0 } else if n <= 2 * NEAR { IN_KIND } else { room_for((n - NEAR) * 8) } }
+
+/// Goes to `room` if the ordinary object at address `d` has room for `n` values beside the first ones, n <= NEAR, in the part of `kind` that it does not use, and gives it that place
+/// if it has none yet. Changes rax.
+priv fn Jc.room_in_kind(mut c: Jc, d: u8, n: i32, room: u32) {
+    let far = c.a.label()
+    let elems = c.l.o_elems.to_i32()
+    c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_ordinary.to_u8())
+    c.a.jcc(CC_NE, far)
+    c.a.lea(RAX, mem(d, c.l.o_near.to_i32()))
+    if n > 1 {
+        c.a.cmp_m(RAX, mem(d, elems))
+        c.a.jcc(CC_E, room)
+        c.a.cmp64_mi(mem(d, elems + 8), 0)
+        c.a.jcc(CC_NE, far)
+    }
+    c.a.store64(mem(d, elems), RAX)
+    c.a.jmp(room)
+    c.a.bind(far)
+}
 
 /// So many properties an object with a block of `bytes` has room for.
 fn room_of(bytes: u64) -> u32 { (NEAR + bytes / 8).to_u32() }
@@ -197,7 +221,10 @@ fn value_place(l: JitLayout, d: u8, beside: u8, at: u32) -> Mem {
 }
 
 /// Gives the object just made the memory just taken for the values of more properties, if any was.
-priv fn Jc.give_beside(mut c: Jc, bytes: u64) { if bytes > 0 { c.give_room(c.l.o_elems, 0, bytes, 8) } }
+priv fn Jc.give_beside(mut c: Jc, bytes: u64) {
+    if bytes == IN_KIND { c.a.lea(RBP, mem(RBX, c.l.o_near.to_i32())) }
+    if bytes > 0 { c.give_room(c.l.o_elems, 0, bytes, 8) }
+}
 
 /// Pushes the object just made, of a shape known to be `shape` unless that is NO_SHAPE.
 pub fn Jc.push_made(mut c: Jc, shape: u32, room: u32) {
@@ -396,6 +423,7 @@ priv fn Vm.jit_add_value(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, defin
         let room = c.a.label()
         c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 16), at.to_i32() - NEAR.to_i32())
         c.a.jcc(CC_A, room)
+        if at.to_u64() < 2 * NEAR { c.room_in_kind(d, at.to_i32() + 1 - NEAR.to_i32(), room) }
         c.a.mov(RAX, d)
         c.a.call_to(c.grow)
         c.a.test(RAX, RAX)
@@ -779,6 +807,7 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
         c.a.bind(again)
         c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 16), beside)
         c.a.jcc(CC_AE, room)
+        if beside <= NEAR.to_i32() { c.room_in_kind(d, NEAR.to_i32(), room) }
         c.a.mov(RAX, d)
         c.a.call_to(c.grow)
         c.a.test(RAX, RAX)
@@ -2612,7 +2641,7 @@ priv fn Jc.make_this(mut c: Jc, shape: u32, p: u32, bytes: u64) {
     c.allocate(bytes)
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
     c.set_proto(p, 0)
-    c.give_beside(bytes)
+    if bytes > 0 { c.give_room(l.o_elems, 0, bytes, 8) }
     c.stamp(shape, CLASS_OBJECT)
 }
 
