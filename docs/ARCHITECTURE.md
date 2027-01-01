@@ -105,6 +105,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
   is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
+- **The `prototype` of an ordinary function is made when somebody asks for it**, as V8 does: most never are, and the object with its `constructor` took as long as the function itself. Until then the property is
+  there, with the flags `F_UNMADE` and no value, so names, order and count are right. `get_own_desc` and `get_with` make it (`settle_prototype`), and so does whoever changes it (`settle_lazy`). It gets another shape by
+  that, so caches and machine code know none (`locate_for`). When two functions of the same code were asked (`FuncProto.asked`), the next ones get theirs at once, as constructors made in a loop do. Whoever
+  reads flags or values of properties by place has to ask `is_unmade` first. Generators, async generators and classes have theirs from the beginning.
 
 ### Strings
 
