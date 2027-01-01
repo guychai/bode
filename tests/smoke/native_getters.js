@@ -127,6 +127,18 @@ say('call', hot((r) => r.flags.includes('g') && r.source.length, re), hot((s) =>
   say('symbols there', hot(h, Symbol('x')), i(Symbol('x')), h(Symbol('x')), ((s) => s.description)(Symbol('x')));
 }
 
+// prototypes that die young, each with a built-in getter of its own, whose places others take
+{
+  const flags = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get, tag = Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get, text = Object.prototype.toString;
+  const f = (o) => o.got, wrong = safe(f), seen = {};
+  for (let i = 0; i < 6000; i++) {
+    const kind = (i >> 4) % 3, proto = Object.defineProperty(kind ? {} : /x/, 'got', { get: [flags, text, tag][kind] }), o = Object.create(proto), r = wrong(o);
+    const own = Object.setPrototypeOf(/own/, proto), s = wrong(own), key = `${kind} ${r} ${s}`;
+    seen[key] = (seen[key] || 0) + 1;
+  }
+  say('short lives', Object.entries(seen).map(([k, n]) => `${k} x${n}`).join(', '));
+}
+
 // a getter asks for what is so now: an answer is never kept
 {
   const room = new ArrayBuffer(4, { maxByteLength: 8 }), f = (b) => `${b.byteLength} ${b.maxByteLength} ${b.resizable} ${b.detached}`, a = [hot(f, room)];
