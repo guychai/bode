@@ -101,12 +101,16 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
   A way of its own for loops that fill such an array from 0 was left out after a count: of 21 large programs and servers most make fewer than 50 of them in a run, sass the most with 283. Only immutable and its like would gain.
-- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
+- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (a kind of its own) made 1,000 of them 6 to 8 times as
   fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
-  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more. And `for…in` over 100 dense
+  indexes took 21 to 29 ns a key with the value read, instead of 10 to 13 (Node 16 to 18): names that are in no shape have to be looked at one by one.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
+- Ordinary objects with four to six values, and scopes with as many variables, have those after the third in the part of `kind` that these two kinds do not use (`JitLayout.o_near`), in the same way, where
+  machine code made them: a block of memory for each took as long as the object. `Vm.store_kind` moves them out first. Machine code may rely on that room (`CA_OPEN`) only until the interpreter did
+  something, as `vm.objs` may have moved: then `elems` of an object without values there is an address from before.
 - A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
   is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
