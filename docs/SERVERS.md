@@ -488,3 +488,18 @@ Microseconds without collections (of the collections), Xeon 8370C and EPYC 7763:
 The smallest heaps also lose what the caches had with each collection, so this cannot show what a small area for new objects would do that needs no marking of the rest. It could save hardly more than those 3.1 %.
 
 **Ruled out before that:** calls (a merged one saves 11 to 17 ns), and functions that take others into them earlier (no steady gain, 7 to 34 % more memory).
+
+# RxJS and class-validator: no single fault
+
+They take 3.4 and 4.5 times as long as in Node, and were looked at from outside by samples of the processor (2027-01-01), for one cause as grpc-js and NestJS had. There is none:
+
+| share of the time, % | RxJS: `of(i).pipe(map(f)).subscribe(g)` | class-validator: `validateSync` |
+|---|---|---|
+| machine code of the packages' own functions | 51 | 54 |
+| making objects, functions, scopes and lists | about 20 | 13 |
+| frames that are made late, and exits | 13 | 4 |
+| collector | about 10 | 15 |
+| the rest: shared pieces, natives | 6 | 14 |
+
+A subscription to one value takes 875 ns, Node 258, and one more value through an operator about 290, Node 40. `validateSync` of an object with a list takes 7.7 µs, Node 1.7, and makes 237 objects. What is 13 % there is what an inlined function costs that makes a real call: its frame is written then, and RxJS is made of
+short functions that call the next one. Node makes neither these frames nor many of the objects, as its compiler puts the whole chain into one function.

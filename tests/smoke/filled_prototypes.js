@@ -33,5 +33,15 @@ for (let round = 0; round < 8; round++) {
   Object.defineProperty(Digits.prototype, 2, { value: 1, writable: false, configurable: true }); let threw = 0; for (let j = 0; j < 300; j++) try { s += Object.keys(fill(j % 12)).length; } catch { threw++; }
   say(s, caught, threw);
 }
+// objects made below one that is given things between, the same one all the time and a new one each time
+const below = {}, tell = (o) => `${o.x}${o.y}${o[2]}${o[5]}${o.up}${5 in o}${Object.keys(o)}`;
+const same = () => { const o = Object.create(below); o.x = 1; o[2] = 'own'; return o; }, anew = (fill) => { const up = {}, o = Object.create(up); o.x = 1; fill(up); o[2] = 'own'; return o; };
+const turns = [() => {}, (b) => { b[5] = 'five'; }, (b) => { b.up = 'named'; }, (b) => { b.y = 'why'; }, (b) => { delete b[5]; }, (b) => { Object.defineProperty(b, 5, { get() { return this.x; }, configurable: true }); }, (b) => { Object.defineProperty(b, 'x', { set(v) { this.up = v; }, get() { return 'got'; }, configurable: true }); },
+  (b) => { Object.defineProperty(b, 2, { value: 'fixed', writable: false, configurable: true }); }, (b) => { delete b[2]; delete b.x; }, (b) => { Object.setPrototypeOf(b, { y: 'higher', 5: 'high' }); delete b.y; delete b[5]; }, (b) => { Object.setPrototypeOf(b, null); }, (b) => { Object.freeze(b); }];
+for (let round = 0; round < 2; round++) for (const [n, turn] of turns.entries()) {
+  if (round === 0) turn(below);
+  const seen = new Set(); for (let j = 0; j < 900; j++) for (const make of [same, () => anew(turn), () => anew((up) => { up[j & 7] = j & 7; })]) try { seen.add(tell(make())); } catch (e) { seen.add(e.name); }
+  say(round, n, [...seen].join(' '));
+}
 Object.prototype[11] = 'eleven'; say(read({}, 11), read([], 11), has({ 1: 1 }, 11)); delete Object.prototype[11]; say(read({}, 11), read([], 11), has({ 1: 1 }, 11));
 console.log(out.join('\n'));
