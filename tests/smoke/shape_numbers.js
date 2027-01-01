@@ -1,7 +1,8 @@
-// Flags: --expose-gc
 'use strict';
 // The number of a shape that no object has any more goes to another one. Hot code that compared the old one, and what the engine remembered about it, must not take an object of the new one for it.
-const vm = require('vm'), out = [];
+const assert = require('assert'), vm = require('vm');
+require('v8').setFlagsFromString('--expose-gc');
+const gc = vm.runInNewContext('gc');
 const names = Array.from({ length: 40 }, (_, i) => `p${i}`);
 // functions that stay, hot for objects of shapes that come and go
 const read = new Function('o', 'return o.x;'), write = new Function('o', 'v', 'o.x = v; return o.x;'), add = new Function('o', 'o.more = 1; return Object.keys(o).length;'), call = new Function('o', 'return o.f();'),
@@ -30,4 +31,4 @@ for (let round = 0; round < 8; round++) {
     gc();
     for (const [o, n] of keep) check(o, n);
 }
-console.log(seen, wrong);
+assert.deepStrictEqual([seen, wrong], [3264, 0]);

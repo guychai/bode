@@ -1,7 +1,7 @@
 'use strict';
 // The table of where properties are grows when many kinds of objects are asked for many names. What it holds about kinds that are gone has to go from all of it: their numbers are given out again.
 // (Nothing here calls `gc()` or gives objects prototypes of their own, since both empty the whole table.)
-const vm = require('vm');
+const assert = require('assert'), vm = require('vm');
 const names = ['alpha', 'beta', 'gamma', 'delta', 'kappa', 'sigma', 'omega', 'theta'];
 const read = new Function('o', 'k', 'return o[k];'), write = new Function('o', 'k', 'v', 'o[k] = v;');
 let seen = 0, wrong = 0;
@@ -20,4 +20,4 @@ for (let round = 0; round < 6; round++) {
     // contexts that end are what makes the engine look for numbers that nobody uses
     for (let i = 0; i < 600; i++) if (vm.runInContext('({ i }).i', vm.createContext({ i })) !== i) wrong++;
 }
-console.log(seen, wrong);
+assert.deepStrictEqual([seen, wrong], [72000, 0]);
