@@ -295,7 +295,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   name are a pair from the start, and no code of the program can run in between. Computed names, static elements and private methods are done one after the other. The shape is not shared, as
   most classes are made once; one that is made again by the same code over the same prototype (in a factory) shares its shapes from the second time on (`Shapes.class_again`).
   Accessors get their names (`get x`) from the parser. `defineProperty` that only changes whether a property is listed or can be deleted changes these flags and nothing else (`define_flags`).
-- **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
+- **`structuredClone`** of plain data, regular expressions, boxed values and buffers with their views copies the objects directly (`node_clone.blood`), when nobody could tell.
 - **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read. Their paths are made by `node_url.blood` in one walk, as texts of strangers may have a hundred thousand of `../`.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
@@ -917,7 +917,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 
   A frame has 16 bytes in front: length of the body, number of descriptors, 0, kind. Plain data is written by
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
-  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
+  them, in the same format, that of V8. (The stack of an error may be put together by the program's `Error.prepareStackTrace`: that happens once for each error, whoever writes it.) `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
   message and are not written into the frame. A message only waits (`Link.output`) while its descriptors do not fit into the socket.
 - **Broadcasts** (`src/broadcast.blood`) go straight from the sender to all threads that listen, whatever the threads between them do: workers hear each other while the main thread waits.
   The process has one list of who listens to which name, and each engine one inbox for all of its channels, with an `eventfd` that wakes its loop only if it was not woken yet. A message is serialized once and
