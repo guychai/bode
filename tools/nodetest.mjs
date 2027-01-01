@@ -225,8 +225,9 @@ if (o.failures || o.verbose) for (const r of by('fail')) console.log(`${r.file}:
 // tests whose result says nothing about bode, with the reason: they are not counted as passed, whatever they do
 const listOf = (name) => new Map(fs.readFileSync(path.join(OUT_DIR, name), 'utf8').split('\n').filter((l) => l && l[0] !== '#').map((l) => [l.slice(0, l.indexOf(': ')), l.slice(l.indexOf(': ') + 2)]));
 const leftOut = listOf('left-out.txt');
-const pass = by('pass').filter((r) => !leftOut.has(r.file)), fail = by('fail'), count = by('pass').length + fail.length;
-console.log(`${pass.length} / ${count} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
+const pass = by('pass').filter((r) => !leftOut.has(r.file)), fail = by('fail').filter((r) => !leftOut.has(r.file)), count = pass.length + fail.length;
+const without = results.filter((r) => leftOut.has(r.file)).length;
+console.log(`${pass.length} / ${count} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable${without > 0 ? `, ${without} left out for the reasons in tests/node/left-out.txt` : ''})`);
 
 const passingFile = path.join(OUT_DIR, 'passing.txt');
 if (o.compare && fs.existsSync(passingFile)) {
@@ -261,7 +262,7 @@ Suites: ${SUITES.join(', ')} of Node v26.15.1. Written by \`tools/nodetest.mjs -
 | --- | ---: | ---: | ---: | ---: |
 ${rows.join('\n')}
 
-Tests that say nothing about bode, whether they pass or fail (\`left-out.txt\`), and are not counted as passed:
+${leftOut.size} tests are left out of these numbers, whether they pass or fail, as they only look at V8, OpenSSL or the inside of Node (\`left-out.txt\`):
 
 ${[...leftOut].map(([file, why]) => `- \`${file}\`: ${why}`).join('\n')}
 `);
