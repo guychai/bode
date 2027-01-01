@@ -14,7 +14,7 @@
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
 // With --contexts new and older contexts of node:vm change their built-ins all the while, which is nothing to the program's own code (src/epochs.blood).
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --indexes about plain objects with many indexes, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, with --scopes about functions that share variables, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --indexes about plain objects with many indexes, with --hashes about what hash functions do, with --products about sums of products that are cut to 32 bits, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, with --scopes about functions that share variables, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1600: about 400 MB are address space that
@@ -29,7 +29,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--indexes', '--pairs', '--lasts', '--entries', '--scopes', '--contexts', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--products', '--indexes', '--pairs', '--lasts', '--entries', '--scopes', '--contexts', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1600 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -38,7 +38,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'),
-  HASHES = args.includes('--hashes'), INDEXES = args.includes('--indexes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), SCOPES = args.includes('--scopes'), CONTEXTS = args.includes('--contexts'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+  HASHES = args.includes('--hashes'), PRODUCTS = args.includes('--products'), INDEXES = args.includes('--indexes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), SCOPES = args.includes('--scopes'), CONTEXTS = args.includes('--contexts'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -234,6 +234,7 @@ class Maker {
     if (!KINDS && r.chance(SPREADS && d < 2 ? 0.6 : 0.02)) return this.spreads(d, pad);
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.3 : 0.02)) return this.beyond(d, pad);
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
+    if (!KINDS && r.chance(PRODUCTS && d < 2 ? 0.7 : 0.01)) return this.products(d, pad);
     if (!KINDS && r.chance(PAIRS && d < 2 ? 0.6 : 0.02)) return this.pairs(d, pad);
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
     if (!KINDS && r.chance(SCOPES && d < 2 ? 0.6 : 0.02)) return this.scopes(d, pad);
@@ -915,6 +916,17 @@ ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally 
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
+  }
+  /** Sums of products that are cut to 32 bits, or not quite, of numbers in lists and properties: small ones at first, later on some that are not. */
+  products(d, pad) {
+    const r = this.r, odd = () => r.of(['-0', '0.5', 'NaN', 'undefined', '2 ** 31', '-(2 ** 31)', '2 ** 53 - 1', '1e300', '65536', '-46341', '"7"', 'null', 'Infinity', '{ valueOf() { n++; return -3; } }', '4294967295', '9007199254740993']);
+    const item = () => r.of(['i * 3 & 255', 'i - 20', 'i', '(i * 77777) | 0', 'i % 7', 'i << 12', '-i']), list = () => `Array.from({ length: 64 }, (_, i) => ${item()})`;
+    const at = () => r.of(['i', 'i', 'i', 'i & 31', '63 - i', '5', 'i + 1']), f = () => r.of([() => `A[${at()}]`, () => `A[${at()}]`, () => `B[${at()}]`, () => `L[${at()}].a`, () => 'o.b', () => 'p.k', () => 'c', () => 'i', () => `${r.of([7, -5, 31, 33, 255, 65537, 1103515245, 0, -1, 0.5])}`])();
+    const sum = () => { let t = r.chance(0.3) ? f() : `${f()} * ${f()}`; for (let n = r.int(3); n--;) t += ` ${r.of(['+', '+', '-'])} ${r.of([() => `${f()} * ${f()}`, () => f(), () => '-0', () => '128', () => `(${f()} & 15)`])()}`; return t; };
+    const cut = (t) => r.of([() => `(${t}) | 0`, () => `(${t}) | 0`, () => `(${t}) >>> 0`, () => `(${t}) >> ${r.int(33)}`, () => `(${t}) & ${r.of(['255', 'm', 'p.k', '-1'])}`, () => `~(${t})`, () => `5 ^ ${t}`, () => `(${t}) << 3`, () => `(z = ${t}) | 0`, () => `1 / (${t})`, () => `(${t}) + 1`, () => `\`\${${t}}\``])();
+    const use = () => r.of([() => `s = ${cut(`s + ${sum()}`)};`, () => `s ^= ${cut(sum())};`, () => `s += ${cut(sum())};`, () => `t = ${cut(sum())}; if (Object.is(t, -0)) n++;`, () => `s = (s * 31 + ${f()}) | 0;`])();
+    const change = () => r.of([() => `A[${r.int(64)}] = ${odd()};`, () => `L[${r.int(64)}].a = ${odd()};`, () => `p.k = ${odd()};`, () => `B[${r.int(64)}] = ${odd()};`, () => `delete A[${r.int(64)}];`, () => 'B = Int32Array.from(B, Number);', () => 'A = A.map((v) => v * 1000);', () => ''])();
+    return `${pad}{ let A = ${list()}, B = ${list()}, n = 0, s = ${r.of(['0', '0', '9', '-0', '0.5'])}, t = 0, z = 0; const L = A.map((v, i) => ({ a: v, b: B[i] })), p = { k: ${r.of([31, 255, -7, 3])} }, m = ${r.of([1023, 65535, 7])}; const work = (c, count) => { for (let i = 0; i < count; i++) { const o = L[i & 63]; ${use()} ${use()} ${r.chance(0.3) ? use() : ''} } return s; }; for (let k = 0; k < ${r.of([6, 30, 90])}; k++) { if (k > 3 && k % ${r.of([3, 11, 25])} === 0) { ${change()} } try { work(k & 15, 63); } catch (e) { log(e); } } log(s, t, n, z); }\n`;
   }
   /** BigInts in a loop: small ones, ones at the border of 64 bits and long ones, now and then with something else in between. */
   bigints(d, pad) {
