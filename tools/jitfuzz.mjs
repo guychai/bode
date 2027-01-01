@@ -1743,6 +1743,8 @@ function program(seed, keepOnly) {
   let places = 0;
   // (a script that says the name `eval` may do anything with its variables, so nothing is taken for certain about these: that is so in one of four)
   if (seed % 4) text = text.replaceAll('(0, eval)', 'globalThis.eval');
+  // (V8 takes the other elements of a sealed array for configurable after one was made read-only: docs/ARCHITECTURE.md)
+  text = text.replace(/Object\.defineProperty\(([^(),]+), (\d), \{ writable: false \}\)/g, 'Object.defineProperty(Object.isSealed($1) && !Object.isFrozen($1) ? [1, 2, 3] : $1, $2, { writable: false })');
   return text.replace(/\bTURN\b/g, () => `turn(${places++})`);
 }
 
