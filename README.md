@@ -44,6 +44,21 @@ Pre-alpha: do not run anything important on it.
   that matters with it.
   Nor is `--permission` a wall against code that you do not trust, as in Node: with `--allow-worker` a program can start a worker without any restrictions.
 
+## Install
+
+On Linux on x86-64, with a processor that has AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8). Take the archive from
+[Releases](https://github.com/guychai/bode/releases), unpack it where you like, and put its `bin` into `PATH`:
+
+```sh
+curl -fLO https://github.com/guychai/bode/releases/download/v0.0.1/bode-v0.0.1-linux-x64.tar.xz
+tar -xJf bode-v0.0.1-linux-x64.tar.xz
+export PATH="$PWD/bode-v0.0.1-linux-x64/bin:$PATH"
+bode file.js
+```
+
+In there are `bode`, the same program as `node`, and `npm` and `npx`. So while this folder comes first in `PATH`, all that asks for `node` gets bode.
+To go back to your Node, take it out of `PATH` again.
+
 ## Build
 
 On Linux (x86-64) with git, Clang 16 or newer (Ubuntu 24.04 and Debian 13: `apt install git clang`; Debian 12 has an older one) and about 6 GB of memory. For the full speed it has to be Clang 19 or newer (on Ubuntu 24.04: `apt install clang-19`, and `/usr/lib/llvm-19/bin` first in `PATH`):
@@ -59,7 +74,7 @@ tools/build.sh       # produces ./bode
 The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
 
 `tools/pack.sh` makes from it a folder that can be installed, and its tarball, laid out as Node's own: `bin/` with `node`, `bode`, `npm` and `npx`, the headers for native addons,
-the manual page and the licenses. Nothing of it is published yet.
+the manual page and the licenses. The same commit gives the same bytes: what is published can be compared with a build of your own.
 
 ## test262
 
