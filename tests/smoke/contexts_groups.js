@@ -13,6 +13,7 @@ const source = `({
   own: (n) => { let t = 0; for (let i = 0; i < n; i++) { t += 'ab'.mark + (3).mark + Math.max(i, 1) + [1, 2, 3].sum() + shared + ({}).late; for (const x of [1, 2]) t += x; } return t; },
   sees: (o, n) => { let t = 0; for (let i = 0; i < n; i++) t += o.kin.up() + o.kin.twice + o.list.sum() + (o.kin.extra ?? 0) + o.plain.late; return t; },
   calls: (f, n, k) => { let t = 0; for (let i = 0; i < n; i++) t += f(k); return t; },
+  heirs: (list, n) => { let t = 0; for (let i = 0; i < n; i++) { const o = list[i % list.length]; t += o.a * 3 + o.b * 5 + o.m() * 7 + (o.late2 ?? 0); } return t; },
   makes: (o, n) => { let t = 0; for (let i = 0; i < n; i++) { const x = new o.Kin(i); t += x.up() + x.twice; x.extra = 1; t += x.extra; } return t; },
 })`;
 /** What is set in a context, and with these numbers what its functions have to say. */
@@ -44,6 +45,14 @@ const own = (r, n) => { let t = 0; for (let i = 0; i < n; i++) t += r.v.text + r
 const sees = (r, n) => n * (r.up(5) + r.twice(5) + r.v.sum + r.extra + r.v.late);
 const makes = (r, n) => { let t = 0; for (let i = 0; i < n; i++) t += r.up(i) + r.twice(i) + 1; return t; };
 
+/** Objects whose prototypes have the same names at other places each time, and die with the context: others take the places of these. */
+const LAYOUTS = [
+  (v) => `{ a: ${v}, b: ${v + 1}, m() { return ${v + 2}; } }`, (v) => `{ b: ${v + 1}, a: ${v}, m() { return ${v + 2}; } }`, (v) => `{ x: -7, y: -8, b: ${v + 1}, a: ${v}, m() { return ${v + 2}; } }`,
+  (v) => `{ x: -9, m() { return ${v + 2}; }, get a() { return ${v}; }, get b() { return ${v + 1}; } }`, (v) => `{ m() { return ${v + 2}; }, late2: ${v}, a: ${v}, b: ${v + 1} }`,
+];
+const heirs = (r, n) => Array.from({ length: 6 }, (_, i) => r.run(`({ __proto__: ${LAYOUTS[(n + i) % 5](n + i)} })`));
+const told = (v, n) => { let t = 0; for (let i = 0; i < n; i++) { const w = v + i % 6; t += w * 3 + (w + 1) * 5 + (w + 2) * 7 + (w % 5 === 4 ? w : 0); } return t; };
+
 let wrong = 0, looked = 0;
 function expect(got, want, what) { looked++; if (got !== want && wrong++ < 10) console.log(`${what}: ${got}, not ${want}`); }
 function look(r, by, n, what) {
@@ -63,6 +72,8 @@ for (let round = 0; round < 90; round++) {
   const how = changes[round % changes.length];
   how(r, 7000 + round);
   look(r, by, 60, `round ${round}, changed`);
+  const list = heirs(r, round);
+  for (const s of [by, main]) expect(s.heirs(list, 300), told(round, 300), `round ${round}, heirs`);
   // those that stay are not touched by that, and the change of one of them is seen by the others and by what lives for a moment
   for (const [i, s] of stay.entries()) look(s, i % 2 ? main : r, 40, `round ${round}, number ${i} that stays`);
   if (round % 7 === 6) { const s = stay[(round + 1) % stay.length]; changes[(round + 3) % 5](s, 9000 + round); for (const b of [r, main, ...stay]) look(s, b, 40, `round ${round}, one that stays changed`); }
