@@ -648,6 +648,7 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 
 - `yield*` and `for await` in async functions over an iterator that is not async, `Iterator.concat` and `Object.fromEntries`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
 - `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
+- `f.apply(x, list)` and Reflect.apply read `length` of a typed array as of any other object. V8 takes as many elements as there are, whatever its `length` was made to say (`tests/smoke/typed_arguments_length.js`).
 - An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
 - What a class extends is looked at before the keys of its members are evaluated, not after.
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
@@ -2245,6 +2246,8 @@ To pin a property gives the prototype another shape, so that stores by the old o
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
 A way that found nothing between an object and its method, such as `Symbol.toPrimitive` before the object's own `toString`, has to look at the epoch as well: the object's
 shape says nothing about its prototypes. And a pin on a getter is one on that getter: another one may take its place, which is why its value is compared or pinned, too.
+Built-in getters that have no machine code of their own (`flags` of regular expressions, `description` of symbols, `buffer` of a memory, `__proto__`) are called each time, as built-in methods are (`jit_get_out`):
+what they gave before is never kept, and they look at the receiver themselves. Only which function that is rests on a pin. The getter that `caller` and `arguments` of functions share is for the interpreter, as it cannot tell which is asked for.
 `tools/worldfuzz.mjs` changes such things in the middle of expressions.
 
 **Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
