@@ -62,6 +62,15 @@ for (const r of [1, undefined, null, 'a']) {
   for (const f of [(x) => { for (const v of x) break; }, (x) => { const [a] = x; }, (x) => { const g = (function* () { yield* x; })(); g.next(); g.return(); }]) many(() => assert.strictEqual(text(() => f(bad(r))), `TypeError: Iterator result ${r} is not an object`));
 }
 
+// the same where the program gives the built-in iterators such a `return`, as a method or by a getter that makes garbage
+for (const list of [[1, 2], new Map([[1, 2], [3, 4]]), new Set([1, 2]), 'ab', new Uint8Array(2)]) for (const r of [1, undefined, 'a', 7n]) for (const getter of [false, true]) {
+  const proto = Object.getPrototypeOf(list[Symbol.iterator]()), give = function () { assert.strictEqual(Object.getPrototypeOf(this), proto); return r; };
+  Object.defineProperty(proto, 'return', { configurable: true, ...getter ? { get() { for (let i = 0; i < 50; i++) [{ i }]; return (...a) => give.apply(this, a); } } : { value: give } });
+  try {
+    for (const f of [(x) => { for (const v of x) break; }, (x) => { const [a] = x; }]) for (let i = 0; i < 40; i++) assert.strictEqual(text(() => f(list)), `TypeError: Iterator result ${r} is not an object`);
+  } finally { delete proto.return; }
+}
+
 // objects that are not iterable, or whose method gives no object
 {
   const one = { [Symbol.iterator]() { return 1; } }, four = { [Symbol.iterator]: 4 };
