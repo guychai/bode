@@ -37,6 +37,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `epochs.blood` | The numbers by which caches and machine code learn that something has changed, one for each group of realms |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
+| `late.blood` | Captured variables that are registers all the same: a function gets a scope of its own with their values |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Functions compiled at their first call |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
@@ -256,6 +257,12 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
+- **Late scopes** (`late.blood`). Of all scopes that graphql, tsc and prettier made, 40, 68 and 81 % never had a function: it stood on a path that was not taken, an error or a
+  promise. So a captured variable that nobody writes to once a function has it is a register like others, and where a function is made that uses such variables, that gets a scope of its own
+  with their values (`compile_closure`). To it they are constants. `find_late` decides before a function is compiled, by the order of its text; loops, classes, `eval`, `with`,
+  `arguments` and the first value count as well, and what it cannot tell stays in an environment. A block gives up its scope only if that makes no more of them on the usual path, and fewer on another:
+  a function that is made each time needs its scope each time. The parser marks those that stand on a condition or behind an early end (`FuncNode.seldom`), and where there is none nothing is searched: without that mark
+  1,000 functions of jest were, 93 of them for something, and it took 1.4 % longer. A function with a seldom closure in it takes 0.7 to 4.3 ns instead of 11 to 23. `tools/scopefuzz.mjs --closures` compares such functions with Node.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -2046,6 +2053,22 @@ limit; the last one expects nothing. Paths that begin after a step of the interp
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
+
+*What is not compared there must depend on the place in the code alone.* `fit` compares slots, facts and how many handlers are open, and `conform` brings them into the form that the version
+expects. Nobody asks about anything else, so it has to be the same on all paths to an instruction: how many scopes the function has made, where the slots of its callers are, and since 0.0.3
+whether it is in a scope of its own (`Level.scoped`). Until then that depended on the path: a block that made a scope on one of two ways left its number in a word for good, the other way joined the code
+behind it, and that code read a word that nobody had written for it. It gave wrong numbers, and crashed where the scope in the word was a smaller one. Whoever adds to `Level` or `Jc`, or
+a word in `vm.jit.words` that is read by a later instruction than the one that writes it, either has it compared or gives it up before paths can meet, and adds it to `jit_verify`.
+In January 2027 the words that machine code writes were gone through for this, with all that read them:
+
+- Compared: `WORDS_RAW` (the slot is `AT_RAW` in the version too) and `WORDS_BESIDE` (`CA_BESIDE` and `CA_AWAY`, with the number of the pair). By the place alone: `WORDS_SCOPES`.
+- Written and read by one instruction, with no other JavaScript between: `WORDS_KEY`, `VALUE`, `SPARE`, `VIEW`, `VIEW_OF`, `BOX`; `LENGTH` and `ELEMENT`, whose address stands for a value until the same instruction has copied it;
+  `TARGET` and `THIS`, which the call of a constructor reads before anything else runs; `ARROW`, in the code that enters a function.
+- `WORDS_GETTER`: each look that gives 0 writes it, and only the way for that 0 reads it (`WAY_GETTER`), in the same instruction. Jumps from before the look go to another way (`slow`), which does not read it.
+- `WORDS_HANDS`: it stays, and not every call writes it. Who reads it compares it with the place that the caller goes on at, so an old one says something true: there is an `await` at that place. It is
+  cleared when code goes.
+- The rest is the same for all code, whichever path it is on: limits, tables, lists of free places, what the jobs know of the loop, and caches that are asked with a key.
+  Of these only the purpose was looked at, not each place that reads them.
 
 A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have two versions more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
