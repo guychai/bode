@@ -2666,7 +2666,8 @@ One that machine code has just made has no object to look at while compiling: it
 as for the halves of 64 bits, it is one as well.
 
 **Sums with elements.** An element of an array is read as a double. Where one that was an integer meets an integer, it becomes one at once (`Jc.loaded_small`), unless that failed at this place before: in
-`sum = sum + list[i] | 0` each round would otherwise wait until the sum of the one before has been turned into a double and back.
+`sum = sum + list[i] | 0` each round would otherwise wait until the sum of the one before has been turned into a double and back. So is a product that such a sum takes in, `sum = sum + a[i] * b[i] | 0`, with `>>> 0`,
+`& mask` and the like too (`jit_meets_int`): 1.2 ns a round instead of 4.3. Where no sum waits, as in `(a[i] * b[i] + c) >> 8`, products stay doubles: to turn both factors first took 7.3 ns instead of 4.3.
 
 **Typed arrays that are as long as their buffer** take their length from there (`jit_bytes`, `jit_shared_typed`): only a call can change it, and after a call nothing is known of the elements any more.
 
