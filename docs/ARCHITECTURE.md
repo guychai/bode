@@ -247,7 +247,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   of two units too, as soon as it has met one (`jit_pair_step`).
   `[a, b] = [b, a]` as a statement and `const [a, b] = [x, y]` make no array either (`compile_taken_apart`): the values stay on the stack. `TakeApart` asks whether anybody could tell, and the code that
   does it by the book follows for programs that have changed how arrays are gone through.
-- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one. A loop has three values on the stack, the object, that list and its place in it, so that nothing is made for it, and a generator keeps them as any others. Machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (proxies, typed arrays) get a list of their own each time.
   Instances of old classes (`Old.prototype.method = function…`) and what `Object.create` makes have enumerable names above them. After eight loops over objects of one prototype, with nothing changed on the
@@ -2663,6 +2663,9 @@ An `instanceof` that has met several classes asks the table for `Symbol.hasInsta
 So does one that has met values of too many types, or a variable that callbacks share, of whose type nothing is known; `typeof` of such a variable compares the tags (`type_of_any`).
 What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
 `isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
+
+**A text that is compared with texts of the program** (`switch`, chains of `===`) is first looked at for itself, then, if the same variable comes a second time, for whether it is an atom (`CA_ATOM`). Two atoms are the same
+text only if they have the same number, so each further case is one comparison. A text that was made while the program ran leaves machine code there once, and is then compared by length and content as before.
 
 **Places in typed arrays.** To find where the elements of a typed array are takes a dozen checks. What they gave is a fact, `CA_BYTES`, in two registers, and hash functions have more numbers
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
