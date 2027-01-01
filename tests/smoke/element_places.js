@@ -99,4 +99,7 @@ assert.ok(Number.isNaN(through(table, [3, 2 ** 40, NaN, 0], 4)));
 function products(a, b, n) { let s = []; for (let i = 0; i < n; i++) s.push((a[i] & 15) * (b[i] & 15), (a[i] | 0) * (b[i] | 0)); return s; }
 for (let i = 0; i < 2000; i++) products([1, 2, 3], [4, 5, 6], 3);
 assert.deepStrictEqual(products([0, -1, 0], [-3, 0, 0], 3), [0, -0, 0, -0, 0, 0]);
+function signs(a, b, n) { const s = []; for (let i = 0; i < n; i++) { const x = a[i] | 0, y = b[i] | 0; s.push(5 + x * y - 5, (x & 1) + x * y, x * y | 0, x * y >> 1, ~(x * y), 1 / (x * y), (x & 1) - x * y, x * y + x * y); } return s; }
+for (let i = 0; i < 2000; i++) signs([1, 2, 3], [4, 5, 6], 3);
+assert.deepStrictEqual(signs([0, -2, -3], [-3, 0, 2], 3), [0, 0, 0, 0, -1, -Infinity, 0, -0, 0, 0, 0, 0, -1, -Infinity, 0, -0, -6, -5, -6, -3, 5, -1 / 6, 7, -12]);
 console.log('ok');
