@@ -2070,7 +2070,8 @@ property, a prototype's, none, a getter or setter, the length of a typed array, 
 A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
 call gives would stand in its place. Where a program wants the value, as in `return o[k] = v` and `a.x = b.y = v`, and `v` is a constant or a variable that no other function sees, the compiler
 therefore lets the assignment be followed by `Pop` and `v` once more (`Compiler.asks_again`).
-It is a cache of 4,096 places without chains, where an entry may also lie one place further on: two with the same place
+It is a cache of 4,096 places without chains, and of 16,384 from when entries have pushed each other out that often (`jit_more_places`): compilers need more than ten
+thousand, and other programs do not pay for them. An entry may also lie one place further on: two with the same place
 would throw each other out again and again. Of those there, one of other objects goes first: `o instanceof C` asks
 for two names of `C` in turn, and with neighbouring places these threw each other out for every second class, by the number of its shape. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
 (`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
