@@ -910,7 +910,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
     A collection may be what comes next then, so the addresses that its lists need are taken beforehand and given back while it runs (`Vm.spare_take`); nobody writes there, so they take no memory.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
-  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
+  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then takes from the queue (`linkTake`), never the other way round.
+    It takes as many as waited after that (`linkWaiting`) and not what comes meanwhile, which wakes it again: where others send without end, the thread would else never get to its timers. Broadcasts do the same (`hubHear`).
     `receiveMessageOnPort()` and a second look for more messages leave the socket alone and need no call of the system.
   - Whoever owns a side is noted (`linkMove`), as a side that travels belongs to nobody. The last one to let go of a pair frees it (`linkClose`, and `Vm.release_links` at the end of an engine).
 
@@ -2070,7 +2071,8 @@ A getter or setter that the table tells is called by the code itself (`call_gett
 call gives would stand in its place. Where a program wants the value, as in `return o[k] = v` and `a.x = b.y = v`, and `v` is a constant or a variable that no other function sees, the compiler
 therefore lets the assignment be followed by `Pop` and `v` once more (`Compiler.asks_again`).
 It is a cache of 4,096 places without chains, where an entry may also lie one place further on: two with the same place
-would throw each other out again and again. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
+would throw each other out again and again. Of those there, one of other objects goes first: `o instanceof C` asks
+for two names of `C` in turn, and with neighbouring places these threw each other out for every second class, by the number of its shape. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
 (`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
@@ -2143,7 +2145,7 @@ either. Of most functions there is only ever one closure (`FuncProto.closures`, 
 compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
 functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
 door; a function without code has a door that leads to the interpreter. A door belongs to one realm, as code does: contexts that ran the same script share its functions, and a caller of one context must
-not get into code of another one, which has that one's prototypes in it.
+not get into code of another one, which has that one's prototypes in it. So each realm has doors of its own.
 The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
 
 The interpreter honours `Frame.ret`
@@ -2170,14 +2172,16 @@ What would be in the frame has another place until then. A scope that such a fun
 `Jc.set_scope`): all that could collect garbage or run other machine code makes the frames first. Handlers of `try` are noted with the depth they belong to (`Try.level`). Where either changes, the
 frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
-How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
-compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
+How much one piece of code may have of other functions is limited twice. Usually functions of up to 15 instructions, five calls deep and 900 instructions in all; more would cost programs that run a lot of code for a short time, as
+compilers do, up to a fifth of their time, for what is a part of ten callers is made ten times. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
 Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
+A step between the two, with 130 instructions after some thousand calls, was tried: to make functions anew is so expensive that tsc took 18 % more time with a step after 10,000 calls, and 4 % more after 30,000. A function
+grows at most twice and never goes back, but when the memory for code is full again and again (`jit_shrink`): then all begin small and need twice as many calls.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
-- *Large and seldom called* (`jit_seldom`): more than `INLINE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
+- *Large and seldom called* (`jit_seldom`): more than `LARGE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
   If it turns out to be called often after all, the function may grow a second time.
 - *Found unfit* (`JitFun.fits`): needing its frame at the first try may only mean that little was known then. The verdict is looked at again, twice at most, when a function grows.
 - *Once more within itself*: streams that are piped into each other call the same functions for the next one, from within those for the first. So what has grown may have one more of a
@@ -2289,6 +2293,15 @@ list of the arguments that is made in place, and without one a call of what it s
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
 `tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
+Contexts that ran the same script share its functions, and machine code has objects of one realm in it: each realm has code of its own for them (`JitState.realms`, a `RealmCode` each). Machine
+code finds the table of functions through the Vm at each call, so the one of the realm at work is in `JitState.table`, and `jit_switch` puts another one there when another realm goes to work. That
+is all it does, since programs call back and forth between contexts: `fun_of`, `doors` and `warmth` stay where they are. What was learned about a function (`grown`, `mended` and others) holds for all
+realms, and `funs`, exits and ways are lists that all share, so that a collection, a dropped prototype or a changed shape has one place to look at. Only the tables are apart: `jit_outdate`
+(a debugger, a profile, a time limit, code that got too much) empties that of the realm at work and lets go of all others, `jit_forget_protos` takes functions that are gone out of all, and `jit_forget_realm` gives that of a context
+back, whose code counts as dead from then on. All contexts share one area for code; when it is full, all is dropped, as ever. Images, snapshots and copies of workers begin without any table, so whoever
+reads one sets `vm.realm` without `jit_switch`. A context has no table before it has run some 300 calls (`warmth`), as most never do; the pages of a table that nobody writes to take no memory.
+Test runners that make a context for each file of tests, as jest does, run the same modules in all. `tools/bench/contexts.mjs` measures one context after the other, contexts that take turns, many
+that stay, and what a call into another one costs.
 
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and where to go on (`WORDS_AFTER`), and tell the rest in the number of the
 exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, back into machine code, next native, with nothing between them that one of them does not need. The table of exits is not asked,
