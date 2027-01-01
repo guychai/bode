@@ -107,6 +107,52 @@ say('call', hot((r) => r.flags.includes('g') && r.source.length, re), hot((s) =>
   delete Array.prototype.last;
 }
 
+// objects and getters of another context, in code that is hot with those of this one and the other way round
+{
+  const vm = require('vm'), there = vm.createContext({}), run = (x) => vm.runInContext(x, there);
+  const theirs = run('({ re: /b/y, symbol: Symbol("theirs"), room: new ArrayBuffer(4), memory: new ArrayBuffer(8, { maxByteLength: 9 }), list: [1], bare: Object.create(RegExp.prototype), P: RegExp.prototype })');
+  const fs = { flags: (x) => x.flags, sticky: (x) => x.sticky, source: (x) => x.source, description: (x) => x.description, detached: (x) => x.detached, proto: (x) => x.__proto__ };
+  const from = (e) => `${e.message} (${e instanceof TypeError ? 'of here' : e instanceof run('TypeError') ? 'of there' : 'of neither'})`;
+  const ask = (f, x) => { try { const v = f(x); return typeof v === 'object' ? (v === run('Array.prototype') ? 'their array' : v === Array.prototype ? 'our array' : 'other') : v; } catch (e) { return from(e); } };
+  const r = [];
+  for (const [a, b] of [[re, theirs.re], [theirs.re, re]]) for (const k of ['flags', 'sticky', 'source']) { const f = eval(fs[k].toString()); hot(f, a); r.push(ask(f, b), ask(f, a), ask(f, theirs.bare), ask(f, theirs.P), ask(f, RegExp.prototype)); }
+  for (const k of ['description', 'detached', 'proto']) for (const x of [theirs.symbol, theirs.room, theirs.list, Symbol('ours'), [2]]) { const f = eval(fs[k].toString()); hot(f, x); r.push(ask(f, x), ask(f, [1]), ask(f, theirs.list), ask(f, theirs.symbol)); }
+  say('another context', r.join(', '));
+  // one that is replaced there, and not here; and code of there that gets objects of here
+  const f = (x) => x.sticky, g = run('(x) => x.sticky');
+  hot(f, theirs.re); hot(g, re); hot(g, theirs.re);
+  run('Object.defineProperty(RegExp.prototype, "sticky", { get() { return "replaced there"; }, configurable: true })');
+  say('replaced there', f(theirs.re), f(re), g(theirs.re), g(re), hot(f, theirs.re), hot(g, re));
+  const h = run('(s) => s.description'), i = run('(s) => { Object.defineProperty(Symbol.prototype, "description", { value: "fixed there" }); return s.description; }');
+  say('symbols there', hot(h, Symbol('x')), i(Symbol('x')), h(Symbol('x')), ((s) => s.description)(Symbol('x')));
+}
+
+// a getter asks for what is so now: an answer is never kept
+{
+  const room = new ArrayBuffer(4, { maxByteLength: 8 }), f = (b) => `${b.byteLength} ${b.maxByteLength} ${b.resizable} ${b.detached}`, a = [hot(f, room)];
+  room.resize(7); a.push(f(room));
+  const moved = room.transfer(2); a.push(f(room), f(moved));
+  const pattern = /one/g, g = (r) => `${r.source} ${r.flags}`; a.push(hot(g, pattern));
+  pattern.compile('two', 'i'); a.push(g(pattern));
+  const o = {}, p = (o) => o.__proto__ === null ? 'null' : o.__proto__ === Object.prototype ? 'object' : 'array'; a.push(hot(p, o));
+  Object.setPrototypeOf(o, Array.prototype); a.push(p(o));
+  say('now', a.join(', '));
+}
+
+// `caller` and `arguments` of functions, which have one getter for both
+{
+  const inner = new Function('w', 'const f = w.f; return [f.arguments && f.arguments.length, f.arguments && f.arguments[1], f.caller && f.caller.name, w.g.arguments].join("/");');
+  const outer = new Function('inner', 'return function outer(w, n) { w.f = outer; return inner(w); }')(inner), top = new Function('outer', 'return function top(w, n) { return outer(w, n); }')(outer);
+  const w = { g: inner, f: null }, idle = { f: top, g: top };
+  say('of functions', hot(top, w, 7), inner(idle), hot(inner, idle), top(w, 8));
+  const strict = safe((f) => f.arguments), mixed = safe((x) => x.caller);
+  say('of functions', hot(strict, () => 1), hot(strict, class {}), hot(strict, outer));
+  const all = [outer, () => 1, { caller: 'own' }, [1], /x/, class {}];
+  let s = '';
+  for (let i = 0; i < 3000; i++) { const r = mixed(all[i % all.length]); if (i >= 3000 - all.length) s += `${r},`; }
+  say('of functions', s);
+}
+
 // built-in functions as getters that were not made for it
 {
   class P { toString() { return 'p'; } }
