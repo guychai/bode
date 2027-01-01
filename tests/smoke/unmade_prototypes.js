@@ -88,3 +88,14 @@ say(kept.map(f => f() + (f.prototype.constructor === f ? '' : '!')));
 if (global.gc) gc();
 say(kept.every(f => f.prototype.constructor === f));
 console.log(out.join('\n'));
+// what only changes a flag of it, and is the first to come to it
+for (const way of [(f, d) => Object.defineProperty(f, 'prototype', d), (f, d) => Reflect.defineProperty(f, 'prototype', d), (f, d) => Object.defineProperties(f, { prototype: d }), (f, d) => Object.defineProperty(new Proxy(f, {}), 'prototype', d)]) {
+    for (const d of [{ writable: false }, { enumerable: false }, {}, { writable: true, configurable: false }, { value: 5 }, { value: undefined }, { enumerable: true }, { get() { return 1; } }]) {
+        for (let i = 0; i < 4; i++) {
+            const f = function (a, b) { }; let how;
+            try { how = way(f, d); } catch (e) { how = `${e.name}: ${e.message}`; }
+            const now = Object.getOwnPropertyDescriptor(f, 'prototype'), made = now.value;
+            if (i === 3) console.log(typeof how === 'function' ? 'the function' : how, typeof made, now.writable, now.enumerable, now.configurable, made === null || typeof made !== 'object' || (made.constructor === f && new f() instanceof f));
+        }
+    }
+}
