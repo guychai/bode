@@ -2216,7 +2216,7 @@ turns out to need its frame each time is made again without this.
 
 What would be in the frame has another place until then. A scope that such a function makes, for variables that its closures keep, is named by a word for each depth of calls (`WORDS_SCOPES`,
 `Jc.set_scope`): all that could collect garbage or run other machine code makes the frames first. Handlers of `try` are noted with the depth they belong to (`Try.level`). Where either changes, the
-frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
+frames to be made are other ones from there on (`renew_build`). Back in the scope of its closure the function gives up the word, so that a path that never wrote it can join there. Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
 How much one piece of code may have of other functions is limited twice. Usually functions of up to 15 instructions, five calls deep and 900 instructions in all; more would cost programs that run a lot of code for a short time, as
 compilers do, up to a fifth of their time, for what is a part of ten callers is made ten times. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
