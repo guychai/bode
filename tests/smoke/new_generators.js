@@ -28,6 +28,13 @@ say('keys of maps', () => { const a = fresh(1)(), b = fresh(1)(), m = new Map([[
 // `prototype` given another value, and properties on it
 for (const [name, change] of Object.entries({ 'own next on it': (g) => { g.prototype.next = () => ({ value: 'own', done: false }); }, 'another object': (g) => { g.prototype = { next: () => ({ value: 'other', done: false }) }; }, 'no object': (g) => { g.prototype = 5; }, 'null above it': (g) => { Object.setPrototypeOf(g.prototype, null); }, 'of another one': (g) => { g.prototype = fresh(0).prototype; }, 'a property': (g) => { g.prototype.k = 1; } }))
   for (const at of [0, 1500]) say(`${name}, ${at ? 'late' : 'at once'}`, (i) => { const g = fresh(1); if (i >= at) change(g); const a = g(); return typeof a.next === 'function' ? a.next().value : typeof a.next; });
+// the same now and then, where the code knows nothing but usual ones
+say('some with an own next', (i) => { const g = fresh(1); if (i > 1500 && i % 50 === 7) g.prototype.next = () => ({ value: 'own', done: false }); return g().next().value; });
+say('some with an own next, read', (i) => { const g = fresh(1); if (i > 1500 && i % 50 === 7) g.prototype.next = null; const a = g(), n = a.next; return n && n.call(a).value; });
+say('some with an own return', (i) => { const g = fresh(1); if (i > 1500 && i % 50 === 7) g.prototype.return = () => ({ value: 'own' }); return g().return(3).value; });
+say('some whose prototype is not below', (i) => { const g = fresh(1); if (i > 1500 && i % 50 === 7) Object.setPrototypeOf(g.prototype, { next: () => ({ value: 'other' }) }); return g().next().value; });
+say('some that has next itself', (i) => { const a = fresh(1)(); if (i > 1500 && i % 50 === 7) a.next = () => ({ value: 'itself' }); return a.next().value; });
+say('some in a loop', (i) => { const g = fresh(1); if (i > 1500 && i % 50 === 7) g.prototype.next = () => ({ value: 'own', done: true }); let n = 0; for (const x of g()) n += 1 + (x === undefined); return n; });
 // several kinds at one place
 { const l = [() => fresh(1)(), () => [1].values(), () => new Map([[1, 1]]).keys(), () => ({ next: () => ({ value: 1, done: false }) }), () => new Set([1]).values()];
   for (const n of [1, 2, 3, 5]) say(`${n} kinds`, (i) => { const a = l[i % n](); return text(a.next()); }); }
