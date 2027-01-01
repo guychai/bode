@@ -3,7 +3,7 @@
 const fs = require('node:fs'), path = require('node:path');
 const start = Date.now(), at = () => ((Date.now() - start) / 1000).toFixed(0).padStart(5);
 const num = (f, re) => { try { return Number(re.exec(fs.readFileSync(f, 'utf8'))?.[1] ?? 0); } catch { return 0; } };
-const running = new Map(); let tests = 0, files = 0;
+const running = new Map(); let tests = 0, files = 0, cases = 0;
 function processes() {
   const l = [];
   for (const p of fs.readdirSync('/proc')) {
@@ -18,10 +18,11 @@ function processes() {
 }
 function look() {
   const l = processes(), free = num('/proc/meminfo', /MemAvailable:\s+(\d+)/) / 1024 | 0, swap = (num('/proc/meminfo', /SwapTotal:\s+(\d+)/) - num('/proc/meminfo', /SwapFree:\s+(\d+)/)) / 1024 | 0;
-  console.log(`${at()} LOOK files ${files} tests ${tests} free ${free} swapped ${swap} in ${num('/proc/vmstat', /pswpin (\d+)/)} out ${num('/proc/vmstat', /pswpout (\d+)/)} | ${l.map((x) => `${x.p}: rss ${x.rss} peak ${x.peak} swap ${x.swap} major ${x.major} user ${x.user.toFixed(0)} sys ${x.sys.toFixed(0)}`).join(' | ')}`);
+  console.log(`${at()} LOOK files ${files} tests ${tests} cases ${cases} free ${free} swapped ${swap} in ${num('/proc/vmstat', /pswpin (\d+)/)} out ${num('/proc/vmstat', /pswpout (\d+)/)} | ${l.map((x) => `${x.p}: rss ${x.rss} peak ${x.peak} swap ${x.swap} major ${x.major} user ${x.user.toFixed(0)} sys ${x.sys.toFixed(0)}`).join(' | ')}`);
 }
 module.exports = class {
-  constructor() { this.timer = setInterval(look, 20000); this.timer.unref?.(); }
+  constructor() { this.timer = setInterval(look, Number(process.env.LOOK ?? 20) * 1000); this.timer.unref?.(); }
+  onTestCaseResult() { cases++; }
   onTestFileStart(test) { running.set(test.path, Date.now()); }
   onTestResult(test, result) {
     const n = result.testResults.length, t = running.get(test.path); running.delete(test.path); tests += n; files++;
