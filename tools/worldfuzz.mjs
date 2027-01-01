@@ -10,7 +10,8 @@
 // called on a few times then. What is changed for all is put back after the case.
 // Of 100 programs one or two differ from Node where V8 is not true to the standard: then all ways of bode say the same. --self leaves these out: it takes bode without
 // machine code instead of Node to compare with.
-// --realms has several contexts work with each other's objects while their built-ins change; after any change of what outdates machine code (src/epochs.blood).
+// --realms has several contexts work with each other's objects while their built-ins change, half of the time by functions of one script that all of them run; after any change of what
+// outdates machine code (src/epochs.blood), or of what each of them has for itself (`jit_switch`).
 // --only takes just the cases whose text contains TEXT. --show prints the program of --seed.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -39,7 +40,7 @@ class Random {
 
 // ---------------------------------------------------------------- the world
 
-const HEAD = `const fs = require('node:fs'), vm = require('node:vm'), EE = require('node:events'), { isDeepStrictEqual: deep } = require('node:util');
+const HEAD = `const fs = require('node:fs'), vm = require('node:vm'), EE = require('node:events'), { isDeepStrictEqual: deep, types: { isNativeError } } = require('node:util');
 const S = String, asText = JSON.stringify, Bytes = Uint8Array;
 const text = (v, d = 0) => {
   if (v === null || v === undefined || typeof v === 'boolean') return S(v);
@@ -51,7 +52,7 @@ const text = (v, d = 0) => {
   if (d > 2) return '…';
   let t;
   try {
-    if (v instanceof Error) return '!' + told(v.name + ':' + v.message);
+    if (v instanceof Error || isNativeError(v)) return '!' + told(v.name + ':' + v.message);
     if (ArrayBuffer.isView(v)) return v.constructor?.name + '<' + shown(new Bytes(v.buffer)) + ';' + v.byteLength + '>';
     if (v instanceof Map) { t = 'M'; apply(eachPair, v, [ (x, k) => { if (t.length < 200) t += text(k, d + 1) + '=' + text(x, d + 1) + ','; }]); return t; }
     if (v instanceof Set) { t = 'S'; apply(eachOne, v, [ (x) => { if (t.length < 200) t += text(x, d + 1) + ','; }]); return t; }
@@ -96,6 +97,17 @@ function pairWhen(a, b) { if (a > b) return { x: b, y: a }; return { x: a, y: b 
 const pairs = (o, i) => { const p = { x: o.x, y: i }; return p; };
 class More extends Map { at(k) { return this.get(k); } }
 class Row extends Array { last() { return this[this.length - 1]; } }
+// (with --realms: one script whose function runs in three contexts by turns, \`step\` calls in each, or in a new one each time. Each has machine code of its own for it.)
+const helpers = new vm.Script('const pairOf = ' + pairOf + ', pairs = ' + pairs + ';' + halves + pairSeen + pairLate + pairWhen);
+const shared = (source, step, fresh) => {
+  const script = new vm.Script('(' + source + ')'), all = [];
+  const make = () => { const c = vm.createContext(); helpers.runInContext(c); return script.runInContext(c); };
+  for (let k = 0; k < 3; k++) all[k] = make();
+  let calls = 0;
+  const f = (w, i, text) => { const k = (calls / step | 0) % 3; if (fresh && calls >= step && calls % step === 0) all[k] = make(); calls++; return all[k](w, i, text); };
+  f.source = source;
+  return f;
+};
 const tag = Object.prototype.toString;
 // (V8 leaves built-in functions, whose place is \`<anonymous>\`, out of a trace once their caller is optimised)
 const lines = (e, most = 6) => { const l = e.stack.split('\\n'); let t = ''; for (let i = 1; i < l.length && most > 0; i++) { if (l[i].endsWith(' (<anonymous>)')) continue; const m = /^    at (?:new )?([\\w$.<>]+)(?: \\[as \\w+\\])? \\(/.exec(l[i]); t += (m ? m[1] : '-') + ','; most--; } return t; };
@@ -145,7 +157,8 @@ function world(k) {
 }
 const out = (t) => write(1, t + '\\n');
 const only = (n, f, turns, at, wait, deeds) => {
-  newFar = has(S(f) + deeds, 'far') || has(S(f), 'kin') || has(S(f) + deeds, 'mix');
+  const source = f.source ?? S(f);
+  newFar = has(source + deeds, 'far') || has(source, 'kin') || has(source + deeds, 'mix');
   if (newFar) far = makeFar();
   const w = now = world(n % 3);
   hits = 0;
@@ -291,7 +304,8 @@ const PARTS = Object.keys(FORMS);
 const SEERS = ['sees($)', 'ups($, H)', 'names($)', 'puts($, V)', 'says($)', 'has($)'], LISTERS = ['all($)', 'at($, I)', 'maps($, H)', 'has($)', 'says($)'], CONTEXTS = ['far', 'far', 'older'];
 const PLACES = ['far', 'far', 'older', 'here'], NEW_ONES = ['Array.prototype.foo = 1; Object.prototype.bar = 2', 'Function.prototype.toString = () => 1; Array.toString = 5', 'Object.prototype.nothing = 5; Object.prototype.up = () => 9', 'Array.prototype.map = 5; Array.prototype[Symbol.iterator] = null',
   'Promise.prototype.then = null; Math = null', 'String.prototype.slice = () => 5; [1, 2].map(String); delete Array.prototype.map', 'Object.setPrototypeOf(Array.prototype, { x: 1 }); class A { up() {} } for (let i = 0; i < 90; i++) new A().up()'];
-if (args.includes('--realms')) {
+const REALMS = args.includes('--realms');
+if (REALMS) {
   FORMS.realms = [
     ...CONTEXTS.flatMap((c) => [...['O', 'kin', 'mix', 'far.obj', 'older.obj', 'q'].flatMap((o) => SEERS.map((f) => `${c}.${f.replace('$', o)}`)), ...['A', 'far.list', 'older.list'].flatMap((l) => LISTERS.map((f) => `${c}.${f.replace('$', l)}`)), `${c}.floors(H)`, `${c}.calls(fn, H)`]),
     ...['kin', 'mix', 'far.obj', 'older.obj', 'O'].flatMap((o) => [`${o}.x`, `${o}.nothing`, `${o}.got`, `${o}.up(H)`, `[${o}.nothing, H, ${o}.nothing]`, `(${o}.nothing = V, ${o}.nothing)`, `('nothing' in ${o})`, `\`\${${o}}\``, `(() => { let t = ''; for (const k in ${o}) t += k; return t; })()`, `({ ...${o} }).nothing`]),
@@ -330,6 +344,7 @@ class Case {
       .replace('w.again = again, most = 3;', 'const most = 3;').replace(' w.again = again;', '');
     if (inner === 0) this.text = this.text.replace(' = w; ', ' = w; w.again ??= arguments.callee; ').replace("'use strict'; ", '');
     this.turns = r.of([4, 20, 20, 60, 60, 60, 400]);
+    if (REALMS && r.chance(0.5)) { this.shared = `${r.of([1, 1, 3, 12, 45, 130])}, ${r.chance(0.4)}`; if (this.turns > 60) this.turns = 1300; }
     this.at = r.of([1, 1, 1, 2, 2, 3, 4, 7]);
     this.deeds = Array.from({ length: r.chance(0.35) ? 2 : 1 }, () => r.of(DEEDS[r.chance(0.8) ? kind : r.of(PARTS)]));
     // (Node's Buffer is written with these getters, ours is not)
@@ -350,7 +365,7 @@ const program = (seed) => {
     let c = new Case(r);
     // (a script that says the name `eval` may do anything with its variables, so nothing is taken for certain about these: that is so in one of four programs)
     while (seed % 4 && /\beval\b/.test(c.text + c.deeds)) c = new Case(r);
-    const line = `only(${n}, ${c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
+    const line = `only(${n}, ${c.shared ? `shared(${JSON.stringify(c.text)}, ${c.shared})` : c.text}, ${c.turns}, ${c.at}, 0, [${c.deeds.map((d) => `function act(w) { ${d}; }`).join(', ')}]);\n`;
     if (!only || line.includes(only)) text.push(line);
   }
   return text.join('');
