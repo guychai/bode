@@ -2248,6 +2248,9 @@ A way that found nothing between an object and its method, such as `Symbol.toPri
 shape says nothing about its prototypes. And a pin on a getter is one on that getter: another one may take its place, which is why its value is compared or pinned, too.
 Built-in getters that have no machine code of their own (`flags` of regular expressions, `description` of symbols, `buffer` of a memory, `__proto__`) are called each time, as built-in methods are (`jit_get_out`):
 what they gave before is never kept, and they look at the receiver themselves. Only which function that is rests on a pin. The getter that `caller` and `arguments` of functions share is for the interpreter, as it cannot tell which is asked for.
+**`f.arguments` of a sloppy function that is running** shows its parameters as they are now, as in V8: those that are locals are read from there (`Vm.param_locals`). Machine code does not write a local home that nobody
+reads later, so the first time that somebody asks marks the function (`jit_met_asking`): its code is made anew and counts the parameters as read to the end. What a frame shows that was at work at that moment may be older,
+and arguments beyond the parameters are not there, as nobody kept them. Functions that are never asked pay nothing.
 `tools/worldfuzz.mjs` changes such things in the middle of expressions.
 
 **Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
