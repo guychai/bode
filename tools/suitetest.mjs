@@ -76,7 +76,7 @@ function sandbox({ exe, tree, keep, network, env = {}, out, copies }) {
   else if (OVERLAYS) a.push('--overlay-src', tree, '--tmp-overlay', work);
   else if (copies) a.push('--ro-bind', tree, '/tree', '--tmpfs', work);
   else a.push('--bind', tree, work);
-  if (out) a.push('--bind', out, '/out');
+  if (out ?? process.env.IN_OUT) a.push('--bind', out ?? process.env.IN_OUT, '/out');
   if (exe !== NODE && process.env.BODE_DEV_LIB) { a.push('--ro-bind', process.env.BODE_DEV_LIB, '/lib-of-bode'); env = { ...env, BODE_DEV_LIB: '/lib-of-bode' }; }
   const all = { PATH: `${work}/node_modules/.bin:/opt/node/bin:/usr/bin:/bin`, HOME: '/home/test', USER: 'test', LANG: 'C.UTF-8', TZ: 'UTC', CI: '1', NO_COLOR: '1', SHELL: '/bin/sh',
     npm_config_nodedir: '/opt/node', npm_config_update_notifier: 'false', ...env };

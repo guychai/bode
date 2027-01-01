@@ -24,6 +24,7 @@ module.exports = class {
   constructor() { this.timer = setInterval(look, Number(process.env.LOOK ?? 20) * 1000); this.timer.unref?.(); }
   onTestCaseResult(test, r) {
     cases++;
+    if (cases === Number(process.env.SAMPLE_AT)) { process.kill(process.ppid, 'SIGUSR1'); console.log(`${at()} SAMPLES from here, ${cases} tests`); }
     const k = String(r.title).replace(/^(prints|parses|walks|reads) [{"[].*/s, '$1 ...').slice(0, 60), e = kinds.get(k) ?? [0, 0, 0]; kinds.set(k, e);
     e[0]++; e[1] += r.duration ?? 0; e[2] = Math.max(e[2], r.duration ?? 0);
     longest.push([r.duration ?? 0, [...r.ancestorTitles, r.title].join(' > ').slice(0, 140)]); if (longest.length > 400) { longest.sort((a, b) => b[0] - a[0]); longest.length = 12; }
