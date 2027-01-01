@@ -156,7 +156,9 @@ const OTHERS = {
   'Object.create(null)': 'let s = 0; const K = ["a", "b"]; function a(i) { const o = Object.create(null); o[K[i & 1]] = i; if (o) s++; }',
   'Object.create(object)': 'let s = 0; const P = { x: 1 }; function a(i) { s += Object.create(P).x; }',
   // (objects that others inherit from are filled by number after that, as protobufjs does for each enumeration, now and then the same one)
-  'Object.create(new object that is filled)': 'let s = 0; function a(i) { const up = {}, o = Object.create(up); up[i & 7] = i; up.x = 1; s += o.x; }',
+  'Object.create(new object that is filled)': 'let s = 0; function a(i) { const up = { x: 1 }, o = Object.create(up); up[i & 7] = i; s += o[i & 7]; }',
+  // (and by name, which the function asks for itself: whatever it knew when its code was made is no longer so when it is done)
+  'Object.create(new object that gets a name)': 'let s = 0; function a(i) { const up = {}, o = Object.create(up); up.x = 1; s += o.x; }',
   'Object.create(object that is filled)': 'let s = 0; const up = { x: 1 }; function a(i) { const o = Object.create(up); if (i % 1000 === 999) up[i] = i; o.y = 1; s += o.x; }',
   'Object.create(others)': 'let s = 0; const P = Array.from({ length: 20 }, (_, x) => ({ x })); function a(i) { s += Object.create(P[i % 20]).x; }',
   reverse: 'let s = 0; function a(i) { const l = [i, 2, 3]; l.reverse(); s += l[0]; }',
