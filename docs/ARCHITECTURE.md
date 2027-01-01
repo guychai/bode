@@ -2445,6 +2445,8 @@ with `always,check`, since the checks are code as well. So it can fail there wit
 
 **Generators and async functions** keep in `Frame.ret` where machine code goes on, and `run` enters there. The address does not
 survive `jit_outdate`; the interpreter goes on then.
+A value that nobody reads is not written to the frame, which then still has the one before. Elsewhere that does not matter for long, but a frame that waits at `await` would keep what
+`x = null` was to let go. So the home of such a variable becomes undefined in functions that can wait (`JitFun.waits`, `Jc.is_over`, and on the way out `Jc.stub`).
 A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 Many loops want one value or a few, so what comes before and after costs more than the steps. All of it is shared code in `jit_gen.blood`: the call of a generator function, which
