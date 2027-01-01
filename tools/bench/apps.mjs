@@ -16,7 +16,7 @@
 // answer (all rounds together). That counts from the moment when a request was due, so that a server that stands still does not hide what waits. Memory is what is the process's own (see memory.mjs), the
 // most of it and after --idle seconds without requests. Before all that the answers are compared with those of the last binary.
 // Each round begins with another binary. Even so a difference in memory counts only beside that of two copies of one binary in the same list: in a fixed order the first one
-// needed 5 to 9 % more than an equal one behind it.
+// needed 5 to 9 % more than an equal one behind it, and with the turns three equal ones still differed by up to 7 %, one way or the other.
 //
 // The packages are installed into third_party/apps (not committed), without their install scripts.
 import { spawn, spawnSync } from 'node:child_process';
