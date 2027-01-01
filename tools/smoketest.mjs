@@ -3,7 +3,7 @@
 //
 //   node tools/smoketest.mjs [NAME...] [--bin PATH] [--jobs N] [--timeout MS] [--gc MODE]
 //
-// --gc sets BODE_GC, for example `always,3000`. Programs that measure memory or go as deep as the stack allows are left out then:
+// --gc sets BODE_GC, for example `always,3000`. Programs that measure memory, need a certain speed or go as deep as the stack allows are left out then:
 // they would take hours, or measure the mode.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,7 +19,7 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   else if (a[i] === '--gc') o.gc = a[++i];
   else names.push(a[i].replace(/\.js$/, ''));
 }
-const NOT_WITH_GC = /^(deep.*|memory.*|basic)$/;
+const NOT_WITH_GC = /^(deep.*|memory.*|message_flood|basic)$/;
 const tests = fs.readdirSync(DIR).filter((f) => f.endsWith('.js')).map((f) => f.slice(0, -3))
   .filter((n) => (names.length === 0 || names.includes(n)) && !(o.gc && NOT_WITH_GC.test(n)));
 if (tests.length === 0) { console.error('no such test'); process.exit(2); }
