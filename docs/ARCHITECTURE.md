@@ -99,6 +99,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
   and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
+  A way of its own for loops that fill such an array from 0 was left out after a count: of 21 large programs and servers most make fewer than 50 of them in a run, sass the most with 283. Only immutable and its like would gain.
 - **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
   fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
   took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
@@ -2513,6 +2514,7 @@ machine code can make `next` a part of the loop, and the result object needs no 
 `done` or `value`. An element that a pattern leaves out (`[a, , b]`) is stepped over without a read of `value` (`skips_element`). When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
 generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
 objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
+For the natives that stays so: one element takes 98 to 166 ns there and 26 to 59 in Node, but large programs hardly ever give them such an object, and it would need another kind of stand-in.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 

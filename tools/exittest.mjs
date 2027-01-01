@@ -12,7 +12,10 @@ const root = resolve(import.meta.dirname, '..'), args = process.argv.slice(2), t
 let bin = resolve(root, 'bode'), list = false;
 while (args.length) { const a = args.shift(); if (a === '--bin') bin = resolve(args.shift()); else if (a === '--list') list = true; else texts.push(a); }
 
-const ROUNDS = 30000, MOST = ROUNDS / 10;
+const ROUNDS = 30000;
+// (the table of places grows while this one runs, and each entry is missed once before: in the usual rounds that alone is half of what is allowed. 600 prototypes with 8 names
+// are more than the 4,096 entries that it starts with, so fewer would not test that it grows)
+const LONGER = { 'names of 600 prototypes': 10 * ROUNDS };
 const programs = new Map();
 
 // a value out of an object or array that the same machine code has just made, and what is done with it
@@ -187,13 +190,14 @@ const found = [], names = [...programs.keys()].filter((n) => texts.every((t) => 
 let bad = 0;
 const fail = (text) => { bad++; console.log(text); };
 const one = (name) => new Promise((done) => {
-  const p = spawn(bin, ['-e', `${programs.get(name)}\nfor (let i = 0; i < ${ROUNDS}; i++) a(i);`], { env: { ...process.env, BODE_JIT: 'log' }, stdio: ['ignore', 'inherit', 'pipe'] });
+  const rounds = LONGER[name] ?? ROUNDS;
+  const p = spawn(bin, ['-e', `${programs.get(name)}\nfor (let i = 0; i < ${rounds}; i++) a(i);`], { env: { ...process.env, BODE_JIT: 'log' }, stdio: ['ignore', 'inherit', 'pipe'] });
   let log = '';
   p.stderr.setEncoding('utf8').on('data', (t) => { log += t; });
   p.on('close', (code) => {
     if (code !== 0 || !/^jit: code /m.test(log)) fail(`${name}: the program failed, or its JIT is off`);
     // (which built-in function was called is told by a number that means nothing)
-    const places = [...log.matchAll(/^ {2}(\d+) (step|type|cold|range|shape|slow|root|hole) (.*) in .*#\d+ at \d+$/gm)].filter((m) => Number(m[1]) >= MOST);
+    const places = [...log.matchAll(/^ {2}(\d+) (step|type|cold|range|shape|slow|root|hole) (.*) in .*#\d+ at \d+$/gm)].filter((m) => Number(m[1]) >= rounds / 10);
     if (/^jit: could not/m.test(log)) places.unshift(['', '', 'given', 'up']);
     out.set(name, [...new Set(places.map((m) => `${name}: ${m[2]} ${m[3].replace(/^Call of \d+$/, 'Call of a built-in').replace(/^Call to .*/, 'Call')}`))]);
     done();
