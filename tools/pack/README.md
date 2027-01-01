@@ -5,7 +5,8 @@ A JavaScript engine and Node.js-compatible runtime, written from scratch in Bloo
 **Pre-alpha: do not run anything important on it. Its cryptography, TLS included, is a new implementation that nobody has audited: do not protect
 anything that matters with it.**
 
-It is not Node.js, nor made or endorsed by the Node.js project or by npm.
+It is not Node.js, nor made or endorsed by the Node.js project or by npm. Its source, what works and what does not, and the place to report faults:
+<https://github.com/guychai/bode>.
 
 ## Use
 
