@@ -2617,7 +2617,9 @@ of what was found without these were no shapes at all. `place(s)` is where a sha
 (`Asm.marked`), and the check goes through these, as single bytes may be anything: 44 is the upper byte of the mark and a common number behind an address. `tests/smoke/shape_numbers.js` gives numbers out again
 under code that stays hot. To see that both still notice something, break it on purpose: leave `Jc.knows` out of `Jc.stamp` (what code gives to objects that it makes), or out of `Jc.told` and `Jc.add_fact` (what it compares).
 Each has to end that test with `BODE_JIT=check`, and the second one goes wrong with `BODE_JIT=always BODE_GC=shapes,3000` even without the check. `BODE_GC=log` tells how long each trim took. Whoever keeps shapes in a table for machine code has to
-take those out of it in `trim_shapes` that are not `live`, as `jit_trim_places` and the inline caches do: what was learned of the others stays. `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
+take those out of it in `trim_shapes` that are not `live`, as `jit_trim_places` and the inline caches do: what was learned of the others stays. `tests/smoke/shape_places.js` is the test of that
+(a trim that stopped at the first part of the table of places crashed it; neither `gc()` nor objects with prototypes of their own will do there, as both empty the table). `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
+A trim takes some 20 ms in such a program, and what 500 contexts leave behind some 1 MB: to do it more often is not worth it.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
