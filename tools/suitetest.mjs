@@ -76,7 +76,7 @@ function sandbox({ exe, tree, keep, network, env = {}, out, copies }) {
   else if (OVERLAYS) a.push('--overlay-src', tree, '--tmp-overlay', work);
   else if (copies) a.push('--ro-bind', tree, '/tree', '--tmpfs', work);
   else a.push('--bind', tree, work);
-  if (out) a.push('--bind', out, '/out');
+  if (out ?? process.env.IN_OUT) a.push('--bind', out ?? process.env.IN_OUT, '/out');
   if (exe !== NODE && process.env.BODE_DEV_LIB) { a.push('--ro-bind', process.env.BODE_DEV_LIB, '/lib-of-bode'); env = { ...env, BODE_DEV_LIB: '/lib-of-bode' }; }
   const all = { PATH: `${work}/node_modules/.bin:/opt/node/bin:/usr/bin:/bin`, HOME: '/home/test', USER: 'test', LANG: 'C.UTF-8', TZ: 'UTC', CI: '1', NO_COLOR: '1', SHELL: '/bin/sh',
     npm_config_nodedir: '/opt/node', npm_config_update_notifier: 'false', ...env };
@@ -271,8 +271,9 @@ if (o.in) {
   if (!OVERLAYS) { console.error('--in needs a bubblewrap with overlays, 0.11 or later'); process.exit(2); }
   const { tree } = await prepare(o.in);
   for (const [who, exe] of [['node', NODE], ['bode', o.bin]]) {
+    if (process.env.ONLY && process.env.ONLY !== who) continue;
     console.log(`--- ${who}`);
-    const r = spawnSync('bwrap', [...sandbox({ exe, tree, env: { ...SUITES[o.in].env, SUITE_RESULTS: '/tmp/results' } }), '--', ...names], { stdio: ['ignore', 'inherit', 'inherit'], timeout: LIMIT * 1000, killSignal: 'SIGKILL' });
+    const r = spawnSync('bwrap', [...sandbox({ exe, tree, env: { ...SUITES[o.in].env, SUITE_RESULTS: '/tmp/results', ...JSON.parse(process.env.IN_ENV ?? '{}') } }), '--', ...names], { stdio: ['ignore', 'inherit', 'inherit'], timeout: Number(process.env.IN_LIMIT ?? LIMIT) * 1000, killSignal: 'SIGKILL' });
     console.log(`--- exit ${r.status ?? r.signal}`);
   }
   process.exit();
