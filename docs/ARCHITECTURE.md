@@ -2317,6 +2317,10 @@ In a round of such a loop as little as possible may be asked anew. That the list
 loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
 what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop. The callback may be bound, in which case its target counts, or
 native, if it only makes a value of what it is given (`map(Number)`, `filter(Boolean)`; `only_makes` has the list): `Vm.stand_callback`. Traces show such a native function, but no other that the stand-in calls.
+Typed arrays and Buffers have functions of their own for that (those that find an element have the ones of arrays): an element that is gone, as a callback cut the buffer, is `undefined` there and not left out,
+`map` and `filter` ask for the class of their result as the native ones do (`TypedRoom`), and `sort` halves the array as `sort_half` does, in a loop. Whoever calls them has made sure that `length` is the library's (`has_typed_length`)
+and that there are elements; all else, as the errors for what is out of bounds, is left to the native ones. BigInts and `Float16Array` go the same way, but machine code does not hold their elements.
+
 `[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
 `list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
 
