@@ -88,6 +88,7 @@ node tools/jitfuzz.mjs --views --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --bound --count 300                # the same, mostly with bound functions and `f.call(...)`; after any change of calls
 node tools/jitfuzz.mjs --names --count 300                # the same, mostly with `for…in`; after any change of key_lists.blood
 node tools/jitfuzz.mjs --hashes --count 300              # the same, mostly with what hash functions do: many numbers, shifts, typed arrays at constant indexes
+node tools/jitfuzz.mjs --products --count 300            # the same, mostly with sums of products that are cut to 32 bits, of factors that are not always small integers
 node tools/jitfuzz.mjs --pairs --count 300                # the same, mostly with small objects that are returned and taken apart at once; after any change of jit_unmade.blood or of exits
 node tools/jitfuzz.mjs --indexes --count 300              # the same, mostly with indexes of plain objects and of what is above them; after any change of who hears of a change of a prototype
 node tools/jitfuzz.mjs --spreads --count 300              # the same, mostly with objects made of others: spreads, `Object.assign`, the rest in a pattern; after any change of how objects are made

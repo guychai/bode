@@ -121,6 +121,20 @@ priv fn Jc.loaded_small(c: Jc, i: u64) -> bool {
     s.at == AT_XMM && s.ty == TY_NUM && c.noted(JR_RANGE) == 0 && s.hint is .Num(x) && small_int(x)
 }
 
+/// Whether the product of slots `a` and `b`, which meets an integer next (`Vm.jit_meets_int`), can be one: both have been integers when this was compiled, and their product one of 32 bits.
+priv fn Jc.small_factors(c: Jc, a: u64, b: u64) -> bool {
+    let (x, y) = (c.small_factor(a), c.small_factor(b))
+    x >= 0.0 && y >= 0.0 && x * y < 2147483648.0
+}
+
+/// How large it was, 1 if that is not known, and less than 0 if it is not for `small_factors`.
+priv fn Jc.small_factor(c: Jc, i: u64) -> f64 {
+    if c.const_int(i) is .Some(k) { return std.f64.abs(k.to_f64()) }
+    let s = c.slots[i]
+    if !(s.ty == TY_INT && s.bits <= 31) && !c.loaded_small(i) && !c.has_small(i) { return -1.0 }
+    if s.hint is .Num(x) { std.f64.abs(x) } else { 1.0 }
+}
+
 /// Whether slot `i` is in a general register, whole or not.
 priv fn Jc.in_general(c: Jc, i: u64) -> bool { c.slots[i].at == AT_REG || c.slots[i].at == AT_HALF }
 
@@ -335,10 +349,10 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .GetElemKeep => vm.jit_get_elem(mut c, true),
         .SetElem => vm.jit_set_elem(mut c),
         .DefineElem => vm.jit_define_elem(mut c),
-        .Add => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { c.arith(true) } },
-        .Sub => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true) } },
-        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { return r }; r = vm.jit_quotient(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true) } },
-        .Mul | .Mod => { vm.jit_times(mut c, n - 2, n - 1); let signs = !(c.op is .Mul) || vm.jit_sign_counts(c, n - 2); c.arith(signs) },
+        .Add => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { c.arith(true, false) } },
+        .Sub => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true, false) } },
+        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { return r }; r = vm.jit_quotient(mut c); if r != NONE { r } else { vm.jit_times(mut c, n - 2, n - 1); c.arith(true, false) } },
+        .Mul | .Mod => { vm.jit_times(mut c, n - 2, n - 1); let meets = c.op is .Mul && vm.jit_meets_int(c, n - 2); let signs = !(c.op is .Mul) || (!meets && vm.jit_sign_counts(c, n - 2)); c.arith(signs, meets) },
         .Exp => c.power(),
         .Shl | .Shr => { let r = vm.jit_rotated(mut c); if r != NONE { r } else { c.bits() } },
         .BitAnd | .BitOr | .BitXor | .Sar => c.bits(),
@@ -599,13 +613,62 @@ priv fn Vm.jit_sign_counts(vm: Vm, c: Jc, a: u64) -> bool {
     if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return true }
     match vm.jit_op_at(c.at.start + at) {
         .Add | .Sub => !(a > c.fixed() && c.slots[a - 1].ty == TY_INT),
-        .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => false,
-        .Num(_) => c.f.ways[at + 1] >= 2 || !(vm.jit_op_at(c.at.start + at + 1) is .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr),
-        _ => true,
+        _ => !vm.jit_cuts(c, at),
     }
 }
 
-priv fn Jc.arith(mut c: Jc, signs: bool) -> u32 {
+/// Whether a product in place of slot `a` is added to an integer in a register, or taken from one, and only the lower 32 bits of that are taken in the end, as in `sum = sum + list[i] * 7 | 0`.
+/// Then it has to be an integer itself: it costs no less as a double, but the sum would have to become one for it, and go back, before the next round can begin. Where no sum waits, a product of
+/// doubles is cheaper, as what is read from lists and objects would have to be looked at and turned first.
+priv fn Vm.jit_meets_int(vm: Vm, c: Jc, a: u64) -> bool {
+    let at = c.pc.to_u64() + 1
+    if at + 2 >= c.f.ways.len() || c.f.ways[at] >= 2 { return false }
+    let other = match vm.jit_op_at(c.at.start + at) {
+        .Add | .Sub => if a > c.fixed() { a - 1 } else { return false },
+        .GetLocal(s) => {
+            if c.f.ways[at + 1] >= 2 || !(vm.jit_op_at(c.at.start + at + 1) is .Add | .Sub) { return false }
+            c.local(s)
+        },
+        _ => return false,
+    }
+    other < c.slots.len() && c.slots[other].ty == TY_INT && c.in_general(other) && vm.jit_is_cut(c)
+}
+
+/// Whether nothing is done with a product but to add it to others, or take others from it, until only the lower 32 bits of the sum are taken: as in `(a * b + list[i] * c) >> 8`. Then it does
+/// not count either whether it is -0. What is done meanwhile with other values is looked through as long as it is what such sums are made of.
+priv fn Vm.jit_is_cut(vm: Vm, c: Jc) -> bool {
+    let at = c.pc.to_u64() + 1
+    // how many values lie on it
+    let over = 0u64
+    for _ in 0..CUT_FAR {
+        if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return false }
+        match vm.jit_op_at(c.at.start + at) {
+            .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr => { if over <= 1 { return true }; over -= 1 },
+            .BitNot => { if over == 0 { return true } },
+            .Add | .Sub => { if over > 0 { over -= 1 } },
+            .Mul | .GetElem => { if over < 2 { return false }; over -= 1 },
+            .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } => { if over == 0 { return false } },
+            .Num(_) | .GetLocal(_) | .GetLocalChecked { .. } | .GetEnv { .. } | .GetEnvChecked { .. } | .GetEnvConst { .. } | .GetArg(_) | .LoadThis => over += 1,
+            _ => return false,
+        }
+        at += 1
+    }
+    false
+}
+const CUT_FAR: u64 = 24
+
+/// Whether the instruction at `at`, or the one after a constant there, takes the lower 32 bits of what is on the stack.
+priv fn Vm.jit_cuts(vm: Vm, c: Jc, at: u64) -> bool {
+    if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return false }
+    match vm.jit_op_at(c.at.start + at) {
+        .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => true,
+        .Num(_) => c.f.ways[at + 1] < 2 && (vm.jit_op_at(c.at.start + at + 1) is .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr),
+        _ => false,
+    }
+}
+
+/// `signs`: see `jit_sign_counts`; `meets`: see `jit_meets_int`.
+priv fn Jc.arith(mut c: Jc, signs: bool, meets: bool) -> u32 {
     let b = c.top()
     let a = b - 1
     let (ta, tb) = (c.guess(a), c.guess(b))
@@ -636,12 +699,15 @@ priv fn Jc.arith(mut c: Jc, signs: bool) -> u32 {
         } }
     }
     if op is .Mod { return c.remainder() }
-    if !(op is .Div) && c.prefer_ints(a, b) && !(op is .Mul && c.noted(JR_RANGE) > 0) {
+    let small = meets && c.small_factors(a, b) && c.noted(JR_RANGE) == 0
+    if small && c.slots[a].ty != TY_INT && c.slots[b].ty != TY_INT { return c.product_to_int(a, b) }
+    if !(op is .Div) && (c.prefer_ints(a, b) || small) && !(op is .Mul && c.noted(JR_RANGE) > 0) {
         if !c.need_int(a) || !c.need_int(b) { return c.step() }
         let (ba, bb) = (std.num.max(c.slots[a].bits, 1), std.num.max(c.slots[b].bits, 1))
         let bits = if op is .Mul { ba + bb } else { std.num.max(ba, bb) + 1 }
         if c.const_int(b) is .Some(v) { if op is .Add { bits = c.with_one(a, v, bits) } else if op is .Sub { bits = c.with_one(a, -v, bits) } }
         if bits <= INT_BITS { return c.whole_arith(op, a, b, up_to(bits), signs) }
+        if small { return c.small_product(a, b) }
     }
     if !c.need(a, TY_NUM) || !c.need(b, TY_NUM) { return c.step() }
     if op is .Div && c.slots[b].at == AT_CONST {
@@ -791,6 +857,38 @@ priv fn Vm.jit_quotient(vm: Vm, mut c: Jc) -> u32 {
     if !positive { c.a.xor64(d, s); if !floor { c.a.sub(d, s) } }
     // (n - 1 bits less, and one more for what is rounded away from 0)
     if floor { c.done_int(2, d, if bits >= n { bits - n + 1 } else { 1 }) } else { c.done_half(2, d, 31) }
+}
+
+/// The product of two doubles as an integer of 32 bits, or this leaves. (-0 is 0: see `jit_meets_int`.)
+priv fn Jc.product_to_int(mut c: Jc, a: u64, b: u64) -> u32 {
+    if !c.need(a, TY_NUM) || !c.need(b, TY_NUM) { return c.step() }
+    let x = c.xmm(a)
+    let y = c.xmm(b)
+    let d = c.take()
+    let p = c.take_x()
+    let out = c.side(JR_RANGE)
+    c.a.fmov(p, x)
+    c.a.fmul(p, y)
+    c.a.to_int(RAX, p)
+    c.a.extend32(d, RAX)
+    c.a.from_int(0, d)
+    c.a.fcompare(false, 0, p)
+    c.a.jcc(CC_NE, out)
+    c.a.jcc(CC_P, out)
+    c.done_int(2, d, 31)
+}
+
+/// A product of integers that has 32 bits, or this leaves.
+priv fn Jc.small_product(mut c: Jc, a: u64, b: u64) -> u32 {
+    let x = c.reg(a)
+    let y = c.reg(b)
+    let d = c.take()
+    let out = c.side(JR_RANGE)
+    c.a.mov(d, x)
+    c.a.imul32(d, y)
+    c.a.jcc(CC_O, out)
+    c.a.extend32(d, d)
+    c.done_int(2, d, 31)
 }
 
 /// Adds, subtracts or multiplies integers whose result has at most `bits` bits. `signs` if a product that is -0 is not as good as 0.
