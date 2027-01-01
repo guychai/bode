@@ -48,6 +48,29 @@ const all = {
   'eval': () => { let a = 1; const f = () => a; eval('a = 2'); return [a, f(), eval('(() => a)()')]; },
   'an unused name inside': () => { { let a = 1; a++; } const a = 5; return (() => a)(); },
 };
+// Only functions that may not be made each time are looked at: on a condition of any kind, or behind an early end.
+Object.assign(all, {
+  'seldom, written later': (n) => { let a = n, f; if (n & 1) f = () => a; a++; return f ? [a, f()] : a; },
+  'seldom, written in the function itself': (n) => { let a = n, f; if (n & 1) f = () => ++a; return f ? [f(), a, f()] : a; },
+  'seldom, written by another function': (n) => { let a = n; const g = n & 1 ? () => { a = -1; } : null, f = n & 1 ? () => a : () => 0; g?.(); return [a, f()]; },
+  'seldom, written by a function in a function': (n) => { let a = n; if (n & 1) { const g = () => () => { ({ a } = { a: 7 }); }; g()(); } return [a, n & 2 && (() => a)()]; },
+  'seldom, before it has a value': (n) => { let f; if (n & 1) f = () => a; try { f?.(); } catch (e) { return e.name; } const a = n; return f ? f() : a; },
+  'behind a return': (n) => { const a = n, b = n + 1; if (n & 1) return 'odd'; return (() => [a, b])(); },
+  'behind a return, written': (n) => { let a = n; if (n & 1) return 'odd'; const f = () => a; a = 9; return f(); },
+  'behind a throw': (n) => { const a = n; if (n & 1) throw new Error(`odd ${a}`); return (() => a)(); },
+  'behind a continue': (n) => { const l = []; for (let i = 0; i < 5; i++) { const x = i * n; if (i & 1) continue; l.push(() => [x, i]); } return l.map((f) => f()); },
+  'behind a break with a name': (n) => { const l = []; out: for (let i = 0; i < 4; i++) { const x = i; for (;;) { if (x + n > 6) break out; break; } l.push(() => x); } return l.map((f) => f()); },
+  'behind and, or, ??': (n) => { const a = n, b = n & 1; const f = b && (() => a), g = b || (() => -a), h = (b ? a : null) ?? (() => 'h' + a); return [f, g, h].map((x) => (typeof x === 'function' ? x() : x)); },
+  'on both sides of ?:': (n) => { const a = n, b = a * 2; return (n & 1 ? () => a : n & 2 ? () => b : () => [a, b])(); },
+  'on more conditions than a block may have': (n) => { const a = n; if (n === 1) return (() => a)(); if (n === 2) return (() => a + 1)(); if (n === 3) return (() => a + 2)(); if (n === 4) return (() => a + 3)(); return (() => a + 4)(); },
+  'two on one condition': (n) => { const o = { v: n }; if (n & 1) { const l = [() => o, () => o]; return l[0]() === l[1](); } return 'none'; },
+  'seldom in a case': (n) => { const a = n; switch (n % 3) { case 0: return (() => a)(); case 1: { const b = a + 1; if (b & 4) return (() => [a, b])(); } } return 'none'; },
+  'seldom in catch': (n) => { const a = n; try { if (n & 1) throw a; return 'none'; } catch (e) { return (() => [a, e])(); } },
+  'seldom, one for all rounds': (n) => { const l = []; let a = 0; for (let i = 0; i < 4; i++) { a += i; if (i & n) l.push(() => a); } return l.map((f) => f()); },
+  'seldom, and a class too': (n) => { let a = n; const C = class { get() { return a; } }; if (n & 1) { const f = () => a; a = 5; return [f(), new C().get()]; } return new C().get(); },
+  'a function declaration on a condition': (n) => { let a = n; if (n & 1) { function f() { return a; } a = 8; return f(); } return typeof f; },
+  'tried as a pattern first': (n) => { const a = n; const o = ({ x: n & 1 ? () => a : 0 }, (n & 1 ? () => a : () => -a)); return o(); },
+});
 // (sloppy, as this file is: functions in blocks are variables of the function around as well)
 all['a function in a block'] = () => { const r = [typeof g]; { r.push(g()); function g() { return 1; } } r.push((() => g())()); return r; };
 for (const name in all) { const f = all[name]; for (let i = 0; i < 400; i++) { if (i < 8 || i === 399) say(name, () => f(i)); else try { f(i); out.length = Math.min(out.length, 1e5); } catch {} } }
