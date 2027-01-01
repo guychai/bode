@@ -144,7 +144,7 @@ pub fn Vm.pin_shared(mut vm: Vm, v: Value) needs { Io } fails { Throw } {
     let _ = Libc.mutexattr_setrobust(mut attr, 1)
     let _ = Libc.mutex_init(lock, mut attr)
     let grows = b.resizable && room == 0
-    if grows { wr64(lock + 48, used); vm.bufs.growing += 1 }
+    if grows { wr64(lock + 48, used); vm.one_grows() }
     vm.bufs.shared.push(SharedSlot { slot: b.slot, fd: FD_LATER, cap, base: base + 16, lock, grows })
     vm.waits_shared(b.slot, lock)
     if room > 0 { wr64(lock + 48, used); vm.wasm_slot_shared(b.slot, lock + 48) }
@@ -179,7 +179,7 @@ priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, 
     let lock = lock_place(base, cap)
     let grows = growable && room == 0
     vm.bufs.shared.push(SharedSlot { slot, fd, cap, base: base + 16, lock, grows })
-    if grows { vm.bufs.growing += 1; vm.see_growth() }
+    if grows { vm.one_grows(); vm.see_growth() }
     let p = vm.proto_of(I_SHARED_BUFFER_PROTO)
     .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable: growable }, p, CLASS_SHARED_BUFFER))
 }
@@ -190,19 +190,22 @@ pub fn Vm.grow_shared(mut vm: Vm, slot: u32, n: u64) -> Option<bool> needs { Io 
     if !s.grows { return .None }
     let _ = vm.lock_slot(slot)
     let ok = n >= rd64(s.lock + 48)
-    if ok { wr64(s.lock + 48, n) }
+    if ok { publish64(s.lock + 48, n) }
     unlock_slot(s.lock)
     vm.see_growth()
     .Some(ok)
 }
 
-/// Looks how long shared memory that can grow is by now. Its bytes are not touched: those behind the old end may have been written by other threads.
+/// There is one more buffer that other threads may make longer.
+priv fn Vm.one_grows(mut vm: Vm) { vm.bufs.growing += 1; vm.jit.words[WORDS_GROWING.to_u64()] = vm.bufs.growing.to_u64() }
+
+/// Looks how long shared memory that can grow is by now. Whoever reads the length of a view does it first: each instruction and each native function in `exec_op` and `call_native`. Its bytes are not touched: those behind the old end may have been written by other threads.
 pub fn Vm.see_growth(mut vm: Vm) needs { std.Unsafe, Native } {
     if vm.bufs.growing == 0 { return }
     for s in vm.bufs.shared {
         if !s.grows { continue }
         let i = s.slot.to_u64()
-        let n = rd64(s.lock + 48)
+        let n = observe64(s.lock + 48)
         if n <= vm.bufs.data[i].len() { continue }
         let bytes = foreign_bytes(s.base, s.cap)
         bytes.truncate(n)
@@ -231,7 +234,7 @@ priv fn Vm.last_user(mut vm: Vm, slot: u32) -> bool {
     }
     for i in 0..vm.bufs.shared.len() {
         if vm.bufs.shared[i].slot == slot {
-            if vm.bufs.shared[i].grows { vm.bufs.growing -= 1 }
+            if vm.bufs.shared[i].grows { vm.bufs.growing -= 1; vm.jit.words[WORDS_GROWING.to_u64()] = vm.bufs.growing.to_u64() }
             vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next call of a function for messages
             vm.bufs.stale_maps.push((vm.bufs.shared[i].base - 16, mapped_size(vm.bufs.shared[i].cap)))
             let _ = try vm.bufs.shared.swap_remove(i)
@@ -359,8 +362,8 @@ priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Va
 }
 
 /// Objects with `proto` on their prototype chain.
-priv fn Vm.objects_under(mut vm: Vm, proto: u32) -> Value needs { Io } {
-    vm.full_gc()
+priv fn Vm.objects_under(mut vm: Vm, proto: u32, clean: bool) -> Value needs { Io } {
+    if !clean { vm.full_gc() }
     let out: Vec<Value> = []
     for i in 0..vm.objs.len() {
         if !vm.in_use(i) { continue }
@@ -403,13 +406,13 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             let .Obj(o) = a0 else { return .Bool(false) }
             match vm.objs[o.to_u64()].kind { .TypedArray { tracks, .. } => .Bool(tracks), .DataView { tracks, .. } => .Bool(tracks), _ => .Bool(false) }
         },
-        // heapStats(): [bytes used, buffer bytes, realms, allocations since the last collection]
+        // heapStats(): [bytes used, buffer bytes, realms, allocations since the last collection, by how much an addon raised the limit]
         182 => {
             let bytes = vm.buffer_bytes()
             let live: f64 = 0.0
             for r in vm.realms { let _ = r; live += 1.0 }
             let used = vm.heap_used_about().to_f64()
-            vm.num_array([used, bytes.to_f64(), live, vm.allocs.to_f64()])
+            vm.num_array([used, bytes.to_f64(), live, vm.allocs.to_f64(), if vm.node.v8.more.limit_first == 0 { 0.0 } else { (vm.heap_limit - std.num.min(vm.heap_limit, vm.node.v8.more.limit_first)).to_f64() }])
         },
         // shareBuffer(buffer, last): with `last`, nobody will be given this memory any more, and only its mapping stays
         183 => {
@@ -438,13 +441,15 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             vm.see_growth()
             r
         },
-        // setHeapLimit(bytes, thread); a thread may be over it already, a program gets its first collection before it is told so
+        // setHeapLimit(bytes, thread, bytes that the control group may have or 0); a thread may be over it already, a program gets its first collection before it is told so
         192 => {
             vm.heap_limit = vm.int_arg(base, argc, 0).to_u64()
             vm.node.thread = vm.to_boolean(a1)
+            vm.pages.group = vm.int_arg(base, argc, 2).to_u64()
             if vm.node.thread && vm.heap_limit == 0 { vm.heap_limit = 1 }
             if vm.heap_limit > 0 {
-                vm.pace_to_limit(vm.heap_used(), 0)
+                // (counted without going through all texts and objects where that cannot matter: a program begins with a few MB)
+                vm.pace_to_limit(if vm.heap_limit > 0x10000000 && !vm.node.thread { vm.heap_used_quickly() } else { vm.heap_used() }, 0)
                 if vm.heap_full && !vm.node.thread { vm.heap_full = false; vm.pace(5000) }
             }
             .Undef
@@ -491,7 +496,63 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             for s in syms { out.push(s) }
             .Obj(vm.new_array(out))
         },
-        188 => { let .Obj(o) = a0 else { return .Undef }; vm.objects_under(o) },
+        188 => { let .Obj(o) = a0 else { return .Undef }; vm.objects_under(o, vm.to_boolean(a1)) },
+        // samePlain(a, b): whether these are the same for strict deep equality, where only plain data has to be read; undefined if there is more to it
+        189 => { let budget = PLAIN_MOST; let path: Vec<(u32, u32)> = []; match vm.same_plain(a0, a1, mut path, mut budget) { .Some(r) => .Bool(r), _ => .Undef } },
         _ => fail vm.throw_type("unknown Node binding $k"),
     }
+}
+
+/// How deep, and how many values, `same_plain` compares.
+const PLAIN_DEEPEST: u64 = 200
+const PLAIN_MOST: u64 = 1000000
+
+/// Compares two values as `isDeepStrictEqual` does, as long as they are primitive values, dense arrays and ordinary objects of one shape with nothing but enumerable values under
+/// texts: no code of the program can run then, and there is nothing else that the library would look at. None at the first of anything else, and where an object lies in itself
+/// or in the other one: what comes out then depends on whether the library watches for cycles yet. `path` has the pairs that this one lies in.
+priv fn Vm.same_plain(mut vm: Vm, a: Value, b: Value, mut path: Vec<(u32, u32)>, mut budget: u64) -> Option<bool> needs { Units } {
+    let (.Obj(x), .Obj(y)) = (a, b) else { return .Some(vm.same_value(a, b)) }
+    for (p, q) in path { if p == x || q == y || p == y || q == x { return .None } }
+    if x == y { return .Some(true) }
+    let (xi, yi) = (x.to_u64(), y.to_u64())
+    if path.len() == PLAIN_DEEPEST || vm.objs[xi].proto != vm.objs[yi].proto { return .None }
+    let n = vm.prop_count(xi)
+    if vm.objs[xi].kind is .Array { .. } && vm.objs[yi].kind is .Array { .. } {
+        let count = vm.dense_len(x)
+        if vm.proto_at(xi).obj_id() != vm.intr[I_ARRAY_PROTO] || n > 0 || vm.prop_count(yi) > 0 || vm.array_len(x).to_u64() != count || vm.array_len(y).to_u64() != vm.dense_len(y) { return .None }
+        if count != vm.dense_len(y) { return .Some(false) }
+        if count >= budget { return .None }
+        budget -= count
+        for i in 0..count {
+            let (v, w) = (vm.dense_get(x, i), vm.dense_get(y, i))
+            if v is .Empty || w is .Empty { return .None }
+            if v is .Obj(_) && w is .Obj(_) {
+                path.push((x, y))
+                let r = vm.same_plain(v, w, mut path, mut budget)
+                if !(r is .Some(same) && same) { return r }
+                path.truncate(path.len() - 1)
+            } else if !vm.same_value(v, w) { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    if !(vm.objs[xi].kind is .Ordinary) || !(vm.objs[yi].kind is .Ordinary) || vm.objs[xi].class != CLASS_OBJECT || vm.objs[yi].class != CLASS_OBJECT { return .None }
+    let shape = vm.shape_of(x)
+    if shape <= DICT_SHAPE || shape != vm.shape_of(y) || n >= budget { return .None }
+    // (what has a tag may be a URL or a key)
+    if !(vm.locate_key(x, .Sym(SYM_TO_STRING_TAG)) is .Some((_, at)) && at == IC_ABSENT) { return .None }
+    budget -= n
+    for i in 0..n {
+        let p = vm.prop_at(xi, i)
+        if !(p.key is .Atom(_)) || p.flags & (F_ENUMERABLE | F_ACCESSOR) != F_ENUMERABLE { return .None }
+    }
+    for i in 0..n {
+        let (v, w) = (vm.prop_value(xi, i), vm.prop_value(yi, i))
+        if v is .Obj(_) && w is .Obj(_) {
+            path.push((x, y))
+            let r = vm.same_plain(v, w, mut path, mut budget)
+            if !(r is .Some(same) && same) { return r }
+            path.truncate(path.len() - 1)
+        } else if !vm.same_value(v, w) { return .Some(false) }
+    }
+    .Some(true)
 }

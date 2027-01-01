@@ -22,6 +22,7 @@ struct FtCur {
     rank_args: Vec<Val> = []
     /// Rows of a scan that have been read, and where it ends.
     rows: Vec<Vec<Val>> = []
+    part: Pieces = Pieces {}
     lo: i64 = 0
     hi: i64 = 0
     /// The values of the row, its places as phrase, column, token, and its sizes, once they are asked for.
@@ -161,24 +162,20 @@ fn Conn.f5_filter(mut c: Conn, mut f: F5, mut t: VtCur, num: i32, text: str, arg
         t.ft.rows = c.sql("SELECT ${f.id_name()}, ${f.select_list()} FROM ${f.rows_in() ?? ""} T WHERE ${f.id_name()}=?1", [x.clone()])?
     } else {
         t.ft.plan = P_SCAN
-        t.ft.rows = c.f5_scan(f, t.ft, .None)?
+        t.ft.part = Pieces { desc: t.ft.desc, lo: t.ft.lo, hi: t.ft.hi }
+        t.ft.rows = c.f5_scan(f, mut t.ft.part, 16)?
     }
     t.eof = t.ft.rows.len() == 0
     if !t.eof { t.rowid = t.ft.rows[0][0].to_int() }
 }
-/// The rows of a scan after `last`: first a few, then more of them. What is no table of its own is read at once.
-fn Conn.f5_scan(mut c: Conn, f: F5, t: FtCur, last: Option<i64>) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+/// The next rows of a scan. What is no table of its own is read at once.
+fn Conn.f5_scan(mut c: Conn, f: F5, mut p: Pieces, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
     let id = f.id_name()
-    let n: i64 = if last is .None { 16 } else { 256 }
-    if f.content == C_USER {
-        let d = c.db(f.db).to_u64()
-        let k = c.dbs[d].table(f.c_name)
-        if k < 0 { n = -1 } else if c.dbs[d].tabs[k.to_u64()].kind != 't' || c.dbs[d].tabs[k.to_u64()].without_rowid { n = -1 }
-    }
-    if last is .Some(_) && t.rows.len() > 256 { return [] }
-    let (lo, hi) = (t.lo, t.hi)
-    if last is .Some(x) { if t.desc { if x == std.i64.MIN { return [] }; hi = x - 1 } else { if x == std.i64.MAX { return [] }; lo = x + 1 } }
-    c.sql("SELECT $id, ${f.select_list()} FROM ${f.rows_in() ?? ""} T WHERE $id>=?1 AND $id<=?2 ORDER BY $id ${if t.desc { "DESC" } else { "ASC" }} LIMIT ?3", [.Int(lo), .Int(hi), .Int(n)])?
+    let query = "SELECT $id, ${f.select_list()} FROM ${f.rows_in() ?? ""} T"
+    if !(f.content == C_USER && c.no_row_numbers(f.db, f.c_name, f.c_rowid)) { return c.piece(mut p, query, id, n)? }
+    if p.end { return [] }
+    p.end = true
+    c.sql("$query WHERE $id>=?1 AND $id<=?2 ORDER BY $id ${if p.desc { "DESC" } else { "ASC" }}", [.Int(p.lo), .Int(p.hi)])?
 }
 fn FtCur.forget_row(mut t: FtCur) { t.vals = .None; t.insts = .None; t.sizes = .None }
 fn Conn.f5_special(mut c: Conn, mut t: VtCur, z: Vec<u8>) needs { Sys } fails { SqlErr } {
@@ -198,7 +195,7 @@ fn Conn.f5_next(mut c: Conn, f: F5, mut t: VtCur) needs { Sys } fails { SqlErr }
         P_MATCH | P_SORTED => { t.eof = t.ft.at >= t.ft.ids.len(); if !t.eof { t.rowid = t.ft.ids[t.ft.at] } },
         P_SCAN | P_ROWID => {
             if t.ft.at >= t.ft.rows.len() {
-                let l = if t.ft.plan == P_SCAN { c.f5_scan(f, t.ft, .Some(t.rowid))? } else { [] }
+                let l = if t.ft.plan == P_SCAN { c.f5_scan(f, mut t.ft.part, 256)? } else { [] }
                 t.ft.rows = move l
                 t.ft.at = 0
             }
@@ -254,7 +251,8 @@ fn Conn.f5_sizes(mut c: Conn, f: F5, mut t: VtCur) -> Vec<i64> needs { Sys } fai
         if r.len() == 0 { fail f5_corrupt() }
         let b = r[0][0].bytes()
         let i: u64 = 0
-        for k in 0..o.len() { if i >= b.len() { fail f5_corrupt() }; let (v, j) = varint(b.view_of(), i); o[k] = v.cast_signed(); i = j }
+        for k in 0..o.len() { if i >= b.len() { fail f5_corrupt() }; let (v, j) = varint(b.view_of(), i); o[k] = low_int(v.cast_signed()); i = j }
+        if i != b.len() { fail f5_corrupt() }
     } else if f.content == C_NOT || f.content == C_REST { for k in 0..o.len() { if !f.unindexed[k] { o[k] = -1 } } }
     else { for k in 0..o.len() { if !f.unindexed[k] { if c.f5_col_text(f, mut t, k.to_i64())? is .Some(z) { o[k] = f.tok.run(z.view_of()).len().to_i64() } } } }
     t.ft.sizes = .Some(o.clone())
@@ -341,7 +339,7 @@ fn Conn.f5_bm25(mut c: Conn, f: F5, mut t: VtCur, weights: Vec<Val>) -> f64 need
         let (rows, sums) = c.f5_totals(f)?
         if rows <= 0 { fail f5_corrupt() }
         let all: i64 = 0
-        for x in sums { all += x }
+        for x in sums { all = all.wrapping_add(x) }
         t.ft.avg = all.to_f64() / rows.to_f64()
         let l: Vec<f64> = []
         let s = c.f5_read_structure(f)?
@@ -360,7 +358,7 @@ fn Conn.f5_bm25(mut c: Conn, f: F5, mut t: VtCur, weights: Vec<Val>) -> f64 need
     let freq: Vec<f64> = Vec.filled(n, 0.0)
     for x in c.f5_insts(f, mut t)? { freq[x[0].to_u64()] += if x[1] < weights.len().to_i64() { weights[x[1].to_u64()].to_real() } else { 1.0 } }
     let d: i64 = 0
-    for x in c.f5_sizes(f, mut t)? { d += x }
+    for x in c.f5_sizes(f, mut t)? { d = d.wrapping_add(x) }
     let score: f64 = 0.0
     if t.ft.idf is .Some(idf) { for i in 0..n { score += idf[i] * ((freq[i] * (1.2 + 1.0)) / (freq[i] + 1.2 * (1.0 - 0.75 + 0.75 * d.to_f64() / t.ft.avg))) } }
     -1.0 * score
@@ -448,8 +446,8 @@ fn piece_score(insts: Vec<[i64; 3]>, sizes: Vec<i64>, whole: i64, col: i64, pos:
 }
 fn Conn.f5_snippet(mut c: Conn, f: F5, mut t: VtCur, args: Vec<Val>) -> Val needs { Sys } fails { SqlErr } {
     if args.len() != 5 { fail logic_err("wrong number of arguments to function snippet()") }
-    let want = args[0].to_int()
-    let n = args[4].to_int()
+    let want = clamp_int(args[0].to_int())
+    let n = clamp_int(args[4].to_int())
     let insts = c.f5_insts(f, mut t)?
     let sizes = phrase_sizes(t.ft)
     let best: i64 = 0

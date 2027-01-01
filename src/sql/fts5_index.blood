@@ -5,6 +5,8 @@ namespace bode.sql
 
 const F5_AVERAGES: i64 = 1
 const F5_STRUCTURE: i64 = 10
+/// No segment has more rows; what a damaged file says can be added up without an overflow.
+const F5_MOST: u64 = 1u64 << 40
 
 @derive(Copy)
 pub struct FSeg { id: i64, first: i64, last: i64, o1: u64 = 0, o2: u64 = 0, tomb_pages: i64 = 0, tombs: i64 = 0, entries: i64 = 0 }
@@ -18,6 +20,9 @@ struct FPend { b: Vec<u8> = [], last: i64 = 0, row: i64 = 0, open: bool = false,
 pub struct FDocs { ids: Vec<i64> = [], from: Vec<u32> = [], len: Vec<u32> = [], buf: Vec<u8> = [] }
 
 fn f5_corrupt() -> SqlErr { plain_err(CORRUPT_VTAB) }
+/// What SQLite says of a blob that cannot be read, or whose head is wrong.
+fn F5.bad_blob(f: F5, id: i64) -> SqlErr { SqlErr { code: CORRUPT_VTAB, msg: "fts5: corruption found reading blob $id from table \"${f.name}\"" } }
+fn F5.bad_page(f: F5, t: FIter) -> SqlErr { SqlErr { code: CORRUPT_VTAB, msg: "fts5: corruption on page ${t.page}, segment ${t.seg.id}, table \"${f.name}\"" } }
 fn seg_row(seg: i64, page: i64) -> i64 { (seg << 37) + page }
 
 // ---------------------------------------------------------------- the structure
@@ -35,23 +40,30 @@ fn f5_structure(b: [u8]) -> FStruct fails { SqlErr } {
     s.writes = w
     if n > 2000 || total > 2000 { fail f5_corrupt() }
     let top: u64 = 0
+    let left = total
+    let merging = false
     for _ in 0..n {
+        if i >= b.len() { fail f5_corrupt() }
         let (m, a1) = varint(b, i)
         let (k, a2) = varint(b, a1)
         i = a2
-        if k > 2000 || m > k { fail f5_corrupt() }
+        // the head says how many segments there are, and what a merge reads has a level behind it that gets the result
+        if k > left || m > k || (merging && k == 0) { fail f5_corrupt() }
+        left -= k
+        merging = m > 0
         let l = FLevel { merge: m.to_i64() }
         for _ in 0..k {
             if i >= b.len() { fail f5_corrupt() }
             let x: [u64; 8] = [0; 8]
             for j in 0..(if v2 { 8 } else { 3u64 }) { let (y, a3) = varint(b, i); x[j] = y; i = a3 }
-            if x[2] < x[1] || x[0] == 0 || x[0] > 0xFFFF { fail f5_corrupt() }
-            l.segs.push(FSeg { id: x[0].to_i64(), first: x[1].to_i64(), last: x[2].to_i64(), o1: x[3], o2: x[4], tomb_pages: x[5].to_i64(), tombs: x[6].to_i64(), entries: x[7].to_i64() })
+            if x[2] < x[1] || x[0] == 0 || x[0] > 0xFFFF || x[2] > 0x7FFFFFFF || x[5] > 0x7FFFFFFF { fail f5_corrupt() }
+            l.segs.push(FSeg { id: x[0].to_i64(), first: x[1].to_i64(), last: x[2].to_i64(), o1: x[3], o2: x[4], tomb_pages: x[5].to_i64(), tombs: std.num.min(x[6], F5_MOST).to_i64(), entries: std.num.min(x[7], F5_MOST).to_i64() })
             if x[4] > top { top = x[4] }
         }
         s.levels.push(move l)
     }
-    if v2 { s.origin = top + 1 }
+    if left != 0 { fail f5_corrupt() }
+    if v2 { s.origin = std.num.min(top, 1u64 << 62) + 1 }
     s
 }
 fn FStruct.bytes(s: FStruct) -> Vec<u8> {
@@ -84,11 +96,14 @@ fn FStruct.free_id(s: FStruct) -> i64 fails { SqlErr } {
 
 fn Conn.f5_block(mut c: Conn, f: F5, id: i64) -> Vec<u8> needs { Sys } fails { SqlErr } {
     let l = c.sql("SELECT block FROM ${f.t_data} WHERE id = ?1", [.Int(id)])?
-    if l.len() == 0 { fail f5_corrupt() }
+    if l.len() == 0 { fail f.bad_blob(id) }
     match std.mem.replace(mut l[0][0], .Null) { .Blob(b) => b, _ => [] }
 }
 fn Conn.f5_put(mut c: Conn, f: F5, id: i64, move b: Vec<u8>) needs { Sys } fails { SqlErr } { let _ = c.sql("REPLACE INTO ${f.t_data}(id, block) VALUES(?1,?2)", [.Int(id), .Blob(move b)])? }
-fn Conn.f5_read_structure(mut c: Conn, f: F5) -> FStruct needs { Sys } fails { SqlErr } { let b = c.f5_block(f, F5_STRUCTURE)?; f5_structure(b.view_of())? }
+fn Conn.f5_read_structure(mut c: Conn, f: F5) -> FStruct needs { Sys } fails { SqlErr } {
+    let b = c.f5_block(f, F5_STRUCTURE)?
+    f5_structure(b.view_of()) catch { _ => fail SqlErr { code: CORRUPT_VTAB, msg: "fts5: corrupt structure record for table \"${f.name}\"" } }
+}
 fn Conn.f5_put_structure(mut c: Conn, f: F5, s: FStruct) needs { Sys } fails { SqlErr } { c.f5_put(f, F5_STRUCTURE, s.bytes())? }
 /// Empties the index.
 fn Conn.f5_reset(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
@@ -134,24 +149,24 @@ fn Conn.f5_page(mut c: Conn, f: F5, mut t: FIter) -> bool needs { Sys } fails { 
     if t.page >= t.seg.last { t.eof = true; t.leaf = []; t.size = 0; return false }
     t.page += 1
     t.leaf = c.f5_block(f, seg_row(t.seg.id, t.page))?
-    if t.leaf.len() < 4 { fail f5_corrupt() }
+    if t.leaf.len() < 4 { fail f.bad_blob(seg_row(t.seg.id, t.page)) }
     t.size = be16(t.leaf, 2).to_u64()
-    if t.size > t.leaf.len() || t.size < 4 { fail f5_corrupt() }
+    if t.size > t.leaf.len() || t.size < 4 { fail f.bad_blob(seg_row(t.seg.id, t.page)) }
     t.idx = t.size
-    t.step_idx()?
+    t.step_idx(f)?
     true
 }
-fn FIter.step_idx(mut t: FIter) fails { SqlErr } {
+fn FIter.step_idx(mut t: FIter, f: F5) fails { SqlErr } {
     if t.idx >= t.leaf.len() { t.next = 0; return }
     let (d, i) = varint(t.leaf.view_of(), t.idx)
     t.idx = i
-    if d == 0 || d > t.size { fail f5_corrupt() }
+    if d == 0 || d > t.size { fail f.bad_page(t) }
     t.next += d
-    if t.next >= t.size || t.next < 4 { fail f5_corrupt() }
+    if t.next >= t.size || t.next < 4 { fail f.bad_page(t) }
 }
-fn FIter.num(mut t: FIter) -> u64 fails { SqlErr } {
+fn FIter.num(mut t: FIter, f: F5) -> u64 fails { SqlErr } {
     let (v, i) = varint(t.leaf.view_of(), t.off)
-    if i > t.size { fail f5_corrupt() }
+    if i > t.size { fail f.bad_page(t) }
     t.off = i
     v
 }
@@ -159,14 +174,14 @@ fn FIter.num(mut t: FIter) -> u64 fails { SqlErr } {
 fn Conn.f5_term(mut c: Conn, f: F5, mut t: FIter) needs { Sys } fails { SqlErr } {
     while t.next == 0 { if !c.f5_page(f, mut t)? { return } }
     t.off = t.next
-    let keep = if t.lead { 0 } else { t.num()? }
-    let n = t.num()?
-    if keep > t.term.len() || n > t.size || t.off + n > t.size { fail f5_corrupt() }
+    let keep = if t.lead { 0 } else { t.num(f)? }
+    let n = t.num(f)?
+    if keep > t.term.len() || n > t.size || t.off + n > t.size { fail f.bad_page(t) }
     t.term.truncate(keep)
     t.term.push_bytes(t.leaf[t.off..t.off + n])
     t.off += n
     t.lead = false
-    t.step_idx()?
+    t.step_idx(f)?
     t.first = true
     t.row = 0
 }
@@ -178,7 +193,7 @@ fn Conn.f5_row(mut c: Conn, f: F5, mut t: FIter) -> bool needs { Sys } fails { S
             if !c.f5_page(f, mut t)? { return false }
         }
         let whole = t.first || t.off == be16(t.leaf, 0).to_u64()
-        let v = t.num()?.cast_signed()
+        let v = t.num(f)?.cast_signed()
         t.row = if whole { v } else { t.row.wrapping_add(v) }
         t.first = false
         t.pos.clear()
@@ -192,12 +207,12 @@ fn Conn.f5_row(mut c: Conn, f: F5, mut t: FIter) -> bool needs { Sys } fails { S
                 if t.off < end && t.leaf[t.off] == 0 { t.off += 1 } else { t.live = false }
             }
         } else {
-            let n = t.num()?
+            let n = t.num(f)?
             t.del = (n & 1) != 0
             n = n >> 1
             t.live = n > 0
             while n > 0 {
-                if t.off >= t.size { if !c.f5_page(f, mut t)? { fail f5_corrupt() }; continue }
+                if t.off >= t.size { if !c.f5_page(f, mut t)? { fail f.bad_page(t) }; continue }
                 let k = std.num.min(n, t.size - t.off)
                 t.pos.push_bytes(t.leaf[t.off..t.off + k])
                 t.off += k
@@ -213,7 +228,7 @@ fn Conn.f5_row(mut c: Conn, f: F5, mut t: FIter) -> bool needs { Sys } fails { S
 fn Conn.f5_open(mut c: Conn, f: F5, seg: FSeg, key: Vec<u8>) -> FIter needs { Sys } fails { SqlErr } {
     let t = FIter { seg, page: seg.first - 1 }
     for p in 0..seg.tomb_pages {
-        let x = f5_tomb(c.f5_block(f, seg_row(seg.id + 65536, p))?)?
+        let x = c.f5_tomb_at(f, seg_row(seg.id + 65536, p))?
         if x.zero { t.tombs.insert(0, true) }
         for v in x.slot { if v != 0 { t.tombs.insert(v, true) } }
     }
@@ -332,7 +347,8 @@ fn Conn.f5_flush_leaf(mut c: Conn, f: F5, mut w: FWriter) needs { Sys } fails { 
     w.no_term = true
     w.no_row = true
 }
-fn FWriter.space(w: FWriter, f: F5) -> i64 { f.pgsz - (w.buf.len() + w.idx.len()).to_i64() }
+/// Places on a page have 16 bits.
+fn FWriter.space(w: FWriter, f: F5) -> i64 { std.num.min(f.pgsz, 65500) - (w.buf.len() + w.idx.len()).to_i64() }
 fn Conn.f5_write_term(mut c: Conn, f: F5, mut w: FWriter, term: Vec<u8>) needs { Sys } fails { SqlErr } {
     w.any = true
     if w.space(f) < term.len().to_i64() + 2 && w.buf.len() > 4 { c.f5_flush_leaf(f, mut w)? }
@@ -578,6 +594,8 @@ fn Conn.f5_flush(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
         }
         f.dirty = false
     }
+    // another connection may count next
+    f.totals = .None
     f.write_row = std.i64.MIN
     let buried = f.buried
     f.buried = 0
@@ -632,11 +650,15 @@ fn Conn.f5_flush(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
 /// Counts what has been written: now and then, after 64 pages, some segments are merged.
 fn Conn.f5_work(mut c: Conn, f: F5, mut s: FStruct, n: i64) needs { Sys } fails { SqlErr } {
     let was = s.writes
-    s.writes += n.to_u64()
+    s.writes = s.writes.wrapping_add(n.to_u64())
     if f.automerge > 0 && s.writes / 64 > was / 64 { let _ = c.f5_merge_some(f, mut s, f.automerge.to_u64())? }
 }
 /// A page of deleted rows: a table with open addressing of keys of 4 or 8 bytes.
 struct FTomb { w: u64 = 4, n: u32 = 0, zero: bool = false, slot: Vec<i64> = [] }
+fn Conn.f5_tomb_at(mut c: Conn, f: F5, id: i64) -> FTomb needs { Sys } fails { SqlErr } {
+    let b = c.f5_block(f, id)?
+    f5_tomb(b) catch { _ => fail f.bad_blob(id) }
+}
 fn f5_tomb(b: Vec<u8>) -> FTomb fails { SqlErr } {
     if b.len() < 8 || (b[0] != 4 && b[0] != 8) { fail f5_corrupt() }
     let t = FTomb { w: b[0].to_u64(), n: be32(b, 4), zero: b[1] != 0 }
@@ -668,12 +690,12 @@ fn Conn.f5_bury_in(mut c: Conn, f: F5, mut g: FSeg, row: i64) needs { Sys } fail
     let id = g.id + 65536
     if g.tomb_pages > 0 {
         let p = (row.cast_unsigned() % g.tomb_pages.to_u64()).to_i64()
-        let t = f5_tomb(c.f5_block(f, seg_row(id, p))?)?
+        let t = c.f5_tomb_at(f, seg_row(id, p))?
         if t.add(row, g.tomb_pages.to_u64(), false) { c.f5_put(f, seg_row(id, p), t.bytes())?; return }
     }
     // all of them again, in larger or more pages
     let old: Vec<FTomb> = []
-    for p in 0..g.tomb_pages { old.push(f5_tomb(c.f5_block(f, seg_row(id, p))?)?) }
+    for p in 0..g.tomb_pages { old.push(c.f5_tomb_at(f, seg_row(id, p))?) }
     let w: u64 = if row < 0 || row > 0xFFFFFFFF { 8 } else { 4 }
     for t in old { w = std.num.max(w, t.w) }
     let most = std.num.max((f.pgsz - 8).to_u64() / w, 32)

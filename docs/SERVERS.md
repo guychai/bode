@@ -1,5 +1,7 @@
 # Where the time of a request goes
 
+How things stand is in the last sections, from "What a connection costs" on; before them, in the order of time, what was found and changed.
+
 Taken on 2026-12-27 at the head of `feat/speed4`, before phase 5 of the work on speed. Three servers, 16 connections that stay open, a request at a time on each: `hello` (`res.end('hello world')`), `express` (JSON in and out) and
 `proxy` (undici in front of another server). The profiles were taken on a machine that was busy with other work, and scaled to the CPU time measured when it was quiet: shares count, not the last digit.
 
@@ -41,50 +43,6 @@ Both numbers were right, for different things. Share of the time outside the ker
 | Together | 42 % | 32 % | 26 % |
 
 What a new layout of objects can gain is the first line and a part of the third: at most 20 to 25 µs of the 110 of Express. The rest is looked for here.
-
-## By module
-
-The library with all it calls, in µs; beside it Node's functions of the same purpose, whose parser, collector and other native work are not in it (4 µs in each).
-
-| hello | bode | Node |
-|---|---|---|
-| Parser (`internal/http_parser`): 2.8 for the native scanner in three calls, 1.1 for the collector that it sets off | 6.4 | in "native" |
-| `_http_*` | 6.3 | 0.9 |
-| Streams | 1.8 | 0.8 |
-| Ticks, timers, hooks, the loop | 2.4 | 0.7 |
-| Events | 1.1 | 0.5 |
-| `net` and the handle under it | 1.4 | 0.1 |
-
-| express | bode | Node |
-|---|---|---|
-| Parser | 7.5 | in "native" |
-| `_http_*` | 17.1 | 3.5 |
-| Streams | 4.7 | 2.2 |
-| Ticks, timers, hooks, the loop | 6.5 | 0.8 |
-| Events | 2.6 | 0.6 |
-| `net` and the handle | 3.5 | 0.1 |
-| `Buffer`, `StringDecoder`, `crypto.Hash` | 8.2 | 1.6 |
-| Express, router, body-parser and the 14 packages they use | 40 | 9.5 |
-
-| proxy | bode | Node |
-|---|---|---|
-| undici | 24 | 5.8 |
-| Parser | 5.3 | in "native" |
-| `_http_*` | 12.5 | 2.8 |
-| Streams | 12.6 | 3.5 |
-| Ticks, timers, hooks, the loop | 13 | 1.6 |
-| Events | 9.3 | 1.4 |
-| `net` and the handle | 5.3 | 0.5 |
-| `Buffer` | 7.8 | 1.3 |
-
-There is no single cause. The largest that belong together:
-
-1. **The parser**: three calls into the scanner, each of which copies its registers, and eight strings a request that are mostly the same as in the request before.
-2. **Texts compared by their characters** (`switch` over a name that was just made lower case; the search for a header): 3.8 µs of Express.
-3. **Buffers**: `new FastBuffer(…)` goes through the interpreter, also for a piece of another buffer.
-4. **Small native functions**: each costs about 50 ns to reach. `hrtime`, `Buffer.byteLength`, `Reflect.apply`, `String.prototype.trim`, `in` and `delete`, `Number()`.
-5. **Properties that machine code finds nowhere**, as Express gives each request another prototype.
-6. **Layers**: ten calls between the loop and `onHeadersComplete`.
 
 # After the work of phase 5
 
@@ -301,15 +259,256 @@ A profile of `proxy` by address (`perf` with the clock of the kernel): kernel 35
 properties at places where many shapes come by is the largest part, some 7 %; Node's profile has the same at its top (`LoadIC_Megamorphic`). `hello`: kernel 52 %, functions 22 %, natives 16 %, shared 7 %. So nothing single is left here
 that would change much.
 
-http2, WebSocket and `fetch`, on a busy machine, in µs of processor time with Node on the other side:
+# What a request consists of
+
+Counted on 2026-12-30, before any change. System calls for each request, bode / Node, connections that stay open:
+
+| connections | `hello` | `json` | `parts` | `page` | `proxy` | `fetch` |
+|---|---|---|---|---|---|---|
+| 1 | 3.0 / 3.4 | 3.0 / 3.3 | 3.0 / 3.3 | 3.0 / 3.4 | 11.0 / 11.4 | 9.0 / 9.3 |
+| 50 | 2.0 / 2.1 | 2.0 / 2.2 | 2.0 / 2.3 | 2.0 / 2.2 | 8.1 / 8.5 | 6.1 / 6.4 |
+| 500 | 2.0 / 2.1 | 2.0 / 2.1 | 2.0 / 2.2 | 2.0 / 2.0 | 8.0 / 8.5 | 6.0 / 6.4 |
+
+One read, one write, a share of a wait; no timer and no `epoll_ctl`. A request of `hello` makes 5.2 KB of objects (Node 4.5), and the same ticks, events and listeners as in Node. So nothing can be left out: what differs is what each step costs.
+Where the time of warm servers goes, µs for each request, bode / Node (run 52855731637):
+
+| | all | kernel | machine code | natives and libc |
+|---|---|---|---|---|
+| `hello` | 15.9 / 12.8 | 7.7 / 7.6 | 5.8 / 2.2 | 2.4 / 3.0 |
+| Fastify | 25.5 / 17.7 | 9.8 / 8.5 | 10.0 / 3.8 | 5.7 / 4.5 |
+| `proxy` | 88.6 / 78.5 | 28.3 / 28.2 | 46 / 26 | 13.8 / 23.2 |
+| Express | 43.5 / 45.8 | 11.9 / 13.4 | 22.7 / 13.6 | 8.6 / 16.7 |
+
+The collector has 2 to 4 % of it, the interpreter nothing. The machine code is flat: no line has 1 %. Searches for a key that is worked out (`o[k]`) are 4 to 5 % everywhere.
+
+What was changed: heads are read eight bytes at a time; names of headers that came by are kept with what is to be done with them; an answer that is one text is not corked; `JSON.stringify` keeps the heads of objects from
+call to call; `Object.prototype.toString` answers with texts that are there; streams are destroyed by the bits of their state, as in Node. Alone (ns):
+
+| | before | now | Node |
+|---|---|---|---|
+| `JSON.stringify` of an answer of Fastify, 342 letters | 1,950 | 1,490 | 950 |
+| the same of `{ a: 1, b: 'x' }` | 290 | 150 | 80 |
+| `Object.prototype.toString.call` | 250 to 1,000 | 25 to 270 | 26 to 190 |
+
+And all together, µs of processor time, the least of 14 rounds, three passes (run 52872367605; Express and Fastify: the least of 8, two passes of run 52870121048 on a slower machine):
+
+| | before | now | Node | before / Node | now / Node |
+|---|---|---|---|---|---|
+| `hello` | 11.9 | 11.0 | 9.5 | 1.25 | 1.16 |
+| `json` | 18.2 | 17.2 | 14.9 | 1.22 | 1.15 |
+| `parts` | 13.9 | 13.4 | 11.7 | 1.19 | 1.15 |
+| `proxy` | 57.2 | 49.8 | 42.0 | 1.36 | 1.19 |
+| `fetch` | 67.7 | 63.7 | 90.2 | 0.75 | 0.71 |
+| Express | 57.3 | 49.3 | 42.4 | 1.35 | 1.16 |
+| Fastify | 29.0 | 24.6 | 15.6 | 1.86 | 1.58 |
+
+A server of WebSockets with compression has two streams of zlib for each. Making one more looked through all others for a free number: 5 µs with few, 250 µs with 40,000 open; now it takes the last number that was given back. A pair took 254 KB
+after one short message, as the window and the chains were made at full length; they grow with what comes, and it takes 126 KB (Node 57 to 86, without garbage). The tables of the fixed codes, which short messages have, were built for
+each block, and are constants now: a block of one letter is read in 1.3 µs, which were 4.3.
+
+# What a connection costs
+
+Taken on 2026-12-31 on GitHub's machines (run 52924428179), processor time in µs, the least of 5 to 9 rounds in turns. "Before" is the same version of bode without what is told below, measured twice in each run, of which the
+lower is shown: two passes differ by up to 10 %, and by more for a single stream of HTTP/2.
+
+Requests, by `tools/bench/servers.mjs`, where nothing was changed this time (EPYC 9V74 / Xeon 8573C):
+
+| | bode | Node | bode / Node |
+|---|---|---|---|
+| `hello` | 14.1 / 13.6 | 10.9 / 10.1 | 1.3 |
+| `head` | 16.6 / 16.6 | 14.3 / 14.7 | 1.15 |
+| `json` | 22.2 / 23.3 | 20.1 / 21.6 | 1.1 |
+| `parts` | 16.2 / 16.9 | 14.4 / 15.1 | 1.1 |
+| `page` | 30.4 / 26.4 | 26.1 / 24.9 | 1.1 |
+| `file` | 165 / 169 | 162 / 173 | 1.0 |
+| `proxy` | 77.5 / 70.8 | 59.0 / 49.9 | 1.35 |
+| `fetch` | 97 / 101 | 131 / 133 | 0.75 |
+| Express | 42.9 / 35.3 | 37.7 / 32.3 | 1.1 |
+| Fastify | 21.1 / 21.0 | 15.4 / 15.7 | 1.35 |
+| memory at the end, MB | 153 / 158 | 230 / 278 | 0.6 |
+
+Connections, by `tools/bench/connections.mjs`, before / now / Node, with Node at the other end. Handshakes are of TLS 1.3 with new connections:
+
+| | server, EPYC 9V45 | server, EPYC 9V74 | client, EPYC 9V45 |
+|---|---|---|---|
+| handshake, P-256 certificate, X25519 | 431 / 409 / 300 | 610 / 593 / 460 | 621 / 597 / 834 |
+| the same with ML-KEM, the usual group | 473 / 429 / 325 | 710 / 642 / 469 | 715 / 670 / 819 |
+| RSA certificate of 2048 bits, X25519 | 818 / 675 / 466 | 1,258 / 970 / 711 | 610 / 595 / 828 |
+| the same with ML-KEM | 902 / 701 / 547 | 1,356 / 1,011 / 734 | 698 / 657 / 922 |
+| resumed | 317 / 311 / 253 | 469 / 461 / 344 | 396 / 380 / 516 |
+| https, 1 KB | 20.2 / 19.6 / 19.4 | 34.9 / 34.8 / 28.3 | 42.9 / 33.1 / 23.7 |
+| https, 100 KB | 79 / 66 / 45 | 111 / 100 / 77 | 123 / 95 / 85 |
+| WebSocket (`ws`), small / 1 KB, now only | 9.4 / 10.4, Node 8.7 / 9.0 | 11.5 / 13.7, Node 10.1 / 11.2 | 10.0 / 11.6, Node 8.8 / 9.4 |
+| the same with compression | 79 / 74, Node 62 / 62 | 129 / 129, Node 84 / 87 | 82 / 82, Node 64 / 62 |
+
+HTTP/2 on an EPYC 7763, which is older and without 52-bit multiplication, before / now / Node:
+
+| | server, plain | server, TLS | client, plain | client, TLS |
+|---|---|---|---|---|
+| 100 bytes, 1 stream | 145 / 156 / 132 | 146 / 159 / 133 | 124 / 130 / 128 | 134 / 146 / 158 |
+| 10 streams | 45 / 44 / 35 | 38 / 37 / 32 | 41 / 41 / 30 | 39 / 38 / 32 |
+| 100 streams | 28 / 30 / 19 | 26 / 26 / 25 | 33 / 33 / 18 | 28 / 28 / 22 |
+| 100 KB, 1 stream | 240 / 286 / 185 | 330 / 318 / 274 | 249 / 276 / 275 | 360 / 350 / 301 |
+| 10 streams | 198 / 208 / 152 | 285 / 300 / 238 | 206 / 206 / 192 | 328 / 331 / 264 |
+| 100 streams | 221 / 237 / 166 | 304 / 311 / 240 | 205 / 206 / 252 | 328 / 312 / 297 |
+
+What is sure of it: the handshakes and https. For HTTP/2 these differences are noise; what was changed there was measured alone, see below.
+
+What was changed, and what it brings alone:
+
+- **Signing with RSA**: 682 µs are 380 (Node 240) where the processor multiplies numbers of 52 bits (AVX512-IFMA). Other processors stay as they were (EPYC Milan: 867, Node 812). Both primes of
+  the key are worked on at once, since each step of a product waits for the one before; one after the other it was 510. Of what is left the powers are the most; then the numbers that hide what is signed, which are made
+  new for each signature. OpenSSL keeps and squares them, which would save some 5 % of a handshake and hold secrets for longer.
+- **ML-KEM**: 46 µs to close are 31, 55 to open are 35 (Node 22 and 31), by sixteen numbers of 16 bits at a time. A third of the rest is Keccak.
+- **AES-GCM** takes sixteen blocks at a time where the processor does (VAES, VPCLMULQDQ): 16 KB in 10.9 µs instead of 14.0 (Node 9.3).
+- **Handshakes**: the hash of what was said runs along instead of beginning anew each time, messages are put together with one copy, and lines for a key log are made only if somebody listens.
+- **Memory of sealed records and of the output of HTTP/2** is given back as soon as the system has it, instead of at the next collection: 5 %
+  of an answer of 100 KB over HTTP/2, in 35 of 36 comparisons on three machines (run 52926363069).
+- **`https.Agent`** remembers the name of the connection that it worked out last, which each request asks for three times.
+
+What was looked at and left:
+
+- **P-256**: signing takes 36 µs, Node 23, or 3 % of a handshake: formulas without exceptions, which take the same steps for all numbers, and an inversion.
+- **Small answers over HTTP/2** make the same system calls, bytes and frames as in Node. The time is spread over streams, events and frames, without a single cause.
+- **Large answers over HTTP/2** are copied once into frames, and once more when they are sealed.
+- **WebSockets with compression**: steps of zlib's streams, which work in other threads and are waited for.
+
+# Whole applications
+
+Taken on 2026-12-31 with `tools/bench/apps.mjs` on GitHub's machines (run 52952743248; three machines took three applications each, so compare within a row): nine small applications with the packages that people use, each over 16 connections, with a mix of requests that a user makes one after
+the other. bode / Node. The percentiles are at a steady load, the same for both: half of what the slower one can do.
+
+| | CPU of a request, µs | 50th, ms | 99th, ms | first answer from a cold start, ms | memory at most, MB | after 10 s of rest, MB |
+|---|---|---|---|---|---|---|
+| `shop`: Express, EJS, sessions | 272 / 220 | 1.33 / 0.87 | 13.3 / 12.8 | 133 / 123 | 74.1 / 123 | 58.2 / 97.1 |
+| `notes`: Koa, Pug | 122 / 81.8 | 0.32 / 0.14 | 7.20 / 4.95 | 268 / 242 | 101 / 59.3 | 75.7 / 44.4 |
+| `nest`: NestJS, compiled | 166 / 118 | 1.67 / 0.23 | 8.90 / 6.79 | 478 / 462 | 113 / 87.4 | 89.8 / 58.6 |
+| `accounts`: Fastify, schemas, JWT | 37.7 / 23.8 | 0.08 / 0.06 | 4.65 / 4.10 | 142 / 129 | 96.8 / 64.5 | 78.4 / 36.5 |
+| `graph`: Apollo, GraphQL | 183 / 103 | 1.21 / 0.20 | 8.35 / 7.64 | 178 / 158 | 125 / 182 | 79.1 / 52.8 |
+| `chat`: socket.io, compression | 152 / 136 | 0.62 / 0.23 | 6.74 / 5.58 | 59.9 / 61.9 | 88.9 / 58.3 | 73.5 / 44.4 |
+| `passage`: http-proxy, 4 MB each way | 606 / 674 | 1.26 / 1.15 | 11.3 / 10.4 | 39.5 / 43.7 | 51.8 / 141 | 38.1 / 96.2 |
+| `pages`: React, as a stream | 560 / 253 | 0.67 / 0.30 | 6.23 / 5.39 | 51.9 / 57.0 | 53.2 / 101 | 36.0 / 34.1 |
+| `stock`: Hono, node:sqlite | 169 / 98.4 | 0.22 / 0.14 | 3.54 / 3.28 | 48.2 / 69.7 | 53.3 / 52.5 | 36.8 / 35.1 |
+
+So single requests are at 1.1 to 1.3 times the time of Node, and whole applications at 0.9 to 2.2. The network has little part in it: the same functions of `http`, `net` and streams are at the top of both profiles, with close
+to the same time. What takes longer is what the applications do between the request and the answer:
+
+- **Strings made of pieces**, in templates (EJS, Pug), in React's streams and in what GraphQL prints: joined ones are made flat when the next function looks into them.
+- **`in` with names that are inherited**, getters on prototypes (Koa's `ctx`, Hono's `c.req`), and `filter` with small functions: repaired in the engine meanwhile, and in the figures above.
+- **Statements of `node:sqlite`**: from the call to the first row.
+- **`Reflect.apply` with a native function**: 135 ns, Node 15 to 70. And an object of a class that extends `Uint8Array`: 200 ns, Node 40.
+
+These lie in the engine or in SQLite. What lay in the library, and is repaired (ns, on a busy machine):
+
+| | before | now | Node |
+|---|---|---|---|
+| `crypto.timingSafeEqual` (JWT, sessions) | 1,520 | 220 | 75 |
+| `headers.forEach` with four names | 1,670 | 180 | 220 |
+| `new Headers({ … })` with four names | 2,590 | 1,730 | 1,830 |
+| `tracingChannel.hasSubscribers` (Fastify asks for each request) | 114 | 18 | 5 |
+
+- **`url.parse`** asks whether a package calls it, for a warning. That took 15 µs, as it made a list of all call sites; now the frames are asked. http-proxy, Apollo and others call it for each request.
+- **The first lookup of a name**: `require('dns')` and a name that does not exist took 7.9 ms and take 2.6 (Node 3.4). All questions of a lookup go through one socket, as in the C library, and names are looked at without patterns.
+
+`node tools/bench/apps.mjs --each NAME` has the cost of each kind of request, and `--profile 30` the functions in which the time goes, with those of Node beside them.
+
+# After the headers that come again
+
+Counted on 2026-12-31: of the 45,000 instructions that a request of `hello` takes outside of the kernel, reading its head took 7,000, and these read the same bytes as for the request before. What clients send again
+and again is kept now ("Heads that come again" in `ARCHITECTURE.md`), names are found in small dictionaries without a call to the engine, and streams tell from the bits of their state whether they are
+writable or destroyed. What it brings, µs of processor time, the least of 10 rounds (run 52947621768):
+
+| | before | now | Node | now / Node |
+|---|---|---|---|---|
+| `hello` | 9.6 | 9.3 | 7.8 | 1.19 |
+| `json` | 16.0 | 15.0 | 14.2 | 1.06 |
+| `proxy` | 44.2 | 45.1 | 32.5 | 1.39 |
+| `fetch` | 63.2 | 62.9 | 85.1 | 0.74 |
+
+3 % of `hello`, perhaps 6 % of `json`, and nothing that could be told from the noise for the others. The rest is flat: four ticks take 260 instructions each, writing the text of an answer 1,300, and telling the
+listeners 1,300. `proxy` reads and writes two heads for each request and has the most left.
+
+# After the work on templates
+
+Processor time of a request in microseconds, before, after and Node, in turns on one machine of GitHub, two times (`node tools/bench/apps.mjs pages notes stock shop`):
+
+| | before | after | Node |
+|---|---|---|---|
+| React's pages | 340, 370 | 280, 299 | 174, 172 |
+| Koa with Pug | 51.5, 53.6 | 44.4, 44.8 | 24.6, 26.5 |
+| Express with EJS | 124, 129 | 108, 113 | 90, 97 |
+| Hono with SQLite | 81.6, 81.5 | 80.8, 78.2 | 49.3, 46.9 |
+
+What it was: names inside of `with` went to the interpreter (83 % of a page by EJS), React's functions with more than a hundred locals cleared them one by one (9 to 12 %), sums began with an empty text by a
+call (12 % of the joins of Pug), names of headers were made in lower case and looked up anew each time, and each response made of a text was asked whether it is form data by an exception (a fifth of what
+`new Response(text)` and all around it took in Hono, without its server for Node). "Templates" in ARCHITECTURE.md says how it is now.
+
+What remains is spread out. A page by React is 3 to 4 million instructions with two exits: a tenth is writing
+1,400 small pieces into the buffer of a stream (or 6 % joining them to a text), and the rest lies all over React's functions. A request to Koa without the network is 80,000, of which a setter that is called by a
+computed name and whose value is used (`return this[target][name] = value`, which Koa does for each `ctx.body = ...`) took 4 %, as the interpreter did it, `Object.create` 2 % and the memory of
+closures and lists 5 %. (The first two stay in machine code since: such a setter takes 33 ns instead of 200 and more. In the whole application with its server that is less than the measurements differ by.) In Pug, a third is appending 2,000 short texts to the page.
+
+# Caches, and what they are not to blame for
+
+A request to NestJS takes 1.2 to 1.8 times the processor time of Node's in bode, by the processor. What was looked for is why, with a simulator of caches (cachegrind), a trace of all addresses that a warm server reads and writes, and
+trials on GitHub's machines. Per request to NestJS, after 30,000 of them:
 
 | | bode | Node |
 |---|---|---|
-| http2 server: a small answer / 100 KB | 20 / 140 | 25 / 105 |
-| http2 client: the same | 32 / 175 | 36 / 132 |
-| `fetch`: small / JSON / 100 KB / with a body to send | 86 / 152 / 179 / 133 | 169 / 189 / 578 / 248 |
-| `http.get` | 64 | 45 |
-| `WebSocket` client: small / 100 KB / deflate | 21 / 156 / 23 | 19 / 240 / 26 |
-| `ws` from npm as the server: the same | 26 / 142 / 87 | 22 / 94 / 67 |
+| instructions | 341,000 to 347,000 | 246,000 to 421,000, mostly about 330,000 |
+| branches that were guessed wrong | 6,800 | 6,200 |
+| code not in 32 KB | 15,600 | 9,600 |
+| code not in 1 MB, 2 MB | 5,100, 380 to 560 | 600 to 670, 70 to 115 |
+| data not in 1 MB, 2 MB, 8 MB | 3,000, 1,900, 1,700 | 1,150, 700, 200 |
 
-They take about half of Node's memory. http2 copies the bytes of an answer twice on their way, which Node does not; `ws` takes the mask off in a loop in JavaScript.
+So bode does not run more instructions, but fetches more code and data from farther away. 84 to 89 % of the missing code is machine code of functions, 2.8 MB for NestJS.
+
+**Fewer copies of functions: not built.** With less merging (`BODE_JIT=ops:N`) the code shrinks to 2.0 MB, and neither the misses nor the time do. One copy of each function would bring about 5 % where the second cache has
+1 MB, and 1 to 2 % with 2 MB. That is what a model gives, not a measurement.
+
+**Code that lies closer together: open.** All machine code was dropped once in a warm server, so that only what is hot was made again, side by side. Processor time against processes that kept theirs, on six machines:
+GraphQL 4 to 11 % less, each time; NestJS 2 to 5 % less, about 3 % in the mean, where two processes of one binary are up to 5 % apart. But in the simulator neither instructions nor misses are fewer, only those of
+the first level of pages in GraphQL (1,390 to 1,070). So nobody knows yet what the gain comes from: what the simulator does not know, as the processor's memory of where branches go, is a guess. Making the code again
+takes 1.2 to 1.9 billion instructions once, by estimate half a second.
+
+**The memory of new objects: not worth a change of the collector.** Of 1,900 lines of data a request that were not among the last 1 MB touched, about 850 are fetched when places for new objects are taken: what dead
+objects own is freed just before (`next_group`). A place comes round once for each collection, after 36 MB of others. About 560 are the collector's marking, which reads all that lives, 56,000 objects, every 460 to 520 requests. But little
+time goes there: taking places is 3.1 % of the time with all the work in it, marking 3.1 %. And a smaller heap, in which the same memory comes round sooner, does not make the rest of the request faster.
+Microseconds without collections (of the collections), Xeon 8370C and EPYC 7763:
+
+| allocations between two collections (`BODE_GC=N`) | NestJS | GraphQL |
+|---|---|---|
+| 2,000 | 184 (642), 171 (621) | 406 (1,596), 381 (1,522) |
+| 10,000 | 141 (146), 149 (140) | 309 (350), 346 (336) |
+| 30,000 | 135 (55), 143 (51) | 291 (137), 315 (123) |
+| 80,000 | 134 (23), 141 (21) | 300 (58), 333 (54) |
+| as it is, about 320,000 to 450,000 | 132 (9), 143 (9) | 276 (24), 310 (23) |
+| 600,000 | 133 (5), 156 (4) | 310 (12), 302 (11) |
+
+The smallest heaps also lose what the caches had with each collection, so this cannot show what a small area for new objects would do that needs no marking of the rest. It could save hardly more than those 3.1 %.
+
+**Ruled out before that:** calls (a merged one saves 11 to 17 ns), and functions that take others into them earlier (no steady gain, 7 to 34 % more memory).
+
+# RxJS and class-validator: no single fault
+
+They take 3.4 and 4.5 times as long as in Node, and were looked at from outside by samples of the processor (2027-01-01), for one cause as grpc-js and NestJS had. There is none:
+
+| share of the time, % | RxJS: `of(i).pipe(map(f)).subscribe(g)` | class-validator: `validateSync` |
+|---|---|---|
+| machine code of the packages' own functions | 51 | 54 |
+| making objects, functions, scopes and lists | about 20 | 13 |
+| frames that are made late, and exits | 13 | 4 |
+| collector | about 10 | 15 |
+| the rest: shared pieces, natives | 6 | 14 |
+
+A subscription to one value takes 875 ns, Node 258, and one more value through an operator about 290, Node 40. `validateSync` of an object with a list takes 7.7 µs, Node 1.7, and makes 237 objects. What is 13 % there is what an inlined function costs that makes a real call: its frame is written then, and RxJS is made of
+short functions that call the next one. Node makes neither these frames nor many of the objects, as its compiler puts the whole chain into one function.
+
+# React once more
+
+A page of `pages` takes 311 µs without its server, Node about 200 (2027-01-01). Samples of both, side by side: writing the 1,400 pieces costs about the same in both, 50 to 60 µs. What takes longer is the work on the elements:
+`renderElement` 39 µs to 16, `retryNode` 27 to 11, `createElement` 26 to 12, `renderChildrenArray` 15 to 3. That is calls, frames, the entry of large functions and objects, and no single fault. Measured alone, most pieces
+that React is made of take as long as in Node or less: `exec` of a regular expression, `encodeInto`, `subarray`, `Map.get`, `hasOwnProperty.call`. `for…in` does not: it took 10 ns more to begin, half of it for an object that held its place, which is gone now.
+
+One thing stood out, and is repaired: 9 % were comparisons, mostly of a name with the many texts of a `switch`. From the second one on the code knows that the name is an atom, so each is one comparison of numbers: 40 cases take 10 ns instead of 21
+(Node 11), and a page 6 % less.

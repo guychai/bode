@@ -51,6 +51,8 @@ pub const CF_CKPT_FULLFSYNC: u64 = 1 << 23
 /// The host is asked before ATTACH and VACUUM INTO open a file (Node's permission model), and names of files are no URIs.
 pub const CF_ASK_FILES: u64 = 1 << 24
 pub const CF_PLAIN_FILES: u64 = 1 << 25
+/// Damage was found within a transaction, maybe in the midst of a change: nothing more is written, and the commit takes everything back.
+pub const CF_DAMAGED: u64 = 1 << 26
 
 pub const LIM_LENGTH: u64 = 0
 pub const LIM_SQL: u64 = 1
@@ -71,7 +73,8 @@ pub struct Conn {
     /// The databases' trees and those of statements; a free one has no pages.
     bts: Vec<Bt> = []
     free_bts: Vec<u64> = []
-    stmts: Vec<Vdbe> = []
+    stmts: Vec<Vec<Vdbe>> = []
+    empties: Vec<Vec<Vdbe>> = []
     free_stmts: Vec<u64> = []
     /// Changes with every change of any schema, function or setting that code depends on.
     gen: u32 = 1
@@ -79,6 +82,8 @@ pub struct Conn {
     saves: Vec<Save> = []
     /// While ALTER reads the schema it has changed: what cannot be read is left out, the first one noted with the reason.
     tolerant: bool = false
+    /// An error of a pragma that has rows to give before it.
+    late: Option<SqlErr> = .None
     bad: Vec<str> = []
     changes: i64 = 0
     total_changes: i64 = 0
@@ -130,6 +135,8 @@ pub struct Conn {
     hard_heap: i64 = 0
     mmap: i64 = 0
     temp_dir: str = ""
+    /// Directories for temporary files, from the environment.
+    tmp: Vec<str> = []
     wal_auto: i32 = 1000
     spill: i64 = 1
     lock_exclusive: bool = false
@@ -153,6 +160,7 @@ pub fn Conn.set_flag(mut c: Conn, f: u64, on: bool) { if on { c.flags |= f } els
 
 /// Puts a tree into a free place.
 pub fn Conn.add_bt(mut c: Conn, move b: Bt) -> u64 {
+    c.lend(mut b)
     let i = c.free_bts.pop() ?? 0xFFFFFFFF
     if i != 0xFFFFFFFF { c.bts[i] = move b; return i }
     c.bts.push(move b)
@@ -170,11 +178,11 @@ pub fn Conn.db(c: Conn, name: str) -> i32 {
 /// Opens a connection. An empty path or ":memory:" makes a database of its own.
 pub fn Conn.open(path: str, readonly: bool, create: bool) -> Conn needs { Sys } fails { SqlErr } {
     let c = Conn { readonly }
-    let b = if path == "" || path == ":memory:" { Bt.temporary() } else { Bt.open(path, readonly, create)? }
+    let b = if path == "" || path == ":memory:" { Bt { temp_file: path == "" } } else { Bt.open(path, readonly, create)? }
     if readonly { b.readonly = true }
     let i = c.add_bt(move b)
     c.dbs.push(Db.make("main", i))
-    let t = c.add_bt(Bt.temporary())
+    let t = c.add_bt(Bt { temp_file: true })
     c.dbs.push(Db.make("temp", t))
     c
 }
@@ -202,16 +210,20 @@ pub fn Conn.begin(mut c: Conn, d: u64, write: bool, exclusive: bool) needs { Sys
     if !was { let base = c.base(i); while c.bts[i].marks.len() < base + c.saves.len() { let _ = c.bts[i].mark() } }
 }
 
-/// Commits what all databases have changed: all of it or nothing.
+/// Commits what all databases have changed: all of it or nothing. If someone still reads one of them (BUSY) the transaction stays open; after any other
+/// error the files have what they had before.
 pub fn Conn.commit_all(mut c: Conn) needs { Sys } fails { SqlErr } {
+    if c.flag(CF_DAMAGED) { c.set_flag(CF_DAMAGED, false); fail plain_err(CORRUPT) }
     c.flush_fts_of(true)?
     let writing: Vec<u64> = []
     let files: Vec<u64> = []
     for d in 0..c.dbs.len() {
         let i = c.dbs[d].bt
-        if !c.bts[i].writing { continue }
-        writing.push(i)
-        if c.bts[i].auto_vacuum == 1 && c.bts[i].changed() { let _ = c.bts[i].vacuum_free(0)? }
+        if c.bts[i].writing { writing.push(i) }
+    }
+    for i in writing { c.bts[i].busy_ms = c.busy_ms; c.bts[i].shut_out()? }
+    for i in writing {
+        if c.bts[i].auto_vacuum == 1 && c.bts[i].changed() { c.save_others(i, 0)?; let _ = c.bts[i].vacuum_free(0)? }
         if c.bts[i].journaled() { files.push(i) }
     }
     if writing.len() == 0 { return }
@@ -221,7 +233,9 @@ pub fn Conn.commit_all(mut c: Conn) needs { Sys } fails { SqlErr } {
         let base = c.bts[c.dbs[0].bt].path.clone()
         loop {
             let r = random_u64()
-            super_name = "$base-mj${hex_of((r & 0xFFFFFF) | 0x9000000)}"
+            // SQLite takes only names of this form for one, and plays the journal back otherwise
+            let h = hex_of(r)
+            super_name = "$base-mj${h[0..6]}9${h[6..8]}"
             if !os_exists(super_name) { break }
         }
         let text: Vec<u8> = []
@@ -237,16 +251,25 @@ pub fn Conn.commit_all(mut c: Conn) needs { Sys } fails { SqlErr } {
         try { c.bts[i].commit_write(super_name)? } catch {
             e => {
                 for k in writing { c.bts[k].rollback() }
-                if super_name != "" { let _ = os_unlink(super_name) }
+                // it stays as long as a journal needs it that could not be put back yet
+                if super_name != "" { drop_super(super_name) }
                 fail e
             },
         }
     }
-    if super_name != "" { let _ = os_unlink(super_name); os_sync_dir(super_name) }
-    // from here on it is committed; an error now can only leave work for the next one who opens the file
-    let bad: Option<SqlErr> = .None
-    for i in writing { try { c.bts[i].commit_finish()? } catch { e => bad = .Some(move e) } }
-    if move bad is .Some(e) { if super_name == "" { fail move e } }
+    if super_name != "" {
+        let _ = os_unlink(super_name)
+        os_sync_dir(super_name)
+        for i in writing { let _ = try c.bts[i].commit_finish(true) }
+        return
+    }
+    // the end of the only journal is what commits; if it cannot be removed the others go back too
+    for own in [true, false] {
+        for i in writing {
+            if files.contains(i) != own { continue }
+            try { c.bts[i].commit_finish(false)? } catch { e => { for k in writing { c.bts[k].rollback() }; fail e } }
+        }
+    }
 }
 fn hex_of(v: u64) -> str { let s: str = ""; let x = v; let d: [u8] = "0123456789ABCDEF"; let i: u64 = 7; loop { s.push_byte(d[(x >> (i * 4)) & 15]); if i == 0 { break }; i -= 1 }; s }
 
@@ -255,18 +278,26 @@ pub fn Conn.rollback_all(mut c: Conn) needs { Sys } {
     for d in 0..c.dbs.len() {
         let i = c.dbs[d].bt
         if c.bts[i].writing { c.bts[i].rollback() }
-        if c.dbs[d].changed { c.dbs[d].changed = false; c.dbs[d].loaded = false; c.gen += 1 }
+        if c.dbs[d].changed { c.dbs[d].changed = false; c.dbs[d].again(false); c.expire() }
     }
     c.fk_deferred = 0
     c.fk_imm = 0
     c.set_flag(CF_DEFER_FKS, false)
+    c.set_flag(CF_DAMAGED, false)
     c.saves = []
     c.autocommit = true
 }
-/// Ends the reading of databases nobody uses any more.
+/// Ends the reading of databases nobody uses any more. A log that a commit made longer is copied back now, or else after the next commit: that is no work for those who only read.
 pub fn Conn.settle(mut c: Conn) needs { Sys } {
-    if !c.autocommit || c.active > 0 { return }
-    for d in 0..c.dbs.len() { let i = c.dbs[d].bt; if c.bts[i].reading && !c.bts[i].writing { c.bts[i].end_read(); c.bts[i].auto_checkpoint() } }
+    if !c.autocommit { return }
+    for d in 0..c.dbs.len() {
+        let i = c.dbs[d].bt
+        let grown = c.bts[i].grown
+        c.bts[i].grown = false
+        if c.active > 0 || c.bts[i].writing { continue }
+        if c.bts[i].reading { c.bts[i].end_read() }
+        if grown { c.bts[i].auto_checkpoint() }
+    }
 }
 /// Everything is committed: the schemas are what the files have.
 pub fn Conn.committed(mut c: Conn) {
@@ -293,7 +324,7 @@ fn bad_schema(db: str, name: str, why: str) -> SqlErr { SqlErr { code: CORRUPT, 
 
 /// Reads the schema of database `d` if that has not happened, or if another connection has changed it.
 pub fn Conn.load(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
-    if c.dbs[d].loaded { return }
+    if c.dbs[d].loaded && !c.moved(d) { return }
     let i = c.dbs[d].bt
     let was = c.bts[i].reading
     c.bts[i].busy_ms = c.busy_ms
@@ -306,21 +337,44 @@ pub fn Conn.load(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
     c.dbs[d].loaded = true
     c.gen += 1
 }
+/// Whether another connection has changed the schema of database `d` since it was read. It is read again when it is needed next.
+fn Conn.moved(mut c: Conn, d: u64) -> bool needs { Sys } {
+    if !c.dbs[d].loaded { return false }
+    let i = c.dbs[d].bt
+    let was = c.bts[i].reading
+    c.bts[i].busy_ms = c.busy_ms
+    if !was { if (try c.bts[i].begin_read()) is .Err(_) { return false } }
+    let now = try c.bts[i].meta(1)
+    if !was && !c.bts[i].writing { c.bts[i].end_read() }
+    let moved = now is .Ok(n) && n != c.dbs[d].cookie
+    if moved { c.dbs[d].again(false); c.gen += 1 }
+    moved
+}
+pub fn Conn.schema_moved(mut c: Conn) -> bool needs { Sys } {
+    let any = false
+    for d in 0..c.dbs.len() { if c.moved(d) { any = true } }
+    any
+}
 fn Conn.load_rows(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
-    c.dbs[d].tabs = []
+    let was = std.mem.replace(mut c.dbs[d].tabs, [])
+    let keep = c.dbs[d].keep
+    c.dbs[d].keep = false
     c.dbs[d].names = Map.new()
     c.dbs[d].trigs = []
+    c.dbs[d].seen = Map.new()
     c.dbs[d].add_table(schema_table(d == 1))
     let i = c.dbs[d].bt
-    c.dbs[d].cookie = c.bts[i].meta(1)?
-    c.dbs[d].format = c.bts[i].meta(2)?
+    let cookie = c.bts[i].meta(1)?
+    if cookie != c.dbs[d].cookie { keep = false }
+    c.dbs[d].cookie = cookie
+    c.dbs[d].format = c.bts[i].meta(2)? & 0xFF
     if c.dbs[d].format > 4 { fail logic_err("unsupported file format") }
-    let enc = c.bts[i].meta(5)?.to_u8() & 3
+    let enc = (c.bts[i].meta(5)? & 3).to_u8()
     if enc == 0 { enc = c.default_enc }
     if d == 0 { c.default_enc = enc } else if enc != c.default_enc && c.bts[i].n_pages > 0 { fail logic_err("attached databases must use the same text encoding as main database") }
     c.dbs[d].enc = enc
-    let cache = c.bts[i].meta(3)?.cast_signed()
-    if cache != 0 { c.bts[i].cache_size = (if cache < 0 { 0 - cache } else { cache }).to_i64() }
+    let cache = c.bts[i].meta(3)?.cast_signed().to_i64()
+    if cache != 0 { c.bts[i].cache_size = if cache < 0 { 0 - cache } else { cache } }
     c.bts[i].auto_vacuum = if c.bts[i].n_pages > 0 { if c.bts[i].meta(4)? != 0 { if c.bts[i].meta(7)? != 0 { 2 } else { 1 } } else { 0 } } else { c.bts[i].auto_vacuum }
     if c.bts[i].n_pages == 0 { return }
     let cur = Cursor { root: 1 }
@@ -329,6 +383,7 @@ fn Conn.load_rows(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
     while more {
         rec.clear()
         c.bts[i].data(mut cur, mut rec)?
+        if !record_sound(rec.view_of(), 5) { fail torn() }
         let row = unpack(rec.view_of(), enc)
         while row.len() < 5 { row.push(.Null) }
         c.schema_row(d, row) catch { e => {
@@ -337,12 +392,15 @@ fn Conn.load_rows(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
                 let why = ""
                 let k = e.msg.find(" - ") ?? 0
                 if k > 0 { let m: [u8] = e.msg; why = lossy(m[k + 3..m.len()]) }
-                c.bad = [row[1].to_text(), why]
+                // (a name in double quotes that an index does not find is a text for as long as the schema is read: whoever looks at it afterwards says so)
+                if row[0].to_text() != "index" || !why.ends_with("string literal in single-quotes?") { c.bad = [row[0].to_text(), row[1].to_text(), why] }
             }
         } }
         more = c.bts[i].next(mut cur)?
     }
+    c.dbs[d].seen = Map.new()
     c.load_stats(d)?
+    if keep { c.dbs[d].keep_numbers(was) }
 }
 /// One row of sqlite_schema.
 pub fn Conn.schema_row(mut c: Conn, d: u64, row: Vec<Val>) needs { Sys } fails { SqlErr } {
@@ -355,35 +413,61 @@ pub fn Conn.schema_row(mut c: Conn, d: u64, row: Vec<Val>) needs { Sys } fails {
     let head = lower_name(sql)
     if head.starts_with("create") {
         if root < 0 || root > max { fail bad_schema(dbname, name, "invalid rootpage") }
-        c.define(d, name, root.to_u32(), sql) catch { e => fail if e.code < 0 || e.code == IOERR { e } else { bad_schema(dbname, name, e.msg) } }
+        c.define(d, name, root.to_u32(), sql, row[0].to_text(), row[2].to_text()) catch { e => fail if e.code < 0 || e.code == IOERR { e } else { bad_schema(dbname, name, e.msg) } }
     } else if sql != "" || name == "" { fail bad_schema(dbname, name, "") }
     else {
         // the index of a constraint
         match c.dbs[d].index(name) {
             .Some((t, i)) => {
-                if root < 2 || root > max { fail bad_schema(dbname, name, "invalid rootpage") }
+                if root < 2 || root > max || has_root(c.dbs[d].tabs[t.to_u64()], root.to_u32(), i.to_u64()) { fail bad_schema(dbname, name, "invalid rootpage") }
                 c.dbs[d].tabs[t.to_u64()].indexes[i.to_u64()].root = root.to_u32()
             },
             .None => fail bad_schema(dbname, name, "orphan index"),
         }
     }
 }
-/// Takes the object into the schema that `sql` describes.
-pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { Sys } fails { SqlErr } {
+/// Files of old versions, with a format below 4, keep all indexes in ascending order, whatever their SQL says.
+fn ascending(mut x: Index) { for i in 0..x.cols.len() { x.cols[i].desc = false } }
+/// Whether another index of the table than number `but` has this root.
+fn has_root(t: Table, root: u32, but: u64) -> bool {
+    for i in 0..t.indexes.len() { if i != but && t.indexes[i].root == root { return true } }
+    false
+}
+/// While the schema is read: whether what a row of it says fits to its SQL, `kind` and `on` being its type and table and the
+/// others what the SQL says. SQLite has no words for it if not.
+fn Conn.fits(c: Conn, kind: str, name: str, on: str, kind2: str, name2: str, on2: str) fails { SqlErr } {
+    if kind == "" || (c.flag(CF_WRITABLE_SCHEMA) && !c.flag(CF_DEFENSIVE)) { return }
+    if !eq_name(kind, kind2) || !eq_name(name, name2) || !eq_name(on, on2) { fail logic_err("") }
+}
+/// Fails if there is a table, a view or an index with this name. `at`: where the name is in the SQL.
+fn Conn.is_new(c: Conn, d: u64, kind: str, name: str, sql: str, at: i32) fails { SqlErr } {
+    if kind == "" { return }
+    let k = c.dbs[d].table(name)
+    if k >= 0 { fail logic_err("${if c.dbs[d].tabs[k.to_u64()].kind == 'v' { "view" } else { "table" }} ${raw_name(sql, at, name)} already exists") }
+    if c.dbs[d].seen.contains("i ${lower_name(name)}") { fail logic_err("there is already an index named $name") }
+}
+/// Takes the object into the schema that `sql` describes. `kind` and `on`: the type and the table that its row in sqlite_schema has, if
+/// it is read from there.
+pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str, kind: str, on: str) needs { Sys } fails { SqlErr } {
     let p = Parser.on(sql, Ast {}, c.room)?
     p.schema = true
     let s = p.statement()?
     match move s {
         .CreateTable(t) => {
+            c.fits(kind, name, on, "table", p.a.text(t.name), p.a.text(t.name))?
+            c.is_new(d, kind, name, sql, t.at)?
             let x = build_table(mut p, t, false)?
             x.root = root
             x.name = name.clone()
             x.sql = sql.clone()
             for i in 0..x.indexes.len() { if x.indexes[i].kind == 'p' && x.without_rowid { x.indexes[i].root = root } }
             x.read_only = false
+            if c.dbs[d].format < 4 { for i in 0..x.indexes.len() { ascending(mut x.indexes[i]) } }
             c.dbs[d].add_table(move x)
         },
         .CreateView(v) => {
+            c.fits(kind, name, on, "view", p.a.text(v.name), p.a.text(v.name))?
+            c.is_new(d, kind, name, sql, v.at)?
             let x = Table { name: name.clone(), kind: 'v', sql: sql.clone() }
             if v.cols != 0 { for i in 0..p.a.len(v.cols) { x.view_cols.push(p.a.text(p.a.item(v.cols, i).name)) } }
             c.dbs[d].add_table(move x)
@@ -391,12 +475,20 @@ pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { 
         .CreateIndex(k) => {
             let t = c.dbs[d].table(p.a.text(k.table))
             if t < 0 { fail logic_err("no such table: ${c.dbs[d].name}.${p.a.text(k.table)}") }
+            if kind != "" {
+                c.fits(kind, name, on, "index", p.a.text(k.name), c.dbs[d].tabs[t.to_u64()].name)?
+                let low = "i ${lower_name(name)}"
+                if c.dbs[d].seen.contains(low) { fail logic_err("index $name already exists") }
+                if has_root(c.dbs[d].tabs[t.to_u64()], root, std.u64.MAX) { fail logic_err("invalid rootpage") }
+                c.dbs[d].seen.insert(low, true)
+            }
             // an index of which nothing is known is taken to have some rows
             if c.dbs[d].tabs[t.to_u64()].rows < 99 { c.dbs[d].tabs[t.to_u64()].rows = 99 }
             let x = build_index(p, c.dbs[d].tabs[t.to_u64()], k)?
             x.name = name.clone()
             x.root = root
             x.sql = sql.clone()
+            if c.dbs[d].format < 4 { ascending(mut x) }
             c.dbs[d].tabs[t.to_u64()].indexes.insert(0, move x) ?? ()
             estimate(mut c.dbs[d].tabs[t.to_u64()])
         },
@@ -412,9 +504,21 @@ pub fn Conn.define(mut c: Conn, d: u64, name: str, root: u32, sql: str) needs { 
                     if c.dbs[1].table(n) < 0 { for k in 0..c.dbs.len() { if k != 1 { if !c.dbs[k].loaded { c.load(k)? }; if c.dbs[k].table(n) >= 0 { of = k.to_u32(); break } } } }
                 }
             }
+            if kind != "" {
+                if d != 1 {
+                    let k = c.dbs[d].table(p.a.text(t.table))
+                    if k < 0 { fail logic_err("no such table: ${c.dbs[d].name}.${p.a.text(t.table)}") }
+                    c.fits(kind, name, on, "trigger", p.a.text(t.name), c.dbs[d].tabs[k.to_u64()].name)?
+                }
+                let low = "t ${lower_name(name)}"
+                if c.dbs[d].seen.contains(low) { fail logic_err("trigger ${raw_name(sql, t.at, name)} already exists") }
+                c.dbs[d].seen.insert(low, true)
+            }
             c.dbs[d].trigs.push(Trigger { name: name.clone(), table: p.a.text(t.table), db: of, time: t.time, event: t.event, cols: move cols, sql: sql.clone() })
         },
         .CreateVirtual(v) => {
+            c.fits(kind, name, on, "table", p.a.text(v.name), p.a.text(v.name))?
+            c.is_new(d, kind, name, sql, v.at)?
             let x = Table { name: name.clone(), kind: 'x', sql: sql.clone(), module: p.a.text(v.module), args: v.args.clone() }
             c.dbs[d].add_table(move x)
         },
@@ -438,6 +542,7 @@ pub fn Conn.load_stats(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
         while more {
             rec.clear()
             c.bts[i].data(mut cur, mut rec)?
+            if !record_sound(rec.view_of(), 3) { fail torn() }
             let row = unpack(rec.view_of(), c.dbs[d].enc)
             more = c.bts[i].next(mut cur)?
             if row.len() < 3 || row[0].is_null() || row[2].is_null() { continue }

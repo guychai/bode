@@ -3,12 +3,12 @@
 namespace bode.sql
 
 /// Opens the main database of a connection by its name, which may be a URI.
-pub fn Conn.open_name(name: str, readonly: bool) -> Conn needs { Sys } fails { SqlErr } {
+pub fn Conn.open_name(name: str, readonly: bool, tmp: Vec<str>) -> Conn needs { Sys } fails { SqlErr } {
     let o = read_name(name, true, readonly, !readonly)?
-    let c = Conn { readonly }
+    let c = Conn { readonly, tmp: tmp.clone() }
     let i = c.add_bt(open_named(o)?)
     c.dbs.push(Db.make("main", i))
-    let t = c.add_bt(Bt.temporary())
+    let t = c.add_bt(Bt { temp_file: true })
     c.dbs.push(Db.make("temp", t))
     c
 }
@@ -49,17 +49,17 @@ pub fn Conn.set_authorizer(mut c: Conn, on: bool) { c.expired += 1; c.auth_on = 
 pub fn Conn.set_limit(mut c: Conn, k: u64, v: i64) { let most = Conn {}.limits[k]; c.limits[k] = if v > most { most } else { v } }
 
 /// The host could not answer: the statement fails when it goes on.
-pub fn Conn.refuse(mut c: Conn, s: u64, move e: SqlErr) { c.stmts[s].refused = .Some(move e) }
+pub fn Conn.refuse(mut c: Conn, s: u64, move e: SqlErr) { c.stmts[s][0].refused = .Some(move e) }
 
 /// Compiles a statement again after the schema has changed. As prepare() it may ask for more answers.
 pub fn Conn.recompile(mut c: Conn, s: u64, answers: Vec<i32>) needs { Sys } fails { SqlErr } {
-    let sql = c.stmts[s].sql.clone()
+    let sql = c.stmts[s][0].sql.clone()
     let (p, _) = c.compile(sql, answers)?
     let .Some(prog) = move p else { return }
-    c.stmts[s].prog = move prog
-    c.stmts[s].born = c.expired
-    c.stmts[s].stat[4] += 1
-    while c.stmts[s].vars.len() < c.stmts[s].prog.vars.len() { c.stmts[s].vars.push(.Null) }
+    c.stmts[s][0].prog = move prog
+    c.stmts[s][0].born = c.expired
+    c.stmts[s][0].stat[4] += 1
+    while c.stmts[s][0].vars.len() < c.stmts[s][0].prog.vars.len() { c.stmts[s][0].vars.push(.Null) }
 }
 
 /// Where the statement that begins at `from` ends at the latest: after its semicolon, or at the end of the
@@ -85,8 +85,8 @@ pub fn statement_end(z: [u8], from: u64) -> u64 {
 
 /// The text of a statement with the values of its parameters; none if it would be too long.
 pub fn Conn.expanded(c: Conn, s: u64) -> Option<str> {
-    let z: [u8] = c.stmts[s].sql
-    let names = c.stmts[s].prog.vars.clone()
+    let z: [u8] = c.stmts[s][0].sql
+    let names = c.stmts[s][0].prog.vars.clone()
     let out: Vec<u8> = []
     let at: u64 = 0
     let last: i64 = 0
@@ -105,7 +105,7 @@ pub fn Conn.expanded(c: Conn, s: u64) -> Option<str> {
             if c0 == '?' && e > t.s.to_u64() + 1 { k = read_integer(z[t.s.to_u64() + 1..e]) }
             else if c0 != '?' { let n = lossy(z[t.s.to_u64()..e]); for i in 0..names.len() { if names[i] == n { k = i.to_i64() + 1; break } } }
             if k > last { last = k }
-            let v: Val = if k > 0 && k.to_u64() <= c.stmts[s].vars.len() { c.stmts[s].vars[k.to_u64() - 1].clone() } else { .Null }
+            let v: Val = if k > 0 && k.to_u64() <= c.stmts[s][0].vars.len() { c.stmts[s][0].vars[k.to_u64() - 1].clone() } else { .Null }
             match v {
                 .Null => out.push_str("NULL"),
                 .Int(i) => out.push_str("$i"),
@@ -131,15 +131,16 @@ pub fn Conn.page_total(mut c: Conn, d: u64) -> u32 needs { Sys } fails { SqlErr 
     if !was { c.settle() }
     n
 }
-/// The pages of a database as its file would have them.
-pub fn Conn.image(mut c: Conn, d: u64) -> Vec<u8> needs { Sys } fails { SqlErr } {
+/// The pages of a database as its file would have them. `raw`: also if its schema cannot be read, as a copy may be there to save it.
+pub fn Conn.image(mut c: Conn, d: u64, raw: bool) -> Vec<u8> needs { Sys } fails { SqlErr } {
     let i = c.dbs[d].bt
+    if !raw { c.load(d)? }
     let was = c.bts[i].reading
     c.begin(d, false, false)?
     if c.bts[i].n_pages == 0 {
         // nothing was written yet: an empty database has a header
         c.begin(d, true, false)?
-        if c.autocommit { c.commit_all()?; c.committed() }
+        if c.autocommit { c.commit_all() catch { e => { c.rollback_all(); fail e } }; c.committed() }
         c.begin(d, false, false)?
     }
     let out: Vec<u8> = Vec.with_capacity(c.bts[i].n_pages.to_u64() * c.bts[i].page_size)
@@ -174,6 +175,7 @@ pub fn Bt.of_image(b: [u8]) -> Bt {
         let i = t.place(no)
         let at = (no.to_u64() - 1) * t.page_size
         t.pages[i].data = b[at..at + t.page_size].to_vec()
+        t.touch(i)
     }
     t.n_pages = n
     t.n_before = n
@@ -187,8 +189,10 @@ pub fn Conn.put_image(mut c: Conn, d: u64, b: [u8]) needs { Sys } fails { SqlErr
     if c.bts[i].writing || c.active > 0 { fail SqlErr { code: BUSY, msg: "database is locked" } }
     c.bts[i].end_read()
     c.bts[i].close()
-    c.bts[i] = Bt.of_image(b)
-    c.dbs[d].loaded = false
+    let n = Bt.of_image(b)
+    c.lend(mut n)
+    c.bts[i] = move n
+    c.dbs[d].again(false)
     c.dbs[d].tabs = []
     c.dbs[d].names = Map.new()
     c.dbs[d].trigs = []
@@ -202,7 +206,7 @@ pub fn Conn.overwrite(mut c: Conn, d: u64, b: [u8]) needs { Sys } fails { SqlErr
     if c.bts[i].has_wal && c.bts[i].page_size != n.page_size { c.bts[i].rollback(); c.settle(); fail plain_err(READONLY) }
     let r = try c.bts[i].replace_all(mut n)
     if move r is .Err(e) { c.bts[i].rollback(); c.settle(); fail e }
-    c.dbs[d].loaded = false
+    c.dbs[d].again(false)
     c.gen += 1
     c.settle()
 }

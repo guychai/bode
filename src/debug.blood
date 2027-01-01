@@ -8,7 +8,7 @@
 namespace bode
 
 /// A scope of a function: from `start` to before `end` in its code. Its variables are
-/// `scope_vars[first..first + count]` of the function.
+/// `vars[first..first + count]` of the function's notes.
 @derive(Copy, bind.Pack)
 pub struct DebugScope { start: u32, end: u32, kind: u8, has_env: bool, first: u32, count: u32 }
 
@@ -19,6 +19,88 @@ pub const DS_WITH: u8 = 3
 pub const DS_EVAL: u8 = 4
 pub const DS_MODULE: u8 = 5
 pub const DS_CLOSURE: u8 = 6
+
+/// What a debugger has to know of a function: places to stop at, by pairs of pc and position; the scopes, inner before outer; and the variables of these. Hardly anybody ever
+/// asks, but all functions of programs have it, so it is kept as bytes: the variables first, whose names a collection looks for.
+pub struct Notes { stops: Vec<u32> = [], scopes: Vec<DebugScope> = [], vars: Vec<Binding> = [] }
+
+/// `made`: the stops as the compiler has them (`FnState.stops`), instead of those in `n`.
+pub fn pack_notes(n: Notes, made: Vec<u64>) -> Vec<u8> {
+    if made.len() == 0 && n.stops.len() == 0 && n.scopes.len() == 0 && n.vars.len() == 0 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(3 + n.vars.len() * 6 + n.stops.len() * 2 + made.len() * 4 + n.scopes.len() * 8)
+    put_num(mut out, n.vars.len().to_u32())
+    for v in n.vars {
+        put_num(mut out, v.name)
+        put_num(mut out, v.kind.to_u32() * 2 + (if v.is_env { 1 } else { 0 }))
+        put_num(mut out, v.slot)
+    }
+    put_num(mut out, made.len().to_u32() + n.stops.len().to_u32() / 2)
+    let (at, pos): (u32, u32) = (0, 0)
+    for x in made {
+        let (to, place) = ((x >> 32).to_u32(), (x & 0xFFFFFFFF).to_u32())
+        put_diff(mut out, to, at)
+        put_diff(mut out, place, pos)
+        at = to
+        pos = place
+    }
+    for i in 0..n.stops.len() / 2 {
+        put_diff(mut out, n.stops[i * 2], at)
+        put_diff(mut out, n.stops[i * 2 + 1], pos)
+        at = n.stops[i * 2]
+        pos = n.stops[i * 2 + 1]
+    }
+    put_num(mut out, n.scopes.len().to_u32())
+    for s in n.scopes {
+        put_num(mut out, s.start)
+        put_diff(mut out, s.end, s.start)
+        put_num(mut out, s.kind.to_u32() * 2 + (if s.has_env { 1 } else { 0 }))
+        put_num(mut out, s.first)
+        put_num(mut out, s.count)
+    }
+    // (there are tens of thousands of these: each takes what it needs, and no more)
+    let exact: Vec<u8> = Vec.with_capacity(out.len())
+    exact.append_copy(out)
+    exact
+}
+
+pub fn read_notes(b: Vec<u8>) -> Notes {
+    let n = Notes {}
+    if b.len() == 0 { return n }
+    let at: u64 = 0
+    for _ in 0..read_num(b, mut at) {
+        let name = read_num(b, mut at)
+        let k = read_num(b, mut at)
+        n.vars.push(Binding { name, kind: (k / 2).to_u8(), is_env: k & 1 != 0, slot: read_num(b, mut at) })
+    }
+    let (pc, pos): (u32, u32) = (0, 0)
+    for _ in 0..read_num(b, mut at) {
+        pc = read_diff(b, mut at, pc)
+        pos = read_diff(b, mut at, pos)
+        n.stops.push(pc)
+        n.stops.push(pos)
+    }
+    for _ in 0..read_num(b, mut at) {
+        let start = read_num(b, mut at)
+        let end = read_diff(b, mut at, start)
+        let k = read_num(b, mut at)
+        let first = read_num(b, mut at)
+        n.scopes.push(DebugScope { start, end, kind: (k / 2).to_u8(), has_env: k & 1 != 0, first, count: read_num(b, mut at) })
+    }
+    n
+}
+
+pub fn Vm.notes_of(vm: Vm, proto: u32) -> Notes { read_notes(vm.protos[proto.to_u64()].notes) }
+
+/// Marks the names of the variables in notes `b`.
+pub fn Vm.mark_noted(mut vm: Vm, p: u64) {
+    if vm.protos[p].notes.len() == 0 { return }
+    let at: u64 = 0
+    for _ in 0..read_num(vm.protos[p].notes, mut at) {
+        vm.mark_name(read_num(vm.protos[p].notes, mut at))
+        let _ = read_num(vm.protos[p].notes, mut at)
+        let _ = read_num(vm.protos[p].notes, mut at)
+    }
+}
 
 /// What to do next. PAUSE stops at the next statement of the program, wherever it is.
 pub const STEP_NONE: u8 = 0
@@ -79,6 +161,10 @@ pub struct DebugState {
     slow: bool = false
     /// Instructions under traps, by place in `vm.code`, and which of them are breakpoints.
     traps: Map<u32, Op> = Map.new()
+    /// The places to stop at of the function asked about last, and the collection after which that was: it may be another one after the next.
+    stops: Vec<u32> = []
+    read: u32 = 4294967295
+    read_at: u64 = 0
     breaks: Set<u32> = Set.new()
     /// So many frames, from the outermost, have the traps that a step waits for.
     armed: u64 = 0
@@ -88,6 +174,8 @@ pub struct DebugState {
     exceptions: u8 = 0
     thrown: Value = .Undef
     is_thrown: bool = false
+    /// What the innermost function is about to return, while the program is paused there; else Empty.
+    returning: Value = .Empty
     /// The last syntax error, its script and place.
     syntax: u32 = 4294967295
     syntax_script: u32 = 0
@@ -107,6 +195,9 @@ pub struct DebugState {
     /// Number of frames of the program while it is paused.
     frames: u64 = 0
     refs: Vec<ScopeRef> = []
+    /// Variables, by environment and slot, that functions use which a client made in a pause that is over; and free places there.
+    kept: Vec<(u32, u32)> = []
+    kept_free: Vec<u32> = []
     /// Functions of the library whose `catch` only reports what a program did not catch.
     reporters: Vec<Value> = []
 }
@@ -114,8 +205,10 @@ pub struct DebugState {
 pub fn Vm.debug_mark_roots(vm: Vm, mut work: Vec<Value>) {
     work.push(vm.dbg.hook)
     work.push(vm.dbg.thrown)
+    work.push(vm.dbg.returning)
     for f in vm.dbg.reporters { work.push(f) }
     for r in vm.dbg.refs { if r.env != NONE { work.push(.Obj(r.env)) } }
+    for (env, _) in vm.dbg.kept { if env != NONE { work.push(.Obj(env)) } }
     if vm.dbg.generator != NONE { work.push(.Obj(vm.dbg.generator)) }
 }
 
@@ -127,9 +220,14 @@ pub fn Compiler.stop_at(mut c: Compiler, pos: u32, is_return: bool) {
     let fi = c.f()
     let at = c.here()
     let n = c.fns[fi].stops.len()
-    if n > 0 && c.fns[fi].stops[n - 2] == at { return }
-    c.fns[fi].stops.push(at)
-    c.fns[fi].stops.push(pos * 2 + (if is_return { 1u32 } else { 0 }))
+    let stop = at.to_u64() << 32 | (pos * 2 + (if is_return { 1u32 } else { 0 })).to_u64()
+    let last = if n > 0 { c.fns[fi].stops[n - 1] } else { 0 }
+    if n > 0 && (last >> 32).to_u32() == at {
+        // (what came before made no code)
+        if !is_return && last & 1 == 0 { c.fns[fi].stops[n - 1] = stop }
+        return
+    }
+    c.fns[fi].stops.push(stop)
 }
 
 /// The value that a declared variable gets counts as a statement, from its start.
@@ -145,19 +243,40 @@ pub fn Compiler.stop_at_expr(mut c: Compiler, e: u32) {
     if e == NONE { return }
     let n = c.unparen(e)
     let pos = match c.node(n) {
-        // `i++` is reported at its operator, `a && b` after it
         .Update { prefix: false, arg, .. } => c.ast.nodes[arg.to_u64()].end,
         .Logical { r, .. } => start_of(c.ast.nodes, r),
         .OptChain(_) => start_of(c.ast.nodes, n),
         _ => c.ast.nodes[n.to_u64()].pos,
     }
-    c.stop_at(pos, false)
+    c.stop_at(c.place_of_whole(n), false)
     c.begins_statement(pos)
+}
+/// A condition that is known makes no code to stop at.
+pub fn Compiler.stop_at_condition(mut c: Compiler, e: u32) { if !c.debug || !c.is_known_value(e) { c.stop_at_expr(e) } }
+/// What follows a comma counts as a statement too.
+pub fn Compiler.stop_at_part(mut c: Compiler, e: u32, last: bool) { if c.debug && (last || !c.is_known_value(e)) { c.stop_at(c.place_of_whole(c.unparen(e)), false) } }
+
+/// The place of an expression as a whole, or PLACE_OWN if V8 gives it none.
+priv fn Compiler.place_of_whole(c: Compiler, e: u32) -> u32 {
+    match c.node(e) {
+        .Update { prefix, arg, .. } => if prefix { c.place_of_whole(c.unparen(arg)) } else { c.ast.nodes[arg.to_u64()].end },
+        .Logical { op, l, r } => {
+            if op == P_NULLISH { return start_of(c.ast.nodes, r) }
+            // of `a && b && c` that of `a`
+            let first = NONE
+            let at = l
+            while c.node(at) is .Logical { op: before, l: inner, .. } && before == op { first = inner; at = inner }
+            if first == NONE { c.ast.nodes[e.to_u64()].pos } else { c.place_of_whole(c.unparen(first)) }
+        },
+        .Seq(_) | .OptChain(_) => PLACE_OWN,
+        .Cond { .. } => start_of(c.ast.nodes, e),
+        _ => c.ast.nodes[e.to_u64()].pos,
+    }
 }
 
 pub fn Compiler.stop_at_stmt(mut c: Compiler, s: u32) {
     match c.node(s) {
-        .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .Break(_) | .Continue(_) => c.stop_at(c.ast.nodes[s.to_u64()].pos, false),
+        .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .Break(_) | .Continue(_) | .With { .. } | .Debugger => c.stop_at(c.ast.nodes[s.to_u64()].pos, false),
         _ => {},
     }
 }
@@ -167,7 +286,9 @@ pub fn Compiler.stop_at_binding(mut c: Compiler, left: u32) {
     if !c.debug { return }
     let at = left
     if c.node(left) is .VarDecl { decls, .. } { if c.node(c.item(decls, 0)) is .Declarator { target, .. } { at = target } }
-    c.stop_at(c.ast.nodes[at.to_u64()].pos, false)
+    let pos = c.ast.nodes[at.to_u64()].pos
+    if at != left && c.node(at) is .Array(_) | .Object(_) { pos = c.ast.nodes[at.to_u64()].end - 1 }
+    c.stop_at(pos, false)
 }
 
 /// Ends the innermost scope, and notes it for debuggers.
@@ -283,6 +404,7 @@ pub fn Vm.enter_debug_loop(mut vm: Vm, fi: u64, pc: u32) {
 /// The interpreter's loop with a look at every instruction. Ends with `switching` set when there is
 /// nothing left to look for.
 pub fn Vm.exec_debug(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
+    vm.forget_shared_sum()
     let _ = entry
     loop {
         let fi = vm.frames.len() - 1
@@ -361,8 +483,13 @@ pub fn Vm.resume_step(mut vm: Vm) {
 }
 
 /// The kind of place that `pc` of a function is, and the position of its statement.
-pub fn Vm.stop_kind(vm: Vm, proto: u32, pc: u32) -> (u8, u32) {
-    let stops = vm.protos[proto.to_u64()].stops.view_of()
+pub fn Vm.stop_kind(mut vm: Vm, proto: u32, pc: u32) -> (u8, u32) {
+    // (a paused program, or one that goes on in steps, asks about one function many times)
+    if vm.dbg.read != proto || vm.dbg.read_at != vm.heap.rounds { vm.dbg.stops = vm.exact_stops(proto); vm.dbg.read = proto; vm.dbg.read_at = vm.heap.rounds }
+    vm.stop_among(vm.dbg.stops, proto, pc)
+}
+/// The same with the places to stop at of the function.
+pub fn Vm.stop_among(vm: Vm, stops: Vec<u32>, proto: u32, pc: u32) -> (u8, u32) {
     let lo: u64 = 0
     let hi = stops.len() / 2
     while lo < hi {
@@ -374,10 +501,16 @@ pub fn Vm.stop_kind(vm: Vm, proto: u32, pc: u32) -> (u8, u32) {
         return (if p & 1 == 1 { STOP_RETURN } else { STOP_STATEMENT }, p >> 1)
     }
     let at = vm.protos[proto.to_u64()].code_at + pc
-    if stops.len() > 0 && is_call(vm.plain_op(at)) { return (STOP_CALL, NONE) }
+    if stops.len() > 0 && is_call(vm.plain_op(at)) && !vm.is_own_call(proto, pc) { return (STOP_CALL, NONE) }
     (STOP_NOWHERE, NONE)
 }
 
+/// A call that no program wrote: of the methods of an iterator, of what makes a text of a value in a template, or of what sets the fields of an object.
+priv fn Vm.is_own_call(vm: Vm, proto: u32, pc: u32) -> bool {
+    let p = proto.to_u64()
+    pc.to_u64() + 1 < vm.protos[p].pos.len() && vm.plain_op(vm.protos[p].code_at + pc + 1) is .IterResult(_) | .TextDone
+        || pc > 0 && vm.plain_op(vm.protos[p].code_at + pc - 1) is .RunFields(_)
+}
 priv fn is_call(op: Op) -> bool {
     op is .Call(_) | .New(_) | .CallSpread | .NewSpread | .CallWithArgs | .SuperCall(_) | .SuperCallSpread | .DirectEval { .. } | .DirectEvalSpread(_)
 }
@@ -398,7 +531,8 @@ priv fn Vm.look_for_pause(mut vm: Vm, fi: u64, pc: u32, at: u32, hit: bool) need
     let (kind, pos) = vm.stop_kind(proto, pc)
     let ends = if vm.dbg.step == STEP_NONE { false } else {
         match kind {
-            STOP_NOWHERE => false,
+            // (a loop may have no place at all, as `for (;;);`)
+            STOP_NOWHERE => vm.dbg.step == STEP_PAUSE && vm.plain_op(at) is .Jmp(t) && t <= pc,
             STOP_STATEMENT => vm.dbg.moved || n != vm.dbg.depth || pos != vm.dbg.from_pos,
             STOP_CALL => vm.dbg.moved || n != vm.dbg.depth || vm.dbg.step == STEP_PAUSE,
             _ => true,
@@ -425,12 +559,27 @@ pub fn Vm.debug_pause(mut vm: Vm, reason: u8, data: Value, pc: u32) -> bool need
     vm.dbg.next = STEP_NONE
     vm.dbg.busy = true
     vm.dbg.frames = vm.frames.len()
+    let (stop, _) = vm.stop_kind(vm.frames[fi].proto, pc)
+    vm.dbg.returning = if stop != STOP_RETURN { Value.Empty } else {
+        match vm.plain_op(vm.frames[fi].code + pc) {
+            .Return => vm.stack[vm.stack.len() - 1],
+            // (the constructor of a derived class gives its object)
+            .Undef if vm.protos[vm.frames[fi].proto.to_u64()].derived => match vm.plain_op(vm.frames[fi].code + pc + 1) {
+                .GetLocal(s) => vm.stack[(vm.frames[fi].locals + s).to_u64()],
+                .GetEnv { slot, .. } => vm.env_get(vm.frames[fi].env, slot),
+                _ => .Undef,
+            },
+            .Undef => .Undef,
+            _ => .Empty,
+        }
+    }
     let hook = vm.dbg.hook
     let ends = vm.dbg.step_ends
     vm.dbg.step_ends = false
     let r = try vm.call(hook, .Undef, [.Num(reason.to_f64()), data, .Bool(ends)])
     vm.dbg.busy = false
     vm.dbg.frames = 0
+    vm.dbg.returning = .Empty
     vm.dbg.refs.clear()
     vm.frames[fi].pc = saved_pc
     vm.handles.truncate(hmark)
@@ -517,7 +666,8 @@ priv fn Vm.is_new(vm: Vm, v: Value) -> bool { if v is .Obj(o) { o >= vm.dbg.pure
 /// Ends the evaluation if the instruction would change something that was there before.
 priv fn Vm.check_pure(mut vm: Vm, op: Op, fi: u64) needs { Io } fails { Throw } {
     let n = vm.stack.len()
-    let ok = match op {
+    let now = if op is .Strictly { vm.plain_op(vm.frames[fi].code + vm.frames[fi].pc) } else { op }
+    let ok = match now {
         .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .DeleteElem => vm.is_new(vm.stack[n - 2]),
         .SetElem | .PrivateSet => vm.is_new(vm.stack[n - 3]),
         .SetSuper => vm.is_new(vm.stack[n - 4]),
@@ -533,7 +683,6 @@ priv fn Vm.check_pure(mut vm: Vm, op: Op, fi: u64) needs { Io } fails { Throw } 
         .CallSpread | .NewSpread | .CallWithArgs => vm.is_pure_call(n - 3, 0),
         _ => true,
     }
-    let _ = fi
     if !ok { fail vm.side_effect() }
 }
 
@@ -635,7 +784,7 @@ pub fn Vm.announce_scripts(mut vm: Vm) needs { Io } fails { Throw } {
 /// The scopes of `proto` that are open at `pc`, inner before outer.
 pub fn Vm.open_scopes(vm: Vm, proto: u32, pc: u32) -> Vec<DebugScope> {
     let out: Vec<DebugScope> = []
-    for s in vm.protos[proto.to_u64()].scopes { if pc == NONE && s.kind == DS_MODULE || s.start <= pc && pc < s.end { out.push(s) } }
+    for s in vm.notes_of(proto).scopes { if pc == NONE && s.kind == DS_MODULE || s.start <= pc && pc < s.end { out.push(s) } }
     out
 }
 
@@ -646,8 +795,9 @@ priv fn Vm.describe_scope(mut vm: Vm, proto: u32, s: DebugScope, locals: u32, en
     let p = proto.to_u64()
     let names: Vec<Value> = []
     let kinds: Vec<Value> = []
+    let vars = vm.notes_of(proto).vars
     for i in s.first..s.first + s.count {
-        let b = vm.protos[p].scope_vars[i.to_u64()]
+        let b = vars[i.to_u64()]
         // registers of a function around this one are gone
         let seen = !outer || b.is_env
         names.push(if !seen || b.name >= priv_binding(0) { Value.Undef } else { .Str(b.name) })
@@ -726,9 +876,39 @@ pub fn Vm.function_scopes(mut vm: Vm, fo: u32) -> Value needs { Units } {
 
 /// Where variable `i` of scope `r` is: an environment and a slot, or NONE and a place on the stack.
 priv fn Vm.var_place(vm: Vm, r: ScopeRef, i: u32) -> (u32, u32) {
-    let b = vm.protos[r.proto.to_u64()].scope_vars[(r.first + i).to_u64()]
+    let b = vm.notes_of(r.proto).vars[(r.first + i).to_u64()]
     if b.kind == BK_IMPORT { let c = vm.mods.cells[b.slot.to_u64()]; return (c.env, c.slot) }
     if b.is_env { (r.env, b.slot) } else { (NONE, r.locals + b.slot) }
+}
+
+/// Keeps variable `i` of scope `r`, which closures share, for the time after the pause. NONE for one on the stack.
+pub fn Vm.keep_debug_var(mut vm: Vm, r: u64, i: u32) -> u32 {
+    if r >= vm.dbg.refs.len() || i >= vm.dbg.refs[r].count { return NONE }
+    let (env, slot) = vm.var_place(vm.dbg.refs[r], i)
+    if env == NONE { return NONE }
+    if vm.dbg.kept_free.len() == 0 { vm.dbg.kept_free.push(vm.dbg.kept.len().to_u32()); vm.dbg.kept.push((NONE, 0)) }
+    let last = vm.dbg.kept_free.len() - 1
+    let at = vm.dbg.kept_free[last]
+    vm.dbg.kept_free.truncate(last)
+    vm.dbg.kept[at.to_u64()] = (env, slot)
+    at
+}
+pub fn Vm.kept_debug_var(vm: Vm, at: u64) -> Value {
+    if at >= vm.dbg.kept.len() { return .Empty }
+    let (env, slot) = vm.dbg.kept[at]
+    if env == NONE { .Empty } else { vm.env_get(env, slot) }
+}
+pub fn Vm.set_kept_debug_var(mut vm: Vm, at: u64, v: Value) {
+    if at >= vm.dbg.kept.len() { return }
+    let (env, slot) = vm.dbg.kept[at]
+    if env == NONE { return }
+    vm.jit_outdate("a debugger")
+    vm.env_set(env, slot, v)
+}
+pub fn Vm.drop_debug_var(mut vm: Vm, at: u64) {
+    if at >= vm.dbg.kept.len() || vm.dbg.kept[at].0 == NONE { return }
+    vm.dbg.kept[at] = (NONE, 0)
+    vm.dbg.kept_free.push(at.to_u32())
 }
 
 /// The value of a variable; Empty before its declaration was reached.
@@ -746,6 +926,6 @@ pub fn Vm.set_debug_var(mut vm: Vm, r: u64, i: u32, v: Value) {
     if i >= s.count { return }
     let (env, slot) = vm.var_place(s, i)
     // machine code takes a constant for one
-    vm.jit_outdate()
+    vm.jit_outdate("a debugger")
     if env != NONE { vm.env_set(env, slot, v) } else if slot.to_u64() < vm.stack.len() { vm.stack[slot.to_u64()] = v }
 }

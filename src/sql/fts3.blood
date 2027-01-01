@@ -128,7 +128,7 @@ fn Conn.f3_make(mut c: Conn, mut v: Vtab, four: bool, create: bool) -> str needs
         if names.len() == 0 {
             // all columns of that table
             let p = c.prepare("SELECT * FROM ${full_name(f.db, t)}", []) catch { e => fail logic_err(e.msg) }
-            if p.stmt >= 0 { let s = p.stmt.to_u64(); for n in c.stmts[s].prog.out.clone() { if f.lang == "" || !eq_name(n.name, f.lang) { names.push(wide_quote(n.name)) } }; c.finalize(s) }
+            if p.stmt >= 0 { let s = p.stmt.to_u64(); for n in c.stmts[s][0].prog.out.clone() { if f.lang == "" || !eq_name(n.name, f.lang) { names.push(wide_quote(n.name)) } }; c.finalize(s) }
         }
     }
     if names.len() == 0 { names.push("content") }
@@ -246,7 +246,7 @@ fn Conn.f3_delete_terms(mut c: Conn, mut f: F3, row: Val, mut size: Vec<i64>) ->
     let r = c.f3_row(f, row)?
     if r.len() == 0 { return false }
     let n = f.cols.len()
-    let lang = if f.lang != "" { r[0][n + 1].to_int() } else { 0 }
+    let lang = if f.lang != "" { low_int(r[0][n + 1].to_int()) } else { 0 }
     c.f3_begin(mut f, true, lang, r[0][0].to_int())?
     for i in 0..n { if !f.not_indexed[i] { size[i] += f.add(r[0][i + 1], -1); size[n] += r[0][i + 1].bytes().len().to_i64() } }
     true
@@ -277,7 +277,7 @@ fn Conn.f3_insert(mut c: Conn, f: F3, a: Vec<Val>) -> i64 needs { Sys } fails { 
     if !(a[n + 3] is .Null) && a[0] is .Null && !(a[1] is .Null) { fail plain_err(ERROR) }
     let l: Vec<Val> = [move id]
     for i in 0..n { l.push(a[i + 2].clone()) }
-    if f.lang != "" { l.push(.Int(a[n + 4].to_int())) }
+    if f.lang != "" { l.push(.Int(low_int(a[n + 4].to_int()))) }
     let _ = c.sql("INSERT INTO ${f.t_content} VALUES(${f.writes})", l.view_of()) catch { e => fail plain_err(e.code & 0xFF) }
     c.nested_rowid
 }
@@ -296,6 +296,8 @@ fn Conn.f3_count(mut c: Conn, f: F3, plus: Vec<i64>, less: Vec<i64>, rows: i64) 
     let l = c.f3_totals(f)?
     while l.len() < f.cols.len() + 2 { l.push(0) }
     l.truncate(f.cols.len() + 2)
+    // the sums come from the file; SQLite counts in 32 bits
+    for i in 0..l.len() { l[i] &= 0xFFFFFFFF }
     l[0] = std.num.max(l[0] + rows, 0)
     for i in 0..plus.len() { l[i + 1] = std.num.max(l[i + 1] + plus[i] - less[i], 0) }
     let _ = c.sql("REPLACE INTO ${f.t_stat} VALUES(0,?1)", [low_list(l.view_of())]) catch { e => fail plain_err(e.code) }
@@ -305,7 +307,7 @@ fn Conn.f3_update(mut c: Conn, mut f: F3, a: Vec<Val>, oe: u8) -> Option<i64> ne
     let n = f.cols.len()
     c.fts_used = true
     if a.len() > 1 && a[0] is .Null && !(a[n + 2] is .Null) { c.f3_command(mut f, a[n + 2].to_text())?; return .None }
-    if a.len() > 1 && a[n + 4].to_int() < 0 { fail plain_err(CONSTRAINT) }
+    if a.len() > 1 && low_int(a[n + 4].to_int()) < 0 { fail plain_err(CONSTRAINT) }
     let less: Vec<i64> = Vec.filled(n + 1, 0)
     let plus: Vec<i64> = Vec.filled(n + 1, 0)
     let rows: i64 = 0
@@ -320,7 +322,7 @@ fn Conn.f3_update(mut c: Conn, mut f: F3, a: Vec<Val>, oe: u8) -> Option<i64> ne
     if a.len() > 1 {
         if row is .None { row = .Some(c.f3_insert(f, a) catch { e => fail if e.code == CONSTRAINT && f.content is .None { f3_corrupt() } else { e } }) }
         let id = row ?? 0
-        c.f3_begin(mut f, false, a[n + 4].to_int(), id)?
+        c.f3_begin(mut f, false, low_int(a[n + 4].to_int()), id)?
         for i in 0..n { if !f.not_indexed[i] { plus[i] += f.add(a[i + 2], i.to_i64()); plus[n] += a[i + 2].bytes().len().to_i64() } }
         c.f3_put_sizes(f, id, plus)?
         rows += 1
@@ -360,18 +362,14 @@ fn Conn.f3_command(mut c: Conn, mut f: F3, s: str) needs { Sys } fails { SqlErr 
     }
     fail plain_err(ERROR)
 }
-/// The rows of the content after one that has been read, some at a time; all at once if they are not of a table.
-fn Conn.f3_scan(mut c: Conn, f: F3, desc: bool, lo: i64, hi: i64, n: i64) -> (Vec<Vec<Val>>, bool) needs { Sys } fails { SqlErr } {
-    let whole = false
-    if f.content is .Some(t) {
-        let d = c.db(f.db).to_u64()
-        let k = c.dbs[d].table(t)
-        whole = k < 0 || c.dbs[d].tabs[k.to_u64()].kind != 't' || c.dbs[d].tabs[k.to_u64()].without_rowid
-    }
-    let range = if whole && lo == std.i64.MIN && hi == std.i64.MAX { "" } else { "WHERE rowid BETWEEN $lo AND $hi" }
-    let r = c.sql("SELECT ${f.reads} FROM ${f.t_content} AS x $range ORDER BY rowid ${if desc { "DESC" } else { "ASC" }} ${if whole { "" } else { "LIMIT $n" }}", []) catch { e => fail plain_err(e.code) }
-    let end = whole || r.len().to_i64() < n
-    (move r, end)
+/// The next rows of the content, some at a time; all at once if they are not of a table.
+fn Conn.f3_scan(mut c: Conn, f: F3, mut p: Pieces, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let query = "SELECT ${f.reads} FROM ${f.t_content} AS x"
+    if !(f.content is .Some(t) && c.no_row_numbers(f.db, t, "rowid")) { return c.piece(mut p, query, "rowid", n) catch { e => fail plain_err(e.code) } }
+    if p.end { return [] }
+    p.end = true
+    let range = if p.lo == std.i64.MIN && p.hi == std.i64.MAX { "" } else { "WHERE rowid BETWEEN ${p.lo} AND ${p.hi}" }
+    c.sql("$query $range ORDER BY rowid ${if p.desc { "DESC" } else { "ASC" }}", []) catch { e => fail plain_err(e.code) }
 }
 fn Conn.f3_rebuild(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
     c.f3_clear(mut f, false)?
@@ -379,9 +377,9 @@ fn Conn.f3_rebuild(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
     let sum: Vec<i64> = Vec.filled(n + 1, 0)
     let zero = sum.clone()
     let count: i64 = 0
-    let lo = std.i64.MIN
+    let p = Pieces { fixed: true }
     loop {
-        let (rows, end) = c.f3_scan(f, false, lo, std.i64.MAX, 256)?
+        let rows = c.f3_scan(f, mut p, 256)?
         for r in rows {
             let id = r[0].to_int()
             c.f3_begin(mut f, false, if f.lang != "" { r[n + 1].to_int() } else { 0 }, id)?
@@ -390,9 +388,8 @@ fn Conn.f3_rebuild(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
             c.f3_put_sizes(f, id, size)?
             for i in 0..n + 1 { sum[i] += size[i] }
             count += 1
-            if id == std.i64.MAX { end = true } else { lo = id + 1 }
         }
-        if end { break }
+        if p.end { break }
     }
     if f.four { c.f3_count(f, sum, zero, count)? }
 }
@@ -417,14 +414,14 @@ fn Conn.f3_check(mut c: Conn, f: F3) -> bool needs { Sys } fails { SqlErr } {
         }
     }
     let n = f.cols.len()
-    let lo = std.i64.MIN
+    let p = Pieces { fixed: true }
     // a table without content has nothing to compare with
     if f.content is .Some(t) { if t == "" { return true } }
     loop {
-        let (rows, end) = c.f3_scan(f, false, lo, std.i64.MAX, 256)?
+        let rows = c.f3_scan(f, mut p, 256)?
         for r in rows {
             let id = r[0].to_int()
-            let lang = if f.lang != "" { r[n + 1].to_int() } else { 0 }
+            let lang = if f.lang != "" { low_int(r[n + 1].to_int()) } else { 0 }
             for j in 0..n {
                 if f.not_indexed[j] { continue }
                 let text = upto_nul(r[j + 1])
@@ -434,9 +431,8 @@ fn Conn.f3_check(mut c: Conn, f: F3) -> bool needs { Sys } fails { SqlErr } {
                     for i in 0..f.prefix.len() { let p = f.prefix[i]; if w.len() >= p { b ^= mix3(if p == 0 { w } else { w[0..p] }, lang, i, id, j.to_i64(), k.to_i64()) } }
                 }
             }
-            if id == std.i64.MAX { end = true } else { lo = id + 1 }
         }
-        if end { break }
+        if p.end { break }
     }
     a == b
 }
@@ -449,7 +445,7 @@ fn places(z: [u8]) -> Vec<i64> {
     while i < z.len() {
         let (v, j) = low_varint(z, i)
         i = j
-        if v == 1 { let (n, k) = low_varint(z, i); col = (n & 0x7FFFFFFF).cast_signed(); at = 0; i = k; continue }
+        if v == 1 { let (n, k) = low_varint(z, i); col = (n & 0x3FFFFFFF).cast_signed(); at = 0; i = k; continue }
         at += (v & 0x7FFFFFFF).cast_signed() - 2
         if at < 0 { break }
         o.push((col << 32) + (at & 0xFFFFFFFF))

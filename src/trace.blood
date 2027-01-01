@@ -26,6 +26,8 @@ pub struct CallSite {
     origin: str = ""
     /// Made by eval or Function.
     evaluated: bool = false
+    /// The code of a script or an eval itself, no function in it.
+    whole: bool = false
     /// The text for a function of WebAssembly, else "".
     wasm: str = ""
 }
@@ -130,12 +132,16 @@ priv fn native_shown(id: u32, construct: bool) -> bool {
 pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) needs { Units } {
     let i = vm.frames.len()
     let k = vm.natives.len()
-    let skipping = until is .Obj(_)
+    // (as in V8, which looks for functions that a program has written or that are built in, and takes no notice of bound ones, proxies and other objects)
+    let skipping = until is .Obj(o) && (vm.objs[o.to_u64()].kind is .Closure { .. } || vm.objs[o.to_u64()].kind is .Native { .. })
     if skipping {
-        // an `until` function that is not running hides every frame
+        // an `until` function that is not running hides every frame, unless it waits for what runs
         let found = false
         for f in vm.frames { if vm.same_value(f.func, until) { found = true } }
-        if !found { return }
+        if !found {
+            if vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_) { vm.async_sites(limit, until, mut out) }
+            return
+        }
     }
     let n: u64 = 0
     // number of a frame whose caller stepped it
@@ -162,6 +168,8 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
             k -= 1
             let c = vm.natives[k]
             if skipping || !native_shown(c.id, c.construct) || i > 0 && vm.veil(vm.frames[i - 1].proto) != VEIL_NONE { continue }
+            // what a function that stands in for another one calls is a part of it, but for a callback that is native, as in `map(Number)`
+            if i > 0 && c.at.to_u64() == i && !only_makes(c.id) && vm.stands_in(vm.frames[i - 1].proto) { continue }
             // the RegExp half of a String method
             if c.id >= N_REGEXP && c.id < N_DATE && k > 0 && vm.natives[k - 1].at == c.at { continue }
             n += 1
@@ -231,7 +239,7 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
         out.push(.Num((if waits { f.pc } else if f.pc > 0 { f.pc - 1 } else { 0 }).to_f64()))
         out.push(.Num((if f.construct { RF_CONSTRUCT } else if waits { RF_ASYNC } else { 0 }).to_f64()))
     }
-    if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, mut out) }
+    if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, .Undef, mut out) }
 }
 
 /// How traces show the functions of the script that `proto` belongs to.
@@ -242,11 +250,17 @@ priv fn Vm.is_floor(vm: Vm, f: Value) -> bool needs { Units } {
     false
 }
 
-/// The frames waiting for the running promise reaction: async functions suspended at `await`.
-priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
+/// Most functions among which `until` is looked for: those that wait can do so in a circle.
+const WAITING_MOST: u64 = 100000
+
+/// The frames waiting for the running promise reaction: async functions suspended at `await`. If `until` is a function, only those that wait for it.
+priv fn Vm.async_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) needs { Units } {
+    let skipping = !(until is .Undef)
+    let looked: u64 = 0
     let p = vm.reaction_result(vm.node.reacting, vm.node.settling)
     let n: u64 = 0
-    while n < limit {
+    while n < limit && looked < WAITING_MOST {
+        looked += 1
         let .Obj(po) = p else { return }
         let Kind.Promise { state, .. } = vm.objs[po.to_u64()].kind else { return }
         if state != 0 { return }
@@ -261,7 +275,9 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             let Kind.Generator { slot, .. } = vm.objs[g.to_u64()].kind else { return }
             let frame = vm.gens.data[slot.to_u64()].frame
             let stack = vm.gens.data[slot.to_u64()].stack.view_of()
-            if vm.veil(frame.proto) == VEIL_NONE {
+            if skipping {
+                if vm.same_value(frame.func, until) { skipping = false }
+            } else if vm.veil(frame.proto) == VEIL_NONE {
                 out.push(frame.func)
                 let b = frame.base.to_u64()
                 out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
@@ -271,7 +287,9 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
                 n += 1
             }
         } else if vm.waiting_record(h) is .Some(r) {
-            if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
+            if skipping {
+                if vm.same_value(vm.rec_get(r, 3), until) { skipping = false }
+            } else if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
                 out.push(vm.rec_get(r, 3))
                 out.push(.Undef)
                 out.push(.Num(0.0))
@@ -285,12 +303,14 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             if eid >= N_PROMISE + 83 && eid <= N_PROMISE + 86 {
                 let .Obj(eo) = e else { return }
                 let .Obj(rec) = vm.native_data(eo) else { return }
-                out.push(e)
-                out.push(.Undef)
-                out.push(.Num(0.0))
-                out.push(vm.rec_get(rec, 1))
-                out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
-                n += 1
+                if !skipping {
+                    out.push(e)
+                    out.push(.Undef)
+                    out.push(.Num(0.0))
+                    out.push(vm.rec_get(rec, 1))
+                    out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
+                    n += 1
+                }
             }
         }
         p = vm.reaction_result(h, to)
@@ -358,7 +378,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
         }
         if fl & (RF_NATIVE | RF_COMBINATOR) != 0 {
             out.push(CallSite {
-                func: raw[i], this_val: raw[i + 1], name: vm.function_label(raw[i], NONE), file: "", line: 0, col: 0, construct,
+                func: raw[i], this_val: raw[i + 1], name: vm.native_label(raw[i]), file: "", line: 0, col: 0, construct,
                 top_level: false, arrow: false, strict: false, is_async: fl & RF_ASYNC != 0, native: true,
                 index: if fl & RF_COMBINATOR != 0 { pc.to_u32() } else { NONE },
             })
@@ -378,6 +398,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
             top_level: vm.scripts[script.to_u64()].wrapper == proto,
             arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict, is_async: fl & RF_ASYNC != 0,
             origin: origin.clone(), evaluated: vm.scripts[script.to_u64()].evaluated, native: vm.scripts[script.to_u64()].builtin,
+            whole: vm.protos[pi].outer == NONE && vm.scripts[script.to_u64()].wrapper != proto,
         })
         i += RAW
     }
@@ -395,6 +416,17 @@ pub fn Vm.function_label(vm: Vm, f: Value, proto: u32) -> str needs { Units } {
     }
     if proto == NONE { "" } else { vm.str_to_utf8(vm.compiled_name(proto)) }
 }
+/// The name of a built-in function in a trace. V8 has names of its own for the methods of DataView, whatever their `name` is.
+priv fn Vm.native_label(vm: Vm, f: Value) -> str needs { Units } {
+    let id = vm.native_id(f)
+    if id == N_DATAVIEW + 2 { return "get DataView.prototype.byteLength" }
+    if id != NONE && id >= N_DATAVIEW + 10 && id < N_DATAVIEW + 50 {
+        let sets = id >= N_DATAVIEW + 30
+        let n = dv_type_name((id - N_DATAVIEW - (if sets { 30 } else { 10 })).to_u8())
+        return if sets { "DataView.prototype.set$n" } else { "DataView.prototype.get$n" }
+    }
+    vm.function_label(f, NONE)
+}
 /// The name in the source, else the one made up.
 pub fn Vm.compiled_name(vm: Vm, proto: u32) -> u32 {
     let p = proto.to_u64()
@@ -407,6 +439,18 @@ pub fn Vm.frame_label(vm: Vm, func: Value, proto: u32, this: Value) -> str needs
     if vm.protos[p].kind == FK_CLASS_FIELD_INIT { return if vm.is_callable(this) { "<static_initializer>" } else { "<instance_members_initializer>" } }
     let name = vm.function_label(func, proto)
     if name == "" && vm.protos[p].kind == FK_METHOD && vm.is_callable(this) { "<static_initializer>" } else { name }
+}
+
+/// calledByPackage(): whether the code of the program that is nearest to this call lies in a folder node_modules.
+pub fn Vm.called_by_package(vm: Vm) -> bool {
+    let i = vm.frames.len()
+    while i > 0 {
+        i -= 1
+        let s = vm.protos[vm.frames[i].proto.to_u64()].script.to_u64()
+        if s >= vm.scripts.len() || vm.scripts[s].library || vm.scripts[s].name == "" { continue }
+        return vm.scripts[s].name.contains("/node_modules/")
+    }
+    false
 }
 
 /// The innermost `limit` JavaScript frames.
@@ -501,9 +545,9 @@ pub fn Vm.throw_syntax_in(mut vm: Vm, src: [u8], pos: u32, msg: str) -> Throw ne
     for i in 0..at { if src[i] == 10 { line += 1; from = i + 1 } }
     vm.dbg.syntax = vm.exc.obj_id()
     vm.dbg.syntax_script = NONE
-    vm.dbg.syntax_text = utf8_of(decode_utf8(src[from..end_of_line(src, from)]).view_of())
+    vm.dbg.syntax_text = shown_source(src[from..end_of_line(src, from)])
     vm.dbg.syntax_line = line
-    vm.dbg.syntax_column = decode_utf8(src[from..at]).len().to_u32() + 1
+    vm.dbg.syntax_column = units_of_source(src[from..at]).len().to_u32() + 1
     t
 }
 
@@ -587,7 +631,7 @@ pub fn Vm.line_at(mut vm: Vm, script: u32, pos: u32) -> Value needs { Units } {
     let (shown, shown_col) = vm.source_position(script, pos)
     let lines = vm.scripts[si].lines.view_of()
     let from = if line == 1 { vm.scripts[si].prefix.to_u64() } else { lines[line.to_u64() - 1].to_u64() }
-    let text = decode_utf8(vm.scripts[si].src[from..end_of_line(vm.scripts[si].src.view_of(), from)])
+    let text = units_of_source(vm.scripts[si].src[from..end_of_line(vm.scripts[si].src.view_of(), from)])
     let named = vm.scripts[si].url != "" || vm.scripts[si].origin_proto == NONE
     let name = vm.shown_name(script)
     let out: Vec<Value> = [if named { vm.str_value(name) } else { Value.Undef }]
@@ -607,7 +651,7 @@ pub fn name_in_source(src: [u8]) -> str {
     let from = i + mark.len()
     let to = from
     while to < src.len() && src[to] > 32 && src[to] != '"' && src[to] != '\'' && src[to] != '`' { to += 1 }
-    std.bytes.to_str(src[from..to]) ?? ""
+    shown_source(src[from..to])
 }
 
 /// Keeps evaluated code with a name and a source map, when traces use those.
@@ -626,12 +670,15 @@ pub fn Vm.sites_array(mut vm: Vm, sites: Vec<CallSite>) -> Value needs { Units }
         let from = vm.function_realm(s.func.obj_id())
         let hidden = from != vm.realm && (vm.realms[from.to_u64()].shadow != NONE || vm.realms[vm.realm.to_u64()].shadow != NONE)
         vm.array_push(out, if hidden { .Undef } else { s.func })
-        vm.array_push(out, if hidden { .Undef } else { s.this_val })
+        // code in sloppy mode that was called without a receiver has the global object of its realm
+        let global: Value = .Obj(vm.realm_global(from))
+        let this = if s.this_val.is_nullish() && !s.strict && !s.native && s.wasm == "" { global } else { s.this_val }
+        vm.array_push(out, if hidden { .Undef } else { this })
         vm.array_push(out, vm.str_value(s.name))
         vm.array_push(out, vm.str_value(s.file))
         vm.array_push(out, .Num(s.line.to_f64()))
         vm.array_push(out, .Num(s.col.to_f64()))
-        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 }) | (if s.evaluated { 32u32 } else { 0 })
+        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 }) | (if s.evaluated { 32u32 } else { 0 }) | (if s.whole { 64u32 } else { 0 }) | (if this.is_nullish() || vm.same_value(this, global) { 128u32 } else { 0 })
         vm.array_push(out, .Num(fl.to_f64()))
         vm.array_push(out, vm.str_value(vm.site_text(s)))
         vm.array_push(out, vm.str_value(s.url))
@@ -702,6 +749,7 @@ priv fn Vm.receiver_type(mut vm: Vm, s: CallSite) -> str needs { Units } {
                 if id >= N_GENERATOR && id < N_GENERATOR + 50 && vm.objs[t.to_u64()].kind is .Closure { proto, .. } {
                     return if vm.protos[proto.to_u64()].is_async { "AsyncGenerator" } else { "Generator" }
                 }
+                if vm.objs[t.to_u64()].kind is .Closure { proto, .. } { if vm.protos[proto.to_u64()].inferred != A_EMPTY { return vm.str_to_utf8(vm.protos[proto.to_u64()].inferred) } }
                 return "Function"
             }
             vm.object_class(t)
@@ -875,12 +923,9 @@ pub fn Vm.stack_limit(mut vm: Vm) -> u64 { vm.wanted_frames() ?? 0 }
 
 /// How many frames an error is to keep. None if Error.stackTraceLimit is no number, or an accessor: errors then have no stack at all, not even its first line.
 priv fn Vm.wanted_frames(mut vm: Vm) -> Option<u64> {
-    if vm.node.limit_name == NONE {
-        vm.node.error_name = vm.intern_str("Error")
-        vm.node.limit_name = vm.intern_str("stackTraceLimit")
-    }
-    let .Obj(e) = vm.own_data_at(vm.global, .Atom(vm.node.error_name)) else { return .Some(10) }
-    match vm.peek_data(e, .Atom(vm.node.limit_name)) {
+    if vm.node.limit_name == NONE { vm.node.limit_name = vm.intern_str("stackTraceLimit") }
+    if vm.intr[I_ERROR] == NONE { return .Some(10) }
+    match vm.peek_data(vm.intr[I_ERROR], .Atom(vm.node.limit_name)) {
         .Num(n) => .Some(if n >= 1.0 { std.f64.min(n, 2147483647.0).to_u64() } else { 0 }),
         _ => .None,
     }
@@ -908,7 +953,7 @@ priv fn Vm.capture_stack_from(mut vm: Vm, o: u32, until: Value) needs { Units } 
     vm.handles.push(trace)
     vm.store_kind(o.to_u64(), move Kind.Error(.Undef))
     let rest = vm.take_props(o.to_u64())
-    vm.was_changed(o)
+    vm.was_changed(o, "stack")
     let (get, set) = vm.stack_accessors()
     vm.push_prop(o, Prop { key: .Atom(A_STACK), value: get, setter: set.obj_id(), flags: F_CONFIGURABLE | F_ACCESSOR })
     vm.push_prop(o, Prop { key: .Sym(vm.node.stack_slot), value: trace, setter: NONE, flags: F_HIDDEN })
@@ -964,18 +1009,19 @@ priv fn Vm.custom_prepare(mut vm: Vm, of: Value) -> Value needs { Io } fails { T
     let g = vm.realm_global(r)
     let name = vm.intern_str("Error")
     let there = if r == 0 { vm.own_data(g, "Error") } else { vm.get(g, .Atom(name))? }
-    let found = vm.prepare_of(there)
+    let found = vm.prepare_of(there)?
     if !(found is .Undef) || vm.realms[r.to_u64()].shadow != NONE { return found }
     let p = vm.intr_in(0, I_ERROR_PROTO)
     if p == NONE { return .Undef }
     let own = vm.own_data(p, "constructor")
-    vm.prepare_of(own)
+    vm.prepare_of(own)?
 }
 
-priv fn Vm.prepare_of(mut vm: Vm, ctor: Value) -> Value needs { Units } {
+/// (a getter there is asked, and what it throws comes out, as in Node)
+priv fn Vm.prepare_of(mut vm: Vm, ctor: Value) -> Value needs { Io } fails { Throw } {
     let .Obj(e) = ctor else { return .Undef }
     let k = vm.intern_str("prepareStackTrace")
-    let f = vm.peek_data(e, .Atom(k))
+    let f = vm.get(e, .Atom(k))?
     if !vm.is_callable(f) { return .Undef }
     if f is .Obj(c) && vm.node.default_prepare is .Obj(d) && c == d { return .Undef }
     f
@@ -994,10 +1040,17 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
     let mark = vm.handles.len()
     vm.handles.push(v)
     let sites = vm.resolve_sites(raw, 1)
-    let custom = vm.custom_prepare(raw[0])?
-    let own = custom is .Undef
     // (none in the midst of another one, or without room to call it)
     let can = !vm.node.preparing && !vm.too_deep() && vm.frames.len() + 10 < vm.max_frames
+    let custom: Value = .Undef
+    if can {
+        vm.node.preparing = true
+        let asked = try vm.custom_prepare(raw[0])
+        vm.node.preparing = false
+        match asked { .Ok(f) => { custom = f }, .Err(_) => { fail Throw {} } }
+    }
+    let own = custom is .Undef
+    vm.handles.push(custom)
     let theirs = !own && can
     // V8 makes the first line only now, so it shows a name and a message that were set later
     let head = if theirs { vm.stack_header(o) } else { vm.live_header(o)? }
@@ -1006,11 +1059,14 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
     if (theirs || can && vm.node.map_stacks) && vm.is_callable(vm.node.prepare) {
         // (`stack` read by them is what it is without them: the slot still has the trace, and `preparing` is set)
         let list = vm.sites_array(sites)
-        let given: Vec<Value> = [.Obj(o), list, if theirs { custom } else { Value.Undef }, head]
+        // the hook gets an array of the realm of the error
+        let r = if raw[0] is .Obj(f) { vm.function_realm(f) } else { vm.realm }
+        let arrays = if theirs && r != 0 { vm.intr_in(r, I_ARRAY_PROTO) } else { NONE }
+        let given: Vec<Value> = [.Obj(o), list, if theirs { custom } else { Value.Undef }, head, if arrays == NONE { Value.Undef } else { .Obj(arrays) }]
         let hook = vm.node.prepare
         if vm.realms[vm.realm.to_u64()].host is .Obj(h) {
             hook = .Obj(h)
-            given = [vm.str_value("prepare"), given[0], given[1], given[2], given[3]]
+            given = [vm.str_value("prepare"), given[0], given[1], given[2], given[3], given[4]]
         }
         vm.node.preparing = true
         let r = try vm.call(hook, .Undef, given)
@@ -1062,6 +1118,22 @@ pub fn Vm.error_text(mut vm: Vm, o: u32, coded: bool) -> Value needs { Io } fail
     }
     vm.fits(u.len())?
     vm.new_str(move u)
+}
+
+/// Whether the `stack` of `o` is the one that errors are made with.
+pub fn Vm.has_own_stack(vm: Vm, o: u32) -> bool {
+    let (at, slot) = (vm.find_prop(o, .Atom(A_STACK)), vm.find_prop(o, .Sym(vm.node.stack_slot)))
+    at != NONE && slot != NONE && vm.prop_at(o.to_u64(), at.to_u64()).value is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && id == N_ERROR + 22
+}
+
+/// An error that was told by somebody else: with this message, `Empty` for none, and this stack.
+pub fn Vm.error_given(mut vm: Vm, proto: Value, message: Value, stack: Value) -> u32 needs { Units } {
+    let o = vm.alloc(Kind.Error(.Undef), proto, CLASS_ERROR)
+    let (get, set) = vm.stack_accessors()
+    vm.push_prop(o, Prop { key: .Atom(A_STACK), value: get, setter: set.obj_id(), flags: F_CONFIGURABLE | F_ACCESSOR })
+    vm.push_prop(o, Prop { key: .Sym(vm.node.stack_slot), value: stack, setter: NONE, flags: F_HIDDEN })
+    if !(message is .Empty) { vm.push_prop(o, Prop { key: .Atom(A_MESSAGE), value: message, setter: NONE, flags: F_HIDDEN }) }
+    o
 }
 
 /// Whether `o` is an unformatted trace rather than a value the program stored in `stack`.

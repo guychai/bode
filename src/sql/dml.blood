@@ -64,15 +64,17 @@ fn Gen.open_target(mut g: Gen, t: TabRef, cur0: i32) -> Target needs { Sys } fai
     let x = Target { tab: t, cur, ix: [], n: g.n_cols(t).to_i32(), no_rowid: g.c.dbs[d].tabs[k].without_rowid }
     if g.c.dbs[d].tabs[k].kind != 't' { return x }
     g.open_table(cur, t, .OpenWrite)
-    g.open_indexes(mut x)
+    g.open_indexes(mut x, [])
     x
 }
-fn Gen.open_indexes(mut g: Gen, mut x: Target) {
+/// Opens the indexes for writing: all, or those that have a 1 in `only`. The others get a number, but no cursor.
+fn Gen.open_indexes(mut g: Gen, mut x: Target, only: [i32]) {
     let d = x.tab.db.to_u64()
     let k = x.tab.no.to_u64()
     for i in 0..g.c.dbs[d].tabs[k].indexes.len() {
         if x.no_rowid && g.c.dbs[d].tabs[k].indexes[i].kind == 'p' { x.ix.push(x.cur); continue }
         let c = g.cursor()
+        if i < only.len() && only[i] == 0 { x.ix.push(c); continue }
         let key = g.index_key(x.tab, i)
         g.op4(.OpenWrite, c, g.c.dbs[d].tabs[k].indexes[i].root.cast_signed(), x.tab.db.cast_signed(), key)
         x.ix.push(c)
@@ -92,24 +94,26 @@ fn Gen.default_expr(mut g: Gen, t: TabRef, col: i32) -> u32 needs { Sys } fails 
     g.resolve_self(e, t, SELF_CUR, 0)?
     e
 }
-/// Affinities of all columns, for registers in a row.
-fn Gen.table_affs(mut g: Gen, t: TabRef) -> i32 { let l: Vec<u8> = []; for i in 0..g.n_cols(t) { l.push(g.col_aff(t, i.to_i32())) }; g.affs(l) }
 fn strict_types(t: Table) -> Vec<u8> {
     let l: Vec<u8> = []
     for c in t.cols { let n = lower_name(c.typ); l.push(if n == "int" || n == "integer" { 'I' } else if n == "real" { 'R' } else if n == "text" { 'T' } else if n == "blob" { 'B' } else { 'A' }) }
     l
 }
-/// Applies the affinities of the table to a row in registers, or checks its types if the table is STRICT.
-fn Gen.row_types(mut g: Gen, t: TabRef, data: i32) {
+/// Applies the affinities of the table to a row in registers, or checks its types if the table is STRICT. `given`: not to generated columns.
+fn Gen.row_types(mut g: Gen, t: TabRef, data: i32, given: bool) {
     if t.db != DB_EPHEMERAL && g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].strict {
         let tb = g.table(t)
-        let k = g.affs(strict_types(tb))
+        let l = strict_types(tb)
+        if given { for i in 0..l.len() { if tb.cols[i].gen != 0 { l[i] = AFF_NONE } } }
+        let k = g.affs(l)
         let at = g.p.cols.len()
         for c in tb.cols { g.p.cols.push(ColInfo { name: c.name.clone(), decl: .Some(upper_name(c.typ)), table: .Some(tb.name.clone()) }) }
         g.op4(.TypeCheck, data, tb.cols.len().to_i32(), at.to_i32(), k)
         return
     }
-    let k = g.table_affs(t)
+    let l: Vec<u8> = []
+    for i in 0..g.n_cols(t) { l.push(if given && g.table(t).cols[i].gen != 0 { AFF_NONE } else { g.col_aff(t, i.to_i32()) }) }
+    let k = g.affs(l)
     g.op4(.Affinity, data, g.n_cols(t).to_i32(), 0, k)
     ()
 }
@@ -129,12 +133,8 @@ fn Gen.reads_cols(g: Gen, e: u32, cur: i32, mut out: Vec<i32>) {
 fn Gen.compute_generated(mut g: Gen, t: TabRef, row: i32) needs { Sys } fails { SqlErr } {
     let tb = g.table(t)
     if !tb.has_virtual && !tb.has_stored { return }
-    let k = g.table_affs(t)
     // the generated ones are not there yet
-    let l = g.p.affs[k.to_u64()].clone()
-    for i in 0..tb.cols.len() { if tb.cols[i].gen != 0 { l[i] = AFF_NONE } }
-    let kk = g.affs(l)
-    g.op4(.Affinity, row + 1, tb.cols.len().to_i32(), 0, kk)
+    g.row_types(t, row + 1, true)
     let left: Vec<i32> = []
     for i in 0..tb.cols.len() { if tb.cols[i].gen != 0 { left.push(i.to_i32()) } }
     let n_tabs = g.reg_tabs.len()
@@ -256,7 +256,7 @@ fn UpsList.of(u: UpsList, ix: i32) -> i64 { for i in 0..u.l.len() { if u.l[i].ix
 
 /// Checks all constraints of the new row at `row`. `old`: the old row, or 0 for an INSERT. `ix_reg` says which indexes
 /// matter; afterwards it has the registers with the entries, the last one the row's record. True if a row may be replaced.
-fn Gen.constraints(mut g: Gen, x: Target, mut ix_reg: Vec<i32>, row: i32, old: i32, key_chng: bool, conf: u8, ignore: i32, chg: Vec<i32>, ups: UpsList) -> bool needs { Sys } fails { SqlErr } {
+fn Gen.constraints(mut g: Gen, x: Target, mut ix_reg: Vec<i32>, row: i32, old: i32, key_chng: bool, conf: u8, ignore: i32, chg: Vec<i32>, ups: UpsList, append: bool, keep: Vec<bool>) -> bool needs { Sys } fails { SqlErr } {
     let tb = g.table(x.tab)
     let data = row + 1
     let update = old != 0
@@ -288,7 +288,7 @@ fn Gen.constraints(mut g: Gen, x: Target, mut ix_reg: Vec<i32>, row: i32, old: i
             }
         }
     }
-    g.row_types(x.tab, data)
+    g.row_types(x.tab, data, false)
     let n_tabs = g.reg_tabs.len()
     g.reg_tabs.push(RegTab { cur: SELF_CUR, reg: data, rowid: row })
     // CHECK
@@ -312,7 +312,8 @@ fn Gen.constraints(mut g: Gen, x: Target, mut ix_reg: Vec<i32>, row: i32, old: i
     // in which order: those with ON CONFLICT clauses first, then the others; -1 is the rowid
     let order: Vec<i32> = []
     for u in ups.l { if u.ix != -2 && !order.contains(u.ix) { order.push(u.ix) } }
-    let rowid_check = !x.no_rowid && key_chng
+    // (one that NewRowid gave is not there yet)
+    let rowid_check = !x.no_rowid && key_chng && !append
     let ipk_conf = if conf != 0 { conf } else if tb.pk_conf != 0 { tb.pk_conf } else { OE_ABORT }
     let late = ipk_conf == OE_REPLACE && conf != OE_REPLACE && tb.indexes.len() > 0
     if !late && !order.contains(-1) { order.push(-1) }
@@ -432,7 +433,7 @@ fn Gen.constraints(mut g: Gen, x: Target, mut ix_reg: Vec<i32>, row: i32, old: i
     g.reg_tabs.truncate(n_tabs)
     if !x.no_rowid {
         let rec = g.reg()
-        g.row_record(tb, data, rec)
+        g.row_record(x, tb, data, rec, keep)?
         ix_reg.push(rec)
     } else { ix_reg.push(0) }
     replaced
@@ -441,11 +442,32 @@ fn Gen.constraints(mut g: Gen, x: Target, mut ix_reg: Vec<i32>, row: i32, old: i
 fn Gen.rec_replace(mut g: Gen, x: Target) { if g.c.recording { let m = g.rec_mark(x); g.op4(.Delete, x.cur, 0, 0, m) }; () }
 fn Gen.pk_place(g: Gen, ix: Index, c: IndexCol) -> i32 { for i in 0..ix.cols.len() { if ix.cols[i].col == c.col && ix.cols[i].coll == c.coll { return i.to_i32() } }; ix.place(c.col) }
 /// The record of the table: the columns that are stored; the rowid's own column is NULL in it.
-fn Gen.row_record(mut g: Gen, tb: Table, data: i32, rec: i32) {
+/// `keep`: columns that are not in the registers, as they stay what they are in the row under the cursor.
+fn Gen.row_record(mut g: Gen, x: Target, tb: Table, data: i32, rec: i32, keep: Vec<bool>) needs { Sys } fails { SqlErr } {
     let l: Vec<u8> = []
     for c in tb.cols { if c.gen != 1 { l.push(c.aff) } }
     let k = g.affs(l)
-    if !tb.has_virtual { g.op4(.MakeRecord, data, tb.cols.len().to_i32(), rec, k); return }
+    if !tb.has_virtual {
+        // it applies the affinities, too: what was put there for checks and indexes is not needed if nothing came between
+        let last = g.code.len() - 1
+        if !g.is_target() && g.code[last].op == .Affinity && g.code[last].p1 == data && g.code[last].p2 == tb.cols.len().to_i32() { g.code.truncate(last) }
+        if keep.len() == 0 { g.op4(.MakeRecord, data, tb.cols.len().to_i32(), rec, k); return }
+        let marked: Vec<u8> = []
+        let rest: Vec<Val> = []
+        let some = false
+        for i in 0..keep.len() {
+            marked.push(if keep[i] { l[i] | AFF_KEEP } else { l[i] })
+            let dv = if keep[i] { g.default_value(x.tab, i.to_i32()) } else { 0 }
+            if dv != 0 { some = true }
+            rest.push(if dv != 0 { g.p.vals[dv.to_u64()].clone() } else { .Null })
+        }
+        let from: i32 = 0
+        if some { from = g.p.vals.len().to_i32(); for z in rest { g.p.vals.push(z.clone()) } }
+        let m = g.affs(marked)
+        g.op4(.ChangedRecord, data, from, rec, m)
+        g.p5(x.cur.to_u16())
+        return
+    }
     let r = g.temp_range(l.len().to_i32())
     let j = r
     for i in 0..tb.cols.len() { if tb.cols[i].gen != 1 { g.op(.SCopy, data + i.to_i32(), j, 0); j += 1 } }
@@ -477,6 +499,13 @@ fn Gen.write_row(mut g: Gen, x: Target, ix_reg: Vec<i32>, row: i32, update: bool
 }
 
 // ---------------------------------------------------------------- INSERT
+
+/// Whether the values of an INSERT come as the row has them.
+fn Gen.in_order(g: Gen, t: Table, cols: u32) -> bool {
+    if t.has_stored { return false }
+    for i in 0..g.a.len(cols) { if t.find(g.a.text(g.a.item(cols, i).name)) != i.to_i32() { return false } }
+    true
+}
 
 pub fn Gen.insert(mut g: Gen, s: Insert) needs { Sys } fails { SqlErr } {
     let db = g.opt(s.db)
@@ -523,7 +552,7 @@ pub fn Gen.insert(mut g: Gen, s: Insert) needs { Sys } fails { SqlErr } {
             let start = g.here()
             yield_ = g.reg()
             let a = g.op(.InitCoroutine, yield_, 0, start + 1)
-            let dest = Dest { kind: .Coroutine, reg: yield_ }
+            let dest = Dest { kind: .Coroutine, reg: yield_, whole: g.in_order(tb, s.cols) }
             let ncs = if g.trig.on { 0 } else { 0u32 }
             let _ = ncs
             g.select(s.sel, mut dest)?
@@ -616,7 +645,7 @@ pub fn Gen.insert(mut g: Gen, s: Insert) needs { Sys } fails { SqlErr } {
         }
         g.op(.Copy, data, c + 1, n.to_i32() - 1)
         g.compute_generated(t, c)?
-        if kind != 'v' { let k = g.table_affs(t); g.op4(.Affinity, c + 1, n.to_i32(), 0, k); () }
+        if kind != 'v' { g.row_types(t, c + 1, false) }
         g.row_triggers(trigs, 1, c - n.to_i32() - 1, s.conf, done)?
         g.row_triggers(trigs, 3, c - n.to_i32() - 1, s.conf, done)?
         if early { g.return_row(c)? }
@@ -652,7 +681,7 @@ pub fn Gen.insert(mut g: Gen, s: Insert) needs { Sys } fails { SqlErr } {
             g.p5(if s.conf == 0 { OE_ABORT.to_u16() } else { s.conf.to_u16() })
         } else {
             let regs: Vec<i32> = Vec.filled(x.ix.len(), 1)
-            let _ = g.constraints(x, mut regs, row, 0, true, s.conf, done, [], ups)?
+            let _ = g.constraints(x, mut regs, row, 0, true, s.conf, done, [], ups, append, [])?
             g.fk_check(t, 0, row, [], false)?
             g.write_row(x, regs, row, false, append)
         }
@@ -886,17 +915,17 @@ pub fn Gen.delete(mut g: Gen, s: Delete) needs { Sys } fails { SqlErr } {
         if s.with_ != 0 { g.withs.truncate(g.withs.len() - 1) }
         return
     }
-    let flags = W_ONEPASS | (if g.has_select(s.where_) { 0u32 } else { W_ONEPASS_MULTI })
-    if kind == 't' { g.open_indexes(mut x) }
+    let flags = W_ONEPASS | (if g.has_select(s.where_) || complex { 0u32 } else { W_ONEPASS_MULTI })
+    if kind == 't' { g.open_indexes(mut x, []) }
     let keys = g.row_keys(x, kind)
     let w = g.where_begin(s.src, s.where_, 0, 0, flags | W_DUPLICATES_OK, 0)?
     let one = w.one_pass != 0 && kind == 't'
     if count != 0 { g.op(.AddImm, count, 1, 0); () }
-    let conf = if g.trig.on { g.trig.conf } else { 0u8 }
     if one {
+        if w.one_pass == 2 { g.multi_write = true }
         g.op(.FinishSeek, it.cur, 0, 0)
         let (key, nk) = g.key_of(x)?
-        g.row_delete(x, trigs, key, nk, true, if conf == 0 { OE_ABORT } else { conf }, false)?
+        g.row_delete(x, trigs, key, nk, true, 0, false)?
         g.where_end(mut w)?
     } else {
         g.keep_key(x, keys, kind)?
@@ -904,7 +933,7 @@ pub fn Gen.delete(mut g: Gen, s: Delete) needs { Sys } fails { SqlErr } {
         if kind == 't' { g.open_table(x.cur, t, .OpenWrite) }
         let (l, key, nk) = g.next_key(x, keys, kind)
         g.multi_write = true
-        g.row_delete(x, trigs, key, nk, true, if conf == 0 { OE_ABORT } else { conf }, kind == 't')?
+        g.row_delete(x, trigs, key, nk, true, 0, kind == 't')?
         g.end_keys(keys, l, kind)
     }
     if count != 0 { g.count_row(count, "rows deleted") }
@@ -1035,6 +1064,8 @@ pub fn Gen.update(mut g: Gen, s: Update, up: Option<(Target, UpsList, u64)>) nee
         regs.push(if hit { 1 } else { 0 })
     }
     if rowid_chng && (s.conf == OE_REPLACE || (s.conf == 0 && tb.pk_conf == OE_REPLACE)) { replace = true }
+    // (a row that is replaced goes from all of them)
+    let open: Vec<i32> = if replace { [] } else { regs.clone() }
     let x = Target { tab: t, cur: it.cur, ix: [], n: n.to_i32(), no_rowid: tb.without_rowid }
     let next = g.label()
     let key = old
@@ -1053,19 +1084,22 @@ pub fn Gen.update(mut g: Gen, s: Update, up: Option<(Target, UpsList, u64)>) nee
         let (q1, q2) = g.update_from(s, t, kind, [])?
         eph = q1
         eph_at = q2
-        if kind == 't' { g.open_table(x.cur, t, .OpenWrite); g.open_indexes(mut x) } 
+        if kind == 't' { g.open_table(x.cur, t, .OpenWrite); g.open_indexes(mut x, open) } 
         looped = 3
         l = g.op(.Rewind, eph, 0, 0) + 1
         if kind == 'v' { for i in 0..n.to_i32() { g.op(.Column, eph, i, old + 1 + i) }; g.op(.Null, 0, old, 0); () }
         else if x.no_rowid { key = g.regs(eph_at); nk = eph_at; for i in 0..eph_at { g.op(.Column, eph, i, key + i) }; g.op4(.NotFound, x.cur, next, key, nk); () }
         else { g.op(.Rowid, eph, old, 0); g.op(.NotExists, x.cur, next, old); () }
     } else {
-        if kind == 't' { g.open_indexes(mut x) }
+        if kind == 't' { g.open_indexes(mut x, open) }
         keys = g.row_keys(x, kind)
         let wf = W_ONEPASS | (if g.has_select(s.where_) || trigs.len() > 0 || fk > 0 || key_chng || replace { 0u32 } else { W_ONEPASS_MULTI })
         w = g.where_begin(s.src, s.where_, 0, 0, wf, 0)?
+        // not by an index whose entries change: the loop would come by the same rows again
+        if w.one_pass == 2 { let q = w.levels[0].lp; if q.ix >= 0 && regs[q.ix.to_u64()] != 0 && !g.is_pk(x, q.ix.to_u64()) || (q.flags & LF_OR) != 0 { w.one_pass = 0 } }
         if w.one_pass != 0 && kind == 't' {
             looped = 1
+            if w.one_pass == 2 { g.multi_write = true }
             g.op(.FinishSeek, it.cur, 0, 0)
             if x.no_rowid { let (a, b) = g.key_of(x)?; key = a; nk = b } else { g.op(.Rowid, x.cur, old, 0); () }
         } else {
@@ -1092,9 +1126,13 @@ pub fn Gen.update(mut g: Gen, s: Update, up: Option<(Target, UpsList, u64)>) nee
     let ret = g.returning != 0 && top
     let need_old = key_chng || fk > 0 || trigs.len() > 0
     if need_old && !(from && kind == 'v') { for i in 0..n.to_i32() { if kind == 'v' { g.op(.Column, x.cur, i, old + 1 + i); () } else { g.column(x.cur, i, t, old + 1 + i)? } } }
+    // columns that nobody looks at go from the old record to the new one as they are
+    let keep: Vec<bool> = []
+    if kind == 't' && !x.no_rowid && !need_old && !replace && !ret && !tb.strict && !tb.has_virtual && !tb.has_stored && !g.c.recording && x.cur < 65536 { keep = g.unread(t, tb, chg, regs)? }
     for i in 0..n {
         let r = data + i.to_i32()
         let c = chg[i]
+        if i < keep.len() && keep[i] { continue }
         if i.to_i32() == tb.ipk { g.op(.Null, 0, r, 0); () }
         else if tb.cols[i].gen != 0 { }
         else if c >= 0 {
@@ -1106,7 +1144,7 @@ pub fn Gen.update(mut g: Gen, s: Update, up: Option<(Target, UpsList, u64)>) nee
     g.compute_generated(t, row)?
     let conf = s.conf
     if g.has_time(trigs, 1) || kind == 'v' {
-        if kind != 'v' { let k = g.table_affs(t); g.op4(.Affinity, data, n.to_i32(), 0, k); () }
+        if kind != 'v' { g.row_types(t, data, false) }
         g.row_triggers(trigs, 1, old, conf, label)?
         g.row_triggers(trigs, 3, old, conf, label)?
         if kind != 'v' {
@@ -1119,7 +1157,7 @@ pub fn Gen.update(mut g: Gen, s: Update, up: Option<(Target, UpsList, u64)>) nee
     if kind != 'v' {
         let old_row = if x.no_rowid && !need_old { old } else { old }
         if x.no_rowid && !need_old { for i in 0..n { if tb.cols[i].pk > 0 { g.column(x.cur, i.to_i32(), t, old + 1 + i.to_i32())? } } }
-        let rep = g.constraints(x, mut regs, row, old_row, key_chng, conf, label, chg, UpsList {})?
+        let rep = g.constraints(x, mut regs, row, old_row, key_chng, conf, label, chg, UpsList {}, false, keep)?
         if rep || replace || key_chng { g.seek_row(x, if x.no_rowid { key } else { old }, nk, label) }
         if fk > 0 { g.fk_check(t, old, 0, chg, rowid_chng)? }
         g.delete_entries(x, regs, -1)?
@@ -1141,6 +1179,23 @@ pub fn Gen.update(mut g: Gen, s: Update, up: Option<(Target, UpsList, u64)>) nee
     if count != 0 { g.count_row(count, "rows updated") }
     if !is_ups { g.returning_end(top)? }
     if s.with_ != 0 { g.withs.truncate(g.withs.len() - 1) }
+}
+/// Which columns an UPDATE neither changes nor reads for indexes (`regs`: those concerned) and checks. None at all if there is none.
+fn Gen.unread(mut g: Gen, t: TabRef, tb: Table, chg: Vec<i32>, regs: Vec<i32>) -> Vec<bool> needs { Sys } fails { SqlErr } {
+    let read: Vec<i32> = []
+    for i in 0..tb.indexes.len() {
+        if regs[i] == 0 { continue }
+        for k in 0..tb.indexes[i].cols.len() {
+            let c = tb.indexes[i].cols[k].col
+            if c == -2 { let e = g.index_expr(t, i, k, SELF_CUR)?; g.reads_cols(e, SELF_CUR, mut read) } else { read.push(c) }
+        }
+        if tb.indexes[i].where_ != "" { let e = g.parse_expr(tb.indexes[i].where_)?; g.resolve_self(e, t, SELF_CUR, NF_PARTIAL)?; g.reads_cols(e, SELF_CUR, mut read) }
+    }
+    if !g.c.flag(CF_IGNORE_CHECK) {
+        for k in tb.checks { let e = g.parse_expr(k.text)?; g.resolve_self(e, t, SELF_CUR, NF_CHECK)?; if g.touches(e, SELF_CUR, chg, false) { g.reads_cols(e, SELF_CUR, mut read) } }
+    }
+    let l = [chg[i] < 0 && i.to_i32() != tb.ipk && !read.contains(i.to_i32()) for i in 0..tb.cols.len()]
+    if l.contains(true) { l } else { [] }
 }
 /// Tells sessions about the row that is about to be overwritten.
 fn Gen.rec_update(mut g: Gen, x: Target, row: i32) { let m = g.rec_mark(x); g.op4(.Noop, x.cur, 0, row, m); g.p5(OPF_UPDATE) }

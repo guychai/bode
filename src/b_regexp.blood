@@ -12,7 +12,7 @@ pub struct RxState {
     /// Machine code (jit_regexp.blood).
     room: RxRoom = RxRoom {}
     hot: Vec<RxHot> = []
-    /// Programs of literals used lately: two words for each, `literal_key` and the program. Machine code reads it, too.
+    /// Programs of literals used lately: two words for each, `literal_key` and the program, at one of two places (`literal_place`). Machine code reads it, too.
     literals: Vec<u64> = []
     /// Memory for the captures of all matches, for the next one that needs it.
     found: Vec<u64> = []
@@ -25,6 +25,7 @@ pub struct RxState {
 }
 
 const NO_LITERAL: u64 = 0xFFFFFFFFFFFFFFFF
+const LITERAL_PAIRS: u64 = 128
 
 /// GC roots owned by the RegExp subsystem.
 pub fn Vm.rx_mark_roots(vm: Vm, mut work: Vec<Value>) {
@@ -150,22 +151,31 @@ priv fn Vm.rx_initialize(mut vm: Vm, o: u32, pattern: Value, flags: Value) -> Va
 /// Programs or atoms may be gone.
 pub fn Vm.rx_forget_literals(mut vm: Vm) { for i in 0..vm.rx.literals.len() { vm.rx.literals[i] = NO_LITERAL } }
 
-/// Where `RxState.literals` has a literal.
-pub fn literal_place(body: u32, flags: u32) -> u64 { (body.to_u64() * 7 + flags.to_u64()) % 64 * 2 }
+/// Where `RxState.literals` has a literal: here or two words on. Were there one place for each, of ten literals of a loop two would often drive each other out.
+pub fn literal_place(body: u32, flags: u32) -> u64 { (body.to_u64() * 7 + flags.to_u64()) % LITERAL_PAIRS * 4 }
 pub fn literal_key(body: u32, flags: u32) -> u64 { body.to_u64() | (flags.to_u64() << 32) }
 
 /// A regular expression literal, which is known to be right.
 pub fn Vm.regexp_literal(mut vm: Vm, body: u32, flags: u32) -> Value needs { Io } fails { Throw } {
     if vm.rx.literals.len() == 0 {
-        vm.rx.literals = Vec.filled(128, NO_LITERAL)
+        vm.rx.literals = Vec.filled(LITERAL_PAIRS * 4, NO_LITERAL)
         // (it stays there)
         vm.jit.words[WORDS_RX_LITERALS.to_u64()] = Native.words_at(mut vm.rx.literals, 0, 0)
     }
     let e = literal_place(body, flags)
-    if vm.rx.literals[e] != literal_key(body, flags) {
-        let r = vm.make_regexp(.Str(body), .Str(flags))?
-        if r is .Obj(o) && vm.objs[o.to_u64()].kind is .RegExp { prog, .. } { vm.rx.literals[e] = literal_key(body, flags); vm.rx.literals[e + 1] = prog.to_u64() }
-        return r
+    let key = literal_key(body, flags)
+    if vm.rx.literals[e] != key {
+        if vm.rx.literals[e + 2] != key {
+            let r = vm.make_regexp(.Str(body), .Str(flags))?
+            if r is .Obj(o) && vm.objs[o.to_u64()].kind is .RegExp { prog, .. } {
+                // (the one that came last goes first)
+                for i in e..e + 2 { vm.rx.literals[i + 2] = vm.rx.literals[i] }
+                vm.rx.literals[e] = key
+                vm.rx.literals[e + 1] = prog.to_u64()
+            }
+            return r
+        }
+        e += 2
     }
     let proto = vm.proto_of(I_REGEXP_PROTO)
     let shape = vm.first_shape(proto, 0)
@@ -179,7 +189,10 @@ pub fn Vm.regexp_literal(mut vm: Vm, body: u32, flags: u32) -> Value needs { Io 
 /// What the library matches must not show in RegExp.$1 and its kin.
 @inline
 priv fn Vm.rx_quiet(vm: Vm) -> bool {
-    vm.frames.len() > 0 && vm.scripts[vm.protos[vm.frames[vm.frames.len() - 1].proto.to_u64()].script.to_u64()].library
+    if vm.frames.len() == 0 { return false }
+    // (what stands in for `replace` does so for programs only)
+    let s = vm.protos[vm.frames[vm.frames.len() - 1].proto.to_u64()].script.to_u64()
+    vm.scripts[s].library && !vm.scripts[s].stand
 }
 
 /// Regex literal evaluation.
@@ -190,13 +203,29 @@ pub fn Vm.make_regexp(mut vm: Vm, source: Value, flags: Value) -> Value needs { 
     vm.rx_initialize(o, source, flags)?
 }
 
+/// A new RegExp of this realm like `o`, for the program, which starts at the beginning; NONE if `o` was not made to the end.
+pub fn Vm.regexp_again(mut vm: Vm, o: u32) -> u32 {
+    let .RegExp { source, flags, prog, .. } = vm.objs[o.to_u64()].kind else { return NONE }
+    if prog == NONE { return NONE }
+    let c = vm.alloc(Kind.RegExp { source, flags, prog, legacy: true, quiet: false }, vm.proto_of(I_REGEXP_PROTO), CLASS_REGEXP)
+    vm.put(c, .Atom(A_LASTINDEX), .Num(0.0), F_WRITABLE)
+    c
+}
+
+/// What the library makes for the program: what this one matches shows in RegExp.$1 and its kin.
+pub fn Vm.regexp_given(mut vm: Vm, source: Value, flags: Value) -> Value needs { Io } fails { Throw } {
+    let r = vm.make_regexp(source, flags)?
+    if r is .Obj(o) { return .Obj(vm.regexp_again(o)) }
+    r
+}
+
 /// RegExpCreate(P, F)
 pub fn Vm.regexp_create(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { Io } fails { Throw } {
     vm.make_regexp(pattern, flags)?
 }
 
 /// The RegExp brand: (program, flag bits), or NONE program if not a RegExp.
-priv fn Vm.rx_slots(vm: Vm, v: Value) -> (u32, u32) {
+pub fn Vm.rx_slots(vm: Vm, v: Value) -> (u32, u32) {
     let .Obj(o) = v else { return (NONE, 0) }
     if vm.objs[o.to_u64()].kind is .RegExp { prog, .. } {
         if prog == NONE { return (NONE, 0) }
@@ -227,7 +256,7 @@ priv fn Vm.rx_builtin_exec(mut vm: Vm, r: u32, s: u32) -> Value needs { Io } fai
 @inline
 priv fn Vm.has_plain_last_index(mut vm: Vm, r: u32) -> bool {
     let at = r.to_u64()
-    if vm.objs[at].watched || vm.prop_count(at) == 0 || !(vm.objs[at].kind is .RegExp { .. }) { return false }
+    if vm.objs[at].watched != 0 || vm.prop_count(at) == 0 || !(vm.objs[at].kind is .RegExp { .. }) { return false }
     let shape = vm.objs[at].shape
     if shape == vm.rx.now.own_shape && shape != NO_SHAPE { return true }
     if !(vm.prop_key(at, 0) is .Atom(A_LASTINDEX)) || vm.prop_flags(at, 0) & (F_ACCESSOR | F_WRITABLE) != F_WRITABLE { return false }
@@ -247,8 +276,9 @@ pub fn Vm.rx_find(mut vm: Vm, pi: u32, r: u32, s: u32, start: u64, sticky: bool)
     m.paused = false
     let found = false
     let patience = vm.rx_patience(pi)
+    let needs = RxNeeds {}
     loop {
-        m.fuel = if patience > 0 { patience } else if vm.deadline > 0.0 { 20000 } else { 0 }
+        m.fuel = if patience > 0 { patience } else if vm.deadline > 0.0 || !needs.settled { 20000 } else { 0 }
         m.most = if patience > 0 { 0x4000 } else { RX_DEEPEST }
         found = rx_search(vm.rx.progs[pi.to_u64()], vm.rx.tables, vm.chars(s), start, sticky, mut m)
         if !m.paused { break }
@@ -262,7 +292,11 @@ pub fn Vm.rx_find(mut vm: Vm, pi: u32, r: u32, s: u32, start: u64, sticky: bool)
             }
         }
         // (`m` and all that it holds goes)
-        if m.stack.len() > RX_DEEPEST { fail vm.throw_too_deep() }
+        if m.stack.len() > RX_DEEPEST {
+            if needs.lacks(vm.rx.progs[pi.to_u64()], vm.rx.tables, vm.chars(s)) { found = false; break }
+            fail vm.throw_too_deep()
+        }
+        if needs.lacking(vm.rx.progs[pi.to_u64()], vm.rx.tables, vm.chars(s)) { found = false; break }
         vm.rx_look_up(r, s)?
     }
     // a search that needed much does not keep it
@@ -402,7 +436,10 @@ priv fn Vm.rx_species_as_made(mut vm: Vm, r: u32) -> bool {
     let c = vm.intr[I_REGEXP]
     if at == NONE || !(vm.prop_value(vm.intr[I_REGEXP_PROTO].to_u64(), at.to_u64()) is .Obj(q) && q == c) { return false }
     let sp = vm.find_prop(c, .Sym(SYM_SPECIES))
-    sp != NONE && vm.builtin_id(vm.prop_getter(c.to_u64(), sp.to_u64())) == N_REGEXP + 2
+    if sp == NONE || vm.builtin_id(vm.prop_getter(c.to_u64(), sp.to_u64())) != N_REGEXP + 2 { return false }
+    // (the constructor asks for it, to tell whether it got a pattern)
+    let m = vm.find_prop(vm.intr[I_REGEXP_PROTO], .Sym(SYM_MATCH))
+    vm.rx_quiet() || (m != NONE && vm.builtin_id(vm.prop_getter(vm.intr[I_REGEXP_PROTO].to_u64(), m.to_u64())) == N_REGEXP + 14)
 }
 
 /// The half of a String method that `sym` stands for, if it is for a RegExp and as it was made.
@@ -413,6 +450,14 @@ pub fn Vm.rx_method_as_made(mut vm: Vm, v: Value, sym: u32, id: u32) -> bool {
     if vm.rx_stays(p) || vm.rx_quiet() { return true }
     let at = vm.find_prop(p, .Sym(sym))
     at != NONE && vm.builtin_id(vm.prop_getter(p.to_u64(), at.to_u64())) == N_REGEXP + id
+}
+
+/// Whether `v` is a RegExp with the flag g, and everything that `matchAll` and `replaceAll` look at before they call its method is as it was made.
+pub fn Vm.rx_global_as_made(mut vm: Vm, v: Value) -> bool {
+    let .Obj(r) = v else { return false }
+    if !(vm.objs[r.to_u64()].kind is .RegExp { .. }) || !vm.rx_as_made(r, RX_FLAGS) || !vm.rx_stays(vm.intr[I_REGEXP_PROTO]) { return false }
+    let (_, bits) = vm.rx_slots(v)
+    bits & RXF_G != 0
 }
 
 /// True if RegExpExec(r, ...) is the built-in one, so that what it returns need not be made when
@@ -861,7 +906,7 @@ priv fn Vm.rx_all_of(mut vm: Vm, r: u32, s: u32, bits: u32, mut found: Vec<u64>)
 /// Keeps the memory for next time, unless it is much.
 priv fn Vm.rx_give_back(mut vm: Vm, move found: Vec<u64>) { if found.len() <= 0x2000 { vm.rx.found = found } }
 
-priv fn Vm.rx_sym_match_all(mut vm: Vm, this: Value, a0: Value) -> Value needs { Io } fails { Throw } {
+pub fn Vm.rx_sym_match_all(mut vm: Vm, this: Value, a0: Value) -> Value needs { Io } fails { Throw } {
     let r = vm.rx_this_obj(this, "@@matchAll")?
     let s = vm.to_string(a0)?
     vm.handles.push(.Str(s))
@@ -883,6 +928,29 @@ priv fn Vm.rx_sym_match_all(mut vm: Vm, this: Value, a0: Value) -> Value needs {
     vm.set_atom_throw(matcher, A_LASTINDEX, .Num(li.to_f64()))?
     let fu = vm.units(fs)
     vm.rx_matches(matcher, s, fu.contains(103), fu.contains(117) || fu.contains(118))
+}
+
+/// The same as `parts_to_put` for RegExp `this`, whose method for `replace` is as it was made.
+pub fn Vm.rx_parts_to_put(mut vm: Vm, this: Value, s: u32) -> Value needs { Io } fails { Throw } {
+    let .Obj(r) = this else { return .Null }
+    let (pi, bits) = vm.rx_slots(this)
+    let groups = vm.rx.progs[pi.to_u64()].ngroups
+    if vm.rx.progs[pi.to_u64()].has_named || groups > PLACES_GROUPS || !vm.rx_as_made(r, RX_FLAGS) { return .Null }
+    let out: Vec<Value> = []
+    if bits & RXF_G != 0 {
+        let found = std.mem.take(mut vm.rx.found)
+        let (n, _) = vm.rx_all_of(r, s, bits, mut found)?
+        if n > 0 {
+            out = Vec.with_capacity(n + 1)
+            out.push(.Num(groups.to_f64()))
+            for i in 0..n { out.push(.Num(found[i].cast_signed().to_f64())) }
+        }
+        vm.rx_give_back(found)
+    } else if vm.rx_match(r, s)? {
+        out.push(.Num(groups.to_f64()))
+        for x in vm.rx.m.caps { out.push(.Num(x.to_f64())) }
+    }
+    if out.len() == 0 { .Undef } else { .Obj(vm.new_array(out)) }
 }
 
 /// Another RegExp of this realm like `r`, which is as it was made, with the same `lastIndex`.
@@ -1188,6 +1256,8 @@ pub fn Vm.rx_get_substitution(mut vm: Vm, matched: u32, s: u32, pos: u64, caps: 
     let n = repl.len()
     let m = caps.len()
     let slen = vm.str_len(s)
+    // (no `>` is looked for again where there was none)
+    let names = !(named is .Undef)
     let i: u64 = 0
     while i < n {
         let c = repl[i]
@@ -1226,8 +1296,9 @@ pub fn Vm.rx_get_substitution(mut vm: Vm, matched: u32, s: u32, pos: u64, caps: 
             if d == 60 {
                 let gt: i64 = -1
                 let j = i + 2
-                while j < n { if repl[j] == 62 { gt = j.to_i64(); break }; j += 1 }
-                if gt < 0 || named is .Undef {
+                while names && j < n { if repl[j] == 62 { gt = j.to_i64(); break }; j += 1 }
+                if gt < 0 {
+                    names = false
                     out.push(36); out.push(60)
                     i += 2
                     continue

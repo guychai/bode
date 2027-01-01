@@ -8,7 +8,8 @@
 // --case   runs one pattern of a batch and shows what every engine says
 //
 // Machine code is tried twice: compiled at the first use, and in addition with a pause after every few failed paths and a small stack
-// (BODE_JIT=count), so that leaving it and going on is tried as well. Batches with a pattern that takes too long are left out and counted.
+// (BODE_JIT=count), so that leaving it and going on is tried as well. There each search first looks whether the text has what the pattern needs (src/regexp_needs.blood), a few units and tests
+// at a time, which others do only after thousands of failed paths: a wrong "it has not" shows as a difference. Batches with a pattern that takes too long are left out and counted.
 //
 // One difference is a mistake of V8, and is counted apart. With the flag `u`, `$` at the end and a match of few characters, as in /[^a]$/u, it begins the search
 // that many units before the end, although a character may be two of them: in 'b😀' it finds nothing. There is no such shortcut for the same thing written as `(?=$)`. So

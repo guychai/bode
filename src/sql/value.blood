@@ -12,6 +12,7 @@ pub const ERROR: i32 = 1
 pub const INTERNAL: i32 = 2
 pub const ABORT: i32 = 4
 pub const BUSY: i32 = 5
+pub const ABORT_ROLLBACK: i32 = 516
 pub const LOCKED: i32 = 6
 pub const READONLY: i32 = 8
 pub const INTERRUPT: i32 = 9
@@ -65,6 +66,9 @@ pub fn code_text(code: i32) -> str {
         _ => "unknown error",
     }
 }
+/// In `at`: the header of a record does not fit what comes after it. The integrity check reports that and does not fail.
+pub const TORN: i32 = -2
+pub fn torn() -> SqlErr { SqlErr { code: CORRUPT, msg: code_text(CORRUPT), at: TORN } }
 pub fn plain_err(code: i32) -> SqlErr { SqlErr { code, msg: code_text(code) } }
 pub fn logic_err(move msg: str) -> SqlErr { SqlErr { code: ERROR, msg: move msg } }
 
@@ -96,12 +100,26 @@ pub fn push_varint(mut out: Vec<u8>, v: u64) {
         out.push(if i + 1 < n { part | 0x80 } else { part })
     }
 }
+/// Writes a varint at `at` and gives the place after it.
+pub fn put_varint(mut out: Vec<u8>, at: u64, v: u64) -> u64 {
+    if v < 0x80 { out[at] = v.to_u8(); return at + 1 }
+    let n = varint_len(v)
+    let x = v
+    if n == 9 { out[at + 8] = (x & 0xFF).to_u8(); x = x >> 8 }
+    for k in 0..(if n == 9 { 8u64 } else { n }) {
+        let i = at + (if n == 9 { 7u64 } else { n - 1 }) - k
+        out[i] = ((x & 0x7F) | (if i == at + n - 1 { 0u64 } else { 0x80 })).to_u8()
+        x = x >> 7
+    }
+    at + n
+}
 /// The varint at `at`, and the place after it. Ends at the end of the bytes at the latest.
 @inline
 pub fn varint(b: [u8], at: u64) -> (u64, u64) {
     if at < b.len() {
         let c = b[at]
         if c < 0x80 { return (c.to_u64(), at + 1) }
+        if at + 1 < b.len() { let d = b[at + 1]; if d < 0x80 { return (((c & 0x7F).to_u64() << 7) | d.to_u64(), at + 2) } }
     }
     varint_slow(b, at)
 }
@@ -192,47 +210,93 @@ priv fn push_int_be(mut out: Vec<u8>, i: i64, n: u64) {
 /// Appends the record of some values to `out`. `affs` are the affinities of the columns if there are any:
 /// what goes into a REAL column is stored as an integer if it has no fraction.
 pub fn push_record(mut out: Vec<u8>, vals: [Val], affs: [u8], enc: u8, small: bool) {
-    let head: Vec<u8> = Vec.with_capacity(vals.len() * 2 + 2)
-    let body: Vec<u8> = Vec.with_capacity(vals.len() * 8)
+    let from = out.len()
+    // first the types, behind a byte for the size of the head; then the values
+    let size = vals.len() + 1
+    for v in vals { size += match v { .Text(b) | .Json(b) | .Blob(b) => b.len() + 4, .Null => 0, _ => 8 } }
+    out.reserve(size)
+    out.push(0)
     let at: u64 = 0
-    for v in vals {
-        match v {
-            .Null => head.push(0),
-            .Int(i) => {
-                let t = int_serial(i, small)
-                head.push(t.to_u8())
-                push_int_be(mut body, i, serial_len(t))
-            },
-            .Real(r) => {
-                let whole = if at < affs.len() && affs[at] == AFF_REAL && r > -140737488355328.0 && r < 140737488355328.0 { r.to_i64() } else { std.i64.MIN }
-                if whole != std.i64.MIN && whole.to_f64().to_bits() == r.to_bits() {
-                    let t = int_serial(whole, small)
-                    head.push(t.to_u8())
-                    push_int_be(mut body, whole, serial_len(t))
-                } else {
-                    head.push(7)
-                    body.push_u64_be(r.to_bits())
-                }
-            },
-            .Text(b) | .Json(b) => {
-                if enc == UTF8 { push_varint(mut head, b.len() * 2 + 13); body.push_bytes(b.view_of()) }
-                else { let w = to_utf16(b.view_of(), enc == UTF16BE); push_varint(mut head, w.len() * 2 + 13); body.push_bytes(w.view_of()) }
-            },
-            .Blob(b) => { push_varint(mut head, b.len() * 2 + 12); body.push_bytes(b.view_of()) },
-        }
-        at += 1
+    for v in vals { push_type(mut out, v, if at < affs.len() { affs[at] } else { AFF_NONE }, enc, small); at += 1 }
+    let n = out.len() - from
+    if n < 0x80 { out[from] = n.to_u8() }
+    else {
+        // a head of many columns: its size takes more than one byte
+        let head = out.slice(from + 1, out.len())
+        n = head.len() + varint_len(head.len() + 2)
+        if varint_len(n) > varint_len(head.len() + 2) { n += 1 }
+        out.truncate(from)
+        push_varint(mut out, n)
+        out.push_bytes(head.view_of())
     }
-    let n = head.len() + 1
-    if n > 126 { n = head.len() + varint_len(head.len() + 2); if varint_len(n) > varint_len(head.len() + 2) { n += 1 } }
+    at = 0
+    for v in vals { push_body(mut out, v, if at < affs.len() { affs[at] } else { AFF_NONE }, enc, small); at += 1 }
+}
+
+/// A bit beside the affinity of a column whose value comes from the old record.
+pub const AFF_KEEP: u8 = 0x80
+/// The type of a value in the head of a record. `small`: 0 and 1 take no byte of their own.
+@inline
+priv fn push_type(mut out: Vec<u8>, v: Val, aff: u8, enc: u8, small: bool) {
+    match v {
+        .Null => out.push(0),
+        .Int(i) => out.push(int_serial(i, small).to_u8()),
+        .Real(r) => out.push(if as_whole(r, aff) is .Some(i) { int_serial(i, small).to_u8() } else { 7 }),
+        .Text(b) | .Json(b) => push_varint(mut out, (if enc == UTF8 { b.len() } else { to_utf16(b.view_of(), enc == UTF16BE).len() }) * 2 + 13),
+        .Blob(b) => push_varint(mut out, b.len() * 2 + 12),
+    }
+}
+/// And the value.
+@inline
+priv fn push_body(mut out: Vec<u8>, v: Val, aff: u8, enc: u8, small: bool) {
+    match v {
+        .Null => (),
+        .Int(i) => push_int_be(mut out, i, serial_len(int_serial(i, small))),
+        .Real(r) => if as_whole(r, aff) is .Some(i) { push_int_be(mut out, i, serial_len(int_serial(i, small))) } else { out.push_u64_be(r.to_bits()) },
+        .Text(b) | .Json(b) => if enc == UTF8 { out.push_bytes(b.view_of()) } else { let w = to_utf16(b.view_of(), enc == UTF16BE); out.push_bytes(w.view_of()) },
+        .Blob(b) => out.push_bytes(b.view_of()),
+    }
+}
+/// A record like `row`, whose columns have the types `types` and begin at `offs`, but with those of `vals` whose affinity has no AFF_KEEP.
+/// What the old one does not have yet comes from `rest`, or is NULL.
+pub fn push_changed(mut out: Vec<u8>, vals: [Val], affs: [u8], enc: u8, row: [u8], types: [u64], offs: [u64], rest: [Val]) {
+    let head: Vec<u8> = Vec.with_capacity(vals.len() + 8)
+    for k in 0..vals.len() {
+        if (affs[k] & AFF_KEEP) == 0 { push_type(mut head, vals[k], affs[k], enc, true) }
+        else if k < types.len() { if types[k] == 10 || types[k] == 11 { head.push(0) } else { push_varint(mut head, types[k]) } }
+        else if k < rest.len() { push_type(mut head, rest[k], affs[k] & 0x7F, enc, true) }
+        else { head.push(0) }
+    }
+    let n = head.len() + varint_len(head.len() + 1)
+    if varint_len(n) > varint_len(head.len() + 1) { n += 1 }
+    out.reserve(n + row.len() + 16)
     push_varint(mut out, n)
     out.push_bytes(head.view_of())
-    out.push_bytes(body.view_of())
+    let k: u64 = 0
+    while k < vals.len() {
+        if (affs[k] & AFF_KEEP) == 0 { push_body(mut out, vals[k], affs[k], enc, true) }
+        else if k < types.len() {
+            // those that lie one behind the other go together
+            let from = offs[k]
+            while k + 1 < vals.len() && k + 1 < types.len() && (affs[k + 1] & AFF_KEEP) != 0 { k += 1 }
+            out.push_bytes(row[from..offs[k] + serial_len(types[k])])
+        } else if k < rest.len() { push_body(mut out, rest[k], affs[k] & 0x7F, enc, true) }
+        k += 1
+    }
+}
+
+/// The integer that stands for a number of a REAL column in a record, if it has no fraction and is not too large.
+@inline
+priv fn as_whole(r: f64, aff: u8) -> Option<i64> {
+    if aff != AFF_REAL || !(r >= -140737488355328.0 && r < 140737488355328.0) { return .None }
+    let i = r.to_i64()
+    if i.to_f64().to_bits() == r.to_bits() { .Some(i) } else { .None }
 }
 
 /// The value of serial type `t` at `at`. What is cut off counts as NULL.
 pub fn decode(b: [u8], t: u64, at: u64, enc: u8) -> Val {
     let n = serial_len(t)
-    if at + n > b.len() { return .Null }
+    if n > b.len() || at > b.len() - n { return .Null }
     if t >= 12 {
         let part = b[at..at + n]
         if (t & 1) == 0 { return .Blob(part.to_vec()) }
@@ -243,19 +307,54 @@ pub fn decode(b: [u8], t: u64, at: u64, enc: u8) -> Val {
         0 | 10 | 11 => .Null,
         8 => .Int(0),
         9 => .Int(1),
-        7 => { let r = std.f64.from_bits(read_be(b, at, 8)); if std.f64.is_nan(r) { .Null } else { .Real(r) } },
-        _ => {
-            let u = read_be(b, at, n)
-            if n == 8 { return .Int(u.cast_signed()) }
-            let s = 64 - n * 8
-            .Int((u << s).cast_signed() >> s.to_i64())
-        },
+        7 => decode_real(b, at),
+        _ => .Int(decode_int(b, t, at)),
     }
 }
+/// The integer of serial type 1 to 6, 8 or 9 at `at`, where its bytes are.
+@inline
+pub fn decode_real(b: [u8], at: u64) -> Val { let r = std.f64.from_bits(read_be(b, at, 8)); if std.f64.is_nan(r) { .Null } else { .Real(r) } }
+@inline
+pub fn decode_int(b: [u8], t: u64, at: u64) -> i64 {
+    if t >= 8 { return if t == 8 { 0 } else { 1 } }
+    if t == 1 { return ((b[at].to_u64() << 56).cast_signed()) >> 56 }
+    let n = serial_len(t)
+    let u = read_be(b, at, n)
+    if n == 8 { return u.cast_signed() }
+    let s = 64 - n * 8
+    (u << s).cast_signed() >> s.to_i64()
+}
 priv fn read_be(b: [u8], at: u64, n: u64) -> u64 {
+    if n == 8 {
+        let p = b[at..at + 8]
+        return (p[0].to_u64() << 56) | (p[1].to_u64() << 48) | (p[2].to_u64() << 40) | (p[3].to_u64() << 32) | (p[4].to_u64() << 24) | (p[5].to_u64() << 16) | (p[6].to_u64() << 8) | p[7].to_u64()
+    }
+    if n == 2 { let p = b[at..at + 2]; return (p[0].to_u64() << 8) | p[1].to_u64() }
     let u: u64 = 0
     for i in 0..n { u = (u << 8) | b[at + i].to_u64() }
     u
+}
+
+/// Whether the first `n` columns of a record are where its header says: looks at what SQLite looks at when it reads a column.
+pub fn record_sound(b: [u8], n: u64) -> bool {
+    if b.len() == 0 { return n == 0 }
+    let (head, at) = varint(b, 0)
+    if head > b.len() || head > 98307 { return false }
+    if head == 0 { return true }
+    let body = head
+    let k: u64 = 0
+    while k < n && (at < head || k == 0) { let (t, next) = varint(b, at); at = next; body = body.saturating_add(serial_len(t)); k += 1 }
+    if at >= head { at == head && (k == 0 || body == b.len()) } else { body <= b.len() }
+}
+/// The rowid at the end of an entry of an index, or nothing if there is none.
+pub fn last_rowid(b: [u8]) -> Option<i64> {
+    let (head, _) = varint(b, 0)
+    if head < 3 || head > b.len() { return .None }
+    let t = b[head - 1].to_u64()
+    if t < 1 || t > 9 || t == 7 { return .None }
+    let n = serial_len(t)
+    if head + n > b.len() { return .None }
+    match decode(b, t, b.len() - n, UTF8) { .Int(x) => .Some(x), _ => .None }
 }
 
 /// All values of a record.
@@ -268,7 +367,7 @@ pub fn unpack(b: [u8], enc: u8) -> Vec<Val> {
         let (t, next) = varint(b, at)
         at = next
         out.push(decode(b, t, body, enc))
-        body += serial_len(t)
+        body = body.saturating_add(serial_len(t))
     }
     out
 }
@@ -387,6 +486,8 @@ pub fn text_val(s: str) -> Val { let b: Vec<u8> = []; b.push_str(s); .Text(b) }
 pub fn Val.to_int(v: Val) -> i64 {
     match v { .Null => 0, .Int(i) => i, .Real(r) => real_to_int(r), .Text(b) | .Json(b) | .Blob(b) => read_integer(b.view_of()) }
 }
+/// The page that a row of sqlite_schema names, or 0 if there can be no such page.
+pub fn Val.to_page(v: Val) -> u32 { let i = v.to_int(); if i < 0 || i > 4294967295 { 0 } else { i.to_u32() } }
 pub fn Val.to_real(v: Val) -> f64 {
     match v { .Null => 0.0, .Int(i) => i.to_f64(), .Real(r) => r, .Text(b) | .Json(b) | .Blob(b) => match read_number(b.view_of()).value { .Int(i) => i.to_f64(), .Real(r) => r, _ => 0.0 } }
 }
@@ -431,6 +532,20 @@ pub fn apply_affinity(mut v: Val, aff: u8) {
 }
 
 /// CAST(v AS a type of this affinity).
+/// Bytes and texts are the same thing to SQLite, in the encoding of the database. Texts are UTF-8 here, so with UTF-16
+/// a blob that is read as a text has to be translated, and a text that is read as bytes.
+pub fn as_text(v: Val, enc: u8) -> Val { if enc != UTF8 && v is .Blob(b) { .Text(from_utf16(b.view_of(), enc == UTF16BE)) } else { v.clone() } }
+pub fn as_bytes(v: Val, enc: u8) -> Vec<u8> {
+    let b = v.bytes()
+    if enc == UTF8 || v is .Blob(_) { return b }
+    to_utf16(b.view_of(), enc == UTF16BE)
+}
+/// cast() in a database with UTF-16.
+pub fn cast16(mut v: Val, aff: u8, enc: u8) {
+    if v is .Null { return }
+    if aff == AFF_BLOB || aff == AFF_NONE { let b = as_bytes(v, enc); v = .Blob(move b) }
+    else { let x = as_text(v, enc); v = move x; cast(mut v, aff) }
+}
 pub fn cast(mut v: Val, aff: u8) {
     if v is .Null { return }
     if aff == AFF_BLOB || aff == AFF_NONE { if !(v is .Blob(_)) { let b = v.bytes(); v = .Blob(move b) } }

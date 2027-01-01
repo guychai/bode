@@ -42,6 +42,9 @@ pub struct PromiseSeen {
     at_ctor: u32 = NONE
     at_then: u32 = NONE
     at_species: u32 = NONE
+    /// Where `Promise.resolve` is in a `Promise` of this shape.
+    at_resolve: u32 = NONE
+    resolve_shape: u32 = NO_SHAPE
     /// The shape of an Object.prototype that has no `then`.
     no_then: u32 = NO_SHAPE
 }
@@ -91,7 +94,12 @@ pub fn Vm.await_passes(mut vm: Vm, fi: u64, v: Value) -> bool needs { Units } {
     }
     if !vm.may_pass(fi) { return false }
     let .Obj(p) = v else { return vm.passes(v, 0.0) }
-    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return vm.has_no_then(p) && vm.passes(v, 0.0) }
+    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else {
+        if !vm.has_no_then(p) { return false }
+        // (machine code goes on with such an object itself then)
+        vm.jit_note_thenless(p)
+        return vm.passes(v, 0.0)
+    }
     if state == 0 || !vm.promise_as_made(p) { return false }
     if !handled {
         if state == 2 && vm.node.on { vm.note_handled(p) }
@@ -205,11 +213,17 @@ pub fn Vm.new_promise(mut vm: Vm) -> u32 {
     vm.new_promise_with_proto(p)
 }
 
-/// Whether `p` is a promise of this realm without properties of its own, and `constructor`, `then` and the species it inherits are as they
+/// Whether the only property of promise `i` is a `then` that is the one it would inherit, as the library's own promises have it: programs may replace that of the prototype.
+@inline(never)
+priv fn Vm.has_that_then(vm: Vm, i: u64) -> bool {
+    vm.prop_count(i) == 1 && vm.prop_key(i, 0) is .Atom(A_THEN) && vm.prop_flags(i, 0) & F_ACCESSOR == 0 && vm.builtin_id(vm.prop_value(i, 0)) == N_PROMISE + 20
+}
+
+/// Whether `p` is a promise of this realm without properties of its own that matter, and `constructor`, `then` and the species it inherits are as they
 /// were at the start: what `then` and `await` do with it can be done without asking for them.
 pub fn Vm.promise_as_made(mut vm: Vm, p: u32) -> bool {
     let i = p.to_u64()
-    if vm.prop_count(i) != 0 || !(vm.objs[i].kind is .Promise { .. }) { return false }
+    if !(vm.objs[i].kind is .Promise { .. }) || (vm.prop_count(i) != 0 && !vm.has_that_then(i)) { return false }
     let proto = vm.intr[I_PROMISE_PROTO]
     if !(vm.proto_at(i) is .Obj(q) && q == proto) { return false }
     let c = vm.intr[I_PROMISE]
@@ -376,10 +390,10 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
     vm.store_kind(p.to_u64(), move Kind.Promise { state: st, result: v, handled })
     if st == 2 && !handled && vm.node.on { { let c = vm.async_context(); vm.node.rejections.push((false, p, c)); vm.tell_library(CELL_REJECTIONS, true) } }
     let cells = std.mem.take(mut vm.objs[p.to_u64()].elems)
-    let list = values_of(cells)
     let i: u64 = 0
-    while i + 4 <= list.len() {
-        vm.push_job_of(Job { func: vm.waiting_handler(list[i], list[i + 1], st), arg: v, arg2: list[i + 2], kind: job_kind(list[i + 1], st), ctx: list[i + 3] }, if st == 1 { list[i + 1] } else { list[i] })
+    while i + 4 <= cells.len() {
+        let (onf, onr) = (cells[i].get(), cells[i + 1].get())
+        vm.push_job_of(Job { func: vm.waiting_handler(onf, onr, st), arg: v, arg2: cells[i + 2].get(), kind: job_kind(onr, st), ctx: cells[i + 3].get() }, if st == 1 { onr } else { onf })
         i += 4
     }
 }
@@ -445,12 +459,21 @@ priv fn Vm.note_handled(mut vm: Vm, p: u32) needs { Units } {
     vm.tell_library(CELL_REJECTIONS, true)
 }
 
+/// Waits in promise `i`, which is pending. Most get one reaction, for which there is room at once.
+priv fn Vm.keep_reaction(mut vm: Vm, i: u64, onf: Value, onr: Value, to: Value, ctx: Value) {
+    if vm.objs[i].elems.len() == 0 { vm.objs[i].elems = Vec.with_capacity(4) }
+    vm.objs[i].elems.push(Cell.of(onf))
+    vm.objs[i].elems.push(Cell.of(onr))
+    vm.objs[i].elems.push(Cell.of(to))
+    vm.objs[i].elems.push(Cell.of(ctx))
+}
+
 priv fn Vm.add_reaction(mut vm: Vm, p: u32, onf: Value, onr: Value, to: Value) needs { Units } {
     let i = p.to_u64()
     let .Promise { state, result, handled } = vm.objs[i].kind else { return }
     if state == 2 && !handled && vm.node.on { vm.note_handled(p) }
     let ctx = vm.async_context()
-    if state == 0 { vm.append_elems(i, [onf, onr, to, ctx]) }
+    if state == 0 { vm.keep_reaction(i, onf, onr, to, ctx) }
     else { vm.push_job_of(Job { func: vm.waiting_handler(onf, onr, state), arg: result, arg2: to, kind: job_kind(onr, state), ctx }, if state == 1 { onr } else { onf }) }
     if !handled { vm.store_kind(i, move Kind.Promise { state, result, handled: true }) }
 }
@@ -745,10 +768,18 @@ priv fn Vm.invoke_then(mut vm: Vm, p: Value, args: Vec<Value>) -> Value needs { 
 
 // ---------------------------------------------------------------- combinators
 
+/// Where `Promise.resolve` is among the properties of `Promise`, NONE if it is gone.
+priv fn Vm.place_of_resolve(mut vm: Vm, c: u32) -> u32 {
+    let shape = vm.objs[c.to_u64()].shape
+    if shape <= DICT_SHAPE { return vm.find_prop(c, .Atom(A_RESOLVE)) }
+    if vm.prom.now.resolve_shape != shape { vm.prom.now.at_resolve = vm.find_prop(c, .Atom(A_RESOLVE)); vm.prom.now.resolve_shape = shape }
+    vm.prom.now.at_resolve
+}
+
 /// Promise.all (0) / allSettled (1) / any (2) / race (3)
 priv fn Vm.promise_combinator(mut vm: Vm, f: u32, c: Value, iterable: Value, which: u8) -> Value needs { Io } fails { Throw } {
     if c is .Obj(co) && co == vm.intr[I_PROMISE] && !vm.node.promise_hooked {
-        let own = vm.find_prop(co, .Atom(A_RESOLVE))
+        let own = vm.place_of_resolve(co)
         if own != NONE && vm.builtin_id(vm.data_value(co.to_u64(), own.to_u64())) == N_PROMISE + 1 { return vm.combine(f, c, iterable) }
     }
     let (cp, cres, crej) = vm.new_promise_capability(c)?
@@ -784,12 +815,18 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
     let values = vm.array_of(if quick { n } else { 0 })
     if quick { for i in 0..n { vm.fill(values.to_u64(), i, .Undef) } }
     vm.handles.push(.Obj(values))
-    let rec = vm.rec_new([.Num(1.0), .Obj(values), .Obj(p), .Obj(f)])
+    // (a record as of `rec_new`, with memory that the next one gets again)
+    let rec = vm.array_of(4)
+    vm.fill_all(rec.to_u64(), 0, [.Num(1.0), .Obj(values), .Obj(p), .Obj(f)])
+    vm.objs[rec.to_u64()].proto = proto_word(.Null)
     vm.handles.push(.Obj(rec))
+    let begun: u64 = if quick { vm.combine_quick(rec, iterable.obj_id().to_u64(), values.to_u64()) } else { 0 }
+    // (that was all, as a rule)
+    if quick && begun == n && vm.array_len(iterable.obj_id()).to_u64() == n { vm.combine_count(rec); return .Obj(p) }
     let at = vm.stack.len()
     let r = try {
         // a pair as in raw_iter.blood
-        let index: u64 = if quick { vm.combine_quick(rec, iterable.obj_id().to_u64(), values.to_u64()) } else { 0 }
+        let index = begun
         let (it, next) = if raw { (Value.Num(index.to_f64()), iterable) } else { vm.get_iterator(iterable)? }
         vm.stack.push(it)
         vm.stack.push(next)
@@ -816,7 +853,7 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
     .Obj(p)
 }
 
-/// `combine_one` for the first ones of array `list`, as long as they are promises as they were made or no objects: no code of the program runs for those, and
+/// `combine_one` for the first ones of array `list`, as long as they are promises as they were made or have no `then`: no code of the program runs for those, and
 /// what is the same for all is done once. How many there were; `values`, which has room for all of the array, has as many places then.
 priv fn Vm.combine_quick(mut vm: Vm, rec: u32, list: u64, values: u64) -> u64 needs { Units } {
     let n = vm.objs[list].elems.len()
@@ -828,10 +865,16 @@ priv fn Vm.combine_quick(mut vm: Vm, rec: u32, list: u64, values: u64) -> u64 ne
         if x is .Empty { break }
         let to = Value.Num(k.to_f64())
         if x is .Obj(o) {
-            if !vm.promise_as_made(o) { break }
+            if !vm.promise_as_made(o) {
+                // an object that cannot be waited for is a value as any other
+                if !vm.has_no_then(o) { break }
+                vm.jobs.push(Job { func: .Obj(rec), arg: x, arg2: to, kind: JOB_FULFILLED, ctx })
+                k += 1
+                continue
+            }
             let i = o.to_u64()
             let .Promise { state, result, handled } = vm.objs[i].kind else { break }
-            if state == 0 { vm.append_elems(i, [.Obj(rec), .Undef, to, ctx]) }
+            if state == 0 { vm.keep_reaction(i, .Obj(rec), .Undef, to, ctx) }
             else if state == 1 { vm.jobs.push(Job { func: .Obj(rec), arg: result, arg2: to, kind: JOB_FULFILLED, ctx }) }
             else { vm.add_reaction(o, .Obj(rec), .Undef, to); k += 1; continue }
             if !handled { vm.store_kind(i, move Kind.Promise { state, result, handled: true }) }
@@ -989,6 +1032,8 @@ priv fn Vm.combinator_step(mut vm: Vm, which: u8, c: Value, pr: Value, nv: Value
     let n = vm.rec_count(remaining) + 1.0
     if which == 0 {
         let onf = vm.native_closure(N_PROMISE + 83, 1, .Obj(rec))
+        // (a getter may give `then`)
+        vm.handles.push(.Obj(onf))
         vm.rec_set(remaining, 0, .Num(n))
         let _ = vm.invoke_then(np, [.Obj(onf), crej])?
     } else if which == 1 {
@@ -1000,6 +1045,7 @@ priv fn Vm.combinator_step(mut vm: Vm, which: u8, c: Value, pr: Value, nv: Value
         let _ = vm.invoke_then(np, [.Obj(onf), .Obj(onr)])?
     } else {
         let onr = vm.native_closure(N_PROMISE + 86, 1, .Obj(rec))
+        vm.handles.push(.Obj(onr))
         vm.rec_set(remaining, 0, .Num(n))
         let _ = vm.invoke_then(np, [cres, .Obj(onr)])?
     }
@@ -1080,14 +1126,7 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             vm.handles.push(p)
             vm.handles.push(res)
             vm.handles.push(rej)
-            let o = vm.new_object()
-            vm.handles.push(.Obj(o))
-            let pa = vm.intern_str("promise")
-            let ra = vm.intern_str("reject")
-            vm.create_data_prop_or_throw(o, .Atom(pa), p)?
-            vm.create_data_prop_or_throw(o, .Atom(A_RESOLVE), res)?
-            vm.create_data_prop_or_throw(o, .Atom(ra), rej)?
-            .Obj(o)
+            .Obj(vm.new_known(KNOWN_RESOLVERS, [Cell.of(p), Cell.of(res), Cell.of(rej)], []))
         },
         8 => {
             if !(this is .Obj(_)) { fail vm.throw_type("Promise.try called on non-object") }
@@ -1267,7 +1306,7 @@ pub fn from_async_source() -> str {
       while (true) {
         if (k >= 9007199254740991) { await closeIter(iter, new TypeErrorCtor('Array.fromAsync: too many elements')); }
         var r = await call(next, iter);
-        if (r === null || (typeof r !== 'object' && typeof r !== 'function')) throw new TypeErrorCtor('Iterator result is not an object');
+        if (r === null || (typeof r !== 'object' && typeof r !== 'function')) refuse('Iterator result ', r, ' is not an object');
         if (r.done) { A.length = k; return A; }
         v = r.value;
         if (mapping) {

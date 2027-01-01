@@ -119,7 +119,7 @@ pub fn Jc.name_places(mut c: Jc) {
 pub fn Jc.vacate(mut c: Jc) {
     for i in 0..c.slots.len() { if c.register(i) != NO_REG || c.slots[i].at == AT_RAW { c.send_home(i) }; c.slots[i].filed = false }
     let i: u64 = 0
-    while i < c.facts.len() { if c.facts[i].r1 != NO_REG || c.facts[i].r2 != NO_REG || c.facts[i].kind == CA_BESIDE || c.facts[i].kind == CA_LEAST { c.drop_fact(i) } else { i += 1 } }
+    while i < c.facts.len() { if c.facts[i].r1 != NO_REG || c.facts[i].r2 != NO_REG || c.facts[i].kind == CA_BESIDE || c.facts[i].kind == CA_AWAY || c.facts[i].kind == CA_LEAST { c.drop_fact(i) } else { i += 1 } }
     c.pins = 0
     c.moves += 1
 }
@@ -135,7 +135,7 @@ pub fn room_for(bytes: u64) -> u64 {
 /// Bytes behind each block that belong to Blood.
 pub const GUARD_BYTES: u64 = 8
 
-/// Takes an object and `bytes` of memory, which is 0 or a result of `room_for`. After it rsi is the object's number, rbx its address and rbp that of the memory; rdi is
+/// Takes an object and `bytes` of memory, which is 0, IN_KIND or a result of `room_for`. After it rsi is the object's number, rbx its address and rbp that of the memory; rdi is
 /// lost too, all other registers for values stay. Where that fails, the interpreter does the instruction.
 pub fn Jc.allocate(mut c: Jc, bytes: u64) {
     for r in [RSI, RBX, RBP, RDI] { if c.rc[r.to_u64()] > 0 { c.evict(r) } }
@@ -149,13 +149,15 @@ pub fn Jc.allocate(mut c: Jc, bytes: u64) {
     c.a.mov(RSI, RAX)
     // (written by the shared code)
     for r in [RSI, RBX, RBP, RDI] { c.a.whole(r) }
+    if bytes == IN_KIND { c.a.lea(RBP, mem(RBX, c.l.o_near.to_i32())) }
     for r in [RSI, RBX, RBP] { c.pin(r) }
 }
 
 /// How much memory the shared code is to take: rdx and rsi for it.
 priv fn Jc.want(mut c: Jc, bytes: u64) {
-    c.a.imm(RDX, if bytes == 0 { 0 } else { (bytes + GUARD_BYTES).to_i64() })
-    if bytes != 0 { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
+    let own = bytes != 0 && bytes != IN_KIND
+    c.a.imm(RDX, if own { (bytes + GUARD_BYTES).to_i64() } else { 0 })
+    if own { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
 }
 
 /// Shape, class and flags of the object just made.
@@ -163,6 +165,7 @@ priv fn Jc.want(mut c: Jc, bytes: u64) {
 pub fn Jc.stamp(mut c: Jc, shape: u32, class: u8) {
     let l = c.l
     let word = shape.to_u64() | (1u64 << ((l.o_extensible - l.o_shape) * 8)) | (class.to_u64() << ((l.o_class - l.o_shape) * 8))
+    c.knows(shape)
     c.a.imm(RAX, word.cast_signed())
     c.a.store64(mem(RBX, l.o_shape.to_i32()), RAX)
 }
@@ -171,7 +174,7 @@ pub fn Jc.stamp(mut c: Jc, shape: u32, class: u8) {
 pub fn Jc.give_room(mut c: Jc, at: u32, len: u64, bytes: u64, size: u64) {
     c.a.store64(mem(RBX, at.to_i32()), RBP)
     c.a.store64_i(mem(RBX, at.to_i32() + 8), len.to_i32())
-    c.a.store64_i(mem(RBX, at.to_i32() + 16), (bytes / size).to_i32())
+    c.a.store64_i(mem(RBX, at.to_i32() + 16), if bytes == IN_KIND { 0 } else { (bytes / size).to_i32() })
 }
 
 /// The prototype of the object just made, `p` or null for NONE, and how many properties it has. Changes rax.
@@ -184,8 +187,30 @@ pub fn Jc.set_proto(mut c: Jc, p: u32, count: u32) {
     c.a.store64(at, RAX)
 }
 
-/// Bytes for the values of `n` properties that are not in the object itself: 0, or a result of `room_for`.
-fn room_beside(n: u64) -> u64 { if n <= NEAR { 0 } else { room_for((n - NEAR) * 8) } }
+/// Stands for the cells in the part of `kind` that ordinary objects and scopes do not use, instead of memory of its own (`Vm.elems_out`).
+const IN_KIND: u64 = 24
+
+/// Bytes for the values of `n` properties that are not among the first ones: 0, IN_KIND or a result of `room_for`. Only for ordinary objects and scopes.
+fn room_beside(n: u64) -> u64 { if n <= NEAR { 0 } else if n <= 2 * NEAR { IN_KIND } else { room_for((n - NEAR) * 8) } }
+
+/// Goes to `room` if the ordinary object at address `d` has room for `n` values beside the first ones, n <= NEAR, in the part of `kind` that it does not use, and gives it that place
+/// if it has none yet. Changes rax.
+priv fn Jc.room_in_kind(mut c: Jc, d: u8, n: i32, room: u32) {
+    let far = c.a.label()
+    let elems = c.l.o_elems.to_i32()
+    c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_ordinary.to_u8())
+    c.a.jcc(CC_NE, far)
+    c.a.lea(RAX, mem(d, c.l.o_near.to_i32()))
+    if n > 1 {
+        c.a.cmp_m(RAX, mem(d, elems))
+        c.a.jcc(CC_E, room)
+        c.a.cmp64_mi(mem(d, elems + 8), 0)
+        c.a.jcc(CC_NE, far)
+    }
+    c.a.store64(mem(d, elems), RAX)
+    c.a.jmp(room)
+    c.a.bind(far)
+}
 
 /// So many properties an object with a block of `bytes` has room for.
 fn room_of(bytes: u64) -> u32 { (NEAR + bytes / 8).to_u32() }
@@ -196,7 +221,10 @@ fn value_place(l: JitLayout, d: u8, beside: u8, at: u32) -> Mem {
 }
 
 /// Gives the object just made the memory just taken for the values of more properties, if any was.
-priv fn Jc.give_beside(mut c: Jc, bytes: u64) { if bytes > 0 { c.give_room(c.l.o_elems, 0, bytes, 8) } }
+priv fn Jc.give_beside(mut c: Jc, bytes: u64) {
+    if bytes == IN_KIND { c.a.lea(RBP, mem(RBX, c.l.o_near.to_i32())) }
+    if bytes > 0 { c.give_room(c.l.o_elems, 0, bytes, 8) }
+}
 
 /// Pushes the object just made, of a shape known to be `shape` unless that is NO_SHAPE.
 pub fn Jc.push_made(mut c: Jc, shape: u32, room: u32) {
@@ -252,25 +280,68 @@ priv fn Jc.know_root(mut c: Jc, shape: u32, proto: u32) {
     c.known.push(Known { shape, before: NONE, name: NONE, flags: 0, count: 0, sample: .Empty, proto })
 }
 
+/// The interpreter has made an object without properties, as there was no room for machine code to do it: its shape is likely the usual one.
+pub fn Vm.jit_was_new(mut vm: Vm, mut c: Jc) {
+    let p = vm.intr[I_OBJECT_PROTO]
+    let shape = if p == NONE { NONE } else { vm.root_shape(.Obj(p), 0) }
+    if shape == NONE || shape <= DICT_SHAPE || c.slots[c.top()].ty != TY_OBJ { return }
+    let id = c.name_it(c.top())
+    c.add_fact(Fact { kind: CA_WAS, slot: id, v: shape, r1: NO_REG, r2: NO_REG })
+    c.know_root(shape, p)
+}
+
 /// Index in `c.known` of the shape that the object in slot `i` has here, NONE if that is not known.
 pub fn Vm.jit_known(mut vm: Vm, mut c: Jc, i: u64) -> u32 {
     let shape = NONE
     if c.fact(CA_SHAPE, c.identity(i)) is .Some(f) { shape = f.v }
     let o = c.object(i)
     let real = if o == NONE { NONE } else { vm.shape_of(o) }
-    if shape == NONE && o == NONE { if c.fact(CA_WAS, c.identity(i)) is .Some(f) { shape = f.v } }
+    // (the same object may be known by two names, as `this` on the stack of a piece that begins there: what is added by one is there for the other)
+    if shape == NONE { if c.fact(CA_WAS, c.identity(i)) is .Some(f) { shape = f.v } }
+    if shape == NONE && o != NONE { for g in c.grown { if g.0 == o { shape = g.1 } } }
     if shape == NONE { shape = real }
     if shape == NONE || shape <= DICT_SHAPE { return NONE }
+    let k = c.entry_of(shape)
+    if k != NONE { return k }
+    if shape != real { return NONE }
+    vm.jit_learn_shape(mut c, o, shape)
+}
+
+/// The last entry of `c.known` for `shape`, or NONE.
+pub fn Jc.entry_of(c: Jc, shape: u32) -> u32 {
     let k = c.known.len()
     while k > 0 { k -= 1; if c.known[k].shape == shape { return k.to_u32() } }
-    if shape != real || !vm.is_shared(shape) { return NONE }
+    NONE
+}
+
+/// Whether the shape that `f` tells of is one that this piece has followed, of an object that is no example or has got more properties here than the example has.
+pub fn Jc.is_growing(c: Jc, f: Fact) -> bool {
+    if c.entry_of(f.v) == NONE { return false }
+    let o = c.object(f.slot.to_u64())
+    if o == NONE { return true }
+    for g in c.grown { if g.0 == o && g.1 == f.v { return true } }
+    false
+}
+
+/// Whether the object in slot `i` has another shape here, or had before a call, than `shape`, which is that of the example.
+pub fn Jc.has_other_shape(c: Jc, i: u64, shape: u32) -> bool {
+    let id = c.identity(i)
+    if c.fact(CA_SHAPE, id) is .Some(f) { return f.v != shape }
+    if c.fact(CA_WAS, id) is .Some(f) { return f.v != shape && c.entry_of(f.v) != NONE }
+    false
+}
+
+/// Notes in `c.known` what object `o` is like, and how it was when it had `shape`, with its first properties. The entry for that, NONE if it never had it.
+pub fn Vm.jit_learn_shape(mut vm: Vm, mut c: Jc, o: u32, shape: u32) -> u32 {
+    if !vm.is_shared(shape) || !vm.is_shared(vm.shape_of(o)) { return NONE }
     let oi = o.to_u64()
-    if vm.prop_count(oi) > KNOWN_PROPS || !(vm.objs[oi].kind is .Ordinary | .Closure { .. }) { return NONE }
+    if vm.prop_count(oi) > KNOWN_PROPS || !(vm.objs[oi].kind is .Ordinary | .Closure { .. } | .MapData { .. }) { return NONE }
     let proto = vm.proto_at(oi).obj_id()
     let s = vm.root_shape(vm.proto_at(oi), 0)
     let before = c.known.len().to_u32()
     c.known.push(Known { shape: s, before: NONE, name: NONE, flags: 0, count: 0, sample: .Empty, proto })
     for j in 0..vm.prop_count(oi) {
+        if s == shape { return before }
         let p = vm.prop_at(oi, j)
         s = vm.next_shape(s, p.key, p.flags)
         let name = match p.key { .Atom(a) => a, .Sym(y) => SYM_NAME | y, _ => NONE }
@@ -279,6 +350,13 @@ pub fn Vm.jit_known(mut vm: Vm, mut c: Jc, i: u64) -> u32 {
     }
     if s != shape { return NONE }
     before
+}
+
+/// Notes that object `o`, which this is compiled for, has shape `after` from here on.
+priv fn Jc.object_grows(mut c: Jc, o: u32, after: u32) {
+    if o == NONE { return }
+    for g in 0..c.grown.len() { if c.grown[g].0 == o { c.grown[g].1 = after; return } }
+    c.grown.push((o, after))
 }
 
 /// The entry of `c.known` for property `name` of shape `k`, NONE if there is no such property.
@@ -345,6 +423,7 @@ priv fn Vm.jit_add_value(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, defin
         let room = c.a.label()
         c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 16), at.to_i32() - NEAR.to_i32())
         c.a.jcc(CC_A, room)
+        if at.to_u64() < 2 * NEAR { c.room_in_kind(d, at.to_i32() + 1 - NEAR.to_i32(), room) }
         c.a.mov(RAX, d)
         c.a.call_to(c.grow)
         c.a.test(RAX, RAX)
@@ -357,8 +436,9 @@ priv fn Vm.jit_add_value(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, defin
     if always is .Empty { c.store_beside(to, v); c.note_prop(id, at, v) } else { c.wrote = true; c.cell_const(to, always) }
     if far { c.a.store64_i(mem(d, l.o_elems.to_i32() + 8), at.to_i32() + 1 - NEAR.to_i32()) }
     c.a.store32_i(mem(d, l.o_count.to_i32()), at.to_i32() + 1)
-    c.a.store32_i(mem(d, l.o_shape.to_i32()), after.cast_signed())
+    c.a.store32_i(mem(d, l.o_shape.to_i32()), c.told(after))
     c.new_shape_of(id, after)
+    c.object_grows(c.object(i), after)
     let there = false
     for x in c.known { if x.shape == after { there = true } }
     if !there {
@@ -461,16 +541,45 @@ priv fn Jc.need_ordinary(mut c: Jc, i: u64) {
 /// DefineField: [object value] -> [object], for a name or a symbol with SYM_NAME.
 pub fn Vm.jit_define_field(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Units } {
     let i = c.top() - 1
-    if c.guess(i) != TY_OBJ { return c.step() }
-    let k = vm.jit_known(mut c, i)
-    if k == NONE || c.find_known(k, name) != NONE || !c.need(i, TY_OBJ) { return c.step() }
-    let o = c.object(i)
-    if o != NONE && !(vm.objs[o.to_u64()].kind is .Ordinary) { return c.step() }
-    c.need_ordinary(i)
-    let private = name & SYM_NAME != 0 && vm.is_private_key(name_key(name))
-    if !vm.jit_add_prop(mut c, i, k, name, true, if private { F_WRITABLE } else { F_DEFAULT }) { return c.step() }
+    if !vm.jit_field_known(mut c, i, name) {
+        if c.failed { return NONE }
+        // one constructor may be for the objects of many classes, each with its own first shape
+        let a = field_place(name)
+        if c.set_any == 0 || a == NONE || !c.need(i, TY_OBJ) { return if c.failed { NONE } else { c.step() } }
+        c.settle()
+        let p = c.take()
+        let slow = c.other_way()
+        c.fills()
+        c.any_object(i, slow)
+        c.a.imm(RCX, a.to_i64())
+        c.a.call_to(c.set_any)
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_E, slow)
+        c.a.mov(p, RAX)
+        c.store_heap(mem(p, 0), c.top())
+        c.may_have_grown()
+    }
     c.pop()
     c.pc + 1
+}
+
+/// The same for an object whose shape is known. False, with nothing done but checks, if it is not.
+priv fn Vm.jit_field_known(mut vm: Vm, mut c: Jc, i: u64, name: u32) -> bool needs { Units } {
+    if c.guess(i) != TY_OBJ || c.noted(JR_SHAPE) >= 3 { return false }
+    let k = vm.jit_known(mut c, i)
+    if k == NONE || c.find_known(k, name) != NONE || !c.need(i, TY_OBJ) { return false }
+    let o = c.object(i)
+    // (a map or a set keeps its properties as an ordinary object does)
+    let coll = o != NONE && vm.objs[o.to_u64()].kind is .MapData { .. }
+    if o != NONE && !coll && !(vm.objs[o.to_u64()].kind is .Ordinary) { return false }
+    if coll {
+        let d = c.object_at(i)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_map.to_u8())
+        c.a.jcc(CC_NE, out)
+    } else { c.need_ordinary(i) }
+    let private = name & SYM_NAME != 0 && vm.is_private_key(name_key(name))
+    vm.jit_add_prop(mut c, i, k, name, true, if private { F_WRITABLE } else { F_DEFAULT })
 }
 
 /// Whether names `a` and `b` are for different objects: both were made here, and are not known by any other name.
@@ -479,11 +588,12 @@ priv fn Jc.made_here(c: Jc, a: u32, b: u32) -> bool { let _ = c; is_unnamed(a) &
 /// A property of an object literal.
 pub fn Vm.jit_define_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
     let i = c.top() - 1
-    if !(vm.key_of_atom(a) is .Atom(_)) || c.guess(i) != TY_OBJ { return c.step() }
+    // (it is always an object, also where a path begins that has no example of it)
+    if !(vm.key_of_atom(a) is .Atom(_)) || !c.need(i, TY_OBJ) { return c.step() }
     if !vm.jit_define_known(mut c, i, a) {
         if c.failed { return NONE }
         // (after a call or a key that is computed, less is known)
-        if c.slots[i].ty != TY_OBJ || c.set_any == 0 { return c.step() }
+        if c.set_any == 0 { return c.step() }
         c.settle()
         let p = c.take()
         let slow = c.other_way()
@@ -509,7 +619,7 @@ pub fn Vm.jit_define_elem(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     let t = c.guess(k)
     if t == TY_UNKNOWN { return c.unknown() }
     // (elements of an object that is no array are for the interpreter anyway)
-    if c.slots[i].ty != TY_OBJ || c.set_key == 0 || is_num(t) { return c.step() }
+    if c.set_key == 0 || is_num(t) || !c.need(i, TY_OBJ) { return c.step() }
     let name = NONE
     if c.slots[k].at == AT_CONST && c.slots[k].k is .Str(a) {
         if vm.strs[a.to_u64()].atom && vm.key_of_atom(a) is .Atom(_) { name = a }
@@ -564,7 +674,7 @@ pub fn Vm.jit_set_proto(mut vm: Vm, mut c: Jc) -> u32 {
     let d = c.object_at(i)
     c.need_shape(i, d, c.known[k.to_u64()].shape)
     c.a.store32_i(mem(d, c.l.o_proto.to_i32()), -1)
-    c.a.store32_i(mem(d, c.l.o_shape.to_i32()), shape.cast_signed())
+    c.a.store32_i(mem(d, c.l.o_shape.to_i32()), c.told(shape))
     c.new_shape_of(id, shape)
     c.know_root(shape, NONE)
     c.pop()
@@ -577,7 +687,19 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
     let t = c.guess(i)
     if t == TY_UNKNOWN { return c.unknown() }
-    if t == TY_UNDEF || t == TY_NULL { if !c.need(i, t) { return c.step() }; c.pop(); return c.pc + 1 }
+    // (`...(more && { a })`)
+    let nothing = t == TY_UNDEF || t == TY_NULL || t == TY_BOOL || t == TY_INT || t == TY_NUM
+    if !nothing && t != TY_OBJ { return c.step() }
+    if c.slots[i].ty <= TY_SOME {
+        // options are often left out
+        if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return c.step() }
+        let t = if t == TY_INT { TY_NUM } else { t }
+        let other = vm.jit_look_again(mut c)
+        c.compare_tag(i, c.tag(t))
+        c.a.jcc(CC_NE, other)
+        c.learn(i, t)
+    }
+    if nothing { c.pop(); return c.pc + 1 }
     if !vm.jit_copy_from(mut c, i, i - 1, []) { return c.step() }
     c.pop()
     c.pc + 1
@@ -603,7 +725,7 @@ pub fn Vm.jit_copy_rest(mut vm: Vm, mut c: Jc, names: u32) -> u32 needs { Units 
         skip.push(name)
     }
     if computed {
-        for j in 0..n { if c.slots[i + 1 + j].at != AT_CONST { let _ = c.in_memory(i + 1 + j) } }
+        for j in 0..n { if c.slots[i + 1 + j].at != AT_CONST { c.bring_key(i + 1 + j) } }
         let other = vm.jit_look_again(mut c)
         for j in 0..n { if c.slots[i + 1 + j].at != AT_CONST { c.compare_key(i + 1 + j, skip[j], other) } }
     }
@@ -615,15 +737,31 @@ pub fn Vm.jit_copy_rest(mut vm: Vm, mut c: Jc, names: u32) -> u32 needs { Units 
 /// Copies the properties of the object in slot `i`, except for those in `skip`, to the one just made in slot `to`. False, with nothing changed,
 /// if that takes more than this.
 priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>) -> bool {
-    let t = c.guess(i)
     let o = c.object(i)
-    if t != TY_OBJ || o == NONE || c.slots[to].ty != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return false }
-    let oi = o.to_u64()
+    if c.guess(i) != TY_OBJ || c.slots[to].ty != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return false }
     let l = c.l
-    let shape = vm.shape_of(o)
-    let n = vm.prop_count(oi)
-    if shape <= DICT_SHAPE || !(vm.objs[oi].kind is .Ordinary) || n > 16 { return false }
-    for k_ in 0..vm.prop_count(oi) { let p = vm.prop_at(oi, k_); if p.key is .Idx(_) || p.flags != F_DEFAULT || vm.is_private_key(p.key) { return false } }
+    let shape = NONE
+    let from: Vec<Known> = []
+    if o == NONE {
+        // one that this code has made itself
+        let at = vm.jit_known(mut c, i)
+        if at == NONE { return false }
+        shape = c.known[at.to_u64()].shape
+        while at != NONE { let before = c.known[at.to_u64()].before; if c.known[at.to_u64()].count > 0 { from.push(c.known[at.to_u64()].clone()) }; at = before }
+        from.reverse()
+    } else {
+        let oi = o.to_u64()
+        shape = vm.shape_of(o)
+        if shape <= DICT_SHAPE || !(vm.objs[oi].kind is .Ordinary) || vm.prop_count(oi) > 16 { return false }
+        for j in 0..vm.prop_count(oi) {
+            let p = vm.prop_at(oi, j)
+            let name = match p.key { .Atom(a) => a, .Sym(y) => SYM_NAME | y, _ => return false }
+            from.push(Known { shape: NONE, before: NONE, name, flags: p.flags, count: 0, sample: p.value, proto: NONE })
+        }
+    }
+    let n = from.len()
+    if n > 16 { return false }
+    for p in from { if p.name == NONE || p.flags != F_DEFAULT || vm.is_private_key(name_key(p.name)) { return false } }
     let k = vm.jit_known(mut c, to)
     if k == NONE { return false }
     // where each goes
@@ -631,8 +769,8 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
     let count = e.count
     let after = e.shape
     let places: Vec<u32> = []
-    for k_ in 0..vm.prop_count(oi) { let p = vm.prop_at(oi, k_)
-        let a = match p.key { .Atom(a) => a, .Sym(s) => SYM_NAME | s, _ => return false }
+    for p in from {
+        let a = p.name
         if skip.contains(a) { places.push(NONE); continue }
         let old = c.find_known(k, a)
         if old != NONE {
@@ -642,7 +780,7 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
         }
         places.push(count)
         count += 1
-        after = vm.next_shape(after, p.key, F_DEFAULT)
+        after = vm.next_shape(after, name_key(a), F_DEFAULT)
     }
     if after <= DICT_SHAPE || count.to_u64() >= PROPS_PLAIN { return false }
     if !c.need(i, TY_OBJ) { return false }
@@ -669,6 +807,7 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
         c.a.bind(again)
         c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 16), beside)
         c.a.jcc(CC_AE, room)
+        if beside <= NEAR.to_i32() { c.room_in_kind(d, NEAR.to_i32(), room) }
         c.a.mov(RAX, d)
         c.a.call_to(c.grow)
         c.a.test(RAX, RAX)
@@ -690,20 +829,19 @@ priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>)
     if count != e.count {
         if far { c.a.store64_i(mem(d, l.o_elems.to_i32() + 8), beside) }
         c.a.store32_i(mem(d, l.o_count.to_i32()), count.to_i32())
-        c.a.store32_i(mem(d, l.o_shape.to_i32()), after.cast_signed())
+        c.a.store32_i(mem(d, l.o_shape.to_i32()), c.told(after))
         c.new_shape_of(id, after)
         let at = k
         let grown = e.shape
         for j in 0..n {
             if places[j] == NONE || places[j] < e.count { continue }
-            let q = vm.prop_at(oi, j)
-            let a = match q.key { .Atom(a) => a, .Sym(s) => SYM_NAME | s, _ => continue }
-            grown = vm.next_shape(grown, q.key, F_DEFAULT)
+            let q = from[j]
+            grown = vm.next_shape(grown, name_key(q.name), F_DEFAULT)
             let there = NONE
             for x in 0..c.known.len() { if c.known[x].shape == grown { there = x.to_u32() } }
             if there == NONE {
                 there = c.known.len().to_u32()
-                c.known.push(Known { shape: grown, before: at, name: a, flags: F_DEFAULT, count: places[j] + 1, sample: q.value, proto: e.proto })
+                c.known.push(Known { shape: grown, before: at, name: q.name, flags: F_DEFAULT, count: places[j] + 1, sample: q.sample, proto: e.proto })
             }
             at = there
         }
@@ -725,10 +863,17 @@ const NAMES_MOST: u64 = 24
 /// nothing done, if it is no object with such a list.
 priv fn Vm.names_of(mut vm: Vm, c: Jc, i: u64) -> u32 {
     let o = c.object(i)
-    if o == NONE || c.guess(i) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 { return NONE }
-    let k = vm.key_list(o)
+    if c.guess(i) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 { return NONE }
+    let k = NONE
+    if o != NONE { k = vm.key_list(o) } else if c.fact(CA_SHAPE, c.identity(i)) is .Some(f) {
+        // one that was made just now: others of its shape were asked before
+        let at = f.v.to_u64() % KEY_LISTS
+        if f.v > DICT_SHAPE && vm.key_lists.lists.len() > 0 && vm.key_lists.lists[at].shape == f.v { k = at.to_u32() }
+    }
     if k == NONE { return NONE }
-    if vm.key_lists.lists[k.to_u64()].names.len() > NAMES_MOST { NONE } else { k }
+    let li = k.to_u64()
+    // (names of indexes are no constants)
+    if vm.key_lists.lists[li].names.len() > NAMES_MOST || (vm.key_lists.lists[li].names.len() > 0 && vm.key_lists.lists[li].names[0] is .Num(_)) { NONE } else { k }
 }
 
 /// Leaves unless the object in slot `i`, at address `d`, is an ordinary one of `shape`.
@@ -740,7 +885,7 @@ priv fn Vm.need_plain(mut vm: Vm, mut c: Jc, i: u64, d: u8, shape: u32) {
     c.a.jcc(CC_NE, out)
 }
 
-/// Object.keys and Object.values. NONE, with nothing done but checks, if they are to be called.
+/// Object.keys and Object.values, and Object.getOwnPropertyNames and Reflect.ownKeys where they give the same as Object.keys. NONE, with nothing done but checks, if they are to be called.
 pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let x = base + 2
     let k = vm.names_of(c, x)
@@ -751,7 +896,7 @@ pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let names = vm.key_lists.lists[k.to_u64()].names.clone()
     let places = vm.key_lists.lists[k.to_u64()].places.clone()
     let n = names.len()
-    if values && !plain { return NONE }
+    if (values && !plain) || ((id == N_OBJECT + 26 || id == N_REFLECT + 9) && !vm.key_lists.lists[k.to_u64()].all) { return NONE }
     c.settle()
     if !c.need_native(base, id) || !c.need(x, TY_OBJ) { return NONE }
     let l = c.l
@@ -759,14 +904,14 @@ pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     vm.need_plain(mut c, x, s, shape)
     let room = c.make_array(p, n, n)
     let like: Vec<Value> = []
-    let o = c.object(x).to_u64()
+    let o = c.object(x)
     if values {
         let s = c.object_at(x)
         c.a.load64(RAX, mem(s, l.o_elems.to_i32()))
         for j in 0..n {
             c.a.fload(0, value_place(l, s, RAX, places[j]))
             c.a.fstore(mem(RBP, (j * 8).to_i32()), 0)
-            like.push(vm.prop_value(o, places[j].to_u64()))
+            like.push(if o == NONE { Value.Empty } else { vm.prop_value(o.to_u64(), places[j].to_u64()) })
         }
     } else {
         for j in 0..n { c.store_name(j * 8, names[j]); like.push(names[j]) }
@@ -780,95 +925,209 @@ pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.pc + 1
 }
 
+/// Most entries of an object that are made one by one.
+priv const ENTRIES_MOST: u64 = 8
+
+/// Object.entries: an array of arrays of two. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_entries(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let x = base + 2
+    let k = if c.extra > 0 { NONE } else { vm.names_of(c, x) }
+    let p = vm.intr[I_ARRAY_PROTO]
+    if k == NONE || p == NONE || !vm.key_lists.lists[k.to_u64()].plain || vm.key_lists.lists[k.to_u64()].names.len() > ENTRIES_MOST { return NONE }
+    let shape = vm.key_lists.lists[k.to_u64()].shape
+    let names = vm.key_lists.lists[k.to_u64()].names.clone()
+    let places = vm.key_lists.lists[k.to_u64()].places.clone()
+    let n = names.len()
+    c.settle()
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) { return NONE }
+    let l = c.l
+    let s = c.object_at(x)
+    vm.need_plain(mut c, x, s, shape)
+    let _ = c.make_array(p, n, n)
+    for j in 0..n { c.cell_const(mem(RBP, (j * 8).to_i32()), .Undef) }
+    c.push_reg(TY_OBJ, RSI)
+    let made = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: made, v: 0, r1: RBX, r2: NO_REG })
+    // where there is no memory for one of the others, the interpreter begins with nothing
+    c.extra = 1
+    for j in 0..n {
+        let _ = c.make_array(p, 2, 2)
+        c.store_name(0, names[j])
+        let s = c.object_at(x)
+        c.a.load64(RAX, mem(s, l.o_elems.to_i32()))
+        c.a.fload(0, value_place(l, s, RAX, places[j]))
+        c.a.fstore(mem(RBP, 8), 0)
+        let d = c.object_at(c.top())
+        c.a.load64(RCX, mem(d, l.o_elems.to_i32()))
+        c.pack_reg(RSI, TY_OBJ)
+        c.a.store64(mem(RCX, (j * 8).to_i32()), RAX)
+        c.pins = 0
+    }
+    c.extra = 0
+    c.add_fact(Fact { kind: CA_ARRAY, slot: made, v: 0, r1: NO_REG, r2: NO_REG })
+    c.drop_under(3)
+    c.pc + 1
+}
+
+/// The arguments from number `from` on of the `arguments` in slot `x`, as an array: `Array.from(arguments)`, and `slice.call(arguments, from)`, for which `through` is the
+/// function that `call` calls. It takes the place of the top `pops` values. Each number of arguments is a shape. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_args_list(mut vm: Vm, mut c: Jc, base: u64, id: u32, x: u64, from: u64, through: u32, pops: u64) -> u32 needs { Units } {
+    let p = vm.intr[I_ARRAY_PROTO]
+    let o = c.object(x)
+    if p == NONE || c.guess(x) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 { return NONE }
+    let (n, shape) = (NONE, NONE)
+    if o != NONE {
+        n = if through == NONE { vm.args_in_line(o) } else { vm.args_count(o) }
+        shape = vm.shape_of(o)
+    } else if c.args_made[0] != NONE && c.identity(x) == c.args_made[0] && (through != NONE || vm.raw_kinds().kinds & RAW_ARRAY != 0) {
+        // it was just made here, of as many as there are now
+        n = c.args_made[1]
+        shape = c.args_made[2]
+    }
+    if n == NONE || n > LIST_MOST || shape <= DICT_SHAPE { return NONE }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) || (through != NONE && !c.need_native(base + 1, through)) || !c.need(x, TY_OBJ) { return NONE }
+    let l = c.l
+    if through == NONE {
+        // Array itself, and iterators as they were
+        c.need_epoch()
+        if c.slots[base + 1].at != AT_CONST {
+            let r = c.reg(base + 1)
+            let out = c.side(JR_SHAPE)
+            c.a.cmp32_i(r, vm.intr[I_ARRAY].cast_signed())
+            c.a.jcc(CC_NE, out)
+        }
+    }
+    let d = c.object_at(x)
+    c.need_shape(x, d, shape)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_arguments.to_u8())
+    c.a.jcc(CC_NE, out)
+    // the values that the shape does not tell: the length, and the iterator behind it
+    let beside = c.take()
+    c.a.load64(beside, mem(d, l.o_elems.to_i32()))
+    for k in 0..if through == NONE { 2u32 } else { 1u32 } {
+        let want = if k == 0 { Value.Num(n.to_f64()) } else { Value.Obj(vm.intr[I_ARRAY_VALUES]) }
+        c.a.imm(RAX, Cell.of(want).bits.cast_signed())
+        c.a.cmp_m(RAX, value_place(l, d, beside, n + k))
+        c.a.jcc(CC_NE, out)
+    }
+    let count = if from < n.to_u64() { n.to_u64() - from } else { 0 }
+    let room = c.make_array(p, count, count)
+    let s = c.object_at(x)
+    if n.to_u64() > NEAR { c.a.load64(RAX, mem(s, l.o_elems.to_i32())) }
+    let like: Vec<Value> = []
+    for j in 0..count {
+        c.a.fload(0, value_place(l, s, RAX, (from + j).to_u32()))
+        c.a.fstore(mem(RBP, (j * 8).to_i32()), 0)
+        like.push(if o != NONE { vm.prop_value(o.to_u64(), from + j) } else { vm.stack[vm.frames[vm.frames.len() - 1].base.to_u64() + from + j] })
+    }
+    c.pops(pops)
+    let made = c.push_new_array()
+    c.know_list(made, move like, room)
+    c.pc + 1
+}
+
 /// Writes a name to the memory just taken. Uses rax.
 priv fn Jc.store_name(mut c: Jc, at: u64, name: Value) { c.cell_const(mem(RBP, at.to_i32()), name) }
 
 /// Where the table of lists for `for…in` is (`Vm.quick_lists`).
 pub const WORDS_QUICK: i32 = 467
 
-/// rcx = where the table has the list for the shape in rax, which stays.
-priv fn Jc.quick_list(mut c: Jc) {
-    c.a.mov32(RCX, RAX)
-    c.a.and32_i(RCX, (QUICK_LISTS - 1).to_i32())
-    c.a.shl_i(RCX, 4)
-    c.a.add_m(RCX, mem(R15, WORDS_QUICK * 8))
-}
-
-/// The object that `for…in` keeps, for an ordinary object of any shape whose list of names exists (see key_lists.blood).
+/// What `for…in` keeps on the stack, for an ordinary object of any shape whose list of names exists (see key_lists.blood): [object] -> [object names place].
 pub fn Vm.jit_for_in_start(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
     if c.guess(i) == TY_UNKNOWN { return c.unknown() }
-    if c.guess(i) != TY_OBJ || c.noted(JR_TYPE) >= 3 || c.alloc == 0 || c.l.packed == 0 || vm.jit.words[WORDS_QUICK.to_u64()] == 0 { return c.step() }
-    c.settle()
-    if !c.need(i, TY_OBJ) { return c.step() }
+    if c.guess(i) != TY_OBJ || c.noted(JR_TYPE) >= 3 || vm.jit.words[WORDS_QUICK.to_u64()] == 0 || !c.need(i, TY_OBJ) { return c.step() }
     let l = c.l
     let d = c.object_at(i)
+    let names = c.take()
     let slow = c.other_way()
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     c.a.jcc(CC_NE, slow)
     c.a.load32(RAX, mem(d, l.o_shape.to_i32()))
-    c.quick_list()
+    c.a.mov32(RCX, RAX)
+    c.a.and32_i(RCX, (QUICK_LISTS - 1).to_i32())
+    c.a.shl_i(RCX, 4)
+    c.a.add_m(RCX, mem(R15, WORDS_QUICK * 8))
     c.a.load32(RDX, mem(R15, l.v_epoch))
     c.a.shl_i(RDX, 32)
     c.a.or64(RAX, RDX)
     c.a.cmp_m(RAX, mem(RCX, 0))
     c.a.jcc(CC_NE, slow)
-    c.allocate(0)
-    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_for_in.to_i32())
-    c.set_proto(NONE, 0)
-    // (its three elements are in the object itself, see `Vm.elems_out`)
-    c.a.lea(RBP, mem(RBX, l.o_vals.to_i32()))
-    c.give_room(l.o_elems, 3, 0, 8)
-    c.stamp(NO_SHAPE, CLASS_OBJECT)
-    c.store_cell(mem(RBP, 0), i)
-    // (as before: nothing runs in between)
-    c.a.load32(RAX, mem(RBP, 0))
-    c.a.times(RAX, RAX, l.obj_size.to_i32())
-    c.a.load32(RAX, mem_x(R13, RAX, 0, l.o_shape.to_i32()))
-    c.quick_list()
-    c.a.load32(RAX, mem(RCX, 8))
-    c.a.or64_m(RAX, mem(R15, WORDS_CELL_OBJ * 8))
-    c.a.store64(mem(RBP, 8), RAX)
-    c.a.store64_i(mem(RBP, 16), 1)
-    c.pop()
-    c.push_reg(TY_OBJ, RSI)
-    let made = c.name_made_here(c.top())
-    c.add_fact(Fact { kind: CA_ADDR, slot: made, v: 0, r1: RBX, r2: NO_REG })
+    c.a.load32(names, mem(RCX, 8))
+    c.push_reg(TY_OBJ, names)
+    c.push_k(.Num(1.0))
     c.pc + 1
 }
 
-/// The next name of `for…in`: [iterator] -> [iterator name], or without the iterator at `to`.
+/// The next name of `for…in`: [object names place] -> [object names place name], or without all of them at `to`.
 pub fn Jc.jit_for_in_next(mut c: Jc, to: u32) -> u32 {
     let l = c.l
-    let i = c.top()
-    if c.noted(JR_SHAPE) >= 3 || !c.need(i, TY_OBJ) { return c.step() }
-    let d = c.object_at(i)
+    let at = c.top()
+    let (o, li) = (at - 2, at - 1)
+    if c.noted(JR_SHAPE) >= 3 || c.digits == 0 || c.get_index == 0 || !c.need(o, TY_OBJ) || !c.need(li, TY_OBJ) || !c.need_int(at) { return c.step() }
+    let names = c.object_at(li)
+    let d = c.object_at(o)
+    let (w, r) = (c.reg(o), c.reg(at))
     let n = c.take()
-    let p = c.take()
     let q = c.take()
-    c.a.load64(p, mem(d, l.o_elems.to_i32()))
-    c.a.load64(n, mem(p, 16))
-    c.a.load32(q, mem(p, 8))
-    c.a.times(q, q, l.obj_size.to_i32())
-    c.a.add(q, R13)
-    c.a.cmp_m(n, mem(q, l.o_elems.to_i32() + 8))
+    c.a.cmp_m(r, mem(names, l.o_elems.to_i32() + 8))
     let end = c.a.label()
-    c.way(end, to, 1)
+    c.way(end, to, 3)
     c.a.jcc(CC_AE, end)
-    c.a.load64(q, mem(q, l.o_elems.to_i32()))
+    c.a.load64(q, mem(names, l.o_elems.to_i32()))
     // as long as the object has the same shape, all names are good
     let slow = c.other_way()
-    c.a.load32(RAX, mem(p, 0))
-    c.a.times(RAX, RAX, l.obj_size.to_i32())
-    c.a.load32(RAX, mem_x(R13, RAX, 0, l.o_shape.to_i32()))
+    c.a.load32(RAX, mem(d, l.o_shape.to_i32()))
     c.a.cmp_m(RAX, mem(q, 0))
     let good = c.a.label()
     c.a.jcc(CC_E, good)
-    // else, as for each dictionary, it is good if the object itself has it (with an index as the name, a number, the interpreter looks)
-    let name = mem_x(q, n, 3, 0)
+    // (with names of prototypes it is also the epoch that has to be the same)
+    c.a.load32(RCX, mem(R15, l.v_epoch))
+    c.a.shl_i(RCX, 32)
+    c.a.or64(RAX, RCX)
+    c.a.cmp_m(RAX, mem(q, 0))
+    c.a.jcc(CC_E, good)
+    // else, as for each dictionary, it is good if the object itself has it
+    let name = mem_x(q, r, 3, 0)
+    let named = c.a.label()
+    let done = c.a.label()
     is_cell(mut c.a, name, l.text)
+    c.a.jcc(CC_E, named)
+    // an index: of the elements of an array
+    c.a.fload(0, name)
+    c.a.to_int(RAX, 0)
+    let (typed, there) = (c.a.label(), c.a.label())
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
+    c.a.jcc(CC_NE, typed)
+    c.a.cmp_m(RAX, mem(d, l.o_elems.to_i32() + 8))
+    c.a.jcc(CC_AE, slow)
+    c.a.load64(RCX, mem(d, l.o_elems.to_i32()))
+    is_cell(mut c.a, mem_x(RCX, RAX, 3, 0), l.empty)
+    c.a.jcc(CC_E, slow)
+    c.a.jmp(there)
+    // (a typed array has all below its length, which the shared code finds out)
+    c.a.bind(typed)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_typed.to_u8())
     c.a.jcc(CC_NE, slow)
-    c.a.load32(RAX, mem(p, 0))
+    c.a.mov32(RCX, RAX)
+    c.a.mov32(RAX, w)
+    c.a.call_to(c.get_index)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(RAX, RDX)
+    c.a.jcc(CC_E, slow)
+    c.a.fload(0, name)
+    c.a.to_int(RAX, 0)
+    c.a.bind(there)
+    c.a.call_to(c.digits)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov32(n, RAX)
+    c.a.jmp(done)
+    c.a.bind(named)
+    c.a.mov32(RAX, w)
     c.a.load32(RCX, name)
     c.a.call_to(c.own_name)
     c.a.test(RAX, RAX)
@@ -877,8 +1136,9 @@ pub fn Jc.jit_for_in_next(mut c: Jc, to: u32) -> u32 {
     c.a.cmp(RAX, RDX)
     c.a.jcc(CC_E, slow)
     c.a.bind(good)
-    c.a.add64_mi(mem(p, 16), 1)
-    c.a.load32(n, mem_x(q, n, 3, 0))
+    c.a.load32(n, name)
+    c.a.bind(done)
+    c.move_on(at, r, 0.0)
     c.push_reg(TY_STR, n)
     c.pc + 1
 }
@@ -891,15 +1151,17 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
     let fp = vm.closure_proto_for(p).obj_id()
     // (nobody counts those that machine code makes)
     vm.protos[pi].closures = 2
-    if c.alloc == 0 || fp == NONE || vm.protos[pi].is_generator { return c.step() }
-    // functions that can be constructors have another object with them, their `prototype`
-    let twice = kind == FK_NORMAL && !vm.protos[pi].is_async
+    if c.alloc == 0 || fp == NONE { return c.step() }
+    // functions that can be constructors have another object with them, their `prototype`, once somebody asks for it, and generator functions that of their generators
+    let gen = vm.protos[pi].is_generator
+    let makes = gen || (kind == FK_NORMAL && !vm.protos[pi].is_async)
+    let twice = gen || (makes && vm.protos[pi].asked >= 2)
     let (name, length) = (vm.protos[pi].name, vm.protos[pi].length)
     let root = vm.root_shape(.Obj(fp), 0)
     let s1 = vm.next_shape(root, .Atom(A_LENGTH), F_CONFIGURABLE)
     let shape = vm.next_shape(s1, .Atom(A_NAME), F_CONFIGURABLE)
-    if twice { shape = vm.next_shape(shape, .Atom(A_PROTOTYPE), F_WRITABLE) }
-    let op = vm.intr[I_OBJECT_PROTO]
+    if makes { shape = vm.next_shape(shape, .Atom(A_PROTOTYPE), if twice { F_WRITABLE } else { F_UNMADE }) }
+    let op = vm.intr[if !gen { I_OBJECT_PROTO } else if vm.protos[pi].is_async { I_ASYNC_GENERATOR_PROTO } else { I_GENERATOR_PROTO }]
     if shape <= DICT_SHAPE || c.l.packed == 0 || op == NONE { return c.step() }
     // an arrow function has `this` of the function around it, which has no frame when it is a part of another one
     let inner = kind == FK_ARROW && c.at.base != 0
@@ -912,13 +1174,13 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
     let v = l.o_vals.to_i32()
     if twice {
         let own = vm.root_shape(.Obj(op), 0)
-        own = vm.next_shape(own, .Atom(A_CONSTRUCTOR), F_HIDDEN)
+        if !gen { own = vm.next_shape(own, .Atom(A_CONSTRUCTOR), F_HIDDEN) }
         if own <= DICT_SHAPE { return c.step() }
         // this one first: if there is no room for the other, nobody knows of it
         c.allocate(0)
         c.a.store64_i(made(l.o_kind), l.k_ordinary.to_i32())
-        c.set_proto(op, 1)
-        c.cell_const(mem(RBX, v), .Undef)
+        c.set_proto(op, if gen { 0 } else { 1 })
+        if !gen { c.cell_const(mem(RBX, v), .Undef) }
         c.stamp(own, CLASS_OBJECT)
         c.a.store64(mem(R15, WORDS_SPARE * 8), RSI)
     }
@@ -994,18 +1256,20 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
         c.a.store32_i(made(l.closure_nt), -1)
         c.a.store32_i(made(l.closure_home), -1)
     }
-    c.set_proto(fp, if twice { 3 } else { 2 })
+    c.set_proto(fp, if makes { 3 } else { 2 })
     c.cell_const(mem(RBX, v), .Num(length.to_f64()))
     c.cell_const(mem(RBX, v + 8), .Str(name))
     if twice {
         c.a.load64(RCX, mem(R15, WORDS_SPARE * 8))
         c.pack_reg(RCX, TY_OBJ)
         c.a.store64(mem(RBX, v + 16), RAX)
-        // its `constructor`
-        c.a.times(RCX, RCX, l.obj_size.to_i32())
-        c.pack_reg(RSI, TY_OBJ)
-        c.a.store64(mem_x(R13, RCX, 0, v), RAX)
-    }
+        if !gen {
+            // its `constructor`
+            c.a.times(RCX, RCX, l.obj_size.to_i32())
+            c.pack_reg(RSI, TY_OBJ)
+            c.a.store64(mem_x(R13, RCX, 0, v), RAX)
+        }
+    } else if makes { c.cell_const(mem(RBX, v + 16), .Undef) }
     c.stamp(shape, CLASS_FUNCTION)
     c.push_made(shape, 0)
     c.know_scope()
@@ -1066,6 +1330,14 @@ pub fn Vm.jit_push_env(mut vm: Vm, mut c: Jc, size: u32) -> u32 {
 
 pub fn Vm.jit_pop_env(mut vm: Vm, mut c: Jc) -> u32 {
     if c.at.base == 0 { c.enter_tries(0) } else if c.has_tries() { return c.step() }
+    if c.at.base != 0 && c.at.scopes.len() == 1 {
+        // It is in the scope of its closure again, as it is on a path that made none. Where such paths meet, the word must not count on one of them only.
+        let _ = c.at.scopes.try_pop()
+        c.shift_scopes(-1)
+        c.at.scoped = false
+        c.renew_build()
+        return c.pc + 1
+    }
     let l = c.l
     c.load_env(RAX)
     c.a.times(RAX, RAX, l.obj_size.to_i32())
@@ -1249,17 +1521,7 @@ pub fn Jc.append_counted(mut c: Jc, i: u64, at: Counted, v: u64, slow: u32) {
     c.a.add_i(own, 1)
     c.a.store64(mem(d, elems + 8), own)
     c.a.store32(mem(d, l.array_len.to_i32()), own)
-    // others may be the same array
-    let j: u64 = 0
-    while j < c.facts.len() {
-        let f = c.facts[j]
-        if f.kind == CA_LIST || ((f.kind == CA_ELEMS || f.kind == CA_WHOLE) && f.slot != id) { c.drop_fact(j); continue }
-        if f.kind == CA_ELEMS {
-            if f.r1 != to { c.hold(to); c.let_go(f.r1); c.facts[j].r1 = to }
-            if f.r2 != own { c.hold(own); c.let_go(f.r2); c.facts[j].r2 = own }
-        }
-        j += 1
-    }
+    c.has_grown(id, to, own)
 }
 
 /// The next element of an array literal.
@@ -1432,6 +1694,107 @@ pub fn Vm.jit_push_all(mut vm: Vm, mut c: Jc, base: u64, i: u64, fresh: bool, la
     last + 1
 }
 
+/// `Object.create(p)`, where `p` is null or an ordinary object that is known to be the same each time; others are for `Jc.create_from`. NONE, with nothing done but checks, if it
+/// is to be called. (That it was this one the last time says too little: protobufjs makes an object for each enumeration, another that inherits from it, and then fills the first.
+/// Code that relied on it was outdated by that, and with it all other code.)
+pub fn Vm.jit_create(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 2
+    let o = c.object(i)
+    let bare = c.guess(i) == TY_NULL
+    if c.alloc == 0 || !(bare || c.guess(i) == TY_OBJ) { return NONE }
+    let same = c.slots[i].at == AT_CONST || (c.fact(CA_SAME, c.identity(i)) is .Some(f) && f.v == o)
+    if !bare && (!same || !(vm.objs[o.to_u64()].kind is .Ordinary)) { return c.create_from(base, id) }
+    let shape = vm.root_shape(if bare { .Null } else { .Obj(o) }, 0)
+    if shape <= DICT_SHAPE || !c.need_native(base, id) || !c.need(i, if bare { TY_NULL } else { TY_OBJ }) { return NONE }
+    if !bare {
+        // (only on which object it is: that may be given whatever nobody asked it for)
+        vm.watch_names(o, group_bit(vm.realm))
+        c.need_this(i, o)
+    }
+    c.pins = 0
+    c.make_this(shape, if bare { NONE } else { o }, 0)
+    c.pops(3)
+    c.push_made(shape, room_of(0))
+    c.know_root(shape, if bare { NONE } else { o })
+    c.pc + 1
+}
+
+/// The same for any object, another one each time: it gets the shape that the last ones with this prototype had, if that is known. NONE, with nothing done but checks, if it is to be called.
+priv fn Jc.create_from(mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 2
+    if c.make_like == 0 { return NONE }
+    c.settle()
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    for r in [RSI, RBX, RBP, RDI] { if c.rc[r.to_u64()] > 0 { c.evict(r) } }
+    c.pins = 0
+    c.moves += 1
+    let slow = c.other_way()
+    c.object_number(i, RAX)
+    c.want(0)
+    c.a.call_to(c.make_like)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    // (written by the shared code, as in `allocate`)
+    for r in [RSI, RBX, RBP, RDI] { c.a.whole(r) }
+    for r in [RSI, RBX, RBP] { c.pin(r) }
+    // (somebody inherits from it from here on)
+    let of = c.identity(i)
+    for x in 0..c.facts.len() { if c.facts[x].kind == CA_OPEN && c.facts[x].slot == of { c.drop_fact(x); break } }
+    c.pops(3)
+    c.push_reg(TY_OBJ, RSI)
+    let t = c.top()
+    let name = c.name_it(t)
+    c.add_fact(Fact { kind: CA_ADDR, slot: name, v: 0, r1: RBX, r2: NO_REG })
+    c.pc + 1
+}
+
+/// Array.prototype.reverse of an array that is not long. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_reverse(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 1
+    let o = c.object(i)
+    let made = o == NONE && c.fact(CA_ARRAY, c.identity(i)) is .Some(_)
+    if c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.is_simple_array(o))) { return NONE }
+    let p = if made { vm.intr[I_ARRAY_PROTO] } else { vm.proto_at(o.to_u64()).obj_id() }
+    if p == NONE || !vm.chain_index_free(.Obj(p)) { return NONE }
+    c.settle()
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    let l = c.l
+    let elems = l.o_elems.to_i32()
+    c.need_epoch()
+    let d = c.object_at(i)
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    let slow = c.other_way()
+    vm.jit_need_growing(mut c, d, p, slow)
+    // (a hole changes places like a value, as nothing shows through it)
+    c.a.load64(RAX, mem(d, elems + 8))
+    c.a.cmp32_m(RAX, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp_i(RAX, SHIFT_MOST)
+    c.a.jcc(CC_A, slow)
+    let (more, done) = (c.a.label(), c.a.label())
+    let (v, w) = (c.take_x(), c.take_x())
+    // (without elements there may be no memory for any)
+    c.a.cmp_i(RAX, 2)
+    c.a.jcc(CC_B, done)
+    c.a.load64(RCX, mem(d, elems))
+    c.a.shl_i(RAX, 3)
+    c.a.add(RAX, RCX)
+    c.a.bind(more)
+    c.a.sub_i(RAX, 8)
+    c.a.cmp(RAX, RCX)
+    c.a.jcc(CC_BE, done)
+    c.a.fload(v, mem(RCX, 0))
+    c.a.fload(w, mem(RAX, 0))
+    c.a.fstore(mem(RAX, 0), v)
+    c.a.fstore(mem(RCX, 0), w)
+    c.a.add_i(RCX, 8)
+    c.a.jmp(more)
+    c.a.bind(done)
+    c.drop_lengths()
+    c.drop_under(1)
+    c.pc + 1
+}
+
 /// Array.prototype.pop. NONE, with nothing done but checks, if it is to be called.
 pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let o = c.object(base + 1)
@@ -1457,8 +1820,12 @@ pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.load64(n, mem(d, elems + 8))
     c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
     c.a.jcc(CC_NE, slow)
+    // (undefined if there is nothing)
+    c.a.imm(RAX, Cell.of(.Undef).bits.cast_signed())
+    c.a.from_bits(v, RAX)
     c.a.sub_i(n, 1)
-    c.a.jcc(CC_B, slow)
+    let nothing = c.a.label()
+    c.a.jcc(CC_B, nothing)
     c.a.mov(RCX, n)
     c.a.shl_i(RCX, 3)
     c.a.add_m(RCX, mem(d, elems))
@@ -1467,6 +1834,7 @@ pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.fload(v, mem(RCX, 0))
     c.a.store64(mem(d, elems + 8), n)
     c.a.store32(mem(d, l.array_len.to_i32()), n)
+    c.a.bind(nothing)
     c.drop_lengths()
     c.pops(2)
     c.push_pack(v, sample)
@@ -1474,7 +1842,7 @@ pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
 }
 
 /// Longest array whose elements are moved here.
-const SHIFT_MOST: i32 = 100
+pub const SHIFT_MOST: i32 = 100
 
 /// Array.prototype.shift. NONE, with nothing done but checks, if it is to be called.
 pub fn Vm.jit_take_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
@@ -1497,8 +1865,12 @@ pub fn Vm.jit_take_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.load64(n, mem(d, elems + 8))
     c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
     c.a.jcc(CC_NE, slow)
+    // (undefined if there is nothing)
+    c.a.imm(RAX, Cell.of(.Undef).bits.cast_signed())
+    c.a.from_bits(v, RAX)
     c.a.sub_i(n, 1)
-    c.a.jcc(CC_B, slow)
+    let done = c.a.label()
+    c.a.jcc(CC_B, done)
     c.a.cmp_i(n, SHIFT_MOST)
     c.a.jcc(CC_A, slow)
     c.a.load64(RCX, mem(d, elems))
@@ -1509,7 +1881,6 @@ pub fn Vm.jit_take_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.store32(mem(d, l.array_len.to_i32()), n)
     // the others move down
     let more = c.a.label()
-    let done = c.a.label()
     c.a.mov(RAX, n)
     c.a.shl_i(RAX, 3)
     c.a.jcc(CC_E, done)
@@ -1597,8 +1968,116 @@ pub fn Vm.jit_new_spread(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     if made is .None && o == NONE { return c.unknown() }
     if c.guess(i) != TY_OBJ || (made is .None && (!vm.is_array(o) || !vm.all_dense(o))) { return c.step() }
     let like = if made is .Some(f) { c.lists[list_of(f.v)].like.clone() } else { vm.elems_copy(o.to_u64()) }
+    if made is .None && c.under == 0 && c.extra == 0 && (like.len() > 8 || c.noted(JR_TYPE) >= 3) { return vm.jit_new_any(mut c) }
     if like.len() > 8 || c.noted(JR_TYPE) >= 3 { return c.step() }
     vm.jit_new_with(mut c, 1, .Some(move like))
+}
+
+/// The same for classes and numbers of arguments that come and go, as the constructor of a mixin has them: asks what they are each time, and copies the elements one by one.
+priv fn Vm.jit_new_any(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+    let base = c.slots.len() - 3
+    let list = base + 2
+    let whose = if c.op is .SuperCallSpread { base + 1 } else { base }
+    let (f, t) = (c.object(base), c.object(whose))
+    if c.at.base != 0 || c.noted(JR_TYPE) >= 5 || c.alloc == 0 || c.l.packed == 0 || c.make_from == 0 || f == NONE || t == NONE { return c.step() }
+    if !(vm.objs[f.to_u64()].kind is .Closure { .. }) || !c.need(base, TY_OBJ) || !c.need(whose, TY_OBJ) || !c.need(list, TY_OBJ) { return if c.failed { NONE } else { c.step() } }
+    let l = c.l
+    let bytes = room_beside(vm.jit_fields_of(f, t))
+    // the shared code needs the registers
+    c.flush(c.pc)
+    c.pins = 0
+    let d = c.object_at(list)
+    let n = c.take()
+    let slow = c.other_way()
+    c.fills()
+    c.list_for_call(d, n, slow)
+    c.object_number(whose, RCX)
+    c.a.store64(mem(R15, WORDS_TARGET * 8), RCX)
+    c.object_number(base, RAX)
+    c.want(bytes)
+    c.a.call_to(c.make_from)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    if bytes > 0 {
+        // (a derived class has no object yet)
+        let none = c.a.label()
+        c.a.cmp32_i(RAX, 1)
+        c.a.jcc(CC_E, none)
+        c.give_beside(bytes)
+        c.a.bind(none)
+    }
+    c.flush(c.pc)
+    c.drop_facts()
+    c.pins = 0
+    c.spread_at_home(list, list)
+    c.pops(3)
+    c.op = if whose == base { .New(MANY_ARGS) } else { .SuperCall(MANY_ARGS) }
+    c.call_many(base, c.construct)
+}
+
+/// Reflect.construct: what `super(...list)` does, with the function and new.target from the operands. They are pushed once more, and the call moves down when nothing begins the instruction again.
+pub fn Vm.jit_reflect_construct(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 needs { Units } {
+    let (f, list, t) = (base + 2, base + 3, if argc == 3 { base + 4 } else { base + 2 })
+    if c.extra > 0 || c.noted(JR_TYPE) >= 3 { return NONE }
+    for i in [f, list, t] { if c.guess(i) == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() } }
+    let o = c.object(list)
+    let made = c.fact(CA_LIST, c.identity(list)) is .Some(_)
+    if !made && o == NONE && c.guess(list) == TY_OBJ && c.noted(JR_COLD) < 2 { return c.unknown() }
+    if c.guess(list) != TY_OBJ || (!made && (o == NONE || !vm.is_array(o) || !vm.all_dense(o) || vm.objs[o.to_u64()].elems.len() > 8)) { return NONE }
+    let (g, u) = (c.object(f), c.object(t))
+    if g == NONE || u == NONE || c.guess(f) != TY_OBJ || c.guess(t) != TY_OBJ || !vm.is_constructor(.Obj(g)) || !(vm.objs[g.to_u64()].kind is .Closure { .. }) || !vm.is_constructor(.Obj(u)) || !(vm.objs[u.to_u64()].kind is .Closure { .. }) { return NONE }
+    if !c.need_native(base, N_REFLECT_CONSTRUCT) { return NONE }
+    if t != f && c.slots[t].at != AT_CONST {
+        // whether new.target is a constructor: only the table of functions says so for all, and of those that nobody called yet only if they were met here
+        vm.jit_makes(.Obj(u))
+        if !c.need(t, TY_OBJ) { return NONE }
+        let l = c.l
+        let d = c.object_at(t)
+        let out = c.other_way()
+        c.fills()
+        c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.a.load32(RCX, mem(d, l.closure_proto.to_i32()))
+        c.a.shl_i(RCX, 3)
+        c.a.cmp_m(RCX, mem(R15, l.v_table + 8))
+        c.a.jcc(CC_AE, out)
+        c.a.shl_i(RCX, 3)
+        c.a.add_m(RCX, mem(R15, l.v_table))
+        c.a.load32(RAX, mem(RCX, (JT_REALM * 8 + 4).to_i32()))
+        c.a.and32_i(RAX, (JF_MAKES | JF_DERIVED).to_i32())
+        c.a.jcc(CC_E, out)
+        c.pins = 0
+    }
+    c.push_copy_of(f)
+    c.push_copy_of(t)
+    c.push_copy_of(list)
+    c.extra = 3
+    c.under = argc + 2
+    c.op = .SuperCallSpread
+    let r = vm.jit_new_spread(mut c)
+    c.extra = 0
+    c.under = 0
+    r
+}
+
+/// Notes in the table of functions whether function `v` is a constructor.
+pub fn Vm.jit_makes(mut vm: Vm, v: Value) {
+    if !vm.is_constructor(v) { return }
+    let Kind.Closure { proto, .. } = vm.objs[v.obj_id().to_u64()].kind else { return }
+    let t = proto.to_u64() * JT_WORDS + JT_REALM
+    if t < vm.jit.table.len() { vm.jit.table[t] |= (if vm.protos[proto.to_u64()].derived { JF_DERIVED } else { JF_MAKES }) << 32 }
+}
+
+/// The call of the instruction becomes the one of what was pushed on top of its `under` operands, which go: the function, new.target and the list.
+priv fn Jc.move_call(mut c: Jc) {
+    let n = c.under
+    if n == 0 { return }
+    let base = c.slots.len() - n - 3
+    c.uproot(3)
+    for _ in 0..n { c.release(base); let _ = try c.slots.remove(base) }
+    c.seen = Seen {}
+    c.moves += 1
+    c.under = 0
 }
 
 /// The two of them: `held` slots are above the function and `this`, and if there is a `list` it is the only one.
@@ -1616,11 +2095,17 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
         if vm.objs[f.to_u64()].kind is .Native { id, .. } {
             if id == N_ARRAY && held <= 1 { return vm.jit_construct_array(mut c, base, held, f) }
             if id == N_PROXY && held == 2 && c.extra == 0 { let to = vm.jit_new_proxy(mut c, base, f); if to != NONE { return to } }
-            if (id == N_MAP || id == N_MAP + 20) && held == 0 { return vm.jit_new_coll(mut c, base, f, id == N_MAP + 20) }
+            if makes_coll(id) && held == 0 { return vm.jit_new_coll(mut c, base, f, id, false) }
+            if (id == N_MAP || id == N_MAP + 20) && held == 1 { let to = vm.jit_new_filled(mut c, base, f, id == N_MAP + 20); if to != NONE || c.failed { return to } }
             if id == N_DATAVIEW && vm.builtin_id(.Obj(f)) == id && vm.jit_new_view(mut c, base, held, f, VIEW_DATA) is .Some(to) { return to }
             if id >= N_TYPED && id < N_TYPED + TA_KINDS.to_u32() { return vm.jit_new_typed(mut c, base, held, f, (id - N_TYPED).to_u8()) }
         }
     }
+    // a class derived from one of these
+    if supers && held == 0 { if vm.objs[f.to_u64()].kind is .Native { id, realm, .. } { if realm.to_u32() == vm.realm {
+        if makes_coll(id) { return vm.jit_new_coll(mut c, base, f, id, true) }
+        if id == N_ARRAY { return vm.jit_derived_array(mut c, base, f) }
+    } } }
     if vm.objs[f.to_u64()].kind is .Native { ctor, .. } && ctor && list is .None && base == whose && c.extra == 0 && f != vm.intr[I_PROMISE] { return c.call_out(held.to_u32(), c.native) }
     let Kind.Closure { proto, realm, .. } = vm.objs[f.to_u64()].kind else { return c.step() }
     let derived = vm.protos[proto.to_u64()].derived
@@ -1632,7 +2117,9 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
     if any && (c.at.base != 0 || c.noted(JR_TYPE) >= 3) { return c.step() }
     // an arrow function in a constructor may call `super` for it
     let borrowed = whose != base && c.at.base != 0 && !c.at.news
-    let fun = if borrowed || any { NONE } else { vm.jit_callee(mut c, f, true) }
+    // (new.target of what goes on here is a slot that stays: with Reflect.construct only the function's own can be)
+    let same = c.under == 0 || (f == t && met == 0 && !anew && !derived)
+    let fun = if any || !same || (borrowed && c.under == 0) { NONE } else { vm.jit_callee(mut c, f, true) }
     if fun == NONE && c.at.base != 0 { return c.step() }
     let q = NONE
     let fresh = NO_SHAPE
@@ -1676,13 +2163,15 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
             c.a.bind(none)
         }
         c.extra = 0
+        base -= c.under
+        c.move_call()
         if list is .Some(like) { c.spread_out(base + 2, like, supers) }
         c.flush(c.pc)
         c.drop_facts()
         c.pins = 0
         return c.call_out(n.to_u32(), c.construct)
     }
-    let _ = vm.jit.known.insert(proto)
+    vm.jit_note_known(c, proto)
     vm.watch(t)
     if met == 0 && !anew && (derived || vm.jit_pin(t, q)) {
         // the same class each time
@@ -1716,6 +2205,15 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
     }
     // (not earlier: a collection for the new object begins this again)
     c.extra = 0
+    let through = c.under > 0
+    if through {
+        base -= c.under
+        whose -= c.under
+        if !derived { c.hold(RSI); c.hold(RBX) }
+        c.move_call()
+        if !derived { c.let_go(RSI); c.let_go(RBX) }
+        if c.failed { return NONE }
+    }
     let i = base + 1
     if fun != NONE {
         // `spread_out` may use the registers that the new object is in
@@ -1736,7 +2234,7 @@ priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<
                 c.know_root(fresh, p)
             }
         }
-        return vm.jit_go_in(mut c, fun, f, n.to_u32(), true, if whose != base { c.at.target } else { base })
+        return vm.jit_go_in(mut c, fun, f, n.to_u32(), true, if whose != base && !through { c.at.target } else { base })
     }
     if !derived {
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.obj.to_i32())
@@ -1797,8 +2295,37 @@ priv fn Jc.spread_out(mut c: Jc, i: u64, like: Vec<Value>, supers: bool) {
     c.op = if supers { .SuperCall(like.len().to_u32()) } else { .New(like.len().to_u32()) }
 }
 
+/// The prototype for what `super()` makes in class `t`, new.target in slot `i`, which is that class from here on. NONE, with nothing done, if this is not to be relied on.
+priv fn Vm.jit_derived_proto(mut vm: Vm, mut c: Jc, i: u64) -> u32 {
+    let t = c.object(i)
+    if c.noted(JR_SHAPE) >= 3 || !(vm.objs[t.to_u64()].kind is .Closure { .. }) || !c.need(i, TY_OBJ) { return NONE }
+    let q = vm.find_prop(t, .Atom(A_PROTOTYPE))
+    if q == NONE || vm.prop_flags(t.to_u64(), q.to_u64()) & F_ACCESSOR != 0 { return NONE }
+    let p = vm.prop_value(t.to_u64(), q.to_u64()).obj_id()
+    vm.watch(t)
+    if p == NONE || !vm.jit_pin(t, q) { return NONE }
+    vm.jit_need_same(mut c, i, t)
+    p
+}
+
+/// `super()` in a class derived from Array.
+priv fn Vm.jit_derived_array(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> u32 {
+    if c.alloc == 0 || c.l.packed == 0 || f != vm.intr[I_ARRAY] || c.extra > 0 || !c.need(base, TY_OBJ) { return c.step() }
+    let p = vm.jit_derived_proto(mut c, base + 1)
+    if p == NONE { return c.step() }
+    vm.jit_need_same(mut c, base, f)
+    c.pins = 0
+    c.make_array(p, 0, 0)
+    c.pops(2)
+    // (no CA_ARRAY: that also says which prototype it has)
+    c.push_reg(TY_OBJ, RSI)
+    let id = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
+    c.pc + 1
+}
+
 /// `new Array()` and `new Array(n)`, where there is room for `n` elements from the start.
-priv fn Vm.jit_construct_array(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32) -> u32 {
+pub fn Vm.jit_construct_array(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32) -> u32 {
     if c.alloc == 0 || c.l.packed == 0 || f != vm.intr[I_ARRAY] || c.extra > 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_RANGE) >= 2 { return c.step() }
     let l = c.l
     let n = base + 2
@@ -1806,9 +2333,10 @@ priv fn Vm.jit_construct_array(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u
     if argc == 1 {
         if c.guess(n) == TY_UNKNOWN { return c.unknown() }
         if !is_num(c.guess(n)) || !c.need(base, TY_OBJ) || !c.need_int(n) { return c.step() }
-        let like = if c.slots[n].at == AT_CONST { c.slots[n].k } else { c.slots[n].hint }
-        bytes = 64
-        if like is .Num(x) { if x > 256.0 { return c.step() }; if x > 8.0 { bytes = room_for(x.to_u64() * 8) } }
+        let like = if c.slots[n].at == AT_CONST { c.slots[n].k } else { Value.Empty }
+        if like is .Num(x) { if x > 256.0 { return c.step() }; bytes = if x > 8.0 { room_for(x.to_u64() * 8) } else { 64 } }
+        else if c.list != 0 { return vm.jit_array_of(mut c, base, f) }
+        else { bytes = 64 }
     } else if !c.need(base, TY_OBJ) { return c.step() }
     vm.jit_need_same(mut c, base, f)
     if argc == 1 {
@@ -1827,6 +2355,33 @@ priv fn Vm.jit_construct_array(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u
     }
     c.pops(argc + 2)
     let _ = c.push_new_array()
+    c.pc + 1
+}
+
+/// `new Array(n)` with room for the `n` that it is given each time, up to BLOCK_CAPS.
+priv fn Vm.jit_array_of(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> u32 {
+    vm.jit_need_same(mut c, base, f)
+    let r = c.reg(base + 2)
+    let (d, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    c.a.cmp_i(r, BLOCK_CAPS.to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.mov(RAX, r)
+    // (as many as would fit into the object have no room to be filled one by one there)
+    let enough = c.a.label()
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, enough)
+    c.a.cmp_i(RAX, NEAR.to_i32())
+    c.a.jcc(CC_A, enough)
+    c.a.imm(RAX, (NEAR + 1).to_i64())
+    c.a.bind(enough)
+    c.a.imm(RCX, 0)
+    // (the shared code leaves all other registers)
+    c.a.call_to(c.list)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.store32(mem(RDX, c.l.array_len.to_i32()), r)
+    c.list_made(d, e, vm.intr[I_ARRAY_PROTO], 3)
     c.pc + 1
 }
 
@@ -1860,24 +2415,92 @@ priv fn Vm.jit_new_proxy(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> u32 {
     c.pc + 1
 }
 
-/// `new Map()` and `new Set()`, with one of the empty collections that `Vm.new_map_store` keeps ready.
-priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool) -> u32 {
-    let l = c.l
-    let p = vm.intr[if is_set { I_SET_PROTO } else { I_MAP_PROTO }]
-    if c.alloc == 0 || l.packed == 0 || p == NONE || c.extra > 0 || c.noted(JR_SHAPE) >= 3 || !c.need(base, TY_OBJ) { return c.step() }
-    // that of another realm has another prototype; it cannot be changed
-    let q = vm.find_prop(f, .Atom(A_PROTOTYPE))
-    if q == NONE || vm.prop_value(f.to_u64(), q.to_u64()).obj_id() != p { return c.step() }
+/// Whether native function `id` is Map, Set, WeakMap or WeakSet.
+priv fn makes_coll(id: u32) -> bool { id == N_MAP || id == N_MAP + 20 || id == N_MAP + 40 || id == N_MAP + 50 }
+
+/// `new Map()` and the like for the other three (`makes_coll`), or `super()` in a class `derived` from them, with one of the empty collections that `Vm.new_map_store` keeps ready.
+priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, id: u32, derived: bool) -> u32 {
+    let (is_set, weak) = (id == N_MAP + 20 || id == N_MAP + 50, id >= N_MAP + 40)
+    let p = vm.jit_coll_proto(c, f, if weak { if is_set { I_WEAKSET_PROTO } else { I_WEAKMAP_PROTO } } else if is_set { I_SET_PROTO } else { I_MAP_PROTO })
+    if p == NONE || !c.need(base, TY_OBJ) { return c.step() }
+    if derived { p = vm.jit_derived_proto(mut c, base + 1); if p == NONE { return c.step() } }
     let shape = vm.root_shape(.Obj(p), 0)
     if shape <= DICT_SHAPE { return c.step() }
     vm.jit_need_same(mut c, base, f)
+    c.make_coll(p, shape, is_set, weak, NO_REG)
+    c.pops(2)
+    c.push_new_coll()
+    c.pc + 1
+}
+
+/// The prototype of what `f`, a constructor of collections, makes, which is number `slot` of the realm's, if machine code can do that here, or NONE. That of another realm has another one; it cannot be changed.
+priv fn Vm.jit_coll_proto(vm: Vm, c: Jc, f: u32, slot: u64) -> u32 {
+    let p = vm.intr[slot]
+    if c.alloc == 0 || c.l.packed == 0 || p == NONE || c.extra > 0 || c.noted(JR_SHAPE) >= 3 { return NONE }
+    let q = vm.find_prop(f, .Atom(A_PROTOTYPE))
+    if q == NONE || vm.prop_value(f.to_u64(), q.to_u64()).obj_id() != p { return NONE }
+    p
+}
+
+/// `new Map(list)` and `new Set(list)` of an array, or of nothing. NONE, with nothing done but checks, if the constructor is to be called.
+priv fn Vm.jit_new_filled(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool) -> u32 needs { Units } {
+    let i = base + 2
+    let t = c.guess(i)
+    let nothing = t == TY_UNDEF || t == TY_NULL
+    let p = vm.jit_coll_proto(c, f, if is_set { I_SET_PROTO } else { I_MAP_PROTO })
+    if p == NONE || !(nothing || t == TY_OBJ) || c.noted(JR_TYPE) >= 3 { return NONE }
+    let o = c.object(i)
+    if !nothing {
+        let all = RAW_ARRAY | RAW_ADDERS
+        if vm.raw_kinds().kinds & all != all || (o != NONE && vm.raw_kind(.Obj(o)) != RAW_ARRAY) { return NONE }
+    }
+    let shape = vm.root_shape(.Obj(p), 0)
+    if shape <= DICT_SHAPE || !c.need(base, TY_OBJ) || !c.need(i, t) { return NONE }
+    vm.jit_need_same(mut c, base, f)
+    let list = if nothing { NO_REG } else { c.object_at(i) }
+    if !nothing { vm.jit_need_plain(mut c, i, list) }
+    c.make_coll(p, shape, is_set, false, list)
+    if !nothing {
+        let d = c.object_at(i)
+        // (what is half full then is garbage, which nobody has seen)
+        let slow = c.other_way()
+        c.a.mov(RDX, d)
+        c.a.mov32(RAX, RSI)
+        c.a.call_to(c.fills_coll[if is_set { 1 } else { 0 }])
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_E, slow)
+    }
+    c.pops(3)
+    c.push_new_coll()
+    c.pc + 1
+}
+
+/// Makes an empty map or set, a `weak` one if so, as `allocate` does; if it is for the elements of the array at address `list`, only where the next free place has memory for all of them. (To take
+/// one without would leave it unused for the next time, when the interpreter fills another: half of them would never get memory.)
+priv fn Jc.make_coll(mut c: Jc, p: u32, shape: u32, is_set: bool, weak: bool, list: u8) {
+    let l = c.l
     let slow = c.other_way()
     c.a.cmp64_mi(mem(R15, l.v_free_maps + 8), 0)
     c.a.jcc(CC_E, slow)
+    if list != NO_REG {
+        c.a.load64(RAX, mem(R15, l.v_free_maps + 8))
+        c.a.load64(RCX, mem(R15, l.v_free_maps))
+        c.a.load32(RAX, mem_x(RCX, RAX, 2, -4))
+        c.a.imul_i(RAX, RAX, l.store_size.to_i32())
+        c.a.add_m(RAX, mem(R15, l.v_maps))
+        c.a.load64(RCX, mem(list, l.o_elems.to_i32() + 8))
+        for at in [l.m_keys, l.m_vals] {
+            c.a.cmp_m(RCX, mem(RAX, at.to_i32() + 16))
+            c.a.jcc(CC_A, slow)
+        }
+        c.a.add(RCX, RCX)
+        c.a.cmp_m(RCX, mem(RAX, l.m_table.to_i32() + 8))
+        c.a.jcc(CC_A, slow)
+    }
     c.allocate(0)
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_map.to_i32())
     c.a.store8_i(mem(RBX, l.map_is_set.to_i32()), if is_set { 1 } else { 0 })
-    c.a.store8_i(mem(RBX, l.map_weak.to_i32()), 0)
+    c.a.store8_i(mem(RBX, l.map_weak.to_i32()), if weak { 1 } else { 0 })
     c.a.load64(RAX, mem(R15, l.v_free_maps + 8))
     c.a.sub_i(RAX, 1)
     c.a.store64(mem(R15, l.v_free_maps + 8), RAX)
@@ -1886,11 +2509,12 @@ priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool) 
     c.a.store32(mem(RBX, l.map_slot.to_i32()), RAX)
     c.set_proto(p, 0)
     c.stamp(shape, CLASS_OBJECT)
-    c.pops(2)
+}
+
+priv fn Jc.push_new_coll(mut c: Jc) {
     c.push_reg(TY_OBJ, RSI)
     let id = c.name_made_here(c.top())
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
-    c.pc + 1
 }
 
 /// Pushes the array just made; its name in the facts.
@@ -1900,6 +2524,20 @@ priv fn Jc.push_new_array(mut c: Jc) -> u32 {
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
     c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
     id
+}
+
+/// The shapes of `arguments` with 0, 1 and up to `most` of them. Empty if there are none for one.
+priv fn Vm.shapes_of_args(mut vm: Vm, strict: bool, most: u32) -> Vec<u32> {
+    let shapes: Vec<u32> = []
+    let begun = vm.root_shape(.Obj(vm.intr[I_OBJECT_PROTO]), 0)
+    for i in 0..most + 1 {
+        let made = begun
+        for k in [(PropKey.Atom(A_LENGTH), F_HIDDEN), (PropKey.Sym(SYM_ITERATOR), F_HIDDEN), (PropKey.Atom(A_CALLEE), if strict { F_ACCESSOR } else { F_HIDDEN })] { made = vm.next_shape(made, k.0, k.1) }
+        if made <= DICT_SHAPE { return [] }
+        shapes.push(made)
+        begun = vm.next_shape(begun, .Idx(i), F_DEFAULT)
+    }
+    shapes
 }
 
 /// `arguments` of a function that does not tie it to its parameters, as `Vm.make_arguments`.
@@ -1915,15 +2553,8 @@ pub fn Vm.jit_arguments(mut vm: Vm, mut c: Jc) -> u32 {
     if strict { thrower = vm.thrower_pair() }
     // up to `most` are taken here: each number of them makes another shape
     let most = std.num.max(argc, 5)
-    let shapes: Vec<u32> = []
-    let begun = vm.root_shape(.Obj(p), 0)
-    for i in 0..most + 1 {
-        let made = begun
-        for k in [(PropKey.Atom(A_LENGTH), F_HIDDEN), (PropKey.Sym(SYM_ITERATOR), F_HIDDEN), (PropKey.Atom(A_CALLEE), if strict { F_ACCESSOR } else { F_HIDDEN })] { made = vm.next_shape(made, k.0, k.1) }
-        if made <= DICT_SHAPE { return c.step() }
-        shapes.push(made)
-        begun = vm.next_shape(begun, .Idx(i), F_DEFAULT)
-    }
+    let shapes = vm.shapes_of_args(strict, most)
+    if shapes.len() == 0 { return c.step() }
     let l = c.l
     c.vacate()
     let slow = c.other_way()
@@ -1976,6 +2607,7 @@ pub fn Vm.jit_arguments(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.pop(RSI)
     c.push_reg(TY_OBJ, RSI)
     let id = c.name_made_here(c.top())
+    c.args_made = [id, argc, shapes[argc.to_u64()]]
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
     c.pc + 1
 }
@@ -1994,7 +2626,7 @@ priv fn Jc.make_this(mut c: Jc, shape: u32, p: u32, bytes: u64) {
     c.allocate(bytes)
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
     c.set_proto(p, 0)
-    c.give_beside(bytes)
+    if bytes > 0 { c.give_room(l.o_elems, 0, bytes, 8) }
     c.stamp(shape, CLASS_OBJECT)
 }
 

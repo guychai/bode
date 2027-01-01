@@ -1,7 +1,7 @@
 # bode architecture
 
 bode is a JavaScript engine plus (later) a Node.js 26–compatible runtime, written entirely
-in Blood v0.0.27. This page covers how the engine fits together and the Blood details that
+in Blood v0.0.28. This page covers how the engine fits together and the Blood details that
 are easy to get wrong.
 
 ## Pipeline
@@ -21,9 +21,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `compile_eval.blood` | Direct/indirect eval, global declaration instantiation, tagged templates |
 | `scope_dynamic.blood` | `with` and sloppy-eval scopes, name references, completion values, Annex B functions, mapped arguments |
 | `parse_early.blood` | Early errors about redeclared names |
+| `parse_order.blood` | Which error is the first in a text that is refused |
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
+| `decimal.blood` | Decimal digits: the shortest that mean a number, so many as are asked for, and the number that digits mean; `power_tables.blood` (made by `tools/gen_powers.mjs`) has the powers of ten for that |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | The collector: when, and what is reachable |
 | `heap.blood` | Places for objects, and what becomes of the dead |
@@ -32,6 +34,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
 | `shape.blood` | Object shapes with their tables of keys, and inline caches |
+| `epochs.blood` | The numbers by which caches and machine code learn that something has changed, one for each group of realms |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
@@ -47,8 +50,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
-| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in a `std.bigint.BigInt`: `vm.small_value`, `vm.big`) and BigInt abstract ops |
-| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `std.bigint`; `tools/bigintfuzz.mjs` compares them with Node |
+| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in memory for words that is used again: `vm.small_value`, `vm.big`) and BigInt abstract ops |
+| `limbs.blood` | Numbers without a sign as words of 64 bits: sums, products (Karatsuba from 32 words), squares, division by an inverse that is calculated once |
+| `big.blood` | `Big`, a number of any size with its sign, for the engine and the library; the operators with a place for the result (`words_op`); texts |
+| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `limbs.blood`; `tools/bigintfuzz.mjs` compares them with Node |
 | `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
 | `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
@@ -91,12 +96,27 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
   lie like the values of properties, but it has no shape.
+  An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
+  and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
+  that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
+  A way of its own for loops that fill such an array from 0 was left out after a count: of 21 large programs and servers most make fewer than 50 of them in a run, sass the most with 283. Only immutable and its like would gain.
+- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (a kind of its own) made 1,000 of them 6 to 8 times as
+  fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more. And `for…in` over 100 dense
+  indexes took 21 to 29 ns a key with the value read, instead of 10 to 13 (Node 16 to 18): names that are in no shape have to be looked at one by one.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
+- Ordinary objects with four to six values, and scopes with as many variables, have those after the third in the part of `kind` that these two kinds do not use (`JitLayout.o_near`), in the same way, where
+  machine code made them: a block of memory for each took as long as the object. `Vm.store_kind` moves them out first. Machine code may rely on that room (`CA_OPEN`) only until the interpreter did
+  something, as `vm.objs` may have moved: then `elems` of an object without values there is an address from before.
 - A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
   is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
+- **The `prototype` of an ordinary function is made when somebody asks for it**, as V8 does: most never are, and the object with its `constructor` took as long as the function itself. Until then the property is
+  there, with the flags `F_UNMADE` and no value, so names, order and count are right. `get_own_desc` and `get_with` make it (`settle_prototype`), and so does whoever changes it (`settle_lazy`). It gets another shape by
+  that, so caches and machine code know none (`locate_for`). When two functions of the same code were asked (`FuncProto.asked`), the next ones get theirs at once, as constructors made in a loop do. Whoever
+  reads flags or values of properties by place has to ask `is_unmade` first. Generators, async generators and classes have theirs from the beginning.
 
 ### Strings
 
@@ -112,6 +132,13 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Reading changes the string.** `vm.chars` puts a link together (`make_flat`) although `vm` is not `mut`: only what vectors of the heap hold is written there,
   never a field of `Vm` itself, as Blood's compiler may keep those in registers. What was put together is counted in `vm.flat_units`, and `count_flat` adds
   it to `vm.allocs`. As this takes memory and raw addresses, functions that read strings declare `needs { Units }`, or `Io`, which contains it.
+- **Texts that branch** (`x + 'a'` and `x + 'b'`): the first join copies `x`, or appends to it in its buffer, the next ones are links to `x`, from 256 units on (`SHARE_FROM`: programs that keep shorter texts and read them later would pay up to 40 % more). That something was added to `x`
+  before (`WAS_BEGUN`, or more in its buffer) shows that many texts begin with it. Other joins of less than 512 units are copies, as most of these are read soon. If such a link is read or
+  gets longer, `x` is copied for the next ones again (`WAS_READ`), as both would cost more than the copy. So a link can be short; a sum
+  that goes on (`x + 'a' + c`) copies, to write on behind its copy.
+  A link keeps `x`. Where only the second of two such texts is kept, and thousands of them are read long after they were made, all the `x` are still there when the texts get units of
+  their own, until the next collection: up to half more memory for that moment. Read at once it is as much as with copies, and never read less than half where several texts are kept.
+  Joins of texts below 256 units, which are most, must meet none of the questions about links: their length is asked first, also that of the second one, as no link is shorter.
 - **What the ends decide leaves a link as it is.** `<`, `===` and their like first compare the first pieces of both strings (`order_of_starts`, `jit_shared_starts`), and
   `startsWith`, `endsWith`, `at` and `slice` look into the first or last one (`Vm.near`) if that suffices. They go down 32 links, and more only in huge strings: a program that joins and compares in
   turns would else have a longer way each time. Reading in the middle puts the string together, as who does it goes on there.
@@ -129,8 +156,23 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   each part. The compiler marks such additions (`Op.AddPart`: `SUM_OURS` for one whose left operand is a sum itself, `SUM_GOES_ON` for one whose result is), and
   `WORDS_LAST_JOIN` names the string that such a join made last, if only the one who asked for it has it. A string that somebody else may get (a remembered join, an operand that is the result as
   the other one is empty) must never be noted there. `tests/smoke/join_chains.js` holds on to what goes between in all ways there are.
-- Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
-  no such code yet (`vm.jit.flat == 0`), no links and parts are made.
+- **So does the text in a variable.** With `r += x` or `r = r + x + y` as statements, where no other function sees `r` and `x` does not read it, the text in `r` stays the same string and
+  grows: how programs escape HTML, for one. The compiler marks these additions (`SUM_STAYS`, with the number of the variable), and `Compiler.sums_up` says which they are. That nobody else has the
+  string is known only while machine code runs: `WORDS_SUMS` names the strings that such an addition made. Every other read of the variable (`JitFun.shares`) forgets them, unless it only looks at the
+  length or compares, and so do the way into machine code, `Vm.concat` and collections; then the next addition makes a new string. So **whatever new way reads a local without `Op.GetLocal` has to call
+  `Jc.shares_text`**. The interpreter never writes behind a text and needs to know nothing. Where the variable is not read again (`return r + x`, `SUM_LEAVES`), the last piece goes in there as well.
+- **And the text in a variable that functions share**, as in `const push = (s) => { out += s; }`: `SUM_SHARED`, only where what is added is a constant, another variable or a sum of these, so that nothing runs between the
+  read and the addition, and not in modules or where `eval` may read it. One such string at a time is known (`WORDS_SHARED_SUM`). As any function may read the variable, each read of any variable of a scope in
+  machine code forgets it (`Vm.jit_shares_out`), but for the reads of the addition itself (`JitFun.outs`), and so does the interpreter when it begins or goes on after machine code
+  (`Vm.forget_shared_sum`). **Whatever new way reads a variable of a scope has to do that too.** `tests/smoke/shared_texts.js`, pattern 167.
+- **A sum with an empty text is the other text itself**, no copy. With `a` empty, `a += b` gives `a` the string that `b` has, and the read of `b` forgot nothing, as it was for the addition. So a sum that gives its right
+  operand forgets what was known (`jit_shared_concat`, `add_texts`), or the next `b += x` writes into `a` too. `tests/smoke/sums_alias.js`, pattern 169.
+- **Pieces without a string.** `slice`, `substring` and `substr` whose result is the second operand of a sum are done together with it (`jit_shared_sum_piece`): the units go from where they are right behind the sum,
+  or with a short first operand into the new string. `tests/smoke/growing_texts.js` and pattern 166 of `jitfuzz` have both, with others that hold on to what was there before.
+- **Pieces at the end of a text**, as in `s += c` in a loop, have a short way before all others in machine code (`jit_append_few`): if the text ends its buffer and that has room, there is only a
+  new string with the same buffer (`tests/smoke/pieces_added.js`).
+- Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). There are
+  links and parts before there is any machine code, so a JIT that cannot read them (`vm.jit.flat == 0` after `jit_setup`) turns itself off.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
 - The first 256 characters have one string each (`Vm.new_char`), which machine code finds in `vm.jit.words`.
 - Who needs all characters at once, as `[...text]`, `Array.from(text)` and `new Set(text)`, gets them as a list from `Vm.plain_values`, which does the same for arrays, sets, maps
@@ -140,6 +182,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
   memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
   A few looks into the middle of one go down to the piece that has the characters (`Vm.look_inside`); only who looks often has it put together.
+  When something short comes to its end afterwards, `realloc` moves its pages (`Vm.resize_buf`) and copies nothing. What stays is the size of a character: always two bytes, where V8 takes one
+  if all of a text are below 256. So `'x'.repeat(2 ** 28) + 1` takes 540 MB once it is read, and 300 MB in Node; until then neither takes any (`tests/smoke/long_texts.js`).
 - What lies on the native stack is taken for texts in use (`pin_stack`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
   live on until such an instruction runs again: with texts of 100 MB that shows.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
@@ -164,6 +208,8 @@ systems, with the smoke tests and the addons, and looks at the versions that it 
 
 **Old processors.** The binary needs x86-64-v2 (SSE4.2 and POPCNT, about 2009), where Blood would make it for v3 (AVX2 and BMI2, about 2013); Node 26 starts on still older ones. What is worth
 newer instructions is machine code that asks the processor first, of our own (`Vm.cpu_features`) or in Blood's library; Blood keeps `@target_feature` and `cpu_has` to its own library. The compiler of WebAssembly stays off without BMI2 and LZCNT.
+Whoever writes an emitter of such instructions asks `Vm.has_avx2` first, or for what it needs (`Vm.cpu_features`), and has another way without: the entry of a function with many locals clears them by 32 bytes or by 16.
+`BODE_JIT=narrow` takes that other way on any processor. Careful with `tzcnt` and `lzcnt`: processors without them compute something else, and say nothing.
 `tools/build.sh` says `BLOOD_CPU=nehalem` and not `x86-64-v2`. That is the same level, but by the second name LLVM turns rotations into `shld`, which is slow on AMD: SHA-512 took 2.3 times and
 SHA-3 2.1 times as long as in a build for v3. By the first it writes `rol`. Measured in December 2026 on GitHub's machines (Intel, Zen 4 and Zen 5), a build for `nehalem` against one for v3, in turn and both with the profile:
 
@@ -181,6 +227,13 @@ SHA-3 2.1 times as long as in a build for v3. By the first it writes `rol`. Meas
 What the compiler adds from elsewhere must be as old: conversions of half-precision numbers came from the `libgcc` of the building system, which some systems build for v3, so they are our own (`half_bits`, `half_value`).
 `tools/cputest.sh` looks at all instructions of the binary, and starts it on an emulated Nehalem.
 
+**What one installs.** `tools/pack.sh` lays out a build as Node's tarballs are, so that what knows those knows this. `bin/node` is the program and `bin/bode` the link: `process.execPath`
+is the file behind all links, npm and others look at its name, and `npm install -g` goes to the folder above it. `process.config.variables.node_prefix` is that folder as well, and with
+`use_prefix_to_find_headers` node-gyp takes the headers there without asking the network, as long as `include/node/node_version.h` has the version of `process.version`; from a bare `./bode` it fetches them
+as before. The headers are Node's own, but not those of OpenSSL: an addon that calls it would be compiled and then not load. npm is the version that comes with this Node, unchanged from the registry.
+Both are fetched and have to have the sums in the script. The same build and commit give the same bytes. `tools/packtest.sh` works with the tarball in containers of an old and a new system without network,
+and does the same with Node's own, whose output has to be the same.
+
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
@@ -188,13 +241,16 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
   `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
+- **Places of errors** are those of V8, which notes a place only for some instructions. A call of a name that there is not is thus reported at the place noted last (`Compiler.mark`, `Compiler.at_mark`):
+  `x = [1, nope()]` at the statement, `f(1).x(nope())` at `x`. Behind a call, a property is reported at its dot. `tests/smoke/error_positions.js` has 420 of them.
 - **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
   of it. The others stay in place, so jump targets and positions keep their meaning.
 - **Inline caches** (`shape.blood`): a property instruction that runs a second time turns into one with a cache
   of the object's shape. Whoever changes properties, `proto` or `extensible` has to use `push_prop`,
   `remove_prop`, `set_flags`, `put` or `change_proto`. Storing a value (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
   Every object with a property has a shape. Shapes along one line of added properties share a table of keys; each knows how many are its own. A dictionary, and a
-  prototype that changes, has a shape and a table to itself, changed in place.
+  prototype that changes, has a shape and a table to itself, changed in place. An object becomes a dictionary with its 129th property (`SHAPE_PROPS`), unless its last ones are
+  indexes that go on one by one below 1024: machine code finds such a run by the object's shape in one table (`Vm.enter_run`), whatever the index.
   Deleting from an object with more than 24 properties (`PROPS_LINEAR`) moves nothing: the key becomes `SYM_GONE`, a private symbol, with no flags and the value undefined,
   and when more than half are such gaps, `close_gaps` moves the others together. What goes through all properties passes over private symbols, or has to look for this one.
 - **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
@@ -202,7 +258,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
 - **Captured variables** live in an environment, all others in registers. `names.blood` finds out which are captured: a name counts only for
   the functions around one that does not bind it itself, or minified code, which has the same few names everywhere, would have
   environments everywhere, and a new one in each round of a loop. The parser notes for each name in how many functions and classes the deepest variable
-  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`names_below`, `is_once`).
+  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`know_depths`, `is_once`).
+  There is one table of that for the whole program: a list for each function would cost functions times names, which bundles have thousands of.
 - **Parsing** is a large part of every program that loads much, so a token costs a few comparisons: names, spaces and comments are read in one go, and keywords are the first
   names of the pool, so that they are told by number. A node takes 24 bytes (`ast.blood`).
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
@@ -211,9 +268,15 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   of two units too, as soon as it has met one (`jit_pair_step`).
   `[a, b] = [b, a]` as a statement and `const [a, b] = [x, y]` make no array either (`compile_taken_apart`): the values stay on the stack. `TakeApart` asks whether anybody could tell, and the code that
   does it by the book follows for programs that have changed how arrays are gone through.
-- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one. A loop has three values on the stack, the object, that list and its place in it, so that nothing is made for it, and a generator keeps them as any others. Machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
-  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
+  those of their shape (proxies, typed arrays) get a list of their own each time.
+  Instances of old classes (`Old.prototype.method = function…`) and what `Object.create` makes have enumerable names above them. After eight loops over objects of one prototype, with nothing changed on the
+  way up (`names_settled`), such a list has these names too, and the epoch stands beside the shape in it. From then on the prototypes tell of each change, which outdates machine code. So one that changed after its
+  names were kept has to stay the same for twice as many loops the next time: scopes and records are prototypes too. Not for arrays, functions and errors, nor with more than ordinary objects above. Indexes are in the lists as numbers, sorted, before all names, and an
+  array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
+- **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
+  numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -222,8 +285,11 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
 - **What a new string costs** is memory that is not in the cache: 4 to 5 ns for each 64 bytes that it takes, its entry of 40 bytes included, as the heap goes through all its memory between two
   collections. So a string that is not made at all saves the most. Collections that come sooner cost more than the cache gives back.
-- **Arrays with names of their own** (`list.count = 3`) read and take elements like others. Only what is kept as a property, as the elements of a frozen array are, has to be looked for:
+- **Arrays with names of their own** (`list.count = 3`) read and take elements like others. Only what is kept as a property, as the elements of a sealed array are, has to be looked for:
   `KeyTable.numbers` says whether there may be any, and every way to add a key must keep it.
+- **Frozen arrays** keep their elements in the list and are read like others. `Vm.list_frozen` says that the elements of a list are frozen: the array takes no new keys *and* its length is
+  fixed. An array may get into that state without being frozen (`Object.preventExtensions`, and `length` made read-only by itself); then its elements become properties, so whoever changes one of the
+  two goes through `Vm.shut` or `set_array_len_writable`. **What writes into a list asks `len_writable` first**, in machine code too (`CA_WRITES`), and what only reads need not ask.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
   hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
@@ -231,7 +297,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   wait, `never` none; the suites have to pass with both.
   The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
   parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
-  still finds its tree. What the
+  still finds its tree. The compiler of a script in which nothing was parsed since the last collection also gives up what finds names in it (`Compiler.rest`), and makes it anew when it is needed
+  (`StrPool.find_again`). What the
   body needs from around it has to be in `FuncNode` (`note_body`). A function whose parameters hold functions or classes does not wait, and neither
   does one that takes names for traces from around it. Programs in TypeScript, whose text changes after parsing, keep their trees; `BODE_DEFER=keep` does it for all.
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
@@ -261,7 +328,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   name are a pair from the start, and no code of the program can run in between. Computed names, static elements and private methods are done one after the other. The shape is not shared, as
   most classes are made once; one that is made again by the same code over the same prototype (in a factory) shares its shapes from the second time on (`Shapes.class_again`).
   Accessors get their names (`get x`) from the parser. `defineProperty` that only changes whether a property is listed or can be deleted changes these flags and nothing else (`define_flags`).
-- **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
+- **`structuredClone`** of plain data, errors, regular expressions, boxed values and buffers with their views copies the objects directly (`node_clone.blood`), when nobody could tell.
 - **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read. Their paths are made by `node_url.blood` in one walk, as texts of strangers may have a hundred thousand of `../`.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
@@ -281,7 +348,8 @@ read makes the text, its first line included, so a name or message set in betwee
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
 What Node throws natively (`process.dlopen`, `vm` timeouts, `cpSync`, `v8.deserialize`, a fatal `TextDecoder`) has its code as a property only: make such errors plainly, with
-`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys.
+`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys. Errors from the C++ library in Node, as those of `cpSync` for a whole
+folder, are `nativeError` in `lib/fs.js`. Syntax errors of ES modules have no place in front of their stack; `places` in `internal/errors.js` keeps it for the case that nobody catches them.
 
 ### The end of the stack
 
@@ -341,8 +409,12 @@ take very different amounts:
   in its functions mean the values of that time (`Vm.keep_globals`).
 - **The library's methods** (`kept.blood`): neither does it notice when a program replaces or removes a built-in method, such as `Map.prototype.get` or `Object.keys`. All of them are pinned at
   the same moment, as those are that machine code relies on; the first change of one puts what was there aside, and from then on the library's functions, and built-in functions that they
-  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing. What a program *adds* to `Object.prototype` does reach the library: tables that are
+  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing.
+  It goes through its own lists, maps and sets with the iterators of the start, too (`library_iterates`), and never asks these for a `return`, which only a program can have given them. So `const [a, b] = list` is
+  as good in `lib/` as `const { 0: a, 1: b } = list` (`tests/smoke/library_lists.js`). What a program *adds* to `Object.prototype` does reach the library: tables that are
   asked with a program's keys, and objects of options, therefore have `__proto__: null`. Classes that are written in JavaScript are not protected, as programs patch those of Node, too.
+  Functions that modules export are taken when the library is loaded (`const { setTimeout } = require('timers')`), except where programs count on Node looking them up each time, as `exec()` does with
+  `child_process.execFile`; the smoke test `replaced_functions` has these.
 - **Texts of dates** (`date_text.blood`): `Date.parse` tries the format of the standard first, and then reads everything else after the rules of V8's old parser.
 
 A native function is `Kind.Native { id }`. Ids are grouped in ranges of 100 (`N_OBJECT=100`,
@@ -361,6 +433,10 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `array_species_create`, `to_*` conversions.
 
 **Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
+`new Map(list)` and `new Set(list)` of an array are filled in machine code (`jit_new_filled`), but only in memory that is there already: what the interpreter fills gives memory to the next 16 as well
+(`warm_maps`), and a place without any is not taken, or half of them would stay without for ever. What goes wrong in the middle, as a pair that is none, begins anew in the interpreter: nobody has seen the first map.
+For those that are filled one by one this does not pay: it only saves time until the first ones have died, and costs some after that. `WeakMap` and `WeakSet` without a list are made there too
+(`jit_new_coll`); as they have the kind of a map, whatever asks for a map by its kind must also ask whether it is weak (`need_coll`).
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
 
@@ -389,10 +465,16 @@ of fresh values across a call into JS must push them onto `vm.handles`.** When t
 want to see something die that was in use just now, and is still on the stack. Then only the frames of built-in functions that wait for a callback are
 looked at: `NativeCall.from` says where such a function begins on the stack, and `run_in` notes where JavaScript begins to run for it, in the interpreter or in
 machine code. So **operators, which are no built-in functions, must keep what they hold on `vm.handles` or `vm.stack`**: what an assignment brings to a
-proxy, or the prototypes that `for…in` goes through. `holds_nothing` is for the function that runs the jobs. `tools/holdtest.mjs` calls all built-in functions
+proxy, or the prototypes that `for…in` goes through. `tools/holdtest.mjs` calls all built-in functions
 with arguments that nothing else holds, and collects in each callback.
 `tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
 handles after the native returns. A native that makes much without calling JavaScript, as `join` does with nested lists, has to ask itself (`vm.maybe_gc()`).
+
+A collection that the program did not ask for looks at the whole stack, but for objects it leaves out the frames that rest (`frames_at_rest`): those of the outermost run
+of the interpreter, and of the runs that the event loop's runner of jobs begins (`Vm.rests`). All that the interpreter works with lies on `vm.stack` where a collection begins and where an
+instruction calls a function, while its frames are large and keep values of instructions that are long over, for as long as the function runs. One such value held the syntax trees
+of prettier, and its peak was 190 MB or 270, by chance. Further in nothing rests: a built-in function or an operator that waits there may have an object in a register, and that
+lies in whichever frame below was the first to need the register. So `forEach`, `sort` and accessors see to what they leave only when they return. `tests/smoke/stale_values.js` looks at it.
 
 ### The dead
 
@@ -407,14 +489,42 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   what is freed long before its memory is used again is no longer in the cache then. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
+- **Before a program sleeps** (`give_back` in `node_bind.blood`) it collects once if blocks of 32 MB and more in all were made since the last time and are more than the rest of the heap (`Vm.large_waits`).
+  The collection that such a block brings on finds it in use, mostly, and the next one is far away. It looks only at what the program can reach, as `gc()` does, since the stack still has numbers of what was in use.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
   are used only after the next collection.
-- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
+- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until all groups of realms that watched it have a new epoch, so what caches and
   machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
   large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
-- **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do: then a property whose name nobody
+- **Who may still hold the number of a dead watched object, and how each is told** before its place is taken again:
+
+  | Holder | Knows it by | Is told by |
+  |---|---|---|
+  | Pieces of machine code, of any context, and the functions that are parts of them | a number or a shape in the code, in facts of ways and exits | the epoch of its group, which the code compares (`Jc.need_epoch`); whoever translates watches with `watch`, `watch_for`, `watch_places` or `watch_names` |
+  | The table of places (`vm.jit.places`), one for all contexts | shape of the receiver, number of the holder | the epoch in each entry, and `Vm.empty_caches` |
+  | Inline caches (`vm.ics`), one for all contexts | the same | the epoch in each entry, and `Vm.empty_caches` |
+  | What natives and the engine found out about a chain (`raw_kinds`, `chain_index_free`, `promise_as_made`, the words that machine code compares for them) | number of the first prototype | the epoch beside it |
+  | Lists of names for `for…in` and for copies of objects (`key_lists.blood`) | shape, number of the first prototype | the epoch beside it; the quick ones are emptied before each collection |
+  | Closures that machine code calls by number (`note_called`) | their number | nothing: their places wait until that code is gone (`buried`) |
+  | Frames, also those that are not made yet, and generators | the object itself | nothing: it lives |
+
+  The epoch throws away machine code, which is right for the first line only. So an object has in `known` whether anybody but the two tables in the middle has asked (`KNOWN_CODE`). If not, its place waits in
+  `vm.heap.faint`, and when more than 8192 do, `Vm.empty_caches` empties both tables, and no code is lost. Libraries make an object from a new one each time (`Object.create(new Schema())`, as vnopts does for each option):
+  when that counted like the rest, prettier's test suite threw away all its machine code every few seconds, and took 1.9 times the time of Node. **Not to say anything is safe:** every `watch…` counts as machine code, and only who
+  writes to nothing but these two tables may use `watch_lightly` or `locate_lightly`. Whoever adds a third table has to empty it there. With `BODE_GC=dead,N` the places go back at every collection;
+  `tests/smoke/dead_prototypes.js` takes them again at once.
+- **What one realm changes is nothing to the others** (`epochs.blood`). `vm.epoch` is the number of the realm at work, and `switch_realm` exchanges it like the global object. Realms are in
+  eight groups, the program's own alone in the first; no two groups ever have the same number, so whatever is noted with a number was noted by code of that group. `Obj.watched` has a bit for each
+  group whose code asked, and a change of the object is a new number for those only. So who watches an object must do so while the realm of its code is at work, and who
+  answers from something noted earlier must have found the present number there. Test runners make a context for each file, and these change built-ins of theirs all the time (`Function.prototype.toString`,
+  polyfills): with one number for all, each of them outdated the machine code of the runner. `tests/smoke/contexts_change.js`, `worldfuzz --realms` and `jitfuzz --contexts` are about this.
+- **What a context costs.** The built-ins of a context get shapes of their own from the fourth property on (`settle`), as steps in the table that all share would only pile up there; those that are written in
+  JavaScript (`I_JS_BUILTINS`) are compiled once, and each other realm gets a closure of the same function. Whoever adds something to `init_realm` pays for it with each context: count with a tracer, not with a clock.
+- **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do, and what looks for `Symbol.hasInstance`, a tag or a `then` that is not there: then a property whose name nobody
   asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
-  all machine code, their programs ran as if there were none. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
+  all machine code, their programs ran as if there were none. Code that only relies on where properties are that the object has, as a hot `Error.captureStackTrace(o)` does, uses `vm.watch_places(o)`: others may come, none may go.
+  Code that only relies on which object it is, as `Object.create(p)` with a `p` known to be the same, uses `vm.watch_names(p, …)`: it may be given whatever nobody asked it for. Tables that others inherit from are filled by number after that, and protobufjs makes
+  one for each enumeration: as long as its first `Object.create` watched all of the table, a program that loads .proto files lost all its machine code again and again. `tools/exittest.mjs` fails where a small function outdates all code more than ten times. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 - **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
@@ -425,11 +535,15 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 ### The limit of the heap
 
 `--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
-group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
+group allows counts, `lib/internal/memory_limits.js`, and there it is three quarters, since objects are larger than in V8) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
-`ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+`ERR_WORKER_OUT_OF_MEMORY`. A worker without limits of its own gets the same share as the main thread (`heapShare` in `options.js`): with more, a container would end the whole process. `--heapsnapshot-near-heap-limit` hooks in there.
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
+If a container (a control group) limits it, the system ends a program that is over that without a word. So after each collection bode asks how much the process has (`Vm.own_bytes`), and makes the next one
+due earlier if need be (`Vm.pace_to_group`): new objects may take the places of all that is dead, and garbage beyond that half of what is left up to 15/16 of the limit. Large TypeScript takes 480 MB
+without a limit and runs in a container of 370. It did so before, too, when the limit of the heap was half of the container and nobody looked at the process, but with 11 % more CPU time (5 % with 400 MB, none from
+450 on); and a program with 60 MB of living objects gave up in one of 130 MB, where Node runs in 115 (`tests/root/limited.js`).
 
 - **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of 20 elements
   and more (`BIG_LIST`), tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
@@ -437,6 +551,19 @@ If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may 
 - There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
 - `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
   notes into performance entries, `v8.GCProfiler` and trace events.
+
+### At rest
+
+A server that has done its work, or a program that waits for a second, holds the garbage since the last collection, and the places of all the garbage before: nothing asks for a collection when nothing is
+allocated. So when the event loop has slept for a second (and 20 times as long as the last collection took, so that this is no more than a twentieth of the work), or when hardly any time was spent in ten seconds, there is one more collection (`Vm.may_rest`, `Vm.rest` in `heap.blood`), if enough was allocated since
+the last rest. It frees all that is dead at once instead of when its place is taken, drops the lists of blocks that machine code keeps, gives pages of the object table on which nothing lives back to the
+system (`release_pages`; never those of the library's image, which other threads share), and then what `malloc` has free. A small server that had 35 MB of its own has 14 after that, for 9 ms once; those of
+`tools/bench/memory.mjs` have a fifth to a third less.
+
+With a million living objects marking takes 15 ms or more, and a request that comes then must not wait for that. So all of it goes in steps of about a third of a millisecond, between which `Vm.asked`
+looks whether one of the things that the program sleeps for has come. If so while objects are marked, that is given up: the marks of the last collection come back (`Vm.give_up`), nothing was freed, and the next
+long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the next sleep (`Heap.unfreed`). What comes between marking and freeing (weak references, the tables of names) is one step.
+`BODE_GC=rest` rests at every sleep and pretends at arbitrary steps that somebody came, whereupon the loop turns once and the next rest goes to its end; `tools/bench/pauses.mjs` measures how long requests wait.
 
 ### Large pages
 
@@ -469,9 +596,9 @@ that is new, so after one that freed less than an eighth twice as much has to be
 What a `WeakRef` was made for or gave out stays until the microtasks have run (`vm.kept`), as in V8. Symbols from `Symbol.for` go as well, but not while
 an addon refers to one, even weakly: it could see that.
 
-`BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
+`BODE_GC=always` makes every collection tidy, `mixed` every second one, `shapes` lets go of unused shapes in each, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
 then shows soon: run the test suites with it after changes here. With `dead` the dead are overwritten with references to nobody, so that whoever still uses one fails at once.
-`log` tells how long each part of a collection took, and the stops before it.
+`log` tells how long each part of a collection took, and the stops before it. `rest` is about sleeping programs ("At rest"), and goes with the others: `BODE_GC=rest,dead`.
 
 ## Generators, async functions and promises
 
@@ -523,12 +650,15 @@ nothing else could run in between, nobody can tell whether that happened, so the
   machine code makes and fulfils them (`jit_promises` in `jit_gen.blood`). Where one coroutine or function waits, the job goes from there straight into
   `vm.jobs`. A value that is an object has to be known to have no `then`.
 - The queue of jobs runs in machine code (`jit_jobs.blood`): `then` with a function, `finally`, resolving functions, thenables, and async functions that go on. It leaves for one job at a time when that needs
-  the interpreter. Jobs that were queued meanwhile take the places of those that are done, if there are no more of them than before, so that a chain does not go through `drain_jobs` for
+  the interpreter. `WORDS_THENLESS` has shapes of which it is known that they have no `then`, and `WORDS_BARE` prototypes of the main realm for objects without properties: arrays mostly have no shape
+  (`jit_note_thenless`). Jobs that were queued meanwhile take the places of those that are done, if there are no more of them than before, so that a chain does not go through `drain_jobs` for
   each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
-- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. The record of what is still to come has its memory from the free blocks: it lives for a moment, and to give it back cost a fifth of a `Promise.all`. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
+- The state of a DisposableStack is held by classes that all realms share (`I_STACK_HOLDERS`, made in the first), so that the methods of one context work with the stacks of another, as with all
+  other objects that have an inner state.
 - A context made with `microtaskMode: 'afterEvaluate'` has a queue of its own (`Realm.own_jobs`), drained after each of its scripts. A job goes where its function belongs to, bound functions
   and proxies followed to the end (`realm_behind`); without a function for the outcome to that of the other handler, else to the realm at work, which is therefore set before each job (`drain_jobs`).
   `WORDS_APART` says that there is such a realm; without one nothing of this is asked. `tests/smoke/contexts_own_jobs.js` compares with Node.
@@ -553,6 +683,30 @@ ends, so the error of a name that nobody declares is weighed against the one tha
 what is parsed, as for `Function(...)`, `vm.compileFunction()` and CommonJS files, come with a `Wrap`, which says where the program's own part is: nothing in
 there can end the parameters or the body early, and errors name no place outside of it. `tools/syntaxfuzz.mjs` and `tools/semfuzz.mjs` compare with Node.
 
+**The first error.** A text with several errors is refused for the one that stands first in it, as in V8. The parser finds most of them in order, but names that are declared twice only at the end of
+a block or function, where it is cheap. So `Parser.first_error` reads a refused text once more and notes each declaration as it comes (`parse_order.blood`): that finds `let a; let a` before what is
+wrong behind it, and after an error it still looks at the blocks and functions that are open. A sound text costs nothing of this.
+
+**Mistakes of V8 that bode does not make.** `tools/semfuzz.mjs` leaves them out (`STAYS`), each with its test of test262 or its place in the standard:
+
+- `yield*` and `for await` in async functions over an iterator that is not async, `Iterator.concat` and `Object.fromEntries`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
+- `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
+- `f.apply(x, list)` and Reflect.apply read `length` of a typed array as of any other object. V8 takes as many elements as there are, whatever its `length` was made to say (`tests/smoke/typed_arguments_length.js`).
+- A sealed array stays sealed when one of its elements is made read-only. V8 then takes the others for configurable, and lets them be deleted. `tools/jitfuzz.mjs` leaves that out.
+- An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
+- What a class extends is looked at before the keys of its members are evaluated, not after.
+- A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
+- `var b` in a sloppy `eval`, where `b` is a rest parameter or stands in a pattern among the parameters: that is the parameter, as with any other. V8 makes a new variable, which hides it.
+- Texts for Temporal: V8 takes `6M76M` in a duration and an annotation such as `[u-]ca=x]` or one whose value ends with a hyphen, and refuses a key of one letter (`[u=gregory]`), all against the grammar of the
+  standard. `tools/damagefuzz.mjs` shows these as differences.
+- `f(yield* 3)`: V8 says that `f` cannot be iterated or, in an async generator, that it is not a function.
+- `var arguments` or `function arguments() {}` in a sloppy `eval` among the parameters of a function: a SyntaxError, as `arguments` is there already (test262 has tests of it). V8 declares it once more.
+- `var a = delete a` in a sloppy `eval`: the value goes where `a` was found before the right side ran, and makes the variable anew there. V8 looks for the name again and assigns to one outside.
+  `tools/scopefuzz.mjs`, which compares hot functions with `eval`, `with` and `arguments`, leaves that out.
+
+**Strict parts of sloppy functions.** All of a class is strict, also what it extends and the computed keys of its members, which belong to the code of the function around it. There the compiler (`FnState.head`)
+puts `Op.Strictly` before each instruction that asks whether its function is strict; the interpreter does both as one. Ordinary code has none of that.
+
 **Lengths** that a program can choose are checked before memory is taken: `Vm.fits` refuses a text that is too long before its pieces are put together, and not at the
 end, when all memory may be gone.
 
@@ -566,7 +720,8 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 4294967295 on are then strings on their way through `PropKey`, so they are slower.
 
 A **growable SharedArrayBuffer** may be made longer by any thread. Its length is beside the mutex of the block, and each engine has the length that it saw
-last; `see_growth` looks again, without touching bytes behind the old end. Numbers and offsets that a program gives are converted
+last; `see_growth` looks again, without touching bytes behind the old end. While there is such a buffer, that is done before each instruction of `exec_op` and each native function, and machine code leaves
+views that are as long as their buffer to the interpreter (`WORDS_GROWING`): a loop that waits for the other thread may do nothing but look at the length. Numbers and offsets that a program gives are converted
 first, and the length asked for afterwards, as a conversion can shrink, detach or grow what it is for.
 
 An **immutable ArrayBuffer** (`--js-immutable-arraybuffer`, off as in Node; `--harmony` and `--js-staging` turn it on, too) has the class
@@ -645,14 +800,16 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   `connection_h2.js` (over `node:http2`), as the server chose by ALPN. `proxy.js` has the agents for proxies: forwarding, tunnels, SOCKS5, and what
   the environment says. `node:http` is not involved. `channels.js` holds the diagnostics channels. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
+- **Names of hosts** (`lib/internal/dns/`): a question goes out over one UDP socket for each lookup and server, which the questions for A and AAAA share (`Sockets` in `cares.js`). An error of the socket, as
+  that nobody listens there, comes out of whichever call is next, so it is told to all who wait for that socket, and they go on with the next server.
 - **What strangers send or could foresee**: `trimOf()` of `internal/util.js` trims texts in linear time, where `/[ ]+$/` starts
   over at each space. `randomBelow()` is for numbers that others must not guess (boundaries of forms, DNS queries, names of
   blobs and temporary folders), which `Math.random()` gives away.
 - **What logs show**: programs log sockets, contexts and handles whole. Keys and secrets are therefore in private fields, to which
   no getter of the object leads (`SecureContext`, `TLSWrap`, ECDH and DH), and a handle leads back to its socket by the symbol
   `kOwner` only, or `JSON.stringify(socket)` would go round in circles.
-- **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
-  answers travel over the control channels of workers, and a thread that ends loses its locks.
+- **Web Locks** (`internal/locks.js`, `src/web_locks.blood`): the process has one list of who holds and who wants which lock, under a mutex. Each thread asks for itself; whoever gives a lock
+  back, or ends, hands it on and wakes the loop of the next one, so nobody waits for the main thread.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
   `--experimental-stream-iter`): iterables of batches of chunks. `from.js` makes any input such an
   iterable, `pull.js` runs transforms and `pipeTo`, `push.js` has the queue with its back-pressure
@@ -755,6 +912,9 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
   has all of them and there is nothing unusual about them, and gives the strings of the message before where the bytes are the same: a
   client sends the same names, and mostly the same values, each time. For anything else it does nothing, and the scanner begins at the same
   place. `sys.headText` likewise writes the head of an answer whose headers are plain texts and integers.
+- **Heads that come again.** A client on an open connection sends the same headers each time, and only the first line differs. The last eight sets of headers are kept as bytes
+  with what was made of them (`KeptHead`): one comparison of memory replaces reading them. The array of headers is still a new one for each message, as programs may change it. Where
+  no head comes a second time, only each sixteenth is kept, so nothing is paid for it.
 - **Idle connections** keep one timer object each, which is set again and again instead of being made anew.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
@@ -806,15 +966,21 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   - Parts of 64 KB and more are lists of bytes of their own in the queue: what was moved, or serialized for this message only, changes hands without a copy, other bytes are copied once, by the sender.
   - Without memory for a message its sender gets a `DataCloneError`, and nothing of it has been detached or sent. If only the receiver lacks it, `messageerror` comes instead of the message. Sizes
     are asked for before they are allocated (`can_allocate`, from 16 MB on), as an allocation that fails ends the process; smaller ones still do that.
+    Texts and messages go further (`can_spare`): they ask from 64 KB on and leave 16 MB for all that does not ask. What goes on taking memory in pieces, as when texts are put
+    together for a message or for JSON, counts them and asks once for 8 MB (`take_spare`), since asking takes 4 µs. `postMessage`, `structuredClone`, `v8.serialize`,
+    `v8.deserialize`, `JSON.stringify` and `buffer.toString()` (from 1 MB on) then throw, where Node ends. Objects, arrays, and texts joined elsewhere still end the process.
+    A collection may be what comes next then, so the addresses that its lists need are taken beforehand and given back while it runs (`Vm.spare_take`); nobody writes there, so they take no memory.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
-  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
+  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then takes from the queue (`linkTake`), never the other way round.
+    It takes as many as waited after that (`linkWaiting`) and not what comes meanwhile, which wakes it again: where others send without end, the thread would else never get to its timers. Broadcasts do the same (`hubHear`). They are
+    taken 64 at a time (`SOME`), and the others wait where they are: each is objects here, and with three hundred thousand of them the first message came after 0.4 s, and collections took longer than the messages.
     `receiveMessageOnPort()` and a second look for more messages leave the socket alone and need no call of the system.
   - Whoever owns a side is noted (`linkMove`), as a side that travels belongs to nobody. The last one to let go of a pair frees it (`linkClose`, and `Vm.release_links` at the end of an engine).
 
   A frame has 16 bytes in front: length of the body, number of descriptors, 0, kind. Plain data is written by
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
-  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
+  them, in the same format, that of V8. (The stack of an error may be put together by the program's `Error.prepareStackTrace`: that happens once for each error, whoever writes it.) `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
   message and are not written into the frame. A message only waits (`Link.output`) while its descriptors do not fit into the socket.
 - **Broadcasts** (`src/broadcast.blood`) go straight from the sender to all threads that listen, whatever the threads between them do: workers hear each other while the main thread waits.
   The process has one list of who listens to which name, and each engine one inbox for all of its channels, with an `eventfd` that wakes its loop only if it was not woken yet. A message is serialized once and
@@ -824,13 +990,20 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
   relies on that gives up the rights of root. `tools/roottest.sh`, which needs root, compares it with Node.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
-  word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well; then the thread ends its own threads, runs the clean-up hooks of
+  word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well, and before each native function (`check_stop` in `call_native`), as a loop
+  of long ones would come to the other places seconds later; then the thread ends its own threads, runs the clean-up hooks of
   its addons and exits. What it does outside of JavaScript, such as a call of an addon, is done first, as in Node.
+  `tools/threaddeath.mjs` stops threads within all kinds of work, and looks at what they share with others while one of them dies.
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
-- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
-  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments, the place of the stack, and the descriptors it opened.
+- **Variables of the environment** (`src/thread_env.blood`). Each engine has a block of them with a mutex; that of the main thread stands for those of the C library, which a thread must
+  never read past the mutex (`Vm.env_var`). With `env: SHARE_ENV` a worker uses the block of its parent, so a change is seen at once, whatever the other thread is doing. `process.env` works on
+  a copy in JavaScript and, only while it is shared, compares the number of changes before each use.
+- **What threads read without a lock.** A word that says that something else is there (the address of a new list, the new length of shared memory that has grown, the text of the
+  time zone) is written with `publish64` and read with `observe64`, or neither the compiler nor each processor has to keep the order. Words that say nothing but themselves,
+  such as "stop", need no such thing: whoever sees them takes the lock then, or comes back later.
 - **Descriptors.** An engine closes those it opened and no others, as a number that is closed twice may be a file of another engine by then. Every descriptor
   that a native opens for JavaScript goes through `Vm.fd_num` or `fd_opened`, and every one that it closes through `fd_close` or `fd_closing`; a worker's are closed
   with its engine. Closing one of another thread gives `EBADF`, and `BODE_THREADS=log` prints a line for it: such a line without
@@ -865,7 +1038,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | Block of the process, idle threads, their next engine, pools (`thread.blood`, `pool.blood`) | Under its mutex |
   | The library's image | Read-only, and mapped before the first thread starts |
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
-  | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | TZ | Changed under the mutex of the main thread's variables; all read the address of a new text that is never freed |
+  | Variables of the environment (`thread_env.blood`) | The mutex of each block; the last engine that has it frees it |
+  | Who holds and who wants which lock (`web_locks.blood`) | One mutex for all, as for channels (`locks_end`) |
   | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
   | Who listens to which channel, and the inboxes (`broadcast.blood`) | One mutex for all. An engine leaves the list before its inbox is freed (`hub_end`) |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
@@ -873,8 +1048,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
   | The event counter in `mirror` and `ids`, the word of `terminate()` | Shared memory with one writer, or `Atomics` |
 
-  Of the C library's functions that work on the whole process: `setenv`, `unsetenv`, `tzset`, `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. A worker never calls
-  `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
+  Of the C library's functions that work on the whole process: `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. `setenv`, `unsetenv`, `tzset` and `getenv`
+  need the mutex of the main thread's variables (`Vm.env_bytes`, `Vm.env_change`). A worker calls nothing else that reads them (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
   without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
 
   What is made for all at first use (the block and the libraries of addons) is made with the lock held from the look to the end. ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
@@ -915,17 +1090,18 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_blocks.blood` | ARIA, Camellia and SM4, for the same modes |
-| `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
+| `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them; sixteen blocks at a time where it has them for 32 bytes (VAES, VPCLMULQDQ) |
 | `src/crypto_sha.blood` | SHA-384 and SHA-512 in machine code, for processors with AVX2 and BMI2 |
 | `src/crypto_chacha.blood` | ChaCha20 in machine code, eight blocks at a time, for processors with AVX2 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
+| `src/crypto_fine.blood` | The same with limbs of 52 bits for 1024, 1536 and 2048 bits, the primes of RSA keys, where the processor multiplies those (AVX512-IFMA); powers with it look at the whole table for each window. For keys of 2048 bits both primes at once, as each step of a product waits for the one before |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
 | `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
 | `src/crypto_p256.blood` | P-256 by itself, as nearly every certificate and handshake uses it: numbers of four words, multiples of the base point from tables. Only verification (`vt_…`), which knows no secret, takes time that depends on its numbers |
 | `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
 | `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
-| `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
+| `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA. ML-KEM calculates with sixteen numbers of 16 bits at a time (Montgomery's products, signed) |
 | `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
 | `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
 | `lib/internal/crypto/keys.js` | KeyObject and CryptoKey, which are handles on such records; key arguments |
@@ -970,7 +1146,9 @@ Node's tests find out whether there is cryptography.
     authenticated mode.
 - **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
   KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
-  overwritten; `--secure-heap` does nothing.
+  overwritten. With `--secure-heap` the private keys of Diffie-Hellman and ECDH are elsewhere (`node_secure.blood`): in locked memory between two
+  pages that nobody can touch, left out of core dumps and zeroed when the collector frees a key. What does not fit is refused. Arithmetic still works on copies, and
+  keys of other kinds stay where they were.
 - **Curves with a cofactor**: a point is read when it is on the curve, as in Node, but nothing is computed with it
   before the order of the base point has taken it to infinity. The addition formula for prime fields needs that,
   and a private key must not meet a point of small order.
@@ -1006,7 +1184,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 | `lib/internal/tls/engine.js` | `Connection`: one side as a machine that is given bytes and gives bytes. Records, alerts, key changes, renegotiation |
 | `lib/internal/tls/client.js`, `server.js` | The handshakes, as generators that ask for one message at a time |
 | `lib/internal/tls/peer.js`, `verify.js`, `roots.js` | Certificates and signatures of the other side; chains, name constraints, revocation lists; the trusted roots |
-| `lib/internal/tls/context.js`, `session.js`, `ciphers.js`, `groups.js`, `schemes.js` | `SecureContext`, sessions and tickets, and what can be negotiated |
+| `lib/internal/tls/context.js`, `session.js`, `ciphers.js`, `groups.js`, `schemes.js` | `SecureContext`, sessions and tickets, and what can be negotiated. Lists of ciphers may name suites without encryption and SRP, as in Node, but these are never offered or taken, at no level of security |
 | `lib/internal/tls/wrap.js` | `TLSWrap`, the handle: a `Connection` between a socket and the stream below it |
 | `lib/internal/tls/socket.js`, `common.js` | `TLSSocket`, `Server`, `connect()`, `createSecureContext()` |
 | `lib/internal/js_stream_socket.js` | A socket over any Duplex, so that TLS can run over it, or over other TLS |
@@ -1022,6 +1200,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   Limits exist for the size of chains, for empty records, warnings and key updates in a row, and for each type of message
   (`kMostMessage`, as in OpenSSL). Type and size are looked at before the rest of a message is there, and one that comes in
   many pieces costs no more than in one.
+- **Hellos and errors are OpenSSL's**: the same extensions in the same order, checks in the same order, and the code of the error is that of the first thing wrong. So a peer
+  cannot tell bode from Node by them, and `tools/tlsfuzz.mjs` can damage the same byte in both; what stays different is in its `known()`, with the reasons. Where OpenSSL lets pass what
+  a standard forbids (a server's answer with an extension that nobody knows), the standard counts. `tests/smoke/tls_damaged.js` has 170 changed messages with what Node says of each.
 - **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
   branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
   decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
@@ -1065,11 +1246,20 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
   operation, input and room for output, and answers with what is left of both. Asynchronous writes are
   jobs of the thread pool, one at a time for each stream.
+  - A decoder keeps a copy of its input and gives back what it has not read when the room for output is used up. So a write hands it 32 KB at a time: with all of a
+    large input, each of the many calls of `gunzipSync()` would copy what is left of it (npm unpacks packages that way).
   - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
     dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
     of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
-    `node_inflate.blood` is the way back. `node_brotli.blood` has a resumable
+    What happens for each byte is in free functions over slices and locals, not in methods over the fields of the stream, which are
+    read and stored each time.
+    `node_inflate.blood` is the way back: an entry of its tables has all that a code stands for (a literal, or a length or distance with its
+    extra bits), and codes come from a word of 64 bits that is filled up. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
+  - `gzipSync(data)` and the like, without options and with up to 1 MB, make no stream: `sys.zlibOnce` does all in one call, with
+    the tables of the last one (`vm.node.deflater`), whose window is cleared first: bytes behind the end of the input would change what is
+    found. It gives undefined wherever something is odd or wrong, as damaged input, a length that is not the true one, a lowered `kMaxLength`
+    or a hook that watches streams, and then a stream does it and throws what Node throws.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
     same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
@@ -1082,7 +1272,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
-    `lib/internal/vfs/providers/zip.js` mounts an archive.
+    `lib/internal/vfs/providers/zip.js` mounts an archive. An archive may come from a stranger: whether a folder
+    is there is looked up among sorted names (`Members`), not by going through all members, and the sum of a name is made once, however many
+    extra fields want it.
 - **dgram**. `lib/internal/udp_handle.js` does everything through `sys.sock()`: options are
   `setsockopt` calls with bytes laid out in JS. Datagrams that do not fit into the socket's buffer
   wait in `queue` until poll reports room.
@@ -1116,29 +1308,55 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 `Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` have
 `Intl` and `WebAssembly` of their own: `lib/internal/context_library.js` runs in the realm of the context and loads these modules there
 again when they are first needed. Tables stay those of the main realm, and so do the objects that `internal/shared_objects.js` knows.
+The other way round, `Realm.temporal_locale` is the function behind `toLocaleString` of a context's Temporal objects, so that its errors are the context's own.
 Such modules may use nothing but names of the language, as `Buffer` and the timers do not exist there; `tools/lint_lib.mjs` looks.
 
 - **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
   parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and
   in base64 (English is a plain object), and each regional variant is only what differs from the base or from another
   variant. `shared.js` has what is the same everywhere. `node tools/gen_intl.mjs de fr shared` makes some of the
-  files anew. V8 crashes on a few patterns that lose the year; the generator avoids those.
+  files anew.
 - **Which locales there are**, their likely scripts and regions, week and hour rules and collations are in `tags.js`
   (`node tools/gen_intl.mjs tags`). The classes do not have the same locales: `resolveLocale` and `supportedLocalesOf` are
   told which class asks.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
-  Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
-- **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.
-  `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
+  How a language writes them is decided as in ICU, by ICU's own data, which `tools/gen_numbers.mjs` takes out of Node's binary: `numbers/<language>.js` has signs, patterns, short
+  forms and currencies for the language and its regions, each only with what differs from what it inherits (`parents.js`; `chains.js` goes along these). `numerals.js` looks up what
+  a number needs, `number.js` does what ICU's `number_*.cpp` and V8 do: rounding, patterns, affixes, spaces and what the two ends of a range share. Names of units and currencies are in `locales/`.
+  `rules.js` has the rules for plurals and their ranges as ICU has them; `plurals.js` makes functions of them, when a language is first asked for.
+  `tools/numfuzz.mjs` compares numbers, plural forms and relative times with Node, in all locales. Left out there, as Node gives garbage: doubles of more than 14 digits with a `roundingIncrement`, which it cuts before it rounds, exponents in digits of two code units (Adlam, Chakma), which it takes apart, ranges in
+  Persian, Arabic or Marathi with Latin digits asked for as an option, whose digits it writes as if they had not been, and names of currencies in patterns that a region has for its currency.
+- **Dates:** which fields a program asks for, and how a language writes them, is decided as in ICU, by ICU's own patterns. `tools/gen_dates.mjs` takes them from the data
+  in Node's binary: `dates/<language>.js` has them for the language and its regions, each only with what differs from what it inherits (`usual` for the Gregorian calendar,
+  the default one and the names of fields, `others` for the rest, unpacked when first asked for); `dates/root.js` also has who inherits from whom, the periods of the day and the
+  first days of the Japanese eras. `patterns.js` does what ICU's DateTimePatternGenerator and DateIntervalFormat do: the nearest of the known skeletons, its fields made longer or
+  shorter, missing ones added, dates and times joined; for ranges the pattern for the largest field that differs, or both dates in full. `datetime.js` does what V8 adds:
+  skeletons out of options, hour cycles, styles, the kinds of Temporal and which part of a range comes from which end.
+  `zones.js` finds the names of zones as ICU's TimeZoneNames and TimeZoneGenericNames do, in ICU's own data, which `tools/gen_zone_names.mjs` takes out of Node's binary: `zones/<language>.js` has the
+  names and cities, `places.js` the country of each zone and which names it had in common with others at which times. Zones themselves are those of Temporal. So that `Date` agrees,
   `TZ` is given to libc under a name that exists in the system.
 - **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
-  most) and joins the language's data for it, `calendars/<language>.js`, written by `node tools/gen_intl.mjs calendars`,
-  with the data of the language. Each language is asked of in a process of its own, as V8 crashes on some patterns; the
-  generator then starts again without them.
+  most); names, patterns and eras of the calendars come from `dates/`, too.
+  `tools/datefuzz.mjs` compares all of this with Node, in all locales. Some things stay different, as test262 wants what the standard says and V8 does not do it: Chinese and Korean
+  dates are those of Temporal (see below), and objects of Temporal before 1582 are shown in the calendar that they are in, where V8 takes the days for Julian ones. The others are marked
+  with "STANDARD" in `datetime.js`, one line each, and left out by `standard()` in the fuzzer: for objects of Temporal, `era` alone comes with the usual fields, `hour12` and `hourCycle`
+  count without `hour`, too, a style without fields that the object lacks is shown as it is, and a date with time that the time zone skips stays what it is; for all values, `hour12: true` in `en-US-u-hc-h23` gives a time style the width it has in `en-US`.
 - The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
-- **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
-  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, for words
+- **Collation** (`src/collation.blood`, tables in `src/collation.bin`, 2.6 MB, made by `tools/gen_collation.mjs` from the data in Node's binary): ICU's own tables, in a section `.bode_collation`
+  of the binary that is mapped when a text first needs it. `collator.js` chooses the table for a language and a way to sort, and puts it and the options into one number, the
+  key; `sys.collate(key, a, b)` does the rest. `localeCompare` is a native that calls the library only until it has the key of the usual collator (`sys.sortBy`), as the way there took most of its time. There are three ways. ASCII in languages that sort it as the root does needs no table: its order is a list in the code. Characters with one weight,
+  whatever stands beside them, come from a list for each collator (`near`). All others go through the tables (`compare_all`): characters are taken apart (NFD) in pieces, and weighed only as far as
+  the texts are alike. Contractions with marks between them follow ICU, and so does where a comparison begins after what both texts have in common (`Sorter.begin`): with marks
+  that count nothing or accents counted from the end this can be seen, and then the order is as inconsistent as Node's. A binary without the section sorts by `TextTables.collate`, which is only like it.
+  The first way is there in machine code too (`jit_shared_collate`): it goes on from where the texts differ first, and gives everything that is not plain ASCII, or is a digit that counts as a number, back to the native.
+  `tools/collationfuzz.mjs` compares the places of all characters, and random texts in all languages with all options, with Node.
+  In Japanese, ICU contradicts itself where two texts share a voicing mark and an iteration mark or a long mark (ゝ, ヾ, ー) follows it in one of them; bode gives the order that ICU gives to both taken apart, and the tool counts these.
+- **Segmenter:** the rules of UAX 29, for words
   as ICU has them: what a rule takes for one word is split further by a dictionary if it is Chinese, Japanese, Thai, Lao, Khmer or Burmese.
+- **Usual numbers** go a short way: `usual` in `number.js` writes numbers below 10^15 as texts, without parts, if a program asks for no other rounding or signs than the usual: plain ones, money, percentages,
+  units and compact ones. What stands around the digits is taken from the long way. Whole numbers find their plural form in a list that each language fills when it is first asked
+  (`selectWhole`), and those from 2,000 on share it with smaller ones where only their last three digits count. `toLocaleString` keeps the settings of each locale if it gets no options. `numbers_of_languages` and `short_ways_of_intl` hold both ways against each other, and against Node.
+  `PluralRules` takes BigInts and decimals as texts exactly, as the standard and test262 have it ("STANDARD" in `number.js`); V8 refuses the ones and makes doubles of the others.
 - **Dictionaries of words** (`src/words.bin`, 3 MB, made by `tools/gen_words.mjs` from the data in Node's binary): tries of ICU, which `src/words.blood` walks without
   unpacking them. `sys.wordBreaks(text, kind)` gives the places where words begin: for Chinese and Japanese the cheapest way through the text, by the costs in the
   dictionary; for the others the way that looks up to three words ahead, as ICU's. Both take time that grows with the length of the text only.
@@ -1161,8 +1379,7 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   `total()` divides integers and rounds once.
 - **Time zones** (`temporal_zone.blood`) come with bode, as Node's come with ICU: what a container has below `/usr/share/zoneinfo`, if anything, does not
   matter. `tools/gen_zones.mjs` asks Node for the names, the changes of the clocks, what each time is called and the zones of the regions, and writes
-  `zone_names.blood` and `zone_data.blood` (its head describes the format); after it, `tools/gen_intl.mjs` has to run, as the locales have the names by
-  number. A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
+  `zone_names.blood` and `zone_data.blood` (its head describes the format). A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
   gave is kept, and equality follows the links.
 - **The zone of the environment** is one for `Date`, Intl and Temporal: `vm.here_zone()`, found again after `TZ` changed. The rules for `TZ` are ICU's, not
   those of the C library (`Zones.environment`). `Date` remembers between which two changes of the clocks it was last, and so rarely looks anything up. The C
@@ -1176,7 +1393,8 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   the same results. `Intl.DateTimeFormat` in Node.js uses ICU's own astronomy for Chinese and Korean dates, which gives
   other days than its Temporal for some dates, mostly far away; here both use Temporal's, as test262 wants.
 - **Strings:** V8 takes text after the brackets of a month and day or a year and month (`0127[UTC]x`), and refuses times
-  with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
+  with an offset that begin like a month (`0809+05`). It takes any last character in the name of a zone, where only the zone of the text is not needed (`[Asia/Calcutta ]`, `[A/]`), a digit after its `/`,
+  and refuses notes whose key or value has a single character (`[x=yy]`). A duration may have a part twice there (`P1Y2M3M`). We follow the standard. Error messages are V8's, also for the texts that only bode refuses.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
 `lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`, of which only those that changed are compiled again.
@@ -1190,7 +1408,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 
 | File in `src/sql` | Contents |
 |---|---|
-| `os`, `pager`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, the write-ahead log, trees |
+| `os`, `pager`, `side`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, pages that do not fit into memory, the write-ahead log, trees |
 | `lex`, `parse`, `ast` | Text to a tree of numbered nodes |
 | `schema`, `conn`, `attach`, `ddl`, `alter`, `maint`, `check`, `pragma` | The schema, connections, everything that changes or examines it |
 | `resolve`, `gen`, `expr`, `select`, `flatten`, `where`, `whereloop`, `aggregate`, `window`, `dml`, `trigger` | The compiler: names, the planner, code |
@@ -1212,16 +1430,51 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
   table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
 - **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
   `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
-- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
-  Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
+  A commit first waits until nobody reads any of the files. If that takes too long nothing has happened yet, and `COMMIT` can be tried again;
+  if a write fails later, what was written goes back into each file, from its journal or from memory. So several attached files change together or not at all, except with a log, as in SQLite.
+- **Files beside a database** (log, its index, journal) hold what is in it, so they get its permissions and, made by root, its owner (`os_open_beside`). A log that belongs to somebody else can be
+  read without writing anything: through the index of a program that is at work with it (`Wal.shm_ro`), else through one of our own in memory, made anew when the log has grown (`Wal.aside`).
+- **What small statements cost** is mostly their start and end, so nothing is made anew there: registers, cursors and their buffers stay with the statement for its next run
+  (`Conn.start`, `VCur.clear`, which must name every field), and the empty structure that stands in the list while a statement runs is kept too (`take_out`). A `Vdbe` lies in a list of one, so that only a handle moves. One call of a native binds, runs and gives the result.
+- **Rows at the end** are inserted without a walk from the root. A cursor notes that it is on the last row, or what its last seek found (`NEAR_END`, `NEAR_ROW` in `btree.blood`), which `NewRowid`, `NotExists` and `Insert`
+  use one after the other. That holds as long as nobody else changes the tree: each change counts in `Bt.edits` (`Bt.changes`), so whatever is new and writes into trees must call it. Entries of indexes do the same: `NoConflict` and `Found` note the key (`NEAR_KEY`),
+  and the `IdxInsert` of the same registers goes there. The free bytes of a page are counted, with the checks of its free blocks, once after it was read (`Page.free`); `new_cell` and `drop_cell` keep the number.
+- **Many rows are changed in one pass** (`Where.one_pass` 2), as in SQLite and in its order: the loop goes on from where `Insert` or `Delete` leaves its cursor, on the row or with its key. Not if the index of the loop
+  changes, nor with triggers, foreign keys or a subquery in `WHERE`: then the rowids are collected first. `DISTINCT` over an index with long runs of the same value searches for the next one (`Gen.told_by`).
+- **Registers are written in place.** A `Val` that a function gives back goes through the memory in parts and is read in one piece, which the processor waits for; so `Conn.column` gets the register and writes there.
+- **A large transaction** does not stay in memory: pages that it changed, and older contents that a savepoint may need again, go to
+  a temporary file without a name (`src/sql/side.blood`) once they take more than 16 MB, or what `PRAGMA cache_size` allows. SQLite writes such pages to the
+  database itself and needs an exclusive lock from then on; here others can read until the commit, which copies the pages.
+- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible, and `EXPLAIN QUERY PLAN` gives the same lines but for rare cases
+  (`tests/smoke/sqlite_plans.js`). It has no `STAT4`, and filters (`Filter`, `FilterAdd`) only before automatic indexes and sets of `IN`.
+- **A large row** is read only as far as somebody asks: `load_row` takes the beginning, `Conn.column` the rest of what it needs (`Bt.data_at`), and `length()`, `typeof()` and `IS NULL` of a
+  column do not read it at all (`COL_*` in `p5` of `Column`). So `row` may be shorter than `size`; whoever needs the whole record calls `Conn.whole_row`.
+  A record that lies in one page as a whole is not copied at all: `VCur.direct` says where in the page it begins, and `Conn.in_page` whether that still holds. Whoever reads columns asks `Conn.look` first.
+- **`UPDATE` leaves alone what it does not touch**: only the indexes whose columns change are opened, and columns that no index, check, trigger or `RETURNING` reads go from the old
+  record to the new one as bytes (`Gen.unread`, `ChangedRecord`). Whatever is new and reads the registers of the new row must be named in `Gen.unread` or be one of its conditions.
+- **`count(*)` over a range of an index** counts the entries within a page in one step (`Bt.count_run`; `link` marks such loops in `p5` of `IdxGT` and `IdxGE`).
+- **After a `DROP` the numbers stay** that the planner knew of the other tables and indexes (`Db.again(true)`, `keep_numbers`), as in SQLite, which does not read the schema again there. All else that
+  reads it again takes them from `sqlite_stat1`.
+- While a program runs, its place is in a local variable (`npc` in `Conn.run`): what sets or reads `v.pc` elsewhere needs it handed over, as `Program` and the virtual tables do.
+- **`ORDER BY` with `LIMIT`** keeps only the rows that can still be among the first (`SorterRoom`), and computes the columns of a row only if it is kept.
 - **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
   securely merges everything. FTS4's automerge joins whole levels. SQLite reads all of it, and the other way round.
 - **Not there**: extensions in C (`loadExtension()` fails), shared cache of databases in memory, the `memdb` VFS, and
   RBU, although `PRAGMA compile_options` lists it as Node's does.
 - **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
   `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
+- **Damaged files** are input like any other. A record is only read through what checks its header against the size of its cell
+  (`VCur.find_col()` and `Bt.data_at()`, `record_sound()` in `value.blood`); columns before the damage are still given, those behind it are the error
+  "database disk image is malformed". `REINDEX`, `DELETE` without `WHERE`, `DROP` and FTS5's `'rebuild'` step over damaged cells, as they are how such a file is
+  repaired. `PRAGMA integrity_check` gives SQLite's messages in its order, which is that of its hash table of names (`Db.order()`).
+  Where SQLite reads on through a wrong offset or a circle of R-tree nodes, this engine refuses. A page below a root that has no cells is damage too:
+  its rows would be missing without a word. So is a schema that names something twice (`Conn.is_new()`).
+- **Rows from before `ADD COLUMN`** are shorter than their table: `Gen.default_value()` and `Conn.added_value()` say what they have for the rest. Whoever writes a row
+  anew writes all columns, `DROP COLUMN` too: a record without any column counts as damaged.
+- **Files of format 1 to 3** hold their `DESC` indexes in ascending order (`ascending()` in `src/sql/conn.blood`): whoever makes the key of an index asks for it.
 - **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
-  files that either program made, changed or was killed over, read and checked by the other.
+  files that either program made, changed or was killed over, or wrote while calls of the system failed, read and checked by the other (`tools/sqlitefuzz.mjs`). In a
+  binary for tests, unchanged pages may leave the cache at each other page that is asked for: whoever still used one is found.
 
 ## WebAssembly
 
@@ -1259,7 +1512,9 @@ string builtins, promise integration). `sys` ids 300 to 339.
   that looks like one only keeps an object longer: nothing is moved.
 - **Memories** are ordinary buffers, without the guard pages V8 reserves; `memory.grow` moves them and detaches
   the old ArrayBuffer. A shared memory gets room for its maximum, or as much as there is, when it is first
-  sent to a worker, and its length lies beside it for all threads to see.
+  sent to a worker, and its length lies beside it for all threads to see. `memory.buffer` compares its length with that each time.
+  A SharedArrayBuffer keeps the length that it was made with (`buffer_max`), also where machine code makes views of it (`jit_new_view`).
+- **What JavaScript may hold.** Caught exceptions (`exnref`) get neither out of tables and globals nor into them. `sys.wasmRefusal` says in V8's words why a value does not fit a type.
 - **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
   exports are live, and `wasm:js-string` and imported string constants work as in Node.
 - **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
@@ -1294,14 +1549,18 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 - **What stays with `wasm_ext`**: making objects, atomic operations other than loads, bulk operations, exceptions, memories after the first, casts to abstract types, a few vector
   instructions.
 - **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `always,small` has room for a few functions only, `BODE_JIT=log` tells what is compiled.
-  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found.
+  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found. `node tools/wasmdamage.mjs` does so with damaged modules of the suite,
+  `node tools/wasmgcfuzz.mjs` with structs, arrays, casts and references that JavaScript holds and lets go, while the collector overwrites what it frees.
   Node runs with `--liftoff-only` there: V8's optimizing compiler joins equal calls, and its stack traces name the wrong one of them.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
 Error numbers and rights are those of uvwasi, with these differences on purpose:
 
 - Every part of a path is looked at, so a symbolic link cannot lead out of a preopened directory. In
-  Node a link to a directory can, and so can a last part that is opened without following links.
+  Node a link to a directory can, and so can a last part that is opened without following links. A path is
+  walked by descriptors: each directory is opened in the one before without following links, and the call itself
+  takes the last directory and one name (`openat` and the like). So an open directory stays what it is when the program
+  renames it and puts a link in its place, and nobody can put one there between the look and the call.
 - Times of files are exact, and `poll_oneoff` answers for ordinary files, absolute times and files that are not open.
 
 ## Test runner, watch mode, coverage
@@ -1336,10 +1595,16 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 - **Without a client nothing is slower.** The interpreter's loop has no check for the debugger. `exec_debug` in
   `src/debug.blood` is a second loop that looks at each instruction before it runs. What leads there is `Op.Trap`,
   which is put over an instruction of `vm.code`: at a breakpoint, or, for a step, where the frames on the stack go on.
-  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes in tables beside the code of
-  programs; it adds no instructions.
-- **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
-  `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
+  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes beside the code of
+  programs, as packed bytes (`Notes`), since hardly anybody ever asks; it adds no instructions.
+- **Stops are where V8 has them**: statements, calls and returns. V8 gives the place of a statement to its first instruction that does something, and to read a
+  variable in a register is nothing yet: `return a.x` stops at `x`, and `return b` behind `const b = f()` nowhere, as the value is there already. `src/debug_places.blood` works
+  that out from the finished code (`Vm.exact_stops`) once a debugger asks for a function, and leaves out what cannot be reached; compiling knows nothing of it. An
+  instruction that V8 does not have, or has in another order, needs a look there. `resolve` in `debugger.js` says to which place a breakpoint goes: V8 goes by the order of
+  the code, not of the source. `tests/smoke/debug_places.js` compares both, and steps. What differs still: constructors that a class gets without having written one, and
+  fields with constant values, have a stop in V8; one behind `try { return … } finally { … }` that is never reached has none; nor have several `X.prototype.y = …` in a row, which
+  V8 makes one of; and a variable that a class within its function reads in its head counts as shared. A step into loses its way in V8 behind a return that `finally` holds
+  up and behind `yield*`, so that it skips what follows; here it goes on. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
   into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
 - **Exceptions**: whether one is caught is read off the handlers on the stack. Functions of the library that catch only to
   report what a program did not are listed as `reporters` by their modules, and do not count.
@@ -1357,16 +1622,26 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   channel. Workers of workers make themselves known to the main thread.
 - **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
+  They come due at fixed times, one interval apart, and none is lost: what ran until somebody looked gets all that came due meanwhile, and so does what ran until the
+  thread waits or collects. A thread has as many samples as it was busy for intervals, also if it waits thousands of times a second; a long wait has two.
   Machine code stays on, in the form that counts loops and calls, and takes a sample when it pauses (`jit_profile`).
+  The engine names functions and scripts there (`profile_label`, `profile_file`), as V8 does in profiles and nowhere else: scripts as they were loaded, whatever a comment says.
 - **With a debugger attached the JIT is off** (`jit_hold`): machine code knows neither `Op.Trap` nor `exec_debug`. It is
   on again after the last client left. `throwOnSideEffect` turns it off for the one evaluation.
 - **`node inspect`** is `lib/internal/debugger/`, a client like any other.
 - **Previews in the REPL** (`lib/internal/repl/preview.js`) use the same evaluation without side effects.
 
 To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
+- **Names declared again**: `Runtime.evaluate` with `replMode` lets `let`, `const` and `class` replace what an earlier such evaluation declared (`Vm.redeclares`,
+  `compile_eval.blood`). Functions ask for these names each time then, and machine code takes none of them for a constant.
+- **What heap snapshots show of things outside of the heap** (`lib/internal/natives.js`): modules register a prototype and a function that describes an object of it, with
+  the names that Node gives such nodes, the sizes and the edges: streams of zlib, threads, ports, scripts, realms. A snapshot asks only for objects that are alive. Objects that are
+  C++ in Node but JavaScript here have no such node: they are shown as what they are.
+
 Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
 `Runtime.getHeapUsage` are its own as well; code cannot be changed while it runs (`Debugger.setScriptSource`) and frames
-cannot be restarted.
+cannot be restarted. With `replMode`, `let`, `const` and `class` cannot be declared again. `/json/protocol` names commands,
+their parameters and events, but describes no types.
 
 ## Native addons
 
@@ -1414,16 +1689,25 @@ Rules:
   which hands it to `forget_bytes`; `foreign_bytes_work` checks the layout at the start.
 - **Finalizers** run from the event loop. Only those of addons with experimental features run right after a collection,
   where calls that touch the heap end the process, as in Node.
+- **Empty buffers have an address.** ref-napi keeps the addresses of functions in buffers of length 0, so one over foreign memory counts as foreign without a single byte.
+- **Loops of an addon's own** go on only within `uv_run()`, by `turn` in `lib/internal/addons.js`: idle and prepare handles, the wait, check handles, what is closed, and then
+  timers, in libuv's order. With timers before the wait it would sleep for ever once the last one has run. A handle knows its loop (`own`), and what another
+  thread sends to one of another loop waits there (`woken`). The end of a worker uses the same turns for the loop of the thread.
 - **Threads.** The stubs look up the engine of their thread: on a thread that has none they answer `napi_generic_failure`. Work runs in
   the thread pool, in one queue with everything else; thread-safe functions wake the loop through an eventfd.
   Signals that hit a thread of an addon are passed on to the main one (`bode_forward`).
 
 What does not work:
 
-- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll, signal and udp (`lib/internal/addons_udp.js`), `uv_queue_work`, threads, mutexes and the
-  like, seven functions for files, names of hosts, and what it says of the system (`lib/internal/addons_uv.js`). Of 76 published addons with binaries for Linux that were looked at in December 2026 none imports anything else but
-  isolated-vm (`uv_dlopen`, and it needs V8 itself) and @datadog/pprof (`uv_loop_init` and `uv_spawn`, when the memory is full). Streams, processes, the other functions for files and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
-  answers -1, as the loop has no descriptor to wait for.
+- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll, signal and udp (`lib/internal/addons_udp.js`), loops of an addon's own and processes
+  (`lib/internal/addons_loops.js`), `uv_queue_work`, threads, mutexes and the like, seven functions for files, names of hosts, and what it says of the system
+  (`lib/internal/addons_uv.js`). Of 76 published addons with binaries for Linux, and some 80 packages built from source, that were looked at in December 2026 none needs anything else
+  but isolated-vm: that one makes engines of its own with V8's `Isolate::Allocate`, runs modules in them, copies values between them and talks to V8's inspector, which bode has not
+  to offer. Streams, pipes and the other functions for files are missing, and a process gets only descriptors that are open already. These functions exist, so that the
+  addon loads, and end the process with a message when called. `uv_backend_fd` answers -1, as the loop has no descriptor to wait for.
+- OpenSSL: Node gives its functions to addons, and bode has none. nodegit (some 110 of them, for libgit2 and libssh2), ursa-optional, x509, node-webcrypto-ossl and ssh2's
+  optional addon want them, of which ssh2 does without. The headers are not in the packed folder, so most do not even compile there.
+- In a loop of an addon's own, what the pool, files, UDP or signals have to tell comes in the loop of the thread, when `uv_run()` of the other has returned.
 - External strings are copied, which the API allows and reports.
 
 ### Several engines
@@ -1445,7 +1729,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
 
 `tools/addontest.mjs` runs our own addons in `tests/addons` and compares with Node: one of them counts what it makes and frees in many workers that end in all possible ways.
-`tools/threadstress.mjs` uses it, too.
+`tools/threadstress.mjs` uses it, too. `leaks` makes and drops one thing after the other, of nearly 70 kinds, and looks whether the process grows; with names of kinds, as
+`./bode tests/addons/leaks/test.js napi.wrap`, it says by how much. What is new in Node-API or V8's API gets a kind there.
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
@@ -1495,6 +1780,18 @@ Rules:
 - An exception of JavaScript waits in the innermost `TryCatch`, and is thrown when the callback returns to JavaScript.
 - An interceptor (`SetHandler`) makes the object a proxy whose traps call the addon.
 - A store of bytes that an addon holds (`BackingStore`) is a pin: the bytes stay where they are until both sides let go.
+- **What profilers read without a call** (@datadog/pprof). The frame of AsyncLocalStorage lies in the isolate where V8 has it, and its entries in a table laid out like V8's hash
+  maps, all in one chain, as our hashes are not V8's (`v8_show_frame`). It is made again each time that native code is entered, and only once an addon has asked for the frame.
+- **Samples come with a signal.** While an addon takes a profile, the engine sends SIGPROF to its own thread for each sample, as V8's sampler does: such addons put a handler of
+  theirs before ours and note down what they know at that moment. Ours only writes down the time, and `check_deadline` takes the sample. The event loop sends one when it has slept.
+  pprof makes handles in its handler only where V8's block of 1022 has room, so it gets a scope of that size.
+- **Samples of allocations live as long as what was allocated**, as in V8, whoever asked for them. One object or string stands for each sample (`Allocated` in `profile.blood`), and a
+  collection that finds it dead drops the sample. Otherwise the samples of a program that is watched all day would never end, and tell nothing about what fills its memory. While
+  the profile itself is made nothing is sampled. There may be a sample for each object of the program, so the engine makes the profile for an addon itself, as one block in
+  the layout of `v8::AllocationProfile` (`v8_allocations`): only the names are values of the heap. A profile of time is made by JavaScript, and what that leaves behind is
+  collected at once if it is much (`v8_profile_made`).
+- A heap that is nearly full asks the function of `AddNearHeapLimitCallback()` for a higher limit before the program ends (`v8_near_limit`). What an addon says of its own memory
+  (`AdjustAmountOfExternalAllocatedMemory`) brings the next collection nearer, as much as in V8: 64 MB are one.
 - A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
 
 `tools/addon_packages.mjs --bin ./bode` installs packages from npm that use this API or NAN, builds them with node-gyp run by
@@ -1534,7 +1831,7 @@ until it is unregistered; `unrefCallback` lets go of the JavaScript function onl
 by a FinalizationRegistry.
 
 Different from Node: `getFunction()` never throws ERR_RX_MEMORY_NOT_SUPPORTED, as it needs no executable memory. The hints
-for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`) are
+for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`; `%CollectGarbage`, `%HaveSameMap` and `%DebugPrint` do what they say) are
 accepted and do nothing.
 
 ## Single executable applications
@@ -1600,6 +1897,8 @@ CPU time, one large file loads in half of the time, and what then runs for long 
   that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
 - **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
   is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is not V8's format.** `bytenode`, which ships programs as the cached data of V8 without their text, writes into the head of such data at places that it knows, and so does not work: bode's needs the text,
+  for functions that nobody had called yet and for `toString`.
 - **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
   only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
   read and write the same ones at the same time.
@@ -1620,6 +1919,23 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **It is a block** with the tables of an engine, at an address that is the same in every process (`IMAGE_BASE`), since its
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
   only when it is written to. What each engine needs for itself is packed behind the block. All functions of the modules in it are compiled.
+- **What is in it** is two lists in `image.js`. `modules` has what every program needs, and small modules that tools ask for (`os`, `assert`), so that these do not wake the others. `asleep` has what nearly every server or tool loads at once (`net`, `http`, `https`, `tls`,
+  `crypto`, `zlib`, `child_process`, `vm`, `fetch` and others), whose loading was more than a third of the time to the first answer of a small server. Not in it: `http2`, `dgram`, `v8` and what few
+  programs load. A new module there has to be looked through for what it asks for while it loads (below).
+- **What sleeps** (`src/asleep.blood`) costs a program that does not use it next to nothing: nothing that the program can reach refers to it, so nobody writes to it, no engine copies its lists, and a
+  collection takes all of it for marked without looking. Only the door knows it, an object that `sys.wakeImage` hands out when the first of these modules is asked for (`wake` in
+  `lib/internal/bootstrap/realm.js`). From then on its objects are like all others. Which objects these are is found when the image is made, by marking without the door; what they refer to outside is a list of roots.
+  Two rules follow. Nothing in Blood may know such an object by its number, except from a list that `collect_roots` marks: then it is awake, and so is what it knows. And a module of `modules` must not keep something of
+  one in `asleep`: what it knows is awake in every program, and no image is written if that is the door itself.
+- **What is told of**: a program is not to notice that a module is in the image. While one is made, the library's `require` notes in the order asked for what each module needs as it loads. In a process with the
+  image the first `require` of a module tells of it and of these, in the order in which they would have been loaded: only then are they in `loaded` and in `process.moduleLoadList`, which is so the same as with
+  `BODE_IMAGE=off` (`tests/smoke/image_modules.js`). All later calls find the module at once, as ever. What a module takes out of another while it loads, and a program may have
+  changed by then (`buffer.kMaxLength`), it looks at again in `module.refresh`, which runs at that moment.
+- **What is shut**: the places of the table of objects that have no object in the image get none later. A new object there would take a page of the file for itself, as the free places are spread among
+  the library's objects; behind the table new ones lie close together.
+- **What of it is never freed**: its strings, symbols, BigInts, programs of regular expressions and scripts, since that would give no memory back. So a thorough collection does not read the names in the code of the library.
+- **Scripts of the runtime in it** keep their text there (`internal/stand_in`, by which modules of packages are made), and `vm.fused_first` says how many of the fused instructions are the image's: these stay a constant,
+  and each engine has a list of its own for those that come after.
 - **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
@@ -1627,7 +1943,7 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
 - **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
-  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables have little room.
 - **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
   `need` ends the program if the image is not used, `check` compares the tables, those of each thread as well, with a sum of those that were written.
@@ -1648,9 +1964,21 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
   `late_options.js` start applications from snapshots with options that their snapshots were made without.
 - **Switches for globals** (`--experimental-websocket`, `--webstorage` and others) are a table in `lib/internal/globals.js`. It is gone through when the library loads and again in `renew`,
   where it changes only what differs. A new switch belongs there and in `renewed`; `tools/imagetest.mjs` has a list of options that must not lead to the slow start.
+- **What `--permission` checks has to be what is used.** The program can replace the methods of Buffer and `process.cwd()`, give a URL that is another one each time it is asked, and set every
+  property of a server. So a path is taken from its argument once (`getValidatedPath`, `guardedCall`), bytes are read with the helpers of `lib/internal/fs_utils.js` and not with Buffer's methods, and
+  `resolve` of `internal/process/permission` asks the system for the folder. What the library does later with a file, such as removing that of a local socket, it keeps in a WeakMap or a private field, never in a
+  property. `tests/smoke/permission_ways.js` tries the ways around.
+- **The search for a `package.json`** (`packageScope` in `lib/internal/resolve.js`) ends at the first folder that may not be read, and a package that is named and may not be read is an error, both as in Node:
+  else its `type` would decide how a program runs, and errors would tell what is in it. `tests/smoke/permission_packages.js`.
+- **A thread without `execArgv` and `env` of its own** gets the options that this process was started with (`forThreads`, put together in `lib/internal/startup.js` before the program runs), not what
+  `process.execArgv`, `NODE_OPTIONS` or the configuration file say by then.
 - **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
   `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
   `SSL_CERT_FILE` without).
+- **A program with more rights than whoever starts it** (a set-user-ID bit, capabilities of its file) takes no orders from their environment: a variable that says what is loaded, whom to trust or where to
+  write is read with `safeEnv` of `lib/internal/safe_env.js`, which does not see it then, as in Node. `BODE_DEV_LIB` and `BODE_IMAGE` have no effect either.
+- **Two ways past `--permission` stay, as Node has them.** An asynchronous write to a relative path is checked against the folder of the moment, but the system resolves it when a thread gets to it, so
+  `process.chdir()` right after the call can lead it to a folder without permission. And with `--allow-worker` a program can start a worker with `execArgv: []`, which has no restrictions at all.
 
 ## ShadowRealm
 
@@ -1695,10 +2023,12 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
+| `jit_rx_ahead` | What a pattern looks at before it tries anything: alternations by table, searches that pass over places, characters in a row |
+| `jit_piece` | The short texts that searches cut out, for the two others below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
-| `jit_big` | BigInts of less than 64 bits: operators, comparisons, `asIntN`, `asUintN`, literals |
+| `jit_big` | BigInts: operators, comparisons, `asIntN`, `asUintN`, literals; those of less than 64 bits in place, others by a call of `words_op` |
 | `jit_unmade` | Objects that are taken apart where they are made, and so never are |
 | `jit_dataview` | The methods of DataView that read and write a number, and its length, offset and buffer |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
@@ -1731,6 +2061,9 @@ code, `Jc.opened` those that are unpacked. Do not keep places in one of the pack
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
 it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
 
+**Older forms of a function are not worth collecting one by one.** At the peak of terser's test suite, with its sandbox, 60.5 MB of code were there in 105,398 pieces, and only 0.8 MB of them (1,495 pieces) could
+be reached from no present form of a function; without the sandbox 0.9 of 26.3 MB. What takes the room is paths of the forms that run: 200 of 1,215 functions had 47.9 MB.
+
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
@@ -1739,9 +2072,10 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
-A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have one version more than the loop has
+A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have two versions more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
-the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). Each function has 32 such versions in all (`EXTRA_VERSIONS`): one with 60 branches in
+the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). The same goes for what the present round of the loop began with
+(`Level.round`, `Jc.of_round`), such as the shape of `this`: all paths through the round knew it once, and a version without it would ask again in every round. The second one is for paths that have lost it. Each function has 32 such versions in all (`EXTRA_VERSIONS`): one with 60 branches in
 loops three deep took more than twice the time to compile without that limit, and was 10 to 15 % faster once it was compiled. `BODE_JIT=extras:N` sets another one.
 
 **Loops entered from the interpreter** (`jit_begin_loop`). The interpreter keeps all numbers as doubles. Variables that a loop assigns and that are integers when its machine code is made for it are
@@ -1804,14 +2138,39 @@ the two share a register, and what is known of the one is known of the other.
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter or setter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
 A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
-call gives would stand in its place.
-It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
+call gives would stand in its place. Where a program wants the value, as in `return o[k] = v` and `a.x = b.y = v`, and `v` is a constant or a variable that no other function sees, the compiler
+therefore lets the assignment be followed by `Pop` and `v` once more (`Compiler.asks_again`).
+It is a cache of 4,096 places without chains, and of 16,384 from when entries have pushed each other out that often (`jit_more_places`): compilers need more than ten
+thousand, and other programs do not pay for them. An entry may also lie one place further on: two with the same place
+would throw each other out again and again. Of those there, one of other objects goes first: `o instanceof C` asks
+for two names of `C` in turn, and with neighbouring places these threw each other out for every second class, by the number of its shape. Strings, numbers and boolean values are looked for in their prototypes. What `jit_shared_search` finds as a property of the object itself is entered by the machine code
+(`jit_shared_enter`), but not in the place of what only the interpreter finds. Entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties the table. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
+
+**Whole texts as keys** (`found[text]`). To find the atom of a text all of it is hashed, which for one that is long costs more than everything else. `Vm.long_names` has the last eight strings of 48 units
+or more that were keys, with their atoms, until the next collection, as numbers of strings then come back; the length is kept beside them, since what machine code still writes on has another one each time. An equal text in another string is
+hashed once more.
 
 **Getters of the library that are answered without a call** are `buffer`, `byteLength`, `byteOffset` and `length` of typed arrays, those of DataViews, `byteLength` of an ArrayBuffer and `size` of a Map or Set; each such way
 compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
 the length of a typed array, is left to its getter (`not_typed_length`).
+
+**Numbers added to plain objects** (`o[7] = v`) go through the table like names. Their place among the values is that of the moment they came; who lists the keys puts them first.
+A string that says a number has the flag `JsStr.number`, so that `o['7']` in machine code does not take it for a name.
+
+**The day of a date.** `getFullYear`, `getHours` and their kind, local and UTC, ask for the same day again and again. `Vm.day_words` keeps what there is of the last one: from when to when it is, its midnight, and its date.
+Machine code compares the time with these two and reads the rest, or divides what is left since midnight. A day on which clocks are set counts as two. A change of `TZ` empties the words; in other threads
+only the native functions use those of local time, as the main thread may change the zone at any moment.
+
+**Deep equality** of plain data (`sys.samePlain`) is one native function: primitive values, dense arrays, and ordinary objects of one shape with enumerable values under texts. No code of the program can
+run then, so nobody sees the order. At the first of anything else it gives up, and `lib/internal/comparisons.js` begins anew.
+
+**Short ways and hooks.** Each short way for a method of the library relies on hooks that a program may change: the iterator of a prototype, `next`, `Symbol.species`, `Symbol.toPrimitive`, own properties, a
+subclass. `tests/smoke/changed_hooks.js` has a table of uses and changes all of these for each, before and after the code is warm. A new short way belongs into its table.
+
+**Keys that are worked out.** `o[k]` and `k in o` share one search (`find_key`, `look_for_key`). It gives the place of a value, or 0 with the getter that it met in `WORDS_GETTER`: `o[k]` calls that from
+machine code as `o.name` does, and `k in o` knows that there is something. 0 without a getter is for the interpreter: setters alone, proxies and exotic objects in the chain.
 
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
@@ -1832,6 +2191,9 @@ Assignments to global variables, those that scripts share and those that are pro
 shape again. Without that each `delete` would make a dictionary. The same goes, in objects of up to
 `PROPS_FEW` properties, for one in the middle (`shape_without`): the object then takes the shape of what is left, in its order. Both only for names that were
 deleted just before (`goes_often`).
+Hot code does the first of these itself, for objects of any shape (`jit_delete`, shared code from `jit_shared_take`): the last property of an ordinary object that nobody
+watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to the interpreter, with nothing done, and the first `delete` of a name is always such a case, since
+only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -1842,6 +2204,7 @@ for each request.
 
 **Classes made anew** by a factory or a mixin have one code, but each has a prototype, and so shapes, of its own. Once `CLASSES_MANY` of them were met (`jit_made_anew`), the machine code
 for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_any`), and a place that makes objects of any class asks for its code then too (`make_from`).
+`Object.create` of a prototype that is not known to be the same each time does the same (`make_like`): that it was this one the last time does not count; if nobody has asked for that shape yet, the object has none at first, as one made by the interpreter.
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
@@ -1852,13 +2215,24 @@ rarely in the processor's caches. So code that calls a function it knows goes st
 either. Of most functions there is only ever one closure (`FuncProto.closures`, `jit_is_only`), and the number of that one says all: no other object gets it while there is code that
 compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
 functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
-door; a function without code has a door that leads to the interpreter.
+door; a function without code has a door that leads to the interpreter. A door belongs to one realm, as code does: contexts that ran the same script share its functions, and a caller of one context must
+not get into code of another one, which has that one's prototypes in it. So each realm has doors of its own.
 The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
 
 The interpreter honours `Frame.ret`
 as well when it does the `Return`. `jit_through` calls the native functions that machine code is left for. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
+A constructor that is the base of many classes, as mixins and schema libraries have it, meets objects with another first shape for each of them. Its class fields go by way of the table of
+places then (`jit_define_field`, `jit_enter_field`), under names of their own (`NAME_FIELD`): a field is defined and not assigned, so setters and constants of prototypes do not count, and a
+private one can only be added, as the second time is an error. Only the table is asked; what has no shared shape, a dictionary for one, is for the interpreter. `super(...args)` and
+`new f(...args)` in such a constructor stop comparing after three lengths of the list, and `jit_new_any` asks each time what the class is and copies as many elements as there are.
+
+`Object.prototype.toString.call(x)` is a constant where all that decides it can be relied on (`jit_tag_of`): the kind and class of `x`, or the tag that a prototype has. That is a text pinned as methods
+are (`jit_pin`), or the getter of typed arrays, for which the kind of the array is compared as well. Own tags and getters of programs are asked each time.
+
+Reflect.construct, which classes compiled by Babel call for `super(...)`, becomes what `super(...list)` is (`Vm.unwrap_construct`, `jit_reflect_construct`): machine code pushes the function,
+new.target and the list once more (`Jc.extra`, `Jc.under`) and takes the old operands away when nothing can begin the instruction again.
 
 **Calls without a call** (`jit_inline.blood`). When the function that a call will find is known, its instructions are translated in place of the call, constructors
 included. Its values get the slots they would have after a real call, and no frame is made. Only who looks from outside could miss one, so the frames are made on
@@ -1867,15 +2241,18 @@ turns out to need its frame each time is made again without this.
 
 What would be in the frame has another place until then. A scope that such a function makes, for variables that its closures keep, is named by a word for each depth of calls (`WORDS_SCOPES`,
 `Jc.set_scope`): all that could collect garbage or run other machine code makes the frames first. Handlers of `try` are noted with the depth they belong to (`Try.level`). Where either changes, the
-frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
+frames to be made are other ones from there on (`renew_build`). Back in the scope of its closure the function gives up the word, so that a path that never wrote it can join there. Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
 
-How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
-compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
+How much one piece of code may have of other functions is limited twice. Usually functions of up to 15 instructions, five calls deep and 900 instructions in all; more would cost programs that run a lot of code for a short time, as
+compilers do, up to a fifth of their time, for what is a part of ten callers is made ten times. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them, 300,000, the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+Each function counts for itself (`JitState.growers`). When 64 counts served all of them, a program with thousands of functions had any of them grow, which took 6 % of the time of a large run of tsc.
+A step between the two, with 130 instructions after some thousand calls, was tried: to make functions anew is so expensive that tsc took 18 % more time with a step after 10,000 calls, and 4 % more after 30,000. A function
+grows at most twice and never goes back, but when the memory for code is full again and again (`jit_shrink`): then all begin small and need twice as many calls.
 
 What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
-- *Large and seldom called* (`jit_seldom`): more than `INLINE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
+- *Large and seldom called* (`jit_seldom`): more than `LARGE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
   If it turns out to be called often after all, the function may grow a second time.
 - *Found unfit* (`JitFun.fits`): needing its frame at the first try may only mean that little was known then. The verdict is looked at again, twice at most, when a function grows.
 - *Once more within itself*: streams that are piped into each other call the same functions for the next one, from within those for the first. So what has grown may have one more of a
@@ -1889,7 +2266,7 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A budget for the whole function* too (`GROWN_WHOLE`, `JitFun.spent`): what goes on after an exit is a piece of its own, with room of its own. A large `switch` that is left in dozens of ways
   would have dozens of large pieces; when the budget is spent each gets the usual room only.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
-  run eight times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
+  run three times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
 
 Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
@@ -1906,6 +2283,10 @@ that led to such a place only know the loop up to there and are *partial*: later
 loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
 only made once a loop has no room for more and for a path that fits none of its versions, as whoever gets into that one stays there.
 
+What was seen is an example, and most examples are new objects that get more fields soon: a constructor that calls something before its last field is made again when the example has all of them. So the
+shape of that moment is kept with it (`Look`), and what a piece knew of the shape of `this` or of a local that it has filled stays a guess after a call (`CA_WAS`, `Jc.flush`). Such a guess is compared like any
+other. It is nothing that the versions of a loop have to agree on. If the called function gives the object more fields, the guess is wrong, and the shape that was met is kept for the next time.
+
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
@@ -1916,16 +2297,68 @@ every store go through `replace_prop_at`, which reshapes the prototype and so ad
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
 To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
+A way that found nothing between an object and its method, such as `Symbol.toPrimitive` before the object's own `toString`, has to look at the epoch as well: the object's
+shape says nothing about its prototypes. And a pin on a getter is one on that getter: another one may take its place, which is why its value is compared or pinned, too.
+Built-in getters that have no machine code of their own (`flags` of regular expressions, `description` of symbols, `buffer` of a memory, `__proto__`) are called each time, as built-in methods are (`jit_get_out`):
+what they gave before is never kept, and they look at the receiver themselves. Only which function that is rests on a pin. The getter that `caller` and `arguments` of functions share is for the interpreter, as it cannot tell which is asked for.
+A known difference: **`f.arguments` of a sloppy function that is running**, read by another function. V8 shows all arguments and the parameters as they are now. Here arguments beyond the parameters
+can be missing, and a parameter that was given another value has sometimes that and, once the function is hot, mostly the one that was passed: machine code does not write a local home that nobody reads later. To repair it, `jit_scan`
+would have to count parameters as read to the end in functions that somebody asked, but also in each copy of them in the code of callers, and frames that are at work at the first question have to be told apart
+by the code that they are in. `arguments` inside of the function itself is right in all cases.
+`tools/worldfuzz.mjs` changes such things in the middle of expressions.
+
+**Numbers as texts.** `shortest` finds the digits of a number with three multiplications by 128 bits of a power of ten (Schubfach), `scaled` those that `toFixed`, `toPrecision` and
+`toExponential` ask for with one, and `nearest` the number that digits mean, also with one or two. Where 128 bits cannot tell, `scaled` and `nearest` give nothing, and all digits are worked out
+(`exact_decimal`, `parse_f64` of Blood's library): that is rare, except for what is asked for with more than 18 digits. Machine code has the same way in assembler for numbers with a fraction from
+10^-6 to 2^53 (`jit_shared_fraction`), where the powers of ten are exact: for templates, `+` with a string, `String(x)` and `x.toString()`. Those texts are remembered until the next collection like
+those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact product by a power of ten there (`jit_shared_fixed`), as long as it has 17 digits at most. The other way, `Number(text)`, `+text`, `parseFloat` and `parseInt` read digits with a point in machine code, up to 19 characters (`jit_shared_number`,
+which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
+
+**Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
+`Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Before that, where one shape of object came by, code looks only whether it is that shape (`jit_dyn_probe`),
+which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. That has a price: where six shapes take turns, or a
+dictionary comes after objects of other shapes, a loop takes a third to a half longer than with the table alone (about as long as in Node), since the code for the first shapes is still asked first. Where the object has no such name, undefined stays a constant on the stack, so the
+instructions for the other ways to the variable are no more than these ways. Proxies, getters, objects that hide names and the variables of `eval` are for the interpreter, and so is an assignment to a
+name that the object has. Such templates begin their sums with an empty text and put empty ones in between: `'' + x` and `x + ''` of a text are that text (`jit_known_join`), which counts as one that
+others have, so nothing is appended to it in place. The lower or upper case of up to 32 units is remembered like joins until the next collection (`jit_shared_case`): names of headers are written with
+capitals and looked up without, and the one string for that also remembers its name. And the locals of a function begin as undefined 32 bytes at a time (`clear_slots`), as functions that a tool put
+together of many have a hundred of them and more: React's server spent 9 % of a page on that.
 
 **Names of the library.** `Math`, `Map` or `Array` are found on the global object, which cannot be reshaped for them: names of programs come and go there. Those of its properties that are not enumerable
 and hold an object are pinned as they are met (`jit_fix_global`), and are constants from then on; whoever replaces or removes a pinned property of an object that no code watches advances `vm.epoch`
 (`Vm.outdate`), as does a script that declares a `let` of such a name. The methods on them that the library keeps are pinned already, and `prototype` of a built-in class never changes, so `Math.floor` or
 `new Map` compare nothing at all (`jit_is_fixed`).
 
+**Names in brackets.** For the compiler, `o['name']` is `o.name` (`Compiler.node`), while messages and positions still see what was written. A name or symbol in a variable that is read from a number, a text or a
+boolean value is looked for in the prototype when the code is made, as with a point (`jit_get_of_plain`). A character behind the end of a text is undefined as long as the prototypes of texts have no numbers for names
+(`jit_unit_or`), and `x == 'text'` is only true for that text or an object, if the text is no number. Modules that hand on what others export are objects with hundreds of getters, which have no shape: their getters are called
+from the entry of their own table (`jit_get_placed`).
+Where values of all kinds take turns, the code asks for the kind first and has a way for each (`jit_get_named`). `list[-1]` is a name too, not a place: the texts "-1" to "-8" are there from the start (`NEGATIVES`),
+so that machine code finds or misses them as other names, and `text[-1]` is as undefined as what lies behind the end.
+
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
+In a round of such a loop as little as possible may be asked anew. That the list is an array and the callback this closure holds until somebody assigns to the variable, so versions of the code inside a
+loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
+what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop. The callback may be bound, in which case its target counts, or
+native, if it only makes a value of what it is given (`map(Number)`, `filter(Boolean)`; `only_makes` has the list): `Vm.stand_callback`. Traces show such a native function, but no other that the stand-in calls.
+`[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
+`list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
+
+**Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
+then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
+empty for `join`; `WORDS_JOINING` says whether there is any, as the `toString` of an element may ask for it.
+
+**Searches in lists** (`jit_search`). `indexOf`, `lastIndexOf` and `includes` share two pieces of code (`jit_shared_search_list`), one for each direction, for all kinds of values:
+objects, symbols and numbers are the same if their bits are, 0 is also found as -0, and texts are compared where neither is one of a kind. Holes and NaN are for the natives. An index to begin at may be given if it is not negative.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
+
+`replace` and `replaceAll` of a string with a function go the same way. A native function finds all matches before the first call and says where they are (`parts_to_put`; up to 127
+places machine code finds itself, `jit_shared_parts`), or that something is not as it was made, in which case the native `replace` does it all. The rest is a loop that joins the pieces, of which the callback becomes a part, for patterns with up to three groups and no names.
+
+**Names in `with`** (`jit_dyn.blood`), which templates are made of. `DynProbe` asks one object whether it has the name. That is told by its shape, as long as `vm.epoch` stays, and so is where the value lies;
+where it has not, nothing is left of the question but the look at the shape. Objects that are something special, those with `Symbol.unscopables` and dictionaries are for the interpreter (scope_dynamic.blood).
 
 **Proxies** (`jit_proxy.blood`). An access to a proxy with a trap `get`, `has` or `set` becomes a call of a small stand-in (`trapGet` and others), which calls the trap and then runs the instruction
 `Trapped`. That looks whether the target contradicts what the trap said; it cannot if no property of it has to stay, which `ShapeInfo.fixed` tells. Both are calls like any other and mostly become a
@@ -1941,6 +2374,15 @@ list of the arguments that is made in place, and without one a call of what it s
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
 `tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
+Contexts that ran the same script share its functions, and machine code has objects of one realm in it: each realm has code of its own for them (`JitState.realms`, a `RealmCode` each). Machine
+code finds the table of functions through the Vm at each call, so the one of the realm at work is in `JitState.table`, and `jit_switch` puts another one there when another realm goes to work. That
+is all it does, since programs call back and forth between contexts: `fun_of`, `doors` and `warmth` stay where they are. What was learned about a function (`grown`, `mended` and others) holds for all
+realms, and `funs`, exits and ways are lists that all share, so that a collection, a dropped prototype or a changed shape has one place to look at. Only the tables are apart: `jit_outdate`
+(a debugger, a profile, a time limit, code that got too much) empties that of the realm at work and lets go of all others, `jit_forget_protos` takes functions that are gone out of all, and `jit_forget_realm` gives that of a context
+back, whose code counts as dead from then on. All contexts share one area for code; when it is full, all is dropped, as ever. Images, snapshots and copies of workers begin without any table, so whoever
+reads one sets `vm.realm` without `jit_switch`. A context has no table before it has run some 300 calls (`warmth`), as most never do; the pages of a table that nobody writes to take no memory.
+Test runners that make a context for each file of tests, as jest does, run the same modules in all. `tools/bench/contexts.mjs` measures one context after the other, contexts that take turns, many
+that stay, and what a call into another one costs.
 
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and where to go on (`WORDS_AFTER`), and tell the rest in the number of the
 exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, back into machine code, next native, with nothing between them that one of them does not need. The table of exits is not asked,
@@ -1956,8 +2398,14 @@ a way comes back. Use it where both cases will go on happening. An instruction w
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
 A function has room for 60 pieces behind side exits, large ones for some more. One that is a part of many others would use that up for all of them, so that a piece which begins in a frame that was
-made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Where there is no piece, the
+made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Nor does a function whose
+room is used up lose its own returns, where what it called got its frame late: they have one piece for each place as well. Where there is no piece, the
 interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
+An exit without a piece that goes on being taken says that the function meets something else now than what its pieces were made for. After `RENEW_AFTER` times the function starts over (`jit_renew`) with all
+that was noted of it, up to `RENEWS` times, each after twice as many. (In a server for GraphQL such exits were only reached after some ten thousand requests.)
+Code goes on growing in a server whose few central functions see all that it has, as the executor of graphql sees each field of each type: after 20,000 requests nearly half of its 7.5 MB are pieces behind side exits and a third are ways, most of them in ten functions. That is no
+fault of one place, making it costs 5 µs of each request and less from then on, and the limits above end it.
+`BODE_JIT=sides:N` and `renew:N` set other numbers of pieces and exits: `node tools/jitfuzz.mjs --jit sides:2,renew:2` has functions start over all the time.
 
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
 register that is written between the label and the jump to it may be one that the noted state still counts on.
@@ -1988,6 +2436,10 @@ so.
 (`SetMutableBinding` looks first whether the binding has a value), and in Node 26 the `TypeError` that comes after the declaration. `x += 1`, `x++` and reads are a `ReferenceError` in both, and so is `x = 1` where the module
 does not export `x`. `tools/modulefuzz.mjs` reads a `const` before it assigns to it.
 
+**A difference on purpose: `eval` with two faults.** Where the text both declares a name that clashes with a lexical one of the block around it and has a syntax error, as in
+`{ function f() {} eval('function f() {}\nwith 0 {}'); }`, both programs throw a `SyntaxError`. V8 sees the clash while it parses and names whichever fault comes first in the text; bode parses all of it first, as the
+standard has it (`PerformEval`, and then `EvalDeclarationInstantiation`), and names the syntax error.
+
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
 holds integers and other numbers, each load has a branch that the CPU cannot foresee (a product of matrices took three times as long). A slot of the translator whose value is still in an object is `AT_CELL`, and `AT_PACK` with its
@@ -1995,6 +2447,8 @@ bits in a floating point register; `store_cell` writes one, `unpack_value` and `
 
 **One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
 (typed arrays, `DataView`, messages, addons, `node:ffi`, WebAssembly) and through `Jc.one_nan` in machine code. A new source of doubles has to do the same: without it a program can make up references.
+So the bytes of a NaN that a program writes into a buffer and reads as something else can differ from Node's, where they depend on how the NaN was made: `undefined` as a number has a sign there, `0 / 0` in a
+constant has none, `5 % 0` has one again. The standard leaves them open; `tools/apifuzz.mjs` finds it now and then.
 
 **Values on the stack** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).
@@ -2016,12 +2470,17 @@ machine code knows stay in use while there is such code (`vm.jit.brands`), or a 
 are properties of the class itself, as it has them only once. Debuggers and heap snapshots are told of the methods as if each object had them (`private_props`, `heap_prop`).
 
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
-turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. Where many functions
+are called at one place, the shared code for calls puts the target, its `this` and its arguments in the place of the bound function and begins again (`unbind` in jit_run.blood), up to 16 times; how many arguments a call has
+is therefore read from the stack when it leaves the code there. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
 symbols included. A computed key that the rest leaves out waits in a local of its own; the code is made for the key that it met there. For
 another shape or key the code goes on in a piece that knows all that was known before (`jit_look_again`), a few times: after an ordinary exit nobody would know any more that the object to be filled is new.
 
 **Computed keys in literals** (`DefineElem`). A constant name or a symbol that is mostly the same becomes a property like one that is written out (`jit_define_known`). Other names, and those behind a computed one, since
 the shape is not known from there on, go by the table of places, which the interpreter fills for them (`jit_note_place`), but not where an assignment would meet a setter: a literal defines, it does not assign.
+
+**Searches that the table does not know.** The interpreter fills the table of places, but a program that is hot no longer asks it. So a search among the few names of an ordinary object enters what it finds itself
+(`jit_shared_enter`), and `hasOwnProperty` looks there first, as who asks it mostly reads that property next. Small dictionaries without a prototype (listeners, headers) have no shape to go by; their names are compared one by one (`jit_shared_dictionary`).
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
@@ -2043,6 +2502,9 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
 - *Property access where many shapes arrive*: 64 to 93 % of the looks into `vm.jit.places` come from places that met more than 8 shapes, and 99.6 to 99.9 % of them find their entry. A loop that reads one
   property of 2 to 32 shapes takes 2.0 ns a round, of one shape 1.7 (Node 0.9 to 3.9, and 0.7). All instructions of properties together are roughly 13 % of the time in eslint, babel and prettier and 6 %
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
+- *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
+  of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
+- *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
@@ -2063,6 +2525,7 @@ with `always,check`, since the checks are code as well. So it can fail there wit
 | `seen` | What is on top is what that property holds |
 | ADDR, ELEMS, BYTES, UNITS, ENV | The registers have the address and the length; ELEMS is an array, BYTES a typed array of that kind and with a fixed length |
 | SHAPE, SAME, FUN, ARRAY, PLAIN, COLL | The object has this shape, is this object, a closure of this function and realm, an array, an ordinary object, a map or set or iterator of this kind |
+| AWAY, IN | The two words in memory have the address and the length of the array; it has an element, and no hole, at the index in the register |
 | WHOLE, LIST | The array is as long as it has elements; for LIST just so many, none missing, with the room that is promised |
 | OPEN | The object is extensible, no prototype that something depends on, and has the room |
 | NUM, HAS | The property is that integer, also in the register; it is that object |
@@ -2074,6 +2537,9 @@ with `always,check`, since the checks are code as well. So it can fail there wit
 
 **Generators and async functions** keep in `Frame.ret` where machine code goes on, and `run` enters there. The address does not
 survive `jit_outdate`; the interpreter goes on then.
+A value that nobody reads is not written to the frame, which then still has the one before. Elsewhere that does not matter for long, but a frame that waits at `await` would keep what
+`x = null` was to let go. So the home of such a variable becomes undefined in functions that can wait (`JitFun.waits`, `Jc.is_over`, and on the way out `Jc.stub`).
+The variable of a `catch` block is emptied at each way out of the block in such functions (`Ctl.Caught`): what it holds is mostly an error with its stack.
 A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 Many loops want one value or a few, so what comes before and after costs more than the steps. All of it is shared code in `jit_gen.blood`: the call of a generator function, which
@@ -2096,6 +2562,7 @@ machine code can make `next` a part of the loop, and the result object needs no 
 `done` or `value`. An element that a pattern leaves out (`[a, , b]`) is stepped over without a read of `value` (`skips_element`). When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
 generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
 objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
+For the natives that stays so: one element takes 98 to 166 ns there and 26 to 59 in Node, but large programs hardly ever give them such an object, and it would need another kind of stand-in.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
@@ -2139,19 +2606,25 @@ What an allocation still costs, and what would change that, is in `docs/ALLOCATI
 
 **Dead maps and sets** with few entries (`FEW_ENTRIES`) are wiped by the sweep itself, in machine code (`sweep_map`) as in Blood (`map_release`), so that the next ones get place, entries and
 hash table while these are still in the caches. WORDS_WARM counts them: `cool_maps` gives the memory back that nobody has taken by the next collection. Kinds that need more, as `k_owners` says, are
-noted, and freed at the next stop (`free_late`).
+noted, and freed at the next stop (`free_late`). `clear()` of a map or set does the same with one that lives (`MAP_CLEAR`, `wipe_store`): most that are cleared
+in large programs are empty or have a handful of entries.
 
 **Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
 prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
-translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
+translating and stays true as long as `vm.epoch` does (`raw_kinds`); a class derived from Map or Set is gone through like these as long as it has no iterator of its own (`derived_iterates`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
 `list_values` and `extend_values` do the same with the entries of a set or map, which are values of 16 bytes and have a hole where one was deleted: `[...set]`, `Array.from(set)`, `[...map.keys()]` and
 `[...map.values()]`, where the iterator is an object and is left at its end. The other way round, `coll_fill` makes a set or map of a list without asking for `add` or `set`, as long as they are the
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
-reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. A BigInt that is not `small`, a result
-of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. Where one is not `small` or the
+result has more than 64 bits, the code takes a free cell that has memory for as many words and calls `bode_big_op`, which writes the result there and asks for no memory of its own: numbers of up to 192 words (12,288 bits).
+Comparisons go over the words in machine code. What is larger, `**`, a division by zero, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
 `vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
+
+Cells with memory for words are of seven sizes (`WIDE_ROOM`), and those that a collection frees keep it, in a list for each size whose heads stand in `vm.jit.words`, so that a sum of 256 bits takes neither `malloc` nor
+a list of words made for the moment. What lies there unused beyond `WIDE_KEEP` goes back at a collection. A divisor keeps its inverse in its cell (`n`): `x % p` with the same `p` over and over calculates it once.
+None of this takes the same time for all numbers. `node:crypto` has its own (`crypto_bn.blood`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. Without a layout, or in a
@@ -2190,6 +2663,18 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 
 **When to start over.** Code that relies on `vm.epoch` (`JitFun.relies`) is forgotten when it finds that this has advanced; other code stays. A function is never given up for that: after
 `AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
+When a script is gone, the numbers of its functions go to others. A number that machine code of a living script has in it (`vm.jit.known`) is withheld (`vm.jit.withheld`) and not given again until all machine code
+goes; only when `WITHHELD_MOST` wait does it go for that. It also goes when most of it, and 1 MB, is code of functions that are gone, or of realms that are (`vm.jit.dead`). `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
+Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`) or 500 contexts are gone, and their numbers are used again. Those that machine code has stay whole (`jit_keep_shapes`): whoever
+writes a shape into code takes it from `Jc.told`, calls `Jc.knows`, or adds a fact with it, and `BODE_JIT=check` ends the program at one that nobody told. Not those that begin with a prototype that is gone, as no object can get one again: of these only the numbers wait until the code goes, and so
+does every number that looks like one in the bytes of the code. (To keep those shapes as well made memory grow with each context.) All numbers of shapes have the same upper bits (`SHAPE_MARK`), which hardly any other bytes of code do: most
+of what was found without these were no shapes at all. `place(s)` is where a shape is in `Shapes.info`. The assembler notes each number that it writes and that looks like a shape
+(`Asm.marked`), and the check goes through these, as single bytes may be anything: 44 is the upper byte of the mark and a common number behind an address. `tests/smoke/shape_numbers.js` gives numbers out again
+under code that stays hot. To see that both still notice something, break it on purpose: leave `Jc.knows` out of `Jc.stamp` (what code gives to objects that it makes), or out of `Jc.told` and `Jc.add_fact` (what it compares).
+Each has to end that test with `BODE_JIT=check`, and the second one goes wrong with `BODE_JIT=always BODE_GC=shapes,3000` even without the check. `BODE_GC=log` tells how long each trim took. Whoever keeps shapes in a table for machine code has to
+take those out of it in `trim_shapes` that are not `live`, as `jit_trim_places` and the inline caches do: what was learned of the others stays. `tests/smoke/shape_places.js` is the test of that
+(a trim that stopped at the first part of the table of places crashed it; neither `gc()` nor objects with prototypes of their own will do there, as both empty the table). `BODE_GC=shapes,2000` does it at every collection. To drop all code instead cost programs that make contexts all the time 8 %.
+A trim takes some 20 ms in such a program, and what 500 contexts leave behind some 1 MB: to do it more often is not worth it.
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
@@ -2197,12 +2682,28 @@ and TextEncoder and TextDecoder do not leave machine code while the texts are AS
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
+The library calls the methods of typed arrays as `fill.call(this, …)`, so that no program can come between; `fill`, `set`, `slice` and `subarray` are done in place there, too (`jit_call_in_place`),
+and so is `list[Symbol.iterator].call(list)`, which TypeScript makes of `for (… of list)`.
+An `instanceof` that has met several classes asks the table for `Symbol.hasInstance`, which must be that of Function.prototype, and for `prototype` (`jit_instance_any`).
+So does one that has met values of too many types, or a variable that callbacks share, of whose type nothing is known; `typeof` of such a variable compares the tags (`type_of_any`).
+What looks at each argument in JavaScript first costs more than the work itself for a short Buffer: `Buffer.from(arrayBuffer, …)`, `fill` and `indexOf` ask Blood once (`sys.viewBytes`, `fillBytes`,
+`isAnyBuffer`), which does the usual case or says that it did not, and the JavaScript that knows all the rest goes on. One byte is looked for 16 at a time (`BW_FIND`).
+
+**A text that is compared with texts of the program** (`switch`, chains of `===`) is first looked at for itself, then, if the same variable comes a second time, for whether it is an atom (`CA_ATOM`). Two atoms are the same
+text only if they have the same number, so each further case is one comparison. A text that was made while the program ran leaves machine code there once, and is then compared by length and content as before.
 
 **Places in typed arrays.** To find where the elements of a typed array are takes a dozen checks. What they gave is a fact, `CA_BYTES`, in two registers, and hash functions have more numbers
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
 What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+**Elements of arrays in tight loops.** A multiply loop over two lists has more values than registers, and it used to work out where the elements are at each of its four accesses. In a loop
+`CA_ELEMS` now goes the way of `CA_BYTES`: `evict` writes the two numbers beside (`CA_AWAY`, in the same pairs, of which a typed array can take one away), a later access loads the address and
+compares the length in memory. Other than with typed arrays all of that is over when any array may have got more or fewer elements (`drop_lengths`, `has_grown`; `Fact.is_length` says which
+facts these are). `CA_IN` says that a list has an element, and no hole, at the index in a register: the second look in `list[i] & a; list[i] >> b` and the store in `list[i] += x` compare
+nothing. It ends where paths meet, as nobody compares registers there. `jit_read_as` looks at what comes after a read: if only the lower 32 bits count, or the number meets an integer or is an
+index itself, it is converted straight out of memory. What is no number there is NaN to the processor, so that this needs no look at the tag.
 
 Programs read past the end of typed arrays, as parsers do that look at the next byte. Such a read left machine code, and after three of them that place never came back to it. Where it happened twice,
 the code now makes undefined itself (`jit_get_outside`), a store outside goes past the store, and the shared code for places that meet many kinds of objects reads every kind of typed array
@@ -2215,16 +2716,31 @@ One that machine code has just made has no object to look at while compiling: it
 `x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 
+**Sums with elements.** An element of an array is read as a double. Where one that was an integer meets an integer, it becomes one at once (`Jc.loaded_small`), unless that failed at this place before: in
+`sum = sum + list[i] | 0` each round would otherwise wait until the sum of the one before has been turned into a double and back. So is a product that such a sum takes in, `sum = sum + a[i] * b[i] | 0`, with `>>> 0`,
+`& mask` and the like too (`jit_meets_int`): 1.2 ns a round instead of 4.3. Where no sum waits, as in `(a[i] * b[i] + c) >> 8`, products stay doubles: to turn both factors first took 7.3 ns instead of 4.3.
+
+**Typed arrays that are as long as their buffer** take their length from there (`jit_bytes`, `jit_shared_typed`): only a call can change it, and after a call nothing is known of the elements any more.
+
 **DataView** (`jit_dataview.blood`). `getUint32` and its kin stand where the call would. The address and the length of a view are a fact like those of a typed array (`CA_BYTES`, with `DATA_VIEW`
 for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are
 calculated and one is taken. Views whose length follows the buffer, immutable buffers, BigInts that are no small ones, and half floats are the function's, and so is everything that throws.
+
+**Strings in classes** (`\p{RGI_Emoji}`, `[\q{abc|d}]` with the flag `v`; `emit_strings`). The longest string that is there wins, and one of the 2,600 emoji at most is: strings with the same beginning share it,
+and `RO_FORK` finds the next character among many by halves. It looks at one character and goes one of two ways for good, so that nothing is left to come back to.
 
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long or keeps many choices (`RxMatcher.most`), is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
 of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. Both stacks have a limit (`RX_DEEPEST`), behind which V8's RangeError comes. It leaves
 to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
 entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
-leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
+leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. `jit_rx_ahead` looks further:
+it knows for each of the next three units which ones a way can go on with. An alternation of many ways, or of ways that begin alike, looks these up in tables with a bit for each way (all of four or more do with `BODE_JIT=always`), and jumps straight to the
+first one that is possible; if another one is possible too, an entry on the stack has the bits of those that are left. A search uses the same sets as two tables of 16 bytes for each unit
+(`sift`), or goes one by one when so many places are worth a try that skipping would not pay (`cost_of`; how often units come up is a guess, `RX_OFTEN`). Units from 128 on count as one:
+the tables only ever let through too much, never too little. A pattern that always ends with the text and has no loops, like `\.[jt]s$`, is searched only where so little is left of it
+(`farthest_start`). A search that has failed 20,000 times looks a little at each pause whether the text has units for all that a match cannot do without (`regexp_needs`), in the interpreter, too: `(a+)+b` would try
+twice as many ways for each `a` more in a text without `b`. It looks no sooner, so that others pay nothing for it. A test in `jit_regexp` runs patterns over texts that lie against a page without access, before and behind. What the
 compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
 2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
 A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match`, `matchAll` and `search`: no result objects, no properties looked up.
@@ -2243,20 +2759,25 @@ the same for patterns that look around and can match nothing (`RxProg.halves`). 
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
+A pattern in there only counts if its programs show a fault that is there: try a new one with a binary that has the fault. Patterns that cost much ask `TURN`, which gives each place ten turns of its own, `log` prints
+all that it is given, and where a script says the name `eval`, much of what machine code believes about variables is off, so only one program in four does.
 A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
+`BODE_JIT` is how many may be made. `map` prints address, length and function of each piece, for a profiler, and `ops` also where each
+instruction begins: `tools/bench/apps.mjs --layers` reads both.
 
 ## The event loop
 
 What waits is in chains of entries (`internal/queue`), not in lists: `push` on an empty list meets a setter or a read-only value that a program has put on an
 index of `Array.prototype`. The same holds for all that runs without being asked for: ticks, immediates, rejections, arguments of events.
 
-`lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for up to `POLL_MOST` descriptors, and with more it lets the
-kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. `watchFd` and `unwatchFd` note what
-has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
-A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. The order within a turn is the same either
-way: first streams and sockets, then messages of other processes (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
+`lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for a single descriptor, and with more it lets the
+kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. It tells in the order in which they became
+ready, and programs depend on that: whether a socket has ended or a file was read first decides whether a stream writes into a closed connection.
+So what is watched again and again, as the event of the thread pool, stays in the list (`restFd`), as one that is added anew comes last, and so does a stream that is not read from for now, until the kernel tells of it. `watchFd` and
+`unwatchFd` note what has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
+A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched; they are then told in the order in which they
+came. Messages of other processes come after streams and sockets (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
 children and threads (`last` 2).
 
 ## Programs that hang
@@ -2273,7 +2794,9 @@ children and threads (`last` 2).
   `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
 - **`BODE_HEAP=census`** (`heap_census.blood`) tells what lives at the end, before and after a full collection: objects by kind, their values, texts and code.
 - **`BODE_HEAP=parts`** (`heap_report.blood`) says at the end what the memory of the process went to: objects, properties, texts, tables of keys, syntax trees, records of
-  machine code. *Room* is what the tables have beyond that, most of which was never touched.
+  machine code. *Room* is what the tables have beyond that, most of which was never touched. It begins with what the system says: *own* is what counts for the limit of a container (no files, and machine code once, though it is mapped twice).
+  **`BODE_HEAP=peak`** says the same after each collection that finds 5 % more than ever before, where *dead* is what that collection is about to free.
+- **`tools/bench/memory.mjs`** measures programs and servers from outside: the most memory and that at the end, or ten seconds after a burst.
 - **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
 
 ## Testing
@@ -2290,11 +2813,13 @@ children and threads (`last` 2).
 - `node tools/suitetest.mjs [names]` runs the test suites of npm packages, as their authors run them, first with Node and then with bode, and prints each test whose result
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
-  with both programs.
+  with both programs. `--turns N` measures: each suite runs N times with each program in alternation, and the medians of the processor time are compared, in which neither waiting nor what else the machine does counts.
 - `tests/suites/programs` holds programs of our own for the same runner: package managers, addons with binaries and from their sources, test tools, bundlers and runners of TypeScript,
   databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
   without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
 - What is `off` in `suites.mjs` runs only by its name: it takes too long for each push, or ends differently from one run to the next in Node too.
+- `node tools/doctest.mjs [PAGE | PAGE#N]` runs the 2,764 examples in Node's documentation (`doc/api`, fetched with its tests; none of it is in this repository) with Node and with bode, in bubblewrap
+  and without the network: names like example.org lead to a server in there. Output, exit code, files and what a server that listens answers are compared. `tests/docs/stays.txt` has what differs and stays, with the reason.
 - `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
@@ -2306,6 +2831,8 @@ children and threads (`last` 2).
   `test` is a keyword.
 - Parameters are read borrows unless marked `mut`/`move`, and the call site must repeat it:
   `f(mut vm, move ast)`.
+- No `std.mem.Arena`, nor `std.ffi.CStr` for texts that are made at run time, which needs one: the first arena takes 16 GB of the address space, which the system
+  writes into every dump of the memory from then on, and each one costs system calls. `ended`, `for_c` (`src/node_sys.blood`) and `c_copy` make texts for C.
 - Every fallible call needs `?`, even in tail position. `try expr` yields a `Result`, and both
   `r?` and `match r { .Err(e) => fail e }` work on it. Use `try { ... } catch { E { .. } => ... }`.
 - `Vec.pop`/`insert`/`remove` fail with `NotFound`. Write `v.pop() ?? default`,

@@ -41,9 +41,14 @@ pub struct Heap {
     /// Names that prototypes lose all the time (`Vm.note_robbed`), and lately lost ones by their low bits, with how often.
     restless: Vec<u32> = []
     robbed: Vec<(u32, u32)> = []
-    /// The places of those that died since epoch `retired_at` (`Vm.watched_dead`).
+    /// How often a prototype got an index after code relied on it that it had none.
+    filled: u32 = 0
+    /// The places of those that died (`Vm.watched_dead`), and the groups of realms whose code may still have their numbers, as each has the epoch of `retired_at`.
     retired: Vec<u32> = []
-    retired_at: u32 = 0
+    retired_by: Vec<u8> = []
+    retired_at: Epochs = Epochs {}
+    /// The places of dead ones that only caches know (KNOWN_NAMES): these are emptied when there are many, which outdates no machine code.
+    faint: Vec<u32> = []
     /// Closures whose numbers machine code compares before it calls them, and those of them that died: their places are not taken again while there is that code.
     called: Vec<u32> = []
     is_called: Set<u32> = Set.new()
@@ -71,7 +76,28 @@ pub struct Heap {
     rounds: u64 = 0
     /// How many objects the last one left, and when it was over, by the clock of the thread.
     lived: u64 = 0
+    /// How many allocations there had been before it.
+    since: u64 = 0
     last_end: u64 = 0
+    /// The last one was due since large blocks were made (`Vm.large_waits`).
+    new_large: bool = false
+    /// When it was over by the clock of the system, and how much time of the thread it took, in ns (`Vm.may_rest`).
+    ended: u64 = 0
+    took: u64 = 0
+    /// `rounds` after the last time that the program was at rest; and whether not all was given back then.
+    rested: u64 = 0
+    unfreed: bool = false
+    /// The running collection stops marking when somebody waits (`Vm.asked`): when one of these files can be read, or it is `ask_until`, in ns, if that is not 0. And it did.
+    yields: bool = false
+    gave_up: bool = false
+    asks: Vec<PollFd> = []
+    ask_until: u64 = 0
+    /// Where the `Vm` has the address of the object table, counted from `vm.jit.words`; 0 while nobody has asked, -1 if that cannot be found (`Vm.objs_address`).
+    table: i32 = 0
+    /// BODE_GC=rest: the program is at rest whenever it sleeps, and somebody seems to come at any moment. How often it was asked, if not 0.
+    naps: u64 = 0
+    /// Nobody was there when somebody seemed to come. Nobody seems to again before one rest has gone to its end.
+    fooled: bool = false
     /// What the last count of the bytes in use found in lists, maps and texts, and when that was (`Vm.heap_used_about`).
     sized: Sized = Sized {}
     /// A program asked for the running collection: only what it can reach lives on (`Vm.pin_objects`).
@@ -82,6 +108,9 @@ pub struct Heap {
     log: bool = false
     stops: u64 = 0
     longest: u64 = 0
+    /// BODE_HEAP=peak: the most memory that a collection found so far, in KB.
+    peaks: bool = false
+    peak: u64 = 0
 }
 
 /// The part of the bytes in use that takes a look at every object and text, and where the program stood: collections and 1, or 0 before the first count, objects, texts, and what else was allocated.
@@ -129,13 +158,32 @@ pub fn Vm.in_use(vm: Vm, o: u64) -> bool {
     o < at || vm.jit.words[WORDS_OPEN] >> (o - at).to_u32() & 1 == 0
 }
 
+/// The object made last, or NONE if that was before the last collection or is long ago: places are taken in their order.
+pub fn Vm.last_object(vm: Vm) -> u32 {
+    let at = vm.jit.words[WORDS_GROUP]
+    if at == NO_GROUP { return NONE }
+    let taken = ~vm.jit.words[WORDS_OPEN]
+    for _ in 0..GROUP {
+        if at / GROUP < vm.heap.marks.len() { taken = taken & ~vm.heap.marks[at / GROUP] }
+        while taken != 0 {
+            let bit = 63 - taken.leading_zeros()
+            if vm.in_use(at + bit) { return (at + bit).to_u32() }
+            taken = taken & ~(1u64 << bit.to_u32())
+        }
+        if at == 0 { return NONE }
+        at -= GROUP
+        taken = 0xFFFFFFFFFFFFFFFF
+    }
+    NONE
+}
+
 /// How many objects there are, about: without those that the last collection found dead.
 pub fn Vm.objects_in_use(vm: Vm) -> u64 {
     let at = vm.jit.words[WORDS_GROUP]
     let next = at.wrapping_add(GROUP)
     let n: u64 = if at == NO_GROUP { 0 } else { next - std.u64.popcount(vm.jit.words[WORDS_OPEN]) }
     for g in next / GROUP..vm.heap.marks.len() { n += std.u64.popcount(vm.heap.marks[g]) }
-    n - std.num.min(n, vm.heap.retired.len() + vm.heap.buried.len())
+    n - std.num.min(n, vm.heap.retired.len() + vm.heap.faint.len() + vm.heap.buried.len() + vm.asleep.holes)
 }
 
 // ---------------------------------------------------------------- taking places
@@ -172,7 +220,7 @@ priv fn Vm.open_group(mut vm: Vm) {
 }
 
 priv fn no_object() -> Obj {
-    Obj { shape: NO_SHAPE, extensible: false, watched: false, class: 0, whole: false, proto: NONE, count: 0, vals: NO_VALS, kind: Kind.Free, elems: [] }
+    Obj { shape: NO_SHAPE, extensible: false, watched: 0, class: 0, known: KNOWN_NAMES, proto: NONE, count: 0, vals: NO_VALS, kind: Kind.Free, elems: [] }
 }
 
 /// The table always has whole groups.
@@ -287,11 +335,26 @@ pub fn Vm.heap_stop(mut vm: Vm) needs { Io } {
     if vm.heap.log { let took = vm.gc_clock() - start; vm.heap.stops += took; vm.heap.longest = std.num.max(vm.heap.longest, took) }
 }
 
+/// What is known of a watched object, and by whom: what it says about names that were `asked` for, only by the caches that `Vm.empty_caches` empties (`Vm.watch_lightly`),
+pub const KNOWN_NAMES: u8 = 0
+/// the same, and by machine code or whoever else did not say that it is such a cache (`Vm.watch_for`),
+pub const KNOWN_CODE: u8 = 1
+/// also where its properties are, so that it may get others but not lose any,
+pub const KNOWN_PLACES: u8 = 2
+/// or also that it has no others.
+pub const KNOWN_ALL: u8 = 3
+
 /// From now on a change of object `o` outdates what caches and machine code know (shape.blood).
-pub fn Vm.watch(mut vm: Vm, o: u32) {
-    if vm.objs[o.to_u64()].whole { return }
-    vm.watch_names(o)
-    vm.objs[o.to_u64()].whole = true
+pub fn Vm.watch(mut vm: Vm, o: u32) { vm.watch_as(o, KNOWN_ALL) }
+
+/// The same for who only relies on properties that `o` has: it may get others. Libraries put things on Error, for one, whose `captureStackTrace` hot code calls.
+pub fn Vm.watch_places(mut vm: Vm, o: u32) { vm.watch_as(o, KNOWN_PLACES) }
+
+pub fn Vm.watch_as(mut vm: Vm, o: u32, known: u8) {
+    let bit = group_bit(vm.realm)
+    if vm.objs[o.to_u64()].known >= known && vm.objs[o.to_u64()].watched & bit != 0 { return }
+    vm.watch_names(o, bit)
+    vm.objs[o.to_u64()].known = std.num.max(vm.objs[o.to_u64()].known, known)
 }
 
 /// From now on machine code knows closure `o` by its number.
@@ -304,17 +367,26 @@ pub fn Vm.forget_called(mut vm: Vm) {
     vm.heap.buried = []
 }
 
-/// The same for a change of its prototype, or of a property whose name was `asked` for.
-priv fn Vm.watch_names(mut vm: Vm, o: u32) {
-    if vm.objs[o.to_u64()].watched { return }
-    vm.objs[o.to_u64()].watched = true
-    vm.heap.watched.push(o)
+/// The same for a change of its prototype, or of a property whose name was `asked` for, and what is known in `groups` of realms.
+pub fn Vm.watch_names(mut vm: Vm, o: u32, groups: u8) {
+    vm.watch_lightly(o, groups)
+    if vm.objs[o.to_u64()].known < KNOWN_CODE { vm.objs[o.to_u64()].known = KNOWN_CODE }
+}
+
+/// The same for who notes that in an inline cache or in the table of places, and nowhere else: when `o` is dead, these are emptied before its place is taken again. Nobody
+/// else may use this: what is not emptied there would take the next object in that place for this one.
+pub fn Vm.watch_lightly(mut vm: Vm, o: u32, groups: u8) {
+    let had = vm.objs[o.to_u64()].watched
+    if had & groups == groups { return }
+    vm.objs[o.to_u64()].watched = had | groups
+    if had == 0 { vm.heap.watched.push(o) }
 }
 
 /// The same for what prototype `o` says about `key` alone, for those who read it, or (`adds`) add it to something below. A name that nobody asked for
 /// may come and go: test runners, for one, put the current test on an object that is the prototype of others.
 pub fn Vm.watch_for(mut vm: Vm, o: u32, key: PropKey, adds: bool) {
-    vm.watch_names(o)
+    if key is .Idx(_) && !adds { vm.watch(o); return }
+    vm.watch_names(o, group_bit(vm.realm))
     vm.note_asked(key, if adds { ASKED_ADD } else { ASKED_READ })
 }
 
@@ -337,6 +409,11 @@ const ROBBED_PLACES: u64 = 16
 @inline
 pub fn Vm.is_restless(vm: Vm, key: PropKey) -> bool { vm.heap.restless.len() > 0 && key is .Atom(a) && vm.heap.restless.contains(a) }
 
+/// Whether code may rely on it that prototype `o` does not have some index. Where programs make prototypes and then fill them by number, as protobufjs does for each enumeration,
+/// all would be outdated each time.
+@inline
+pub fn Vm.stays_unfilled(vm: Vm, o: u32) -> bool { vm.heap.filled < RESTLESS_AFTER || o == vm.intr[I_OBJECT_PROTO] || o == vm.intr[I_ARRAY_PROTO] }
+
 /// A prototype lost `key`, and all was outdated only since that was asked for. When this goes on, the name is restless: mocha, for one, gives the context of a suite
 /// `currentTest` for each hook and takes it away again, and has the contexts of inner suites, which inherit from it, asked for that. What relied on it is outdated already,
 /// so that it counts as not asked for from here on. (Only taking away counts: many classes get a `toString` one after the other.)
@@ -350,11 +427,14 @@ pub fn Vm.note_robbed(mut vm: Vm, key: PropKey) {
     if !vm.heap.restless.contains(a) { vm.heap.restless.push(a) }
     let at = a.to_u64() / 32
     if at < vm.heap.asked.len() { vm.heap.asked[at] &= ~(ASKED_READ << ((a & 31) * 2)) }
+    // (code of other realms may have asked for it on objects of theirs)
+    vm.outdate_groups(ALL_GROUPS)
 }
 
-/// What was asked about `key`. (Of numbers and symbols that is not known.)
+/// What was asked about `key`. Of symbols that is not known. Whoever relies on it that an object has no indexes watches all of it, as tables are filled by number all the time, also
+/// those that something inherits from.
 pub fn Vm.asked_for(vm: Vm, key: PropKey) -> u64 {
-    let .Atom(a) = key else { return ASKED_READ }
+    let .Atom(a) = key else { return if key is .Idx(_) { ASKED_ADD } else { ASKED_READ } }
     let at = a.to_u64() / 32
     if at < vm.heap.asked.len() { vm.heap.asked[at] >> ((a & 31) * 2) & 3 } else { 0 }
 }
@@ -369,20 +449,49 @@ priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
         if vm.is_marked(o.to_u64()) { vm.heap.called[left] = o; left += 1 } else { vm.heap.buried.push(o) }
     }
     vm.heap.called.truncate(left)
-    if vm.epoch != vm.heap.retired_at { vm.heap.retired.clear() }
+    let same: u8 = 0
+    for g in 0..REALM_GROUPS { if vm.epochs.now[g] == vm.heap.retired_at.now[g] { same |= (1u32 << g.to_u32()).to_u8() } }
     let n: u64 = 0
+    // how many of them the code of the main realm may have
+    let main: u64 = 0
+    for k in 0..vm.heap.retired.len() {
+        let by = vm.heap.retired_by[k] & same
+        if by == 0 { continue }
+        vm.heap.retired[n] = vm.heap.retired[k]
+        vm.heap.retired_by[n] = by
+        main += (by & 1).to_u64()
+        n += 1
+    }
+    vm.heap.retired.truncate(n)
+    vm.heap.retired_by.truncate(n)
+    n = 0
     for k in 0..vm.heap.watched.len() {
         let o = vm.heap.watched[k]
         if vm.is_marked(o.to_u64()) { vm.heap.watched[n] = o; n += 1; continue }
+        let by = vm.objs[o.to_u64()].watched
+        let faint = vm.objs[o.to_u64()].known < KNOWN_CODE
         vm.free_obj(o.to_u64())
+        if faint { vm.heap.faint.push(o); continue }
         vm.heap.retired.push(o)
+        vm.heap.retired_by.push(by)
+        main += (by & 1).to_u64()
     }
     vm.heap.watched.truncate(n)
     if vm.heap.retired.len() > RETIRED_MOST {
-        vm.epoch = vm.epoch.wrapping_add(1)
-        vm.heap.retired.clear()
+        let all = main > RETIRED_MOST / 2
+        vm.outdate_groups(if all { ALL_GROUPS } else { ALL_GROUPS & ~1u8 })
+        n = 0
+        if !all { for k in 0..vm.heap.retired.len() { if vm.heap.retired_by[k] & 1 != 0 { vm.heap.retired[n] = vm.heap.retired[k]; n += 1 } } }
+        vm.heap.retired.truncate(n)
+        vm.heap.retired_by = Vec.filled(n, 1u8)
     }
-    vm.heap.retired_at = vm.epoch
+    vm.heap.retired_at = vm.epochs
+    // (tests let them go each time, so that their places are taken soon)
+    if vm.heap.faint.len() > (if vm.heap.overwrite { 0u64 } else { RETIRED_MOST }) {
+        vm.empty_caches()
+        vm.heap.faint.clear()
+    }
+    for o in vm.heap.faint { vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32() }
     for o in vm.heap.buried {
         if !(vm.objs[o.to_u64()].kind is .Free) { vm.free_obj(o.to_u64()) }
         vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32()
@@ -390,10 +499,20 @@ priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
     for o in vm.heap.retired { vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32() }
 }
 
+/// Forgets all that was noted about objects that are only watched lightly. Programs that make objects from objects that are new each time (`Object.create(new Schema())`) leave
+/// tens of thousands of dead prototypes behind, which were met by caches, and as good as never by machine code.
+@inline(never)
+priv fn Vm.empty_caches(mut vm: Vm) {
+    for i in 0..vm.ics.len() { vm.ics[i] = EMPTY_IC }
+    if vm.jit.places.len() > 0 { vm.jit_clear_places() }
+}
+
 /// Before marking.
 pub fn Vm.heap_begin(mut vm: Vm) needs { Io } {
     if vm.jit.joins.len() > 0 { vm.forget_joins() }
     vm.jit.words[WORDS_LAST_JOIN] = NONE.to_u64()
+    vm.jit.tags_told.clear()
+    vm.forget_sums()
     vm.free_late()
     vm.sweep_texts(ALL_TEXTS)
     vm.forget_quick_lists()
@@ -402,6 +521,7 @@ pub fn Vm.heap_begin(mut vm: Vm) needs { Io } {
     for i in 0..vm.heap.marks.len() { vm.heap.marks[i] = 0 }
     vm.fit_texts()
     for i in 0..vm.heap.text_marks.len() { vm.heap.text_marks[i] = 0 }
+    vm.mark_image()
     vm.heap.values = 0
     vm.heap.long = 0
 }
@@ -420,7 +540,7 @@ priv fn Vm.fit_tables(mut vm: Vm) needs { Io } {
 pub fn Vm.count_marked(vm: Vm) -> u64 {
     let n: u64 = 0
     for w in vm.heap.marks { n += std.u64.popcount(w) }
-    n
+    n - std.num.min(n, vm.asleep.holes)
 }
 
 /// After marking: from here on new objects take the places of the dead. With `all` these are freed now, for those who want to see the result.
@@ -555,6 +675,135 @@ priv fn Vm.texts_swept(mut vm: Vm) needs { Io } {
     vm.heap.text_bytes = units * 2
 }
 
+// ---------------------------------------------------------------- at rest
+
+/// A program that waits so long, in ms, is at rest; one with a large heap when it waits for this many times as long as its last collection took: if somebody
+/// comes before all is marked, that was for nothing.
+const REST_AFTER: i64 = 1000
+const REST_TIMES: u64 = 20
+/// So many strings and groups of objects are seen to until it looks whether somebody waits: 0.1 to 1 ms.
+pub const REST_TEXTS: u64 = 20000
+const REST_GROUPS: u64 = 256
+/// Fewer allocations than this are not worth a collection then, nor less than a part in so many of what lives.
+const REST_LEAST: u64 = 20000
+const REST_SHARE: u64 = 4
+/// One that is called up all the time, but does next to nothing, is so after this many ns, if it worked for less than one part in so many of them and the last collection for one in so many.
+const QUIET_AFTER: u64 = 10000000000
+const QUIET_WORK: u64 = 20
+const QUIET_COST: u64 = 200
+/// Fewer bytes in a row are not given back.
+const PAGES_LEAST: u64 = 0x8000
+
+@inline
+pub fn Vm.rest_after(vm: Vm) -> i64 { std.num.max(REST_AFTER, (vm.heap.took / 1000000 * REST_TIMES).to_i64()) }
+
+/// Whether so much was made since the last time that the memory of the dead is worth a collection while the program sleeps, or not all of it was given back then.
+@inline
+pub fn Vm.may_rest(vm: Vm) -> bool { vm.heap.unfreed || vm.rest_marks() || vm.heap.naps != 0 }
+@inline
+priv fn Vm.rest_marks(vm: Vm) -> bool { vm.heap.rounds != vm.heap.rested || (vm.allocs >= REST_LEAST && vm.allocs >= vm.heap.lived / REST_SHARE) }
+
+/// Whether it is time for that although the program never sleeps for long: it does little, so that the next collection is far away.
+pub fn Vm.is_quiet(vm: Vm) -> bool needs { Io } {
+    if vm.heap.naps != 0 { return true }
+    if vm.heap.ended == 0 { return false }
+    let since = std.perf.now_ns() - vm.heap.ended
+    since >= QUIET_AFTER && vm.heap.took * QUIET_COST < since && (thread_ns() - vm.heap.last_end) * QUIET_WORK < since
+}
+
+/// Whether what the program sleeps for has come: one of `vm.heap.asks` can be read, or it is time.
+pub fn Vm.asked(mut vm: Vm) -> bool needs { Io } {
+    if vm.heap.naps != 0 && !vm.heap.fooled {
+        vm.heap.naps += 1
+        if (vm.heap.naps.wrapping_mul(0x9E3779B97F4A7C15) >> 61) == 0 { vm.heap.fooled = true; return true }
+    }
+    if vm.heap.ask_until != 0 && std.perf.now_ns() >= vm.heap.ask_until { return true }
+    match try Libc.poll(mut vm.heap.asks, 0) { .Ok(n) => n > 0, .Err(_) => true }
+}
+
+/// The program sleeps: what is dead is freed, and the system gets the memory back that nobody uses. (Otherwise a server keeps what a burst of requests took until the next one.)
+/// All of it is done in small steps, and as soon as somebody asks for something (`Vm.asked`) the rest of it waits until the program sleeps again. Marking then begins anew.
+@inline(never)
+pub fn Vm.rest(mut vm: Vm) needs { Io } {
+    let start = vm.gc_clock()
+    let left = vm.rest_some()
+    if !left { vm.heap.fooled = false }
+    if left && vm.heap.log { write_stderr("gc: somebody waits, rest ended after ${vm.gc_clock() - start} us\n") }
+}
+
+/// Whether it had to stop.
+priv fn Vm.rest_some(mut vm: Vm) -> bool needs { Io } {
+    if vm.rest_marks() || (vm.heap.naps != 0 && !vm.heap.unfreed) {
+        while vm.heap.text_at < vm.heap.text_end { if vm.asked() { return true }; vm.sweep_texts(REST_TEXTS) }
+        vm.heap.exact = true
+        vm.heap.yields = true
+        vm.collect(GC_AUTOMATIC)
+        if vm.heap.gave_up { vm.heap.gave_up = false; return true }
+        vm.heap.rested = vm.heap.rounds
+        vm.heap.unfreed = true
+    }
+    let start = vm.gc_clock()
+    // (allocation has gone through the groups before this one since)
+    let next = vm.jit.words[WORDS_GROUP].wrapping_add(GROUP) / GROUP
+    while vm.heap.ahead > next {
+        if vm.asked() { return true }
+        let from = std.num.max(vm.heap.ahead.saturating_sub(REST_GROUPS), next)
+        vm.release_groups(from, vm.heap.ahead)
+        vm.heap.ahead = from
+    }
+    while vm.heap.text_at < vm.heap.text_end { if vm.asked() { return true }; vm.sweep_texts(REST_TEXTS) }
+    vm.cool_maps()
+    vm.jit_drop_blocks()
+    let freed = vm.gc_clock()
+    let (g, empty) = (next, 0u64)
+    while g < vm.heap.marks.len() {
+        if vm.asked() { return true }
+        empty += vm.release_pages(g, std.num.min(g + REST_GROUPS, vm.heap.marks.len()))
+        g += REST_GROUPS
+    }
+    let cut = vm.gc_clock()
+    if vm.asked() { return true }
+    let trim = Native.dlsym(0, c"malloc_trim")
+    if trim != 0 { let _ = Native.call1(trim, 0) }
+    vm.heap.unfreed = false
+    if vm.heap.log { write_stderr("gc: at rest: ${empty >> 10} KB of the table of objects are empty; freed ${freed - start}, pages ${cut - freed}, malloc ${vm.gc_clock() - cut} us\n") }
+    false
+}
+
+/// The pages of these groups where nothing lives. The dead have given back what they had, and a place that is all zero is one of those: a plain object without properties
+/// that nobody refers to. How many bytes there were.
+priv fn Vm.release_pages(mut vm: Vm, from: u64, to: u64) -> u64 needs { Io } {
+    if vm.heap.overwrite { return 0 }
+    let table = vm.objs_address()
+    if table == 0 { return 0 }
+    // (what is under the first pages is the library's image)
+    let first = ((table + 4095) & ~4095) + vm.pages.lent
+    let (g, n, bytes) = (from, std.num.min(to, vm.objs.len() / GROUP), 0u64)
+    while g < n {
+        if vm.heap.marks[g] != 0 { g += 1; continue }
+        let from = g
+        while g < n && vm.heap.marks[g] == 0 { g += 1 }
+        let at = std.num.max((table + from * GROUP * OBJ_BYTES + 4095) & ~4095, first)
+        let end = (table + g * GROUP * OBJ_BYTES) & ~4095
+        if end < at + PAGES_LEAST { continue }
+        // MADV_DONTNEED
+        let _ = Native.madvise(at, end - at, 4)
+        bytes += end - at
+    }
+    bytes
+}
+
+/// Where the table of objects is, or 0 if a place in it that is all zero would not be free. What machine code knows of the engine's data tells that. Where there is no machine
+/// code, or none yet, only this is looked up (a tenth of a millisecond, once).
+priv fn Vm.objs_address(mut vm: Vm) -> u64 needs { Io } {
+    if vm.heap.table == 0 {
+        let l = if vm.jit.ready { vm.jit.layout } else { vm.jit_layout() ?? JitLayout {} }
+        vm.heap.table = if l.packed == 0 { -1 } else { l.v_objs }
+    }
+    if vm.heap.table == -1 { return 0 }
+    peek64((Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + vm.heap.table.to_i64()).cast_unsigned())
+}
+
 // ---------------------------------------------------------------- for others
 
 /// Runs with the dead out of the way: new objects come after all others until `heap_resume` gets what this returns.
@@ -598,7 +847,7 @@ pub fn Vm.heap_loaded(mut vm: Vm) needs { Io } {
     vm.heap.marks = []
     vm.heap.clean = []
     vm.fit_tables()
-    for i in 0..vm.objs.len() { if vm.objs[i].watched { vm.objs[i].whole = true; vm.heap.watched.push(i.to_u32()) } }
+    for i in 0..vm.objs.len() { if vm.objs[i].watched != 0 { vm.objs[i].known = KNOWN_ALL; vm.heap.watched.push(i.to_u32()) } }
     for i in 0..vm.objs.len() { if !(vm.objs[i].kind is .Free) { vm.heap.marks[i / GROUP] |= 1u64 << (i % GROUP).to_u32() } }
     vm.heap.ahead = 0
     vm.heap.text_at = 0
@@ -627,6 +876,7 @@ priv const NOBODY: u32 = 0x7FFFFFF0
 @inline(never)
 priv fn Vm.overwrite_dead(mut vm: Vm) needs { Io } {
     let gone = vm.heap.retired.clone()
+    for o in vm.heap.faint { gone.push(o) }
     for o in vm.heap.buried { gone.push(o) }
     for o in gone {
         vm.objs[o.to_u64()].vals = [Cell.of(.Obj(NOBODY)), Cell.of(.Obj(NOBODY)), Cell.of(.Obj(NOBODY))]
@@ -645,7 +895,7 @@ priv fn Vm.overwrite_dead(mut vm: Vm) needs { Io } {
         vm.objs[i].proto = NOBODY
         if done { continue }
         // (without a capacity they are in `vals`, or gone and only the address is left: places that were open, but not taken. Whoever writes to such a list copies it before)
-        if vm.owns_elems(i) { for k in 0..vm.objs[i].elems.len() { vm.objs[i].elems[k] = Cell.of(.Obj(NOBODY)) } }
+        if vm.owns_elems(i) { for k in 0..vm.objs[i].elems.len() { vm.objs[i].elems[k] = Cell.of(.Obj(NOBODY)) } } else { vm.overwrite_near(i) }
         if !owns_more(vm.objs[i].kind) { vm.objs[i].kind = Kind.Free }
     }
 }

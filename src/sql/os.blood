@@ -2,7 +2,7 @@
 namespace bode.sql
 
 pub shareable extern service Os {
-    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
     fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
     fn pread(fd: i32, mut buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pread"
     fn pwrite(fd: i32, buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pwrite"
@@ -10,13 +10,17 @@ pub shareable extern service Os {
     fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync"
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
-    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
-    fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access"
-    fn realpath(path: std.ffi.CStr, @ptr mut out: [u8]) -> u64 = "realpath"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath"
     fn fcntl_lock(fd: i32, cmd: i32, @ptr mut lock: [u8]) -> i32 = "fcntl"
     fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
     fn munmap(addr: u64, len: u64) -> i32 = "munmap"
     fn usleep(us: u32) -> i32 = "usleep"
+    fn statx(dir: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u8]) -> i32 = "statx"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn geteuid() -> u32 = "geteuid"
     fn getrandom(mut buf: [u8], flags: u32) -> i64 = "getrandom"
     fn clock(id: i32, @ptr mut t: [u8]) -> i32 = "clock_gettime"
     fn localtime(@ptr mut at: [u8], @ptr mut tm: [u8]) -> u64 = "localtime_r"
@@ -49,36 +53,72 @@ pub const O_RDWR: i32 = 2
 pub const O_CREAT: i32 = 0x40
 pub const O_EXCL: i32 = 0x80
 pub const O_CLOEXEC: i32 = 0x80000
+pub const O_TMPFILE: i32 = 0x410000
 pub const O_NOFOLLOW: i32 = 0x20000
 
-pub fn os_open(path: str, flags: i32) -> i32 needs { Sys } {
+pub fn os_open(path: str, flags: i32) -> i32 needs { Sys } { os_open_mode(path, flags, 0o644) }
+fn os_open_mode(path: str, flags: i32, mode: u32) -> i32 needs { Sys } {
+    let z = c_path(path)
+    if z.len() == 0 { return -1 }
+    match try Os.open(z.view_of(), flags | O_CLOEXEC, mode) { .Ok(fd) => fd, .Err(_) => -1 }
+}
+/// Opens a file beside a database, which is made if there is none: whoever may read or write the database, and nobody else, may do so with
+/// this one, which has its contents. `like`: the database.
+pub fn os_open_beside(path: str, like: i32) -> i32 needs { Sys } fails { SqlErr } {
+    let z = c_path(path)
+    let st: Vec<u8> = Vec.zeroed_u8(256)
+    // 0x1000: AT_EMPTY_PATH
+    if z.len() == 0 || Os.statx(like, c_path("").view_of(), 0x1000, 0xFFF, mut st) != 0 { fail plain_err(CANTOPEN) }
+    let mode = (st[28].to_u32() | (st[29].to_u32() << 8)) & 0o777
     let fd: i32 = -1
-    provide { std.mem.Arena } {
-        fd = try { Os.open(std.ffi.CStr.from_bytes(path)?, flags | O_CLOEXEC, 0o644)? } catch { _ => -1 }
+    match try Os.open(z.view_of(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode) {
+        .Ok(n) => { fd = n },
+        .Err(e) => {
+            // it is the folder that may not be written
+            if e.code == 13 && !os_exists(path) { fail plain_err(READONLY | (6 << 8)) }
+            return -1
+        },
     }
+    // what umask took away
+    if os_size(fd) == 0 { let _ = try Os.fchmod(fd, mode) }
+    if Os.geteuid() == 0 { let _ = try Os.fchown(fd, (word64(st, 16) >> 32).to_u32(), (word64(st, 24) & 0xFFFFFFFF).to_u32()) }
     fd
 }
-pub fn os_unlink(path: str) -> bool needs { Sys } {
-    let ok = false
-    provide { std.mem.Arena } { ok = try { Os.unlink(std.ffi.CStr.from_bytes(path)?)? == 0 } catch { _ => false } }
-    ok
+/// A path with the zero that ends it, or nothing if there is one inside. (Not in an arena: small transactions ask for several, and an arena maps memory each time.)
+fn c_path(path: str) -> Vec<u8> {
+    let z: Vec<u8> = Vec.with_capacity(path.len() + 1)
+    z.push_str(path)
+    if z.contains(0) { return [] }
+    z.push(0)
+    z
 }
-pub fn os_writable(path: str) -> bool needs { Sys } {
-    let ok = false
-    provide { std.mem.Arena } { ok = try { Os.access(std.ffi.CStr.from_bytes(path)?, 3)? == 0 } catch { _ => false } }
-    ok
+/// A file without a name that only this process can read, or -1.
+pub fn os_temp(dirs: Vec<str>) -> i32 needs { Sys } {
+    for dir in dirs {
+        if dir == "" { continue }
+        let fd = os_open_mode(dir, O_RDWR | O_TMPFILE, 0o600)
+        if fd >= 0 { return fd }
+        // not every file system has that
+        let path = "$dir/etilqs_${random_u64()}"
+        fd = os_open_mode(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        if fd >= 0 { let _ = os_unlink(path); return fd }
+    }
+    -1
 }
-pub fn os_exists(path: str) -> bool needs { Sys } {
-    let ok = false
-    provide { std.mem.Arena } { ok = try { Os.access(std.ffi.CStr.from_bytes(path)?, 0)? == 0 } catch { _ => false } }
-    ok
+pub fn os_unlink(path: str) -> bool needs { Sys } { let z = c_path(path); z.len() > 0 && (try Os.unlink(z.view_of())) is .Ok(0) }
+pub fn os_writable(path: str) -> bool needs { Sys } { let z = c_path(path); z.len() > 0 && (try Os.access(z.view_of(), 3)) is .Ok(0) }
+pub fn os_exists(path: str) -> bool needs { Sys } { let z = c_path(path); z.len() > 0 && (try Os.access(z.view_of(), 0)) is .Ok(0) }
+/// Whether there certainly is nothing of that name, not even a link to nowhere. (0x200000: O_PATH, which needs no permission for the file)
+pub fn os_missing(path: str) -> bool needs { Sys } {
+    let z = c_path(path)
+    if z.len() == 0 { return true }
+    match try Os.open(z.view_of(), 0x200000 | O_NOFOLLOW | O_CLOEXEC, 0u32) { .Ok(fd) => { os_close(fd); false }, .Err(e) => e.code == 2 }
 }
 /// The path without links and relative parts, or "" if there is nothing.
 pub fn os_realpath(path: str) -> str needs { Sys } {
     let out: Vec<u8> = Vec.zeroed_u8(4097)
-    let ok = false
-    provide { std.mem.Arena } { ok = try { Os.realpath(std.ffi.CStr.from_bytes(path)?, mut out) != 0 } catch { _ => false } }
-    if !ok { return "" }
+    let z = c_path(path)
+    if z.len() == 0 || Os.realpath(z.view_of(), mut out) == 0 { return "" }
     let n: u64 = 0
     while n < out.len() && out[n] != 0 { n += 1 }
     lossy(out[0..n])
@@ -97,14 +137,16 @@ pub fn os_read(fd: i32, mut buf: [u8], off: u64) -> i64 needs { Sys } {
     for i in got..end { buf[i] = 0 }
     got.to_i64()
 }
-pub fn os_write(fd: i32, buf: [u8], off: u64) -> bool needs { Sys } {
+pub fn os_write(fd: i32, buf: [u8], off: u64) -> bool needs { Sys } { os_put(fd, buf, off) == 0 }
+/// Writes all of it. Returns 0, or SQLite's code for what went wrong.
+pub fn os_put(fd: i32, buf: [u8], off: u64) -> i32 needs { Sys } {
     let put: u64 = 0
     while put < buf.len() {
-        let n = Os.pwrite(fd, buf[put..buf.len()], (off + put).to_i64()) catch { e => return false }
-        if n <= 0 { return false }
+        let n = Os.pwrite(fd, buf[put..buf.len()], (off + put).to_i64()) catch { e => return if e.code == 28 { FULL } else { IOERR | (3 << 8) } }
+        if n <= 0 { return FULL }
         put += n.to_u64()
     }
-    true
+    0
 }
 pub fn os_size(fd: i32) -> u64 needs { Sys } {
     let n = Os.lseek(fd, 0, 2) catch { e => return 0 }
@@ -112,13 +154,21 @@ pub fn os_size(fd: i32) -> u64 needs { Sys } {
 }
 pub fn os_truncate(fd: i32, len: u64) -> bool needs { Sys } { (try Os.ftruncate(fd, len.to_i64())) is .Ok(_) }
 pub fn os_sync(fd: i32, full: bool) -> bool needs { Sys } { if full { (try Os.fsync(fd)) is .Ok(_) } else { (try Os.fdatasync(fd)) is .Ok(_) } }
-/// Makes a change of a directory last: a file made or removed in it.
-pub fn os_sync_dir(path: str) needs { Sys } {
+fn dir_of(path: str) -> str {
     let cut: u64 = 0
     let b: [u8] = path
     for i in 0..b.len() { if b[i] == '/' { cut = i } }
-    let dir = if cut == 0 { if b.len() > 0 && b[0] == '/' { "/" } else { "." } } else { path[0..cut].clone() }
-    let fd = os_open(dir, O_RDONLY)
+    if cut == 0 { if b.len() > 0 && b[0] == '/' { "/" } else { "." } } else { path[0..cut].clone() }
+}
+/// Whether a file that is not there may not be made either, for lack of permission.
+pub fn os_denied(path: str) -> bool needs { Sys } {
+    if os_exists(path) { return false }
+    let z = c_path(dir_of(path))
+    match try Os.access(z.view_of(), 3) { .Ok(_) => false, .Err(e) => e.code == 13 }
+}
+/// Makes a change of a directory last: a file made or removed in it.
+pub fn os_sync_dir(path: str) needs { Sys } {
+    let fd = os_open(dir_of(path), O_RDONLY)
     if fd >= 0 { let _ = try Os.fsync(fd); os_close(fd) }
 }
 

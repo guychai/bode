@@ -122,4 +122,16 @@ function sources(seed, cases) {
   }
   return list;
 }
-await compare({ name: 'syntaxfuzz', sources, head: HEAD, flags: ['--experimental-vm-modules'] });
+/** Where bode keeps to the standard, or to test262, and V8 does not: whether it is that, by the kind and the text of the source and what Node and bode say. */
+const OK = '"ok"', strict = (kind, t) => ['module', 'eval strict', 'eval field', 'eval constructor'].includes(kind) || /use strict|\bclass\b/.test(t), STAYS = [
+  ['`import defer` is there, which V8 does not have yet', (k, t, a, b) => b === OK && /\bdefer\b/.test(t) && /^SyntaxError<Unexpected (identifier 'defer'|token '\*')/.test(a)],
+  ['a call is no target of an assignment in strict code (test262: assignmenttargettype/direct-callexpression)', (k, t, a, b) => a === OK && strict(k, t) && /[)`]/.test(t) && /^SyntaxError<Invalid left-hand side/.test(b)],
+  ['`new import(…)` is an error also with a property behind it (test262: no-new-call-expression-prop-access)', (k, t, a, b) => a === OK && /\bnew\s+import\b/.test(t) && b.startsWith('SyntaxError<Cannot use new with import')],
+  ['no `return` in a static block, also behind a field (test262: static-init-invalid-return)', (k, t, a, b) => a === OK && /\bstatic\b[^]*\breturn\b/.test(t) && b.startsWith('SyntaxError<Illegal return statement')],
+  ['`arguments` may be a label in a class (test262: static-init-arguments-label)', (k, t, a, b) => b === OK && /\barguments\s*:/.test(t) && a.startsWith("SyntaxError<'arguments' is not allowed in class field")],
+  ['`await` is a name in the value of a static field of a script, as V8 has it for other fields (the grammar: Initializer[+In, ~Yield, ~Await])', (k, t, a, b) => b === OK && k !== 'module' && /\bstatic\b[^]*=[^]*\bawait\b/.test(t) && a.startsWith('SyntaxError<Unexpected reserved word')],
+  ['`await` is no parameter in a static block, also beside a pattern (the grammar: ClassStaticBlockStatementList[+Await])', (k, t, a, b) => a === OK && /\bstatic\s*\{[^]*\bawait\b[^]*=>/.test(t) && b.startsWith('SyntaxError<Unexpected reserved word')],
+  ['`eval` in a parameter declares no `arguments`, also in a block or as an async function (test262: eval-code/direct/func-decl-no-pre-existing-arguments-bindings-are-present)', (k, t, a, b) => a === OK && k === 'eval params' && b.startsWith("SyntaxError<Identifier 'arguments' has already been declared")],
+];
+const stays = (source, node, bode) => { const [kind, text] = JSON.parse(`[${source.slice('parse('.length, -1)}]`); return STAYS.find(([, is]) => is(kind, text, node, bode))?.[0]; };
+await compare({ name: 'syntaxfuzz', sources, head: HEAD, flags: ['--experimental-vm-modules'], stays });

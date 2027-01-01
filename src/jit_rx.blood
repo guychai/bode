@@ -31,8 +31,8 @@ pub const WORDS_RX_LITERALS: i32 = 459
 pub const NEVER_SHAPE: u64 = 1 << 40
 
 /// Captures and other slots that the block has room for at least, and groups, with the whole match, of programs that are done here.
-pub const RX_SLOTS: u64 = 240
-pub const RX_GROUPS: u64 = 16
+pub const RX_SLOTS: u64 = 512
+pub const RX_GROUPS: u64 = 128
 
 // What the table says of a program besides the address of its code. From bit 8 on, how many groups it has with the whole match.
 /// It uses lastIndex.
@@ -43,12 +43,14 @@ pub const RI_UNICODE: u8 = 4
 const RI_MORE: u8 = 8
 pub const RI_GLOBAL: u8 = 16
 /// It has named groups. What `groups` looks like is in the row once b_regexp.blood made one (`rx_tell_groups`).
-const RI_NAMES: u8 = 32
+pub const RI_NAMES: u8 = 32
 /// The words of a row: the address of the code, RI_*, the shape of `groups` and from bit 32 on how many properties that has, and four bits for each of these that
 /// say which capture it is.
 pub const RX_ROW: u64 = 4
 /// So many properties `groups` may have here.
 priv const GROUP_NAMES_MOST: u64 = 11
+/// And these may be captures below this one.
+priv const GROUP_NAMES_FROM: u64 = 16
 
 /// Failed paths that a search may have here. One with more goes by way of b_regexp.blood from then on, which looks at the clock.
 pub const RX_FUEL: i64 = 20000
@@ -117,7 +119,7 @@ pub fn Vm.rx_tell_groups(mut vm: Vm, pi: u32, o: u32) {
     let which: u64 = 0
     for g in 0..vm.rx.progs[pi.to_u64()].names.len() {
         if vm.rx.progs[pi.to_u64()].names[g].len() == 0 { continue }
-        if n == GROUP_NAMES_MOST || g + 1 >= RX_GROUPS { return }
+        if n == GROUP_NAMES_MOST || g + 1 >= GROUP_NAMES_FROM { return }
         which = which | ((g + 1) << (n * 4).to_u32())
         n += 1
     }
@@ -165,11 +167,12 @@ priv fn rx_word(i: i32) -> Mem { mem(R15, i * 8) }
 priv fn rx_slot(i: i32) -> Mem { mem(RDI, (RW_SLOTS.to_i32() + i) * 8) }
 
 pub fn Vm.jit_shared_rx(mut vm: Vm, mut a: Asm) needs { Io } {
-    vm.jit.rx = [0; 10]
+    vm.jit.rx = [0; 12]
     if !vm.rx.now.stays { vm.jit.words[WORDS_RX_SHAPE.to_u64()] = NEVER_SHAPE }
     let l = vm.jit.layout
     if l.packed == 0 || vm.jit.slice == 0 { return }
     vm.tell_arrays()
+    vm.jit_shared_piece(mut a)
     vm.jit_shared_found(mut a)
     for k in [RX_TESTS, RX_EXECS, RX_MATCHES, RX_SEARCHES, RX_STEPS] {
         if (k == RX_EXECS || k == RX_MATCHES || k == RX_STEPS) && vm.jit.list == 0 { continue }
@@ -181,12 +184,12 @@ pub fn Vm.jit_shared_rx(mut vm: Vm, mut a: Asm) needs { Io } {
 }
 
 // What is on the stack while it searches, above the captures as cells.
-priv const HERE_CELLS: i32 = 128
-priv const HERE_TEXT: i32 = 128
-priv const HERE_INFO: i32 = 136
-priv const HERE_ROW: i32 = 144
-priv const HERE_GROUPS: i32 = 152
-priv const HERE_ALL: i32 = 168
+// (8 bytes for each of RX_GROUPS)
+priv const HERE_TEXT: i32 = 1024
+priv const HERE_INFO: i32 = 1032
+priv const HERE_ROW: i32 = 1040
+priv const HERE_GROUPS: i32 = 1048
+priv const HERE_ALL: i32 = 1064
 
 /// RegExp eax, any object, is asked for string edx: eax is 1 or 0 for `test`, a place for `search`, an array for the others, or RX_NOTHING, and -1 if nothing was done. Changes rax, rcx, rdx and xmm0 to
 /// xmm7.
@@ -228,6 +231,8 @@ priv fn Vm.jit_shared_ask(vm: Vm, mut a: Asm, which: u64) {
     a.load32(RCX, mem(RAX, l.s_len.to_i32()))
     // where to begin
     let begin = a.label()
+    // (`search` puts 0 there before it looks)
+    if which != RX_SEARCHES { rx_plain_last(mut a, l, slow) }
     a.mov32(RDX, R9)
     a.and32_i(RDX, RI_KEEPS.to_i32())
     a.jcc(CC_E, begin)
@@ -270,7 +275,7 @@ priv fn Vm.jit_shared_ask(vm: Vm, mut a: Asm, which: u64) {
     a.store64(mem(RDI, RW_STICKY), RAX)
     a.load64(R8, mem(RDI, RW_STACK))
     let tries = vm.jit.always && vm.jit.counted
-    a.imm(R11, if tries { 5 } else { RX_FUEL })
+    a.imm(R11, if tries { 0 } else { RX_FUEL })
     a.call_reg(R10)
     a.load64(R9, mem(RSP, HERE_INFO))
     a.cmp32_i(RAX, RS_FOUND.to_i32())
@@ -305,8 +310,7 @@ priv fn Vm.jit_shared_ask(vm: Vm, mut a: Asm, which: u64) {
         a.mov(RAX, RCX)
         a.or64(RAX, RDX)
         a.jcc(CC_S, absent)
-        a.mov32(RAX, RBP)
-        a.call_to(vm.jit.slice)
+        a.call_to(vm.jit.piece)
         a.cmp32_i(RAX, -1)
         a.jcc(CC_E, slow)
         a.or64_m(RAX, rx_word(WORDS_CELL_STR))
@@ -379,8 +383,11 @@ priv fn Vm.jit_shared_ask(vm: Vm, mut a: Asm, which: u64) {
     let more = a.label()
     a.shl_i(R9, 4)
     a.bind(more)
-    a.load128(0, mem_x(RDI, R9, 0, (RW_SLOTS.to_i32() - 2) * 8))
-    a.store128(mem_x(RDX, R9, 0, 24 - 16), 0)
+    // (in halves, as they were written)
+    a.load64(RAX, mem_x(RDI, R9, 0, (RW_SLOTS.to_i32() - 2) * 8))
+    a.load64(RCX, mem_x(RDI, R9, 0, (RW_SLOTS.to_i32() - 1) * 8))
+    a.store64(mem_x(RDX, R9, 0, 24 - 16), RAX)
+    a.store64(mem_x(RDX, R9, 0, 24 - 8), RCX)
     a.sub_i(R9, 16)
     a.jcc(CC_NE, more)
     a.bind(noted)
@@ -506,11 +513,19 @@ pub fn Vm.jit_regexp(mut vm: Vm, mut c: Jc, body: u32, flags: u32) -> u32 {
     c.a.test(RCX, RCX)
     c.a.jcc(CC_E, slow)
     c.a.imm(RAX, literal_key(body, flags).cast_signed())
+    let (first, found) = (c.a.label(), c.a.label())
     c.a.cmp_m(RAX, mem(RCX, at))
+    c.a.jcc(CC_E, first)
+    c.a.cmp_m(RAX, mem(RCX, at + 16))
     c.a.jcc(CC_NE, slow)
-    c.allocate(0)
-    c.a.load64(RCX, mem(R15, WORDS_RX_LITERALS * 8))
+    c.a.load64(RAX, mem(RCX, at + 24))
+    c.a.jmp(found)
+    c.a.bind(first)
     c.a.load64(RAX, mem(RCX, at + 8))
+    c.a.bind(found)
+    c.a.store64(mem(R15, WORDS_KEY * 8), RAX)
+    c.allocate(0)
+    c.a.load64(RAX, mem(R15, WORDS_KEY * 8))
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_regexp.to_i32())
     c.a.store32(mem(RBX, l.rx_prog.to_i32()), RAX)
     c.a.store32_i(mem(RBX, l.rx_source.to_i32()), body.to_i32())
@@ -575,6 +590,32 @@ pub fn Jc.match_text(mut c: Jc, base: u64, id: u32) -> u32 {
     c.drop_held(0)
     c.pops(3)
     c.push_pack(v, .Empty)
+    c.pc + 1
+}
+
+/// The `next` of the iterator `v` of `matchAll`, if going through it can only mean what the library does; else Empty.
+pub fn Vm.match_next_of(mut vm: Vm, v: Value) -> Value needs { Units } {
+    let .Obj(o) = v else { return .Empty }
+    let Kind.BuiltinIter { src, .. } = vm.objs[o.to_u64()].kind else { return .Empty }
+    let p = vm.intr[I_REGEXP_ITER_PROTO]
+    if src != RXITER_SRC || vm.prop_count(o.to_u64()) > 0 || vm.proto_at(o.to_u64()).obj_id() != p || !vm.views_stay(src) { return .Empty }
+    vm.prop_value(p.to_u64(), vm.find_prop(p, .Atom(A_NEXT)).to_u64())
+}
+
+/// What a loop asks for first, of such an iterator in the top slot: [iterator] -> [iterator next]. NONE, with nothing done but checks, for others.
+pub fn Vm.jit_match_iter(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+    let i = c.top()
+    let o = c.object(i)
+    if o == NONE || c.guess(i) != TY_OBJ || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
+    let Kind.BuiltinIter { kind, src, .. } = vm.objs[o.to_u64()].kind else { return NONE }
+    if src != RXITER_SRC { return NONE }
+    let next = vm.match_next_of(.Obj(o))
+    if next is .Empty || !c.need(i, TY_OBJ) { return NONE }
+    c.need_epoch()
+    let d = c.object_at(i)
+    c.need_view(i, d, src, kind)
+    vm.jit_need_bare(mut c, d, vm.intr[I_REGEXP_ITER_PROTO])
+    c.push_k(next)
     c.pc + 1
 }
 

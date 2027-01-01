@@ -1,0 +1,762 @@
+/// Sorting texts by the rules of languages, for Intl.Collator and localeCompare (lib/internal/intl/collator.js).
+///
+/// The tables are ICU's, as Node has them (tools/gen_collation.mjs, which describes the file), in a section of the executable (tools/gen_image.mjs), mapped when a
+/// text first needs them. ASCII in the languages that have no rules of their own for it does not: its order is below.
+///
+/// A character has one or more weights of 64 bits: the letter in the higher half, 16 bits for the accent, and 16 for case and width. Texts are compared by
+/// all letters, then by all accents, then by the rest. What the values of the tables mean is in ICU's i18n/collation.h and collationdata.h, and
+/// collationiterator.cpp and collationcompare.cpp have the rules that are followed here; where marks are not in order the text is taken apart (NFD) first.
+namespace bode
+
+/// The type of the section, beside those of the library's image and the dictionaries.
+priv const COLLATION_SECTION: u64 = 0x80646F64
+
+/// How a collator compares, in the lowest bits of its key; above them is the place of its table.
+priv const COLL_KEY_BITS: u64 = 1024
+pub const COLL_STRENGTH: u64 = 7
+/// Letters only, letters and accents, all of it, and letters and case.
+priv const COLL_BASE: u64 = 1
+priv const COLL_ACCENT: u64 = 2
+pub const COLL_VARIANT: u64 = 3
+priv const COLL_CASE: u64 = 4
+pub const COLL_NUMERIC: u64 = 8
+/// For `compare_ascii` alone: numbers are left to others.
+pub const COLL_LETTERS: u64 = 1 << 40
+/// So many digits of a number are compared at once.
+priv const MOST_DIGITS: u64 = 200
+priv const COLL_LOWER_FIRST: u64 = 16
+priv const COLL_UPPER_FIRST: u64 = 32
+/// Spaces and punctuation do not count.
+priv const COLL_SHIFTED: u64 = 64
+/// ASCII is sorted as in the root.
+pub const COLL_PLAIN: u64 = 128
+/// There are no tables.
+priv const COLL_NONE: u64 = 256
+
+/// The order of the characters from 32 to 126, 0 for all others: the letter, and 128 for upper case.
+pub const ASCII_ORDER: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 11, 23, 33, 24, 22, 10, 12, 13, 19, 27, 4, 3, 9, 20,
+    34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 6, 5, 28, 29, 30, 8, 18, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190,
+    191, 192, 193, 194, 195, 196, 197, 14, 21, 15, 26, 2, 25, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+    16, 31, 17, 32, 0]
+
+/// What a table has for a character that only the root's knows.
+priv const CE_ELSEWHERE: u32 = 0xC0
+/// No character is assigned there.
+priv const CE_UNKNOWN: u32 = 0xFFFFFFFF
+/// The accent and the rest of a weight that has only a letter.
+priv const PLAIN_FORM: u64 = 0x05000500
+/// The weight behind a text's last one: lower than every other, on each level.
+priv const LAST_WEIGHT: u64 = 0x0000000101000100
+/// Letters below U+0180 are looked up at once.
+priv const COLL_NEAR: u64 = 0x180
+/// Set in a character that belongs to a contraction before it, although others are between them.
+priv const TAKEN: u32 = 0x80000000
+
+/// One of the tables, over the mapped file.
+priv struct SortTable {
+    index: Vec<u16> = []
+    data: Vec<u32> = []
+    /// From here on every character has the last value of the data, and the place of that.
+    high: u32 = 0
+    weights: Vec<u64> = []
+    more: Vec<u32> = []
+    /// Tries of what stands before or after a character.
+    around: Vec<u16> = []
+}
+
+/// A table and how it is used.
+pub struct Sorter {
+    key: u64 = 0
+    table: SortTable = SortTable {}
+    /// The whole first table, which has what is not in `table`.
+    root: SortTable = SortTable {}
+    /// The highest letter that does not count, or 0.
+    ignored: u64 = 0
+    /// Which first bytes of letters move where (0: `ranges` say it), for languages that have their own script first; empty if none do.
+    moves: Vec<u8> = []
+    ranges: Vec<u32> = []
+    stays: u64 = 0
+    numbers: u64 = 0
+    /// A mark can make another letter of the one before it, whatever that is.
+    whole: bool = false
+    /// Accents count from the end of the text, as in Canadian French.
+    backwards: bool = false
+    /// The bits of the lower half of a weight that the last level compares.
+    form: u64 = 0
+    /// The weights of the characters below COLL_NEAR that have one, whatever stands beside them, or 0. Where the accent has a weight of its own (š), only the letter is here.
+    near: Vec<u64> = []
+    /// Rows of characters that may belong to what is before them: those of the root, and those of this table.
+    joined: Vec<u16> = []
+    joined_here: Vec<u16> = []
+}
+
+/// A text on its way to weights.
+pub struct SortText {
+    /// The first unit that is weighed, and the next one to read.
+    from: u64 = 0
+    at: u64 = 0
+    /// Characters with marks in canonical order, and the combining classes that each begins and ends with.
+    chars: Vec<u32> = []
+    classes: Vec<u8> = []
+    ends: Vec<u8> = []
+    /// The next character to weigh.
+    next: u64 = 0
+    /// Where the run of marks ends in which the last one looked at is.
+    run: u64 = 0
+    weights: Vec<u64> = []
+    /// The last letter does not count, so its marks do not either.
+    skipping: bool = false
+}
+
+// ---------------------------------------------------------------- tables
+
+/// The value of a character in a table.
+priv fn SortTable.value(t: SortTable, c: u32) -> u32 {
+    if t.index.len() == 0 { return CE_ELSEWHERE }
+    if c < 0xD800 { return t.data[(t.index[(c >> 5).to_u64()].to_u64() << 2) + (c & 31).to_u64()] }
+    if c < 0xE000 { return CE_UNKNOWN }
+    if c < 0x10000 { return t.data[(t.index[(c >> 5).to_u64()].to_u64() << 2) + (c & 31).to_u64()] }
+    if c >= t.high { return t.data[t.data.len() - 4] }
+    let block = t.index[0x820 + (c >> 11).to_u64()].to_u64() + ((c >> 5) & 0x3F).to_u64()
+    t.data[(t.index[block].to_u64() << 2) + (c & 31).to_u64()]
+}
+
+/// The weight that a value of 32 bits stands for that stands for one.
+priv fn weight_of(v: u32) -> u64 {
+    let x = v.to_u64()
+    if x & 0xFF < 0xC0 { return ((x & 0xFFFF0000) << 32) | ((x & 0xFF00) << 16) | ((x & 0xFF) << 8) }
+    if x & 0xFF == 0xC1 { return ((x & 0xFFFFFF00) << 32) | PLAIN_FORM }
+    x & 0xFFFFFF00
+}
+
+/// The weight of a character that no table knows: behind all others, by its number.
+priv fn unknown_weight(c: u32) -> u64 {
+    let n = c.to_u64() + 1
+    let p = 0xFE000000 | ((4 + n / 4572 % 251) << 16) | ((2 + n / 18 % 254) << 8) | (2 + n % 18 * 14)
+    (p << 32) | PLAIN_FORM
+}
+
+/// The weight of a character in a row whose letters follow each other with equal distances.
+priv fn weight_in_row(base: u64, c: u32) -> u64 {
+    let p = base >> 32
+    let low = base & 0xFFFFFFFF
+    let n = (c.to_u64() - (low >> 8)) * (low & 0x7F) + ((p >> 8) & 0xFF) - 2
+    let q = (n % 254 + 2) << 8
+    n = n / 254
+    if low & 0x80 != 0 { n += ((p >> 16) & 0xFF) - 4; q = q | ((n % 251 + 4) << 16); n = n / 251 } else { n += ((p >> 16) & 0xFF) - 2; q = q | ((n % 254 + 2) << 16); n = n / 254 }
+    ((q | ((p & 0xFF000000) + (n << 24))) << 32) | PLAIN_FORM
+}
+
+/// The next character of a trie of texts.
+priv fn trie_step(t: [u16], from: TriePlace, c: u32) -> (u8, TriePlace) {
+    if c < 0x10000 { return unit_next(t, from, c) }
+    let (state, next) = unit_next(t, from, 0xD7C0 + (c >> 10))
+    if state != GOES_ON && state != IS_WORD { return (WORD_NOT_THERE, from) }
+    unit_next(t, next, 0xDC00 + (c & 0x3FF))
+}
+
+// ---------------------------------------------------------------- from characters to weights
+
+/// Reads more of a text, up to a character that no mark is moved over: whether there was any.
+/// Characters stay whole where their marks are in order, as the tables have weights for them too, which can be others (Lithuanian İ with an accent).
+priv fn SortText.read(mut r: SortText, t: TextTables, text: [u16]) -> bool {
+    if r.at >= text.len() { return false }
+    let start = r.at
+    // where the last character began that is no mark, and whether what followed is not in order
+    let from = r.chars.len()
+    let mixed = false
+    let last: u32 = 0
+    while r.at < text.len() {
+        let (c, n) = code_point_at(text, r.at)
+        let (first, end) = if c < 0x300 && !(r.at + n < text.len() && text[r.at + n] >= 0x300) { (0u32, 0u32) } else { t.outer_classes(c) }
+        if first == 0 {
+            if r.at - start >= 24 { break }
+            if mixed { r.take_apart(t, from); mixed = false }
+            from = r.chars.len()
+        } else if last > first || c == 0xF73 || c == 0xF75 || c == 0xF81 { mixed = true }
+        last = end
+        r.chars.push(c)
+        r.classes.push(first.to_u8())
+        r.ends.push(end.to_u8())
+        r.at += n
+        // (each syllable is made of two or three letters)
+        if c >= 0xAC00 && c < 0xD7A4 { r.take_apart(t, from) }
+    }
+    if mixed { r.take_apart(t, from) }
+    true
+}
+/// The characters from `from` on in NFD.
+priv fn SortText.take_apart(mut r: SortText, t: TextTables, from: u64) {
+    let piece = r.chars[from..r.chars.len()].to_vec()
+    r.chars.truncate(from)
+    r.classes.truncate(from)
+    r.ends.truncate(from)
+    for c in t.decompose(piece.view_of(), false, std.u64.MAX) { let k = t.ccc(c).to_u8(); r.chars.push(c); r.classes.push(k); r.ends.push(k) }
+}
+
+/// The place of the next character that is there from `i` on, or the end of the text.
+priv fn SortText.find(mut r: SortText, t: TextTables, text: [u16], i: u64) -> u64 {
+    let k = i
+    loop {
+        if k >= r.chars.len() && !r.read(t, text) { return std.u64.MAX }
+        if r.chars[k] & TAKEN == 0 { return k }
+        k += 1
+    }
+}
+
+priv fn SortText.add(mut r: SortText, s: Sorter, w: u64) {
+    if s.ignored != 0 {
+        let p = w >> 32
+        if p == 0 { if r.skipping { return } } else {
+            r.skipping = p <= s.ignored && p > 0x02000000
+            if r.skipping { return }
+        }
+    }
+    if w != 0 { r.weights.push(w) }
+}
+
+/// What a character stands for with what is before it, also before the place where the comparison began. `i` is its place.
+priv fn SortText.after(r: SortText, text: [u16], d: SortTable, at: u64, i: u64) -> u32 {
+    let found = (d.around[at].to_u32() << 16) | d.around[at + 1].to_u32()
+    let place = TriePlace { at: at + 2, rest: -1 }
+    let k = i
+    let before = r.from
+    loop {
+        let c: u32 = 0
+        if k > 0 { k -= 1; c = r.chars[k] & ~TAKEN } else {
+            if before == 0 { break }
+            before -= 1
+            c = text[before].to_u32()
+            if is_trail(text[before]) && before > 0 && is_lead(text[before - 1]) { before -= 1; c = 0x10000 + ((text[before].to_u32() - 0xD800) << 10) + (c - 0xDC00) }
+        }
+        let (state, next) = trie_step(d.around.view_of(), place, c)
+        if state >= IS_WORD { found = unit_value(d.around.view_of(), next.at).to_u32() }
+        if state == IS_LAST || state == WORD_NOT_THERE { break }
+        place = next
+    }
+    found
+}
+
+/// What a character stands for with what is behind it, of which `r.next` is the first: that moves behind what was taken.
+priv fn SortText.before(mut r: SortText, t: TextTables, text: [u16], d: SortTable, v: u32) -> u32 {
+    let at = (v >> 13).to_u64()
+    let found = (d.around[at].to_u32() << 16) | d.around[at + 1].to_u32()
+    // the state behind the longest match
+    let best = TriePlace { at: at + 2, rest: -1 }
+    let place = best
+    let matched = false
+    let k = r.next
+    loop {
+        k = r.find(t, text, k)
+        if k == std.u64.MAX { break }
+        let (state, next) = trie_step(d.around.view_of(), place, r.chars[k])
+        if state == WORD_NOT_THERE { break }
+        place = next
+        k += 1
+        if state >= IS_WORD {
+            found = unit_value(d.around.view_of(), next.at).to_u32()
+            matched = true
+            best = place
+            r.next = k
+            if state == IS_LAST { return found }
+        }
+    }
+    // Marks may stand between, unless one of the same class or a higher one does. (0x400: some end with a mark; 0x100: nothing is known of the character alone.)
+    if v & 0x400 == 0 || v & 0x100 != 0 && !matched { return found }
+    k = r.find(t, text, r.next)
+    if k == std.u64.MAX || r.classes[k] == 0 { return found }
+    if r.run <= k { r.run = k + 1; while r.run < r.chars.len() && r.classes[r.run] != 0 { r.run += 1 } }
+    let class = r.ends[k]
+    k += 1
+    while k < r.run {
+        if r.classes[k] <= class {
+            // (they are in order)
+            let (low, high) = (k, r.run)
+            while low < high { let mid = (low + high) / 2; if r.classes[mid] <= class { low = mid + 1 } else { high = mid } }
+            k = low
+            if k >= r.run { break }
+        }
+        if r.chars[k] & TAKEN == 0 {
+            let (state, next) = trie_step(d.around.view_of(), best, r.chars[k])
+            if state >= IS_WORD {
+                found = unit_value(d.around.view_of(), next.at).to_u32()
+                r.chars[k] = r.chars[k] | TAKEN
+                best = next
+                if state == IS_LAST { break }
+            } else { class = r.ends[k] }
+        }
+        k += 1
+    }
+    found
+}
+
+/// The digit that a value stands for, or 10.
+priv fn coll_digit(v: u32) -> u8 { if v & 0xCF == 0xCA && v & 0xFF >= 0xC0 { ((v >> 8) & 15).to_u8() } else { 10 } }
+
+priv fn letter_weight(p: u64) -> u64 { (p << 32) | PLAIN_FORM }
+
+/// Digits in a row as a number: first how long it is, then its digits, so that a longer one is larger. Not more than 254 at once, without zeros before them.
+priv fn SortText.add_number(mut r: SortText, s: Sorter, digits: [u8]) {
+    let first = s.numbers << 24
+    let n = digits.len()
+    if n <= 7 {
+        let v: u64 = 0
+        for d in digits { v = v * 10 + d.to_u64() }
+        if v < 74 { r.add(s, letter_weight(first | ((2 + v) << 16))); return }
+        v -= 74
+        if v < 40 * 254 { r.add(s, letter_weight(first | ((76 + v / 254) << 16) | ((2 + v % 254) << 8))); return }
+        v -= 40 * 254
+        if v < 16 * 254 * 254 { r.add(s, letter_weight(first | ((116 + v / 64516) << 16) | ((2 + v / 254 % 254) << 8) | (2 + v % 254))); return }
+    }
+    // pairs of digits, without those at the end that are 00
+    let p = first | ((128 + (n + 1) / 2) << 16)
+    while digits[n - 1] == 0 && digits[n - 2] == 0 { n -= 2 }
+    let k = n & 1
+    let pair = if k == 1 { digits[0].to_u64() } else { k = 2; digits[0].to_u64() * 10 + digits[1].to_u64() }
+    pair = 11 + 2 * pair
+    let shift: u64 = 8
+    while k < n {
+        if shift == 0 { r.add(s, letter_weight(p | pair)); p = first; shift = 16 } else { p = p | (pair << shift); shift -= 8 }
+        pair = 11 + 2 * (digits[k].to_u64() * 10 + digits[k + 1].to_u64())
+        k += 2
+    }
+    r.add(s, letter_weight(p | ((pair - 1) << shift)))
+}
+
+/// Weighs the next character: whether there was one. What it adds may be nothing.
+priv fn SortText.weigh(mut r: SortText, t: TextTables, s: Sorter, text: [u16]) -> bool {
+    let i = r.find(t, text, r.next)
+    if i == std.u64.MAX { return false }
+    r.next = i + 1
+    let c = r.chars[i]
+    let v = s.table.value(c)
+    if v == CE_ELSEWHERE { r.weigh_as(t, s, text, s.root, i, s.root.value(c)) } else { r.weigh_as(t, s, text, s.table, i, v) }
+    true
+}
+
+/// Adds the weights that a value of a table stands for, which is that of the character at `i`.
+priv fn SortText.weigh_as(mut r: SortText, t: TextTables, s: Sorter, text: [u16], d: SortTable, i: u64, value: u32) {
+    let v = value
+    loop {
+        if v & 0xFF < 0xC0 { r.add(s, weight_of(v)); return }
+        let at = (v >> 13).to_u64()
+        let count = ((v >> 8) & 31).to_u64()
+        match v & 15 {
+            1 | 2 => { r.add(s, weight_of(v)); return },
+            4 => {
+                let x = v.to_u64()
+                r.add(s, ((x & 0xFF000000) << 32) | 0x05000000 | ((x & 0xFF0000) >> 8))
+                r.add(s, ((x & 0xFF00) << 16) | 0x0500)
+                return
+            },
+            5 => { for k in 0..count { r.add(s, weight_of(d.more[at + k])) }; return },
+            6 => { for k in 0..count { r.add(s, d.weights[at + k]) }; return },
+            8 => { v = r.after(text, d, at, i) },
+            9 => { v = r.before(t, text, d, v) },
+            10 => {
+                if s.key & COLL_NUMERIC == 0 { v = d.more[at]; continue }
+                let digits: Vec<u8> = [coll_digit(v)]
+                loop {
+                    let k = r.find(t, text, r.next)
+                    if k == std.u64.MAX { break }
+                    let x = s.table.value(r.chars[k])
+                    let digit = coll_digit(if x == CE_ELSEWHERE { s.root.value(r.chars[k]) } else { x })
+                    if digit == 10 { break }
+                    digits.push(digit)
+                    r.next = k + 1
+                }
+                let from: u64 = 0
+                while from < digits.len() {
+                    while from + 1 < digits.len() && digits[from] == 0 { from += 1 }
+                    let to = std.num.min(from + 254, digits.len())
+                    r.add_number(s, digits[from..to])
+                    from = to
+                }
+                return
+            },
+            11 => { v = d.more[0] },
+            14 => { r.add(s, weight_in_row(d.weights[at], r.chars[i] & ~TAKEN)); return },
+            _ => { r.add(s, unknown_weight(r.chars[i] & ~TAKEN)); return },
+        }
+    }
+}
+
+/// The weight at a place, or the one behind the last.
+priv fn SortText.weight(mut r: SortText, t: TextTables, s: Sorter, text: [u16], i: u64) -> u64 {
+    while i >= r.weights.len() { if !r.weigh(t, s, text) { return LAST_WEIGHT } }
+    r.weights[i]
+}
+
+// ---------------------------------------------------------------- comparing
+
+/// The letter where the scripts have the order of the language.
+priv fn Sorter.moved(s: Sorter, p: u64) -> u64 {
+    if s.moves.len() == 0 || p <= 1 { return p }
+    let b = s.moves[p >> 24]
+    if b != 0 { return (b.to_u64() << 24) | (p & 0xFFFFFF) }
+    if p >= s.stays { return p }
+    for r in s.ranges { if (p | 0xFFFF) < r.to_u64() { return (p + (r.to_u64() << 24)) & 0xFFFFFFFF } }
+    p
+}
+
+priv fn less_first(less: bool) -> i64 { if less { -1 } else { 1 } }
+
+/// The order by case, where it counts by itself: that of two weights whose bits differ.
+priv fn Sorter.by_form(s: Sorter, x: u64, y: u64) -> i64 {
+    let (a, b) = (x & s.form, y & s.form)
+    if s.key & COLL_UPPER_FIRST != 0 && s.form & 0xC000 != 0 {
+        // (what is only a mark comes behind all letters, of either case)
+        if a > 0x100 { a = if x & 0xFFFFFFFF > 0xFFFF { a ^ 0xC000 } else { a + 0x4000 } }
+        if b > 0x100 { b = if y & 0xFFFFFFFF > 0xFFFF { b ^ 0xC000 } else { b + 0x4000 } }
+    }
+    less_first(a < b)
+}
+
+/// Whether a unit may be read together with what is before it.
+priv fn Sorter.is_joined(s: Sorter, c: u16) -> bool {
+    if s.key & COLL_NUMERIC != 0 {
+        // (as in ICU, a table of a language does not know the digits of other scripts, as they are in the root's)
+        if if c < 0x660 { c >= 48 && c < 58 } else { coll_digit(if s.table.index.len() == 0 { s.root.value(c.to_u32()) } else { s.table.value(c.to_u32()) }) != 10 } { return true }
+    }
+    in_rows(s.joined.view_of(), c) || in_rows(s.joined_here.view_of(), c)
+}
+/// Whether a list of rows (the first of each, and the one after its last) has a unit.
+priv fn in_rows(rows: [u16], c: u16) -> bool {
+    let (low, high) = (0u64, rows.len())
+    while low < high { let mid = (low + high) / 2; if rows[mid] <= c { low = mid + 1 } else { high = mid } }
+    low & 1 == 1
+}
+
+/// Where a comparison begins, of texts that are the same up to `from`. What ICU does here shows: with marks that count nothing, and with accents from the end.
+priv fn Sorter.begin(s: Sorter, a: [u16], b: [u16], from: u64) -> u64 {
+    if from == 0 || !(from < a.len() && s.is_joined(a[from]) || from < b.len() && s.is_joined(b[from])) { return from }
+    let i = from - 1
+    while i > 0 && s.is_joined(a[i]) { i -= 1 }
+    i
+}
+
+/// Compares from `from` on characters that have one weight each, or a letter's and an accent's: the order, or 2 if there are others, or if the accents decide.
+/// As in ICU the first letters that differ decide, although a mark behind them could make another letter of the last (š and a cedilla in Turkish). Not so in the tables
+/// for searching (`whole`), for which ICU has no short way like this one.
+priv fn Sorter.compare_near(s: Sorter, a: [u16], b: [u16], from: u64) -> i64 {
+    let strength = s.key & COLL_STRENGTH
+    let (i, j) = (from, from)
+    let (accent, case, form): (i64, i64, i64) = (0, 0, 0)
+    let letters_only = false
+    loop {
+        let (x, y) = (LAST_WEIGHT, LAST_WEIGHT)
+        while i < a.len() {
+            let c = a[i].to_u64()
+            if c >= COLL_NEAR { return 2 }
+            x = s.near[c]
+            if x == 0 { return 2 }
+            i += 1
+            if x >> 32 > s.ignored { break }
+            x = LAST_WEIGHT
+        }
+        while j < b.len() {
+            let c = b[j].to_u64()
+            if c >= COLL_NEAR { return 2 }
+            y = s.near[c]
+            if y == 0 { return 2 }
+            j += 1
+            if y >> 32 > s.ignored { break }
+            y = LAST_WEIGHT
+        }
+        if x >> 32 == y >> 32 && (x & 0xFFFFFFFF == 0 || y & 0xFFFFFFFF == 0) { letters_only = true; continue }
+        if x == y { if x == LAST_WEIGHT { break } else { continue } }
+        if x >> 32 != y >> 32 {
+            // what is not one of these may follow in the other text, but it cannot change the letters before it
+            if s.whole && (i < a.len() && a[i].to_u64() >= COLL_NEAR || j < b.len() && b[j].to_u64() >= COLL_NEAR) { return 2 }
+            return less_first(s.moved(x >> 32) < s.moved(y >> 32))
+        }
+        if (x ^ y) & 0xFFFF0000 != 0 && (accent == 0 || s.backwards) { accent = less_first(x & 0xFFFF0000 < y & 0xFFFF0000) }
+        if case == 0 && (x ^ y) & 0xC000 != 0 { case = less_first((x & 0xC000 < y & 0xC000) != (s.key & COLL_UPPER_FIRST != 0)) }
+        if form == 0 && (x ^ y) & s.form != 0 { form = s.by_form(x, y) }
+    }
+    if strength == COLL_BASE { return 0 }
+    if letters_only { return 2 }
+    if strength == COLL_CASE { return case }
+    if accent != 0 || strength == COLL_ACCENT { return accent }
+    form
+}
+
+/// The order of two texts from `from` on.
+priv fn Sorter.compare_all(s: Sorter, t: TextTables, a: [u16], b: [u16], from: u64, mut x: SortText, mut y: SortText) -> i64 {
+    x.begin(from)
+    y.begin(from)
+    let i: u64 = 0
+    // the letters, of both texts only as far as they are alike
+    let j: u64 = 0
+    loop {
+        let (v, w): (u64, u64) = (0, 0)
+        while v == 0 { v = x.weight(t, s, a, i) >> 32; i += 1 }
+        while w == 0 { w = y.weight(t, s, b, j) >> 32; j += 1 }
+        if v != w { return less_first(s.moved(v) < s.moved(w)) }
+        if v == 1 { break }
+    }
+    let strength = s.key & COLL_STRENGTH
+    if strength == COLL_BASE { return 0 }
+    x.weights.push(LAST_WEIGHT)
+    y.weights.push(LAST_WEIGHT)
+    if strength == COLL_CASE {
+        // (marks alone have a case that does not count)
+        i = 0
+        j = 0
+        loop {
+            while x.weights[i] >> 32 == 0 || x.weights[i] & 0xFFFFFFFF == 0 { i += 1 }
+            while y.weights[j] >> 32 == 0 || y.weights[j] & 0xFFFFFFFF == 0 { j += 1 }
+            let (v, w) = (x.weights[i] & 0xC000, y.weights[j] & 0xC000)
+            if v != w { return less_first((v < w) != (s.key & COLL_UPPER_FIRST != 0)) }
+            if x.weights[i] == LAST_WEIGHT || y.weights[j] == LAST_WEIGHT { return 0 }
+            i += 1
+            j += 1
+        }
+    }
+    let accents = if s.backwards { compare_backwards(x.weights.view_of(), y.weights.view_of()) } else { compare_level(x.weights.view_of(), y.weights.view_of(), 0xFFFF0000) }
+    if accents != 0 { return less_first(accents < 0) }
+    if strength == COLL_ACCENT { return 0 }
+    i = 0
+    j = 0
+    loop {
+        while x.weights[i] & s.form == 0 { i += 1 }
+        while y.weights[j] & s.form == 0 { j += 1 }
+        let (v, w) = (x.weights[i], y.weights[j])
+        if (v ^ w) & s.form != 0 { return s.by_form(v, w) }
+        if v & s.form == LAST_WEIGHT & 0xFFFF { return 0 }
+        i += 1
+        j += 1
+    }
+}
+
+priv fn SortText.begin(mut r: SortText, from: u64) { r.from = from; r.at = from; r.chars.clear(); r.classes.clear(); r.ends.clear(); r.next = 0; r.run = 0; r.weights.clear(); r.skipping = false }
+
+/// Compares one level of two texts, which `mask` selects: what has nothing there is left out.
+priv fn compare_level(a: [u64], b: [u64], mask: u64) -> i64 {
+    let (i, j): (u64, u64) = (0, 0)
+    loop {
+        while a[i] & mask == 0 { i += 1 }
+        while b[j] & mask == 0 { j += 1 }
+        let (v, w) = (a[i] & mask, b[j] & mask)
+        if v != w { return less_first(v < w) }
+        if v == LAST_WEIGHT & mask { return 0 }
+        i += 1
+        j += 1
+    }
+}
+
+/// Compares the accents from the end, between the separators of joined texts (U+FFFE).
+priv fn compare_backwards(a: [u64], b: [u64]) -> i64 {
+    let (from, start): (u64, u64) = (0, 0)
+    loop {
+        let (to, end) = (from, start)
+        while a[to] >> 32 > 0x02000000 || a[to] >> 32 == 0 { to += 1 }
+        while b[end] >> 32 > 0x02000000 || b[end] >> 32 == 0 { end += 1 }
+        let (i, j) = (to, end)
+        loop {
+            let (v, w): (u64, u64) = (0, 0)
+            while v == 0 && i > from { i -= 1; v = a[i] & 0xFFFF0000 }
+            while w == 0 && j > start { j -= 1; w = b[j] & 0xFFFF0000 }
+            if v != w { return less_first(v < w) }
+            if v == 0 { break }
+        }
+        if a[to] >> 32 == 1 || b[end] >> 32 == 1 { return 0 }
+        from = to + 1
+        start = end + 1
+    }
+}
+
+/// Where two texts differ first: the length of the shorter one if that is how the other begins.
+pub fn text_difference(a: [u16], b: [u16]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let from: u64 = 0
+    while from < n && a[from] == b[from] { from += 1 }
+    from
+}
+
+/// ASCII in languages that sort it as the root does, from where the texts differ first: the order, or 2 if there is something else. With COLL_LETTERS in the key that is
+/// also so where digits decide that count as numbers.
+pub fn compare_ascii(a: [u16], b: [u16], from: u64, key: u64) -> i64 {
+    if from > 0 && a[from - 1] >= 0x300 { return 2 }
+    let form: i64 = 0
+    let (i, j) = (from, from)
+    loop {
+        let (x, y) = (0u8, 0u8)
+        if i < a.len() { let c = a[i]; if c >= 128 { return 2 }; x = ASCII_ORDER[c.to_u64()]; if x == 0 { return 2 } }
+        if j < b.len() { let c = b[j]; if c >= 128 { return 2 }; y = ASCII_ORDER[c.to_u64()]; if y == 0 { return 2 } }
+        if key & COLL_NUMERIC != 0 && (is_digit_rank(x) || is_digit_rank(y)) && (x != y || i != j) {
+            if key & COLL_LETTERS != 0 { return 2 }
+            // (what both have before it may belong to the number)
+            if i == j { while i > 0 && is_ascii_figure(a[i - 1]) && is_ascii_figure(b[i - 1]) { i -= 1 }; j = i }
+            let (p, q) = (number_end(a, i), number_end(b, j))
+            if p > i && q > j {
+                while i < p && a[i] == 48 { i += 1 }
+                while j < q && b[j] == 48 { j += 1 }
+                // (ICU takes long ones apart)
+                if p - i > MOST_DIGITS || q - j > MOST_DIGITS || p < a.len() && a[p] >= 128 || q < b.len() && b[q] >= 128 { return 2 }
+                if p - i != q - j { return less_first(p - i < q - j) }
+                while i < p { if a[i] != b[j] { return less_first(a[i] < b[j]) }; i += 1; j += 1 }
+                continue
+            }
+        }
+        if x == y { if x == 0 { break }; i += 1; j += 1; continue }
+        if x & 127 != y & 127 {
+            // (a mark behind it could make another letter of it)
+            if i + 1 < a.len() && a[i + 1] >= 128 || j + 1 < b.len() && b[j + 1] >= 128 { return 2 }
+            return less_first(x & 127 < y & 127)
+        }
+        if form == 0 { form = less_first(x < y) }
+        i += 1
+        j += 1
+    }
+    if key & COLL_STRENGTH < COLL_VARIANT { 0 } else { form }
+}
+priv fn is_ascii_figure(c: u16) -> bool { c >= 48 && c < 58 }
+/// Where the digits from `at` on end.
+priv fn number_end(a: [u16], at: u64) -> u64 { let i = at; while i < a.len() && is_ascii_figure(a[i]) { i += 1 }; i }
+/// Whether that is what `ASCII_ORDER` has for a digit.
+priv fn is_digit_rank(v: u8) -> bool { v >= 34 && v < 44 }
+
+// ---------------------------------------------------------------- the file, and the calls
+
+/// Maps the tables, the first time: whether they are there. (A binary that was not built with tools/build.sh has none, and without /proc they are out of reach.)
+priv fn Vm.has_collation(mut vm: Vm) -> bool needs { Io } {
+    if vm.node.collation_size == 0 {
+        let (at, size) = map_section(COLLATION_SECTION)
+        vm.node.collation = at
+        vm.node.collation_size = std.num.max(size, 1)
+    }
+    vm.node.collation != 0
+}
+/// The end of this engine.
+pub fn Vm.collation_end(mut vm: Vm) needs { Io } {
+    vm.node.sorters = []
+    if vm.node.collation != 0 { let _ = Libc.munmap_at(vm.node.collation, vm.node.collation_size); vm.node.collation = 0; vm.node.collation_size = 0 }
+}
+
+/// A part of the file whose place, from `base` on, and length are at `i` and `i + 1` of a head; empty if it is not in the file.
+priv fn Vm.collation_part<T: std.Storable>(vm: Vm, base: u64, head: [u32], i: u64, size: u64) -> Vec<T> needs { Io } {
+    let (from, n) = (base + head[i].to_u64(), head[i + 1].to_u64())
+    if head[i] == 0 || from % size != 0 || from + n * size > vm.node.collation_size { return [] }
+    list_over(vm.node.collation + from, n, 0)
+}
+priv fn Vm.collation_table(vm: Vm, base: u64, head: [u32]) -> SortTable needs { Io } {
+    SortTable { index: vm.collation_part(base, head, 2, 2), data: vm.collation_part(base, head, 4, 4), high: head[6], weights: vm.collation_part(base, head, 7, 8),
+        more: vm.collation_part(base, head, 9, 4), around: vm.collation_part(base, head, 11, 2) }
+}
+
+/// How many numbers a table begins with.
+priv const COLL_HEAD: u64 = 20
+
+/// The place of the first table, which is that of the root.
+priv fn Vm.collation_root(vm: Vm) -> u64 needs { Io } { (8 + peek32(vm.node.collation).to_u64() * 28 + 7) / 8 * 8 }
+
+/// A collator for a key, or none if there is no such table.
+priv fn Vm.open_sorter(mut vm: Vm, key: u64) -> Option<Sorter> needs { Io } {
+    let base = key / COLL_KEY_BITS
+    let first = vm.collation_root()
+    if base < first || base % 8 != 0 || base + COLL_HEAD * 4 > vm.node.collation_size { return .None }
+    let head: Vec<u32> = list_over(vm.node.collation + base, COLL_HEAD, 0)
+    let top: Vec<u32> = list_over(vm.node.collation + first, COLL_HEAD, 0)
+    let s = Sorter { key, table: vm.collation_table(base, head.view_of()), root: vm.collation_table(first, top.view_of()), ranges: vm.collation_part(base, head.view_of(), 14, 4),
+        stays: head[16].to_u64(), numbers: (head[17] & 255).to_u64(), whole: head[17] & 0x100 != 0, backwards: head[0] & 0x800 != 0 }
+    if s.root.index.len() < 0x840 || s.root.data.len() < 4 || s.table.index.len() > 0 && s.table.data.len() < 4 { return .None }
+    if key & COLL_SHIFTED != 0 { s.ignored = head[1].to_u64() }
+    s.joined = vm.collation_part(first, top.view_of(), 18, 2)
+    if base != first { s.joined_here = vm.collation_part(base, head.view_of(), 18, 2) }
+    if head[13] != 0 && base + head[13].to_u64() + 256 <= vm.node.collation_size { s.moves = list_over(vm.node.collation + base + head[13].to_u64(), 256, 0) }
+    s.form = if key & (COLL_LOWER_FIRST | COLL_UPPER_FIRST) != 0 { 0xFF3F } else { 0x3F3F }
+    for c in 0..COLL_NEAR {
+        let v = s.table.value(c.to_u32())
+        let own = v != CE_ELSEWHERE
+        if !own { v = s.root.value(c.to_u32()) }
+        if coll_digit(v) != 10 { let at = (v >> 13).to_u64(); v = if key & COLL_NUMERIC != 0 { CE_UNKNOWN } else if own { s.table.more[at] } else { s.root.more[at] } }
+        if v & 0xFF == 0xC4 { s.near.push((v & 0xFF000000).to_u64() << 32); continue }
+        let count = ((v >> 8) & 31).to_u64()
+        if (v & 0xFF == 0xC5 || v & 0xFF == 0xC6) && count > 0 && count < 3 {
+            // a letter with a form or an accent of its own (Swedish ę, which is another ä)
+            let weights: Vec<u64> = []
+            for k in 0..count { let at = (v >> 13).to_u64() + k; weights.push(if v & 0xFF == 0xC5 { weight_of(if own { s.table.more[at] } else { s.root.more[at] }) } else if own { s.table.weights[at] } else { s.root.weights[at] }) }
+            s.near.push(if count == 2 && weights[1] >> 32 != 0 { 0 } else { (weights[0] >> 32) << 32 })
+            continue
+        }
+        let w = if v & 0xFF < 0xC0 || v & 0xFF == 0xC1 { weight_of(v) } else { 0 }
+        s.near.push(if w >> 32 == 0 || w & 0xFFFF0000 == 0 || w & 0x3F3F == 0 { 0 } else { w })
+    }
+    .Some(s)
+}
+
+/// collationAt(name): where the table for a language is, or for one and a way to sort; -1 if there is none of that name, undefined if there are no tables.
+pub fn Vm.sys_collation_at(mut vm: Vm, base: u64, argc: u64) -> Value needs { Io } {
+    let .Str(s) = vm.arg(base, argc, 0) else { return .Undef }
+    if !vm.has_collation() || vm.node.collation_size < 8 || vm.collation_root() + COLL_HEAD * 4 > vm.node.collation_size { return .Undef }
+    let name = vm.str_to_utf8(s)
+    let (low, high) = (0u64, peek32(vm.node.collation).to_u64())
+    while low < high {
+        let mid = (low + high) / 2
+        let at = vm.node.collation + 8 + mid * 28
+        let there: Vec<u8> = list_over(at, 24, 0)
+        let n: u64 = 0
+        while n < 24 && there[n] != 0 { n += 1 }
+        let found = std.bytes.to_str(there[0..n]) ?? ""
+        if found == name { return .Num(peek32(at + 24).to_f64()) }
+        if found < name { low = mid + 1 } else { high = mid }
+    }
+    .Num(-1.0)
+}
+
+/// sortBy(f, function(text, other, locales, options)): the native localeCompare `f` calls the function, unless a text is compared by the usual rules, whose key is known.
+/// sortBy(undefined, key): the key of these; sortBy(locale, key): that of a locale without options, the last of which is known as well.
+pub fn Vm.sys_sort_by(mut vm: Vm, base: u64, argc: u64) -> Value needs { Units } {
+    let rest = vm.arg(base, argc, 1)
+    if vm.arg(base, argc, 0) is .Obj(f) { vm.set_native_data(f, rest) } else if rest is .Num(key) {
+        if vm.arg(base, argc, 0) is .Str(name) { vm.node.sort_named = key.to_u64(); let units = vm.chars(name).to_vec(); vm.node.sort_name = units } else { vm.node.sort_usual = key.to_u64() }
+    }
+    .Undef
+}
+/// The key by which localeCompare compares for the locale `name`, or 0 if that isn't known.
+pub fn Vm.sort_key(mut vm: Vm, name: Value) -> u64 needs { Units } {
+    if name is .Undef { return vm.node.sort_usual }
+    let .Str(s) = name else { return 0 }
+    if vm.node.sort_named != 0 && vm.chars(s) == vm.node.sort_name.view_of() { vm.node.sort_named } else { 0 }
+}
+/// collate(key, a, b): -1, 0 or 1, or undefined if that needs a table and the key has no place of one.
+pub fn Vm.sys_collate(mut vm: Vm, base: u64, argc: u64) -> Value needs { Io } {
+    let (.Num(k), .Str(x), .Str(y)) = (vm.arg(base, argc, 0), vm.arg(base, argc, 1), vm.arg(base, argc, 2)) else { return .Undef }
+    vm.collate_texts(k.to_u64(), x, y)
+}
+/// The same for a key and two texts.
+pub fn Vm.collate_texts(mut vm: Vm, key: u64, x: u32, y: u32) -> Value needs { Io } {
+    if x == y { return .Num(0.0) }
+    let (a, b) = (vm.chars(x), vm.chars(y))
+    let n = std.num.min(a.len(), b.len())
+    let from = text_difference(a, b)
+    if from == n && a.len() == b.len() { return .Num(0.0) }
+    if key & COLL_PLAIN != 0 {
+        let r = compare_ascii(a, b, from, key)
+        if r != 2 { return .Num(r.to_f64()) }
+    }
+    if key & COLL_NONE != 0 { return .Num(vm.text.collate(vm.units(x).view_of(), vm.units(y).view_of()).to_f64()) }
+    if key < COLL_KEY_BITS || !vm.has_collation() { return .Undef }
+    if vm.node.sorter >= vm.node.sorters.len() || vm.node.sorters[vm.node.sorter].key != key {
+        let i: u64 = 0
+        while i < vm.node.sorters.len() && vm.node.sorters[i].key != key { i += 1 }
+        if i == vm.node.sorters.len() {
+            let .Some(s) = vm.open_sorter(key) else { return .Undef }
+            vm.node.sorters.push(s)
+        }
+        vm.node.sorter = i
+    }
+    let i = vm.node.sorter
+    from = vm.node.sorters[i].begin(vm.chars(x), vm.chars(y), from)
+    let r = vm.node.sorters[i].compare_near(vm.chars(x), vm.chars(y), from)
+    if r != 2 { return .Num(r.to_f64()) }
+    vm.text.load()
+    let first = std.mem.replace(mut vm.node.sort_first, SortText {})
+    let second = std.mem.replace(mut vm.node.sort_second, SortText {})
+    r = vm.node.sorters[i].compare_all(vm.text, vm.chars(x), vm.chars(y), from, mut first, mut second)
+    // (long ones are given back)
+    if first.chars.len() + second.chars.len() < 4096 { vm.node.sort_first = first; vm.node.sort_second = second }
+    .Num(r.to_f64())
+}

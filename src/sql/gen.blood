@@ -10,13 +10,13 @@ pub struct Call { f: F = .Unknown, host: u32 = 0, n: i32 = 0, coll: u8 = 0, name
 /// A compiled statement.
 pub struct Prog {
     ops: Vec<Ins> = []
-    vals: Vec<Val> = [.Null]
-    calls: Vec<Call> = [Call {}]
-    keys: Vec<KeyInfo> = [KeyInfo {}]
+    vals: Vec<Val> = []
+    calls: Vec<Call> = []
+    keys: Vec<KeyInfo> = []
     /// Affinities of the columns of records.
-    affs: Vec<Vec<u8>> = [[]]
-    strs: Vec<str> = [""]
-    subs: Vec<SubProg> = [SubProg {}]
+    affs: Vec<Vec<u8>> = []
+    strs: Vec<str> = []
+    subs: Vec<SubProg> = []
     /// Tables whose columns are checked by a STRICT table: names and types.
     cols: Vec<ColInfo> = []
     /// The columns of the result.
@@ -40,6 +40,8 @@ pub struct Prog {
     /// Alterations and pragmas that run natively.
     natives: Vec<Native> = []
 }
+/// A program to begin with: number 0 of each list stands for nothing. An empty `Prog {}` takes no memory.
+fn Prog.begun() -> Prog { Prog { vals: [.Null], calls: [Call {}], keys: [KeyInfo {}], affs: [[]], strs: [""], subs: [SubProg {}] } }
 /// A step of the schema that is easier to do in one piece: see ddl.blood.
 pub struct Native { kind: u8 = 0, db: u32 = 0, a: str = "", b: str = "", c: str = "", d: str = "", n: i64 = 0, m: i64 = 0, list: Vec<str> = [] }
 
@@ -76,13 +78,14 @@ pub struct RegTab { cur: i32, reg: i32, rowid: i32 = 0, map: bool = false }
 
 /// While ALTER TABLE looks for the places that name a table or one of its columns (`col`; -2 for the table):
 /// their offsets.
-/// `names`: a text of the schema is only read for its names; `strict`: with functions that exist.
-pub struct Ren { on: bool = false, names: bool = false, strict: bool = false, tab: TabRef = TabRef {}, col: i32 = -2, hits: Vec<i32> = [] }
+/// `names`: a text of the schema is only read for its names; `strict`: with functions that exist; `plain`: only what the object itself belongs to, as with
+/// `legacy_alter_table`.
+pub struct Ren { on: bool = false, names: bool = false, strict: bool = false, plain: bool = false, tab: TabRef = TabRef {}, col: i32 = -2, hits: Vec<i32> = [] }
 
 pub struct Gen {
     c: Conn
     a: Ast = Ast {}
-    p: Prog = Prog {}
+    p: Prog = Prog.begun()
     code: Vec<Ins> = []
     labels: Vec<i32> = []
     n_mem: i32 = 0
@@ -130,6 +133,10 @@ pub struct Gen {
     order_limit: bool = false
     /// Estimate of the rows of the last query, as a logarithm.
     est_rows: i32 = 0
+    /// How often the loops around the code that is made now run, as an estimate.
+    outer_rows: i32 = 0
+    /// Loops over an index that ORDER BY wants with its NULLs in the other place than usual, while the best loops are looked for.
+    nulls_apart: Vec<u64> = []
     null_rows: Vec<i32> = []
     no_read_auth: bool = false
     returning: u32 = 0
@@ -176,6 +183,20 @@ pub fn Gen.label(mut g: Gen) -> i32 { g.labels.push(-1); LABEL - g.labels.len().
 pub fn Gen.at(mut g: Gen, label: i32) { let here = g.here(); g.labels[(LABEL - label - 1).to_u64()] = here }
 /// Makes the jump at `addr` go to the next instruction.
 pub fn Gen.jump_here(mut g: Gen, addr: i32) { let h = g.here(); g.code[addr.to_u64()].p2 = h }
+/// Whether a jump goes to the next instruction.
+pub fn Gen.is_target(g: Gen) -> bool {
+    let h = g.here()
+    for i in g.code { if i.p1 == h || i.p2 == h || i.p3 == h { return true } }
+    g.labels.contains(h)
+}
+/// If the last instruction reads a column into `r` for nobody else, it gives what `how` (COL_*) says of that column instead, into `to`.
+pub fn Gen.about_column(mut g: Gen, r: i32, how: u8, to: i32) -> bool {
+    let n = g.code.len()
+    if n == 0 || g.code[n - 1].op != .Column || g.code[n - 1].p3 != r || g.code[n - 1].p5 != 0 || g.is_target() { return false }
+    g.code[n - 1].p5 = how.to_u16()
+    g.code[n - 1].p3 = to
+    true
+}
 /// Goto
 pub fn Gen.goto(mut g: Gen, to: i32) -> i32 { g.op(.Goto, 0, to, 0) }
 
@@ -186,6 +207,10 @@ fn link(mut code: Vec<Ins>, labels: Vec<i32>) {
         if code[i].p1 < LABEL { code[i].p1 = labels[(LABEL - code[i].p1 - 1).to_u64()] }
         if code[i].p2 < LABEL { code[i].p2 = labels[(LABEL - code[i].p2 - 1).to_u64()] }
         if code[i].p3 < LABEL { code[i].p3 = labels[(LABEL - code[i].p3 - 1).to_u64()] }
+    }
+    // a loop that only counts the entries of a range: see Bt.count_run()
+    for i in 0..code.len().saturating_sub(2) {
+        if (code[i].op == .IdxGT || code[i].op == .IdxGE) && code[i + 1].op == .CountStep && code[i + 1].p5 == 0 && code[i + 2].op == .Next && code[i + 2].p1 == code[i].p1 && code[i + 2].p2.to_u64() == i { code[i].p5 = 1 }
     }
 }
 
@@ -281,6 +306,8 @@ pub fn Gen.opt(g: Gen, s: u32) -> Option<str> { if s == 0 { .None } else { .Some
 
 /// Marks a database as read, and as written.
 pub fn Gen.reads(mut g: Gen, db: u32) { if db < 64 { g.read_dbs |= 1u64 << db.to_u64() } }
+/// For what is not there: another connection may have made it, so the schemas in which it was looked for are compared when the program runs.
+pub fn Gen.reads_named(mut g: Gen, name: u32) { for d in 0..g.c.dbs.len() { if g.opt(name) is .Some(q) { if g.c.db(q) != d.to_i32() { continue } }; g.reads(d.to_u32()) } }
 pub fn Gen.writes(mut g: Gen, db: u32, multi: bool) { g.reads(db); if db < 64 { g.write_dbs |= 1u64 << db.to_u64() }; if multi { g.multi_write = true } }
 
 // ---------------------------------------------------------------- permission

@@ -11,7 +11,9 @@
 set -e
 cd "$(dirname "$0")/.."
 root=$PWD
-merge=${LLVM_PROFDATA:-$(command -v llvm-profdata || ls -d /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | sort -V | tail -1)}
+# that of the Clang which reads the result: newer ones write what older ones cannot read
+own=/usr/lib/llvm-$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')/bin/llvm-profdata
+merge=${LLVM_PROFDATA:-$([ -x "$own" ] && echo "$own" || command -v llvm-profdata || ls -d /usr/lib/llvm-*/bin/llvm-profdata 2>/dev/null | sort -V | tail -1)}
 [ -x "$merge" ] || { echo "no llvm-profdata: set LLVM_PROFDATA" >&2; exit 1; }
 dir=$(realpath -m "${1:-$(mktemp -d)}")
 mkdir -p "$dir/raw" "$dir/logs"
@@ -32,26 +34,31 @@ one() {
   echo "$name: $((SECONDS - start)) s"
 }
 export -f one; export dir
+parts=12
 {
-  echo "smoke node tools/smoketest.mjs --bin $dir/bode --jobs 1 --timeout 300000"
+  # in parts with files of their own: many of these tests stop processes, and one that is stopped while it writes damages the file which it shares with others
+  for part in $(seq $parts); do echo "smoke.$part node tools/smoketest.mjs --bin $dir/bode --jobs 1 --timeout 300000 $(ls tests/smoke/*.js | sed 's|.*/||; s|\.js$||' | awk "NR % $parts == $part - 1" | tr '\n' ' ')"; done
   for n in tsc eslint prettier babel serve; do echo "large-$n env -C $root/third_party/packages $dir/bode $root/tools/profile/large.mjs $n"; done
   echo "bench $dir/bode tools/bench/suite.js"
   for n in $names; do echo "$n node tools/packagetest.mjs $n --bin $dir/bode"; done
 } | xargs -P "${JOBS:-2}" -d '\n' -I{} bash -c 'one {}'
 
-# each to the same sum of counts
-list=()
-for raw in "$dir"/raw/*/; do
-  name=$(basename "$raw") good=()
-  # a process that was stopped while it wrote leaves a file that cannot be read
-  for f in "$raw"*.profraw; do "$merge" merge --sparse -o "${f%.profraw}.profdata" "$f" 2> /dev/null && good+=("${f%.profraw}.profdata") || true; done
-  [ ${#good[@]} -gt 0 ] || { echo "$name: no counts"; continue; }
+# each to the same sum of counts. What is lost is said, and too much of it is an error: the profile would be worse, and nothing else would tell
+list=() lost=0
+for name in $(cd "$dir/raw" && ls -d */ | sed 's/[./].*//' | sort -u); do
+  good=() bad=0
+  for f in "$dir/raw/$name"/*.profraw "$dir/raw/$name".*/*.profraw; do
+    [ -e "$f" ] || continue
+    if why=$("$merge" merge --sparse -o "${f%.profraw}.profdata" "$f" 2>&1); then good+=("${f%.profraw}.profdata"); else bad=$((bad + 1)); echo "$name: $(basename "$(dirname "$f")")/$(basename "$f") cannot be read: $(head -1 <<< "$why")"; fi
+  done
+  [ ${#good[@]} -gt $((bad * 2)) ] || { echo "$name: only ${#good[@]} of $((${#good[@]} + bad)) files of counts can be read"; lost=$((lost + 1)); continue; }
   "$merge" merge --sparse -o "$dir/$name.profdata" "${good[@]}"
   sum=$("$merge" show --detailed-summary "$dir/$name.profdata" | sed -n 's/^Total count: //p')
   weight=$((1000000000000 / sum)); [ $weight -gt 0 ] || weight=1
   echo "$name: $sum counts, times $weight"
   list+=("--weighted-input=$weight,$dir/$name.profdata")
 done
+[ $lost = 0 ] || { echo "$lost of the programs have no counts to speak of: tools/bode.profdata stays as it was" >&2; exit 1; }
 "$merge" merge --sparse -o tools/bode.profdata "${list[@]}"
 "$merge" show tools/bode.profdata | tail -4
 echo "$SECONDS s"

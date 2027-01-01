@@ -14,6 +14,8 @@ pub const ISO_NEXT: u64 = 560
 pub const ISO_LIMIT: u64 = 568
 pub const ISO_LEVEL: u64 = 576
 pub const ISO_SEALED: u64 = 580
+/// What V8 calls the continuation-preserved embedder data: a word that addons may read by themselves.
+pub const ISO_FRAME: u64 = 680
 pub const ISO_ROOTS: u64 = 688
 priv const ISO_MAPS: u64 = 4096
 priv const ISO_SIZE: u64 = 8192
@@ -46,6 +48,8 @@ pub const VC_KEPT: u8 = 2
 pub const VC_STATE: u8 = 4
 pub const VC_FIXED: u8 = 8
 priv const VC_MARK: u8 = 16
+/// Its word for V8's table of a map is set (`v8_show_frame`).
+priv const VC_TABLE: u8 = 32
 
 @derive(Copy)
 pub struct V8Cell { at: u64, home: u64, value: Value, flags: u8, fields: u32 }
@@ -184,7 +188,7 @@ pub fn Vm.v8_elem(vm: Vm, o: u32, i: u64) -> Value { let e = vm.objs[o.to_u64()]
 // ---------------------------------------------------------------- starting
 
 /// Room for handles and for the frames of callbacks; only what is used takes memory.
-priv const HANDLE_ROOM: u64 = 0x10000000
+priv const HANDLE_ROOM: u64 = 0x40000000
 priv const FRAME_ROOM: u64 = 0x4000000
 
 /// Makes the isolate, and gets the library. The one with Node-API is there already.
@@ -227,6 +231,7 @@ pub fn Vm.v8_prepare(mut vm: Vm) -> bool needs { Io } {
         // the oddball kind, a small integer
         if i == 0 { poke64(at + 40, 4 << 32) } else if i == 2 { poke64(at + 40, 3 << 32) }
         poke64(iso + ISO_ROOTS + i * 8, at + 1)
+        if i == 0 { poke64(iso + ISO_FRAME, at + 1) }
     }
     vm.node.v8.young = []
     vm.v8_set_of_str(A_EMPTY, 5)
@@ -281,7 +286,7 @@ priv fn Vm.v8_free_cell(mut vm: Vm, i: u32) needs { Io } {
         _ => {},
     }
     if cell.at != cell.home { Native.free(cell.at); vm.node.v8.cells[c].at = cell.home }
-    if cell.flags & VC_STATE != 0 { for w in 2..8u64 { poke64(cell.home + w * 8, 0) } }
+    if cell.flags & (VC_STATE | VC_TABLE) != 0 { for w in 2..8u64 { poke64(cell.home + w * 8, 0) } }
     vm.node.v8.cells[c].flags = 0
     vm.node.v8.cells[c].fields = 0
     vm.node.v8.cells[c].value = .Undef
@@ -378,10 +383,15 @@ pub fn Vm.v8_give_fields(mut vm: Vm, o: u32, n: u32) -> u32 needs { Io } {
 
 // ---------------------------------------------------------------- handles
 
+/// Behind the handles are the frames of callbacks: there is no going on.
+@inline(never)
+pub fn Vm.v8_no_handles(mut vm: Vm) needs { Io } { vm.napi_die("v8::HandleScope::CreateHandle()", "Too many handles in one scope") }
+
 /// A new slot with a word.
-pub fn Vm.v8_slot(vm: Vm, w: u64) -> u64 needs { Io } {
+pub fn Vm.v8_slot(mut vm: Vm, w: u64) -> u64 needs { Io } {
     let iso = vm.node.v8.isolate
     let next = peek64(iso + ISO_NEXT)
+    if next >= vm.node.v8.handles_end { vm.v8_no_handles() }
     poke64(next, w)
     poke64(iso + ISO_NEXT, next + 8)
     next
@@ -408,6 +418,7 @@ pub fn Vm.v8_level_open(mut vm: Vm) -> u64 needs { Io } {
     poke64(iso + ISO_LEVEL, 0)
     poke32(iso + ISO_SEALED, 0)
     poke64(iso + ISO_CONTEXT, context)
+    if vm.node.v8.more.frame_shown { vm.v8_show_frame() }
     vm.node.v8.levels.len()
 }
 
@@ -441,6 +452,9 @@ pub fn Vm.v8_level_close(mut vm: Vm, level: u64) -> Value needs { Io } {
     }
     if l.threw { l.exc } else { .Empty }
 }
+
+/// Throws when there is no room for a frame of so many words: a program may give very many arguments, and call again and again from within.
+pub fn Vm.v8_frame_check(mut vm: Vm, words: u64) needs { Io } fails { Throw } { if vm.node.v8.frame_top + words * 8 > vm.node.v8.frame_end { fail vm.throw_too_deep() } }
 
 /// `words` words for the frame of a callback, zeroed, of which word `skip` is no handle.
 pub fn Vm.v8_frame(mut vm: Vm, words: u64, skip: u64) -> u64 needs { Io } {
@@ -759,6 +773,51 @@ priv fn Vm.v8_weak_call(mut vm: Vm, d: V8Due, first: bool) needs { Io } {
 
 // ---------------------------------------------------------------- interrupts
 
+/// Puts the frame of AsyncLocalStorage where V8 has it, and its entries where V8 has those of a map: profilers read both without a call, since they do so in a
+/// handler of a signal (@datadog/pprof). The table is made again each time that native code is entered, but only once an addon has asked for the frame. V8's hash of
+/// a key is not ours, so each chain goes through all entries. What native code has never seen it can not look for: that is `undefined` there.
+pub fn Vm.v8_show_frame(mut vm: Vm) needs { Io } {
+    let iso = vm.node.v8.isolate
+    let frame = vm.v8_frame_data()
+    let word = vm.v8_tag(frame)
+    poke64(iso + ISO_FRAME, word)
+    let .Obj(o) = frame else { return }
+    if vm.map_slot(o) == NOT_FOUND { return }
+    let n = vm.coll_live(o)
+    let buckets: u64 = 1
+    while buckets * 2 < n { buckets *= 2 }
+    // [map, length, entries, deleted ones, buckets, the first entry of each bucket ..., key, value and next entry of each ...], numbers in the upper halves
+    let length = 3 + buckets + 6 * buckets
+    if length + 2 > vm.node.v8.more.frame_room {
+        Native.free(vm.node.v8.more.frame_table)
+        vm.node.v8.more.frame_table = Native.calloc(length + 2, 8)
+        vm.node.v8.more.frame_room = length + 2
+    }
+    let t = vm.node.v8.more.frame_table
+    let none: u64 = 0xFFFFFFFF00000000
+    for (w, v) in [(0u64, iso + ISO_MAPS + MAP_DATA * 64 + 1), (1, length << 32), (2, n << 32), (3, 0), (4, buckets << 32)] { poke64(t + w * 8, v) }
+    for b in 0..buckets { poke64(t + 40 + b * 8, if n > 0 { 0 } else { none }) }
+    let at = t + 40 + buckets * 8
+    let i: u64 = 0
+    for e in 0..vm.coll_len(o) {
+        let k = vm.coll_key(o, e)
+        if k is .Empty || i == n { continue }
+        poke64(at + i * 24, vm.v8_shown(k))
+        poke64(at + i * 24 + 8, vm.v8_shown(vm.coll_val(o, e)))
+        poke64(at + i * 24 + 16, if i + 1 < n { (i + 1) << 32 } else { none })
+        i += 1
+    }
+    vm.node.v8.cells[vm.v8_cell_of(o).to_u64()].flags |= VC_TABLE
+    poke64(word - 1 + CELL_WRAPPABLE, t + 1)
+}
+
+/// The word of an object that has one already, that of `undefined` for all else.
+priv fn Vm.v8_shown(vm: Vm, v: Value) -> u64 {
+    let c: u32 = NONE
+    if v is .Obj(o) && o.to_u64() < vm.node.v8.of_obj.len() { c = vm.node.v8.of_obj[o.to_u64()] }
+    vm.node.v8.cells[if c == NONE { 0 } else { c.to_u64() }].at + 1
+}
+
 /// Runs what RequestInterrupt() left, when the program comes to a place where that is safe.
 pub fn Vm.v8_interrupts(mut vm: Vm) needs { Io } {
     let iso = vm.node.v8.isolate
@@ -768,8 +827,8 @@ pub fn Vm.v8_interrupts(mut vm: Vm) needs { Io } {
     poke64(iso + ISO_INTERRUPTS, 0)
     let _ = Native.mutex_unlock(iso + ISO_MUTEX)
     while e != 0 {
-        // node::RequestInterrupt() has no second argument: its callback ends the process when it calls JavaScript
-        let quiet = peek64(e + 24) == 0
+        // the callback of node::RequestInterrupt() ends the process when it calls JavaScript
+        let quiet = peek64(e + 32) != 0
         let (floor, calls) = (vm.stack_floor, vm.call_floor)
         if quiet { vm.node.v8.more.no_js = true; vm.stack_floor = 0xFFFFFFFFFFFFFFFF; vm.call_floor = 0xFFFFFFFFFFFFFFFF }
         let _ = try vm.v8_into(peek64(e + 8), peek64(e + 16), peek64(e + 24), 0, 0)
@@ -797,6 +856,8 @@ pub fn Vm.v8_dispose_strings(mut vm: Vm) needs { Io } {
 /// Frees all memory of this file and the others that only we know of.
 pub fn Vm.v8_release(mut vm: Vm) needs { Io } {
     let iso = vm.node.v8.isolate
+    vm.v8_end_profiles()
+    Native.free(vm.node.v8.more.frame_table)
     for c in vm.node.v8.contexts {
         let i = vm.node.v8.of_obj[c.object.to_u64()]
         if i != NONE { Native.free(peek64(vm.node.v8.cells[i.to_u64()].at + CELL_EMBEDDER) - 1) }

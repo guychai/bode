@@ -96,8 +96,11 @@ process.on('unhandledRejection', (e) => { say('unhandled', e); });
 `;
 
 
-/** `sources(seed, cases)` gives the texts of the cases. `head` comes before them, after HEAD. `env` is for both programs. */
-export async function compare({ name, sources: make, head = '', flags = [], env: more = {}, about = '' }) {
+/** `sources(seed, cases)` gives the texts of the cases. `head` comes before them, after HEAD. `env` is for both programs. `stays(source, node, bode)` says why a difference is
+ * to be as it is, or nothing: those are counted apart, and are no failure. `again`: there is
+ * chance in the cases themselves, so one that differs is done as many times again, and is only a finding when it differs each time.
+ * `serious(node, bode)`: what is a finding if it was so once, whatever `stays` says. */
+export async function compare({ name, sources: make, head = '', flags = [], env: more = {}, about = '', stays, again = 0, serious }) {
   const first = Number(option('--seed', 1)), count = Number(option('--count', 10)), cases = Number(option('--cases', 1000)), bode = path.resolve(option('--bin', path.join(root, 'bode'))), node = option('--node', process.execPath);
   const gc = option('--gc', ''), jit = option('--jit', ''), most = Number(option('--show', 40)), one = option('--case', ''), jobs = Number(option('--jobs', 2)), each = Number(option('--each', 1)), textsToo = args.includes('--texts');
   const sources = (seed) => make(seed, cases);
@@ -149,15 +152,33 @@ const isWrong = (t) => /\bWRONG\b/.test(t ?? '');
 const mask = (t) => t.replace(/-?\d+(\.\d+)?(e[+-]?\d+)?n?/g, '0').replace(/"(?:[^"\\]|\\.)*"(?!!)/g, (q) => (q === '"!"' || q === '"!!"' ? q : '""')).slice(0, 220);
 const endsOnly = args.includes('--ends'), groups = new Map();
 const ended = [];
+const kept = new Map();
 let different = 0, done = 0, texts = 0, broken = 0;
 const work = async (seed) => {
   const list = sources(seed), file = path.join(dir, `${seed}.json`);
   fs.writeFileSync(file, JSON.stringify(list));
   const [a, b] = [await lines(node, file, list.length), await lines(bode, file, list.length)];
+  const grave = (x, y) => y?.startsWith('ENDED') || isWrong(y) || (serious?.(x ?? '', y ?? '') ?? false);
+  const reason = (i, x, y) => (grave(x, y) ? undefined : stays?.(list[i], x ?? '', y ?? '')), same = (i, x, y) => x === y || x?.startsWith('ENDED') || reason(i, x, y);
+  const keep = (why, i) => { const k = kept.get(why) ?? { times: 0, first: `${seed}:${i}` }; k.times++; kept.set(why, k); };
+  let left = again > 0 ? list.map((_, i) => i).filter((i) => !same(i, a[i], b[i])) : [];
+  for (let round = 0; round < again && left.length > 0; round++) {
+    fs.writeFileSync(file, JSON.stringify(left.map((i) => list[i])));
+    const [c, d] = [await lines(node, file, left.length), await lines(bode, file, left.length)];
+    left = left.filter((i, k) => {
+      if (grave(c[k], d[k])) { a[i] = c[k]; b[i] = d[k]; }
+      if (grave(a[i], b[i]) || !same(i, c[k], d[k])) return true;
+      keep('not each time', i);
+      a[i] = b[i];
+      return false;
+    });
+  }
   for (let i = 0; i < list.length; i++) {
     done++;
     if (/^("source"|"!!")/.test(a[i] ?? '') && /ReferenceError|SyntaxError/.test(a[i])) broken++;
     if (a[i] === b[i] || a[i]?.startsWith('ENDED')) continue;
+    const why = reason(i, a[i], b[i]);
+    if (why) { keep(why, i); continue; }
     different++;
     const x = (a[i] ?? '').split(' ; '), y = (b[i] ?? '').split(' ; '), at = x.findIndex((t, k) => t !== y[k]), k = at < 0 ? x.length : at;
     const end = b[i]?.startsWith('ENDED') || (isWrong(b[i]) && !isWrong(a[i])), mild = !end && textOnly(x, y);
@@ -165,7 +186,7 @@ const work = async (seed) => {
     if (mild) texts++;
     const name = end ? `ends ${mask(b[i]).slice(0, 200)}` : `${mask(x[k] ?? 'nothing')}\n    ${mask(y[k] ?? 'nothing')}`, group = groups.get(name) ?? { mild, end, times: 0, list: [] };
     group.times++;
-    if (group.list.length < 3) group.list.push(`--- ${seed}:${i}\n${list[i]}\n  Node: ${x.slice(k, k + 3).join(' ; ').slice(0, 400)}\n  bode: ${y.slice(k, k + 3).join(' ; ').slice(0, 900)}`);
+    if (group.list.length < Math.max(each, 3)) group.list.push(`--- ${seed}:${i}\n${list[i]}\n  Node: ${x.slice(k, k + 3).join(' ; ').slice(0, 400)}\n  bode: ${y.slice(k, k + 3).join(' ; ').slice(0, 900)}`);
     groups.set(name, group);
   }
   fs.rmSync(file);
@@ -181,6 +202,7 @@ for (const [name, g] of sorted) {
   if (shown++ === most) break;
   console.log(`\n=== ${g.times} times: ${name}\n${g.list.slice(0, each).join('\n')}`);
 }
+for (const [why, k] of [...kept].sort(([, a], [, b]) => b.times - a.times)) console.log(`${k.times} times, as in ${k.first}, on purpose: ${why}`);
 console.log(`${done} cases${about}, ${different} differ in ${groups.size} ways: ${ended.length} end the process, ${texts} only in the texts of errors${ended.length ? `; ended by ${ended.slice(0, 20).join(' ')}` : ''}`);
 if (broken > done / 10) console.log(`${broken} cases do nothing in Node, as names in them mean nothing: this run says little`);
 process.exitCode = (endsOnly ? ended.length : different) > 0 || broken > done / 10 ? 1 : 0;

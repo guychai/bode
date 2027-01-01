@@ -85,6 +85,20 @@ pub fn Vm.throw_unread(mut vm: Vm, v: Value, key: str) -> Throw needs { Units } 
     vm.throw_type("Cannot read properties of $d (reading '$key')")
 }
 
+/// The same for a key that is any value.
+pub fn Vm.throw_unread_elem(mut vm: Vm, v: Value, key: Value) -> Throw needs { Units } {
+    if vm.key_named(key) is .Some(kd) { return vm.throw_unread(v, kd) }
+    let d = vm.describe(v)
+    vm.throw_type("Cannot read properties of $d")
+}
+
+/// How messages name a value that is a key. V8 has no name for objects that it cannot name by their constructor.
+pub fn Vm.key_named(mut vm: Vm, key: Value) -> Option<str> needs { Units } {
+    let d = vm.describe(key)
+    if key is .Obj(o) { if d.starts_with("[object ") && !(vm.objs[o.to_u64()].kind is .Proxy { .. }) { return .None } }
+    .Some(d)
+}
+
 pub fn Vm.throw_not_iterable(mut vm: Vm, v: Value) -> Throw needs { Units } {
     let d = vm.describe_typed(v)
     vm.throw_type("$d is not iterable (cannot read property Symbol(Symbol.iterator))")
@@ -160,6 +174,7 @@ pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw needs
             if own.writable && inherited && base is .Obj(id) && vm.objs[id.to_u64()].kind is .Proxy { .. } { return vm.define_refused(id, key) }
             if own.writable && inherited { return vm.throw_type("Cannot add property $kd, object is not extensible") }
             if own.writable && base is .Obj(id) && vm.refused_by_trap(id, REFUSED_DEFINE).0 { return vm.define_refused(id, key) }
+            if own.writable && base is .Obj(_) && vm.element_that_stays(o, key) is .Some(i) { return vm.delete_refused(o, .Idx(i)) }
             let t = vm.describe_target(base)
             return vm.throw_type("Cannot assign to read only property '$kd' of $t")
         }
@@ -196,7 +211,10 @@ const PART: str = "(intermediate value)"
 
 /// Prints an expression the way V8 names a callee: calls as "f(...)", what it has no text for as
 /// "(intermediate value)".
-fn expr_text(a: Ast, e: u32) -> str {
+fn expr_text(a: Ast, e: u32) -> str { source_of(a, e, true) }
+
+/// The same; without `calls` a call is only what is called, as V8 has it where the value is iterated.
+fn source_of(a: Ast, e: u32, calls: bool) -> str {
     match a.node(e) {
         .Ident(id) => pool_text(a, id),
         .This => "this",
@@ -206,27 +224,26 @@ fn expr_text(a: Ast, e: u32) -> str {
         .Num { hi, lo } => { let u = number_to_units(number_of_halves(hi, lo)); utf8_of(u.view_of()) },
         .Str(id) => "\"${pool_text(a, id)}\"",
         .Regex { body, flags } => "/${pool_text(a, body)}/${pool_text(a, flags)}",
-        .Paren(x) => expr_text(a, x),
+        .Paren(x) => source_of(a, x, calls),
         .Await(_) => PART,
-        .Spread(x) => "(...${expr_text(a, x)})",
-        .Member { obj, name, optional } => "${expr_text(a, obj)}${if optional { "?" } else { "" }}.${pool_text(a, name)}",
-        .PrivateMember { obj, name, optional } => "${expr_text(a, obj)}${if optional { "?." } else { "" }}[#${pool_text(a, name)}]",
+        .Spread(x) => "(...${source_of(a, x, calls)})",
+        .Member { obj, name, optional } => "${source_of(a, obj, calls)}${if optional { "?" } else { "" }}.${pool_text(a, name)}",
+        .PrivateMember { obj, name, optional } => "${source_of(a, obj, calls)}${if optional { "?." } else { "" }}[#${pool_text(a, name)}]",
         .Index { obj, prop, optional } => {
-            let base = expr_text(a, obj)
+            let base = source_of(a, obj, calls)
             if a.node(prop) is .Str(id) { return "$base${if optional { "?" } else { "" }}.${pool_text(a, id)}" }
             if a.node(prop) is .Template { quasis, .. } {
                 if quasis.len == 1 { if a.node(a.item(quasis, 0)) is .TemplateElem { cooked, .. } { return "$base${if optional { "?" } else { "" }}.${pool_text(a, cooked)}" } }
             }
-            "$base${if optional { "?." } else { "" }}[${expr_text(a, prop)}]"
+            "$base${if optional { "?." } else { "" }}[${source_of(a, prop, calls)}]"
         },
-        .Call { callee, .. } | .TaggedTemplate { tag: callee, .. } => "${expr_text(a, callee)}(...)",
-        .Assign { target, .. } => expr_text(a, target),
-        // V8 prints what it finds in the parameters of an arrow function, unless they are plain names
-        .Func(f) => if a.funcs[f.to_u64()].kind == FK_ARROW && !a.funcs[f.to_u64()].simple_params { "$PART$PART" } else { PART },
+        .Call { callee, .. } | .TaggedTemplate { tag: callee, .. } => if calls { "${source_of(a, callee, calls)}(...)" } else { source_of(a, callee, calls) },
+        .Assign { target, .. } => source_of(a, target, calls),
+        .Func(f) => { let out = ""; for _ in 0..a.text_parts(f) { out = "$out$PART" }; out },
         .Template { quasis, exprs } => {
             if quasis.len == 1 { if a.node(a.item(quasis, 0)) is .TemplateElem { cooked, .. } { return "\"${pool_text(a, cooked)}\"" } }
             let out = ""
-            for i in 0..quasis.len - 1 { out = "$out${expr_text(a, a.item(between(quasis, exprs), i))}" }
+            for i in 0..quasis.len - 1 { out = "$out${source_of(a, a.item(between(quasis, exprs), i), calls)}" }
             out
         },
         .Array(l) => {
@@ -234,7 +251,7 @@ fn expr_text(a: Ast, e: u32) -> str {
             for i in 0..l.len {
                 if i > 0 { out = "$out," }
                 let x = a.item(l, i)
-                if x != NONE { out = "$out${expr_text(a, x)}" }
+                if x != NONE { out = "$out${source_of(a, x, calls)}" }
             }
             "$out]"
         },
@@ -255,23 +272,109 @@ fn expr_text(a: Ast, e: u32) -> str {
             }
             let out = std.bytes.Bytes.new()
             for _ in around { out.push_byte(40) }
-            out.push_bytes(expr_text(a, first))
+            out.push_bytes(source_of(a, first, calls))
             for i in 0..around.len() {
                 let (op, r) = match a.node(around[around.len() - 1 - i]) { .Binary { op, r, .. } | .Logical { op, r, .. } => (op, r), _ => break }
-                out.push_bytes(" ${op_text(op)} ${expr_text(a, r)})")
+                out.push_bytes(" ${op_text(op)} ${source_of(a, r, calls)})")
             }
             out.to_str() ?? PART
         },
-        .Unary { op, arg } => "(${op_text(op)}${if op >= OP_TYPEOF { " " } else { "" }}${expr_text(a, arg)})",
-        .Update { op, prefix, arg } => if prefix { "(${op_text(op)}${expr_text(a, arg)})" } else { "(${expr_text(a, arg)}${op_text(op)})" },
+        .Unary { op, arg } => "(${op_text(op)}${if op >= OP_TYPEOF { " " } else { "" }}${source_of(a, arg, calls)})",
+        .Update { op, prefix, arg } => if prefix { "(${op_text(op)}${source_of(a, arg, calls)})" } else { "(${source_of(a, arg, calls)}${op_text(op)})" },
         .Seq(l) => {
             let out = "("
-            for i in 0..l.len { out = "$out${if i > 0 { " , " } else { "" }}${expr_text(a, a.item(l, i))}" }
+            for i in 0..l.len { out = "$out${if i > 0 { " , " } else { "" }}${source_of(a, a.item(l, i), calls)}" }
             "$out)"
         },
         .Cond { .. } => "$PART$PART$PART",
         _ => PART,
     }
+}
+
+/// How often V8 prints "(intermediate value)" for function `f`: for each statement of its body that does something, for parameters that are more than
+/// names, for a generator, and once at least. A body with declarations behind such parameters is one block to it.
+priv fn Ast.text_parts(a: Ast, f: u32) -> u32 {
+    let g = a.funcs[f.to_u64()]
+    let n: u32 = 0
+    if g.concise || g.expr_body != NONE { n = 1 }
+    else if a.only_skimmed(f) { return 1 }
+    else { for i in 0..g.body.len { if a.does_something(a.item(g.body, i)) { n += 1 } } }
+    if g.is_generator { n += 1 }
+    if !g.simple_params {
+        let own = !g.strict && a.calls_eval(f)
+        for i in 0..g.body.len { if own { break }; own = a.declares_here(a.item(g.body, i), true, g.strict) }
+        n = if own { 2 } else { n + 1 }
+    }
+    std.num.max(n, 1)
+}
+
+/// Whether V8 has not parsed what is in function `f` when it prints it: it does so only for one that seems to be called at once, as it stands behind `(` or `!`.
+priv fn Ast.only_skimmed(a: Ast, f: u32) -> bool {
+    let g = a.funcs[f.to_u64()]
+    let at = g.start.to_u64()
+    if g.kind != FK_NORMAL || at >= a.src.len() || !(a.src[at] == 'f' && !g.is_async || a.src[at] == 'a' && g.is_async) { return false }
+    while at > 0 { at -= 1; if a.src[at] > 32 { break } }
+    !(a.src[at] == '(' || a.src[at] == '!' && !g.is_async)
+}
+
+/// Whether the text at `at` belongs to a computed key of an object, pattern or class: V8 does not look for expressions there.
+priv fn Ast.is_in_key(a: Ast, at: u32) -> bool {
+    for x in a.nodes {
+        if x.n is .Prop { computed: true, key, .. } {
+            if x.pos >= at || a.nodes[key.to_u64()].end <= at { continue }
+            let own = true
+            for g in a.funcs { if g.start > x.pos && g.start <= at && at < g.end { own = false; break } }
+            if own { return true }
+        }
+    }
+    false
+}
+
+/// Whether the body of function `f` calls `eval` itself, and not only a function in it.
+priv fn Ast.calls_eval(a: Ast, f: u32) -> bool {
+    let g = a.funcs[f.to_u64()]
+    for x in a.nodes {
+        if x.pos < g.body_pos || x.pos >= g.end { continue }
+        let N.Call { callee, .. } = x.n else { continue }
+        if !(a.node(callee) is .Ident(id) && pool_text(a, id) == "eval") { continue }
+        let inside = false
+        for h in a.funcs { if h.start > g.start && h.start <= x.pos && x.pos < h.end { inside = true; break } }
+        if !inside { return true }
+    }
+    false
+}
+
+priv fn Ast.does_something(a: Ast, s: u32) -> bool {
+    match a.node(s) {
+        .Empty | .FuncDecl(_) => false,
+        .Labeled { body, .. } => !(a.node(body) is .FuncDecl(_)) && !(a.node(body) is .Labeled { .. } && !a.does_something(body)),
+        _ => true,
+    }
+}
+
+/// Whether statement `s` declares something in the body of a function that it stands in, by `var` also from inside of it.
+priv fn Ast.declares_here(a: Ast, s: u32, top: bool, strict: bool) -> bool {
+    if s == NONE { return false }
+    match a.node(s) {
+        .VarDecl { kind, .. } => top || kind == DECL_VAR,
+        .ClassDecl(_) => top,
+        .FuncDecl(_) => top || !strict,
+        .Block(l) => a.declares_in(l, strict),
+        .If { cons, alt, .. } => a.declares_here(cons, false, strict) || a.declares_here(alt, false, strict),
+        .For { init, body, .. } => a.declares_here(init, false, strict) || a.declares_here(body, false, strict),
+        .ForIn { left, body, .. } | .ForOf { left, body, .. } | .ForAwait { left, body, .. } => a.declares_here(left, false, strict) || a.declares_here(body, false, strict),
+        .While { body, .. } | .DoWhile { body, .. } | .With { body, .. } => a.declares_here(body, false, strict),
+        .Labeled { body, .. } => a.declares_here(body, top, strict),
+        .Try { block, handler, ends } => a.declares_here(block, false, strict) || a.declares_here(handler, false, strict) || a.declares_here(a.lists[ends.to_u64() + 1], false, strict),
+        .Switch { cases, .. } => a.declares_in(cases, strict),
+        .Case { body, .. } => a.declares_in(body, strict),
+        _ => false,
+    }
+}
+
+priv fn Ast.declares_in(a: Ast, l: List, strict: bool) -> bool {
+    for i in 0..l.len { if a.declares_here(a.item(l, i), false, strict) { return true } }
+    false
 }
 
 fn pool_text(a: Ast, id: u32) -> str { utf8_of(a.pool.get(id)) }
@@ -357,6 +460,19 @@ priv fn Vm.read_site(vm: Vm, mut site: SiteText) needs { Stack } {
     let pos = vm.protos[pi].pos[site.pc.to_u64()]
     let .Some((a, base)) = vm.ast_around(pi, pos) else { return }
     let at = pos - base
+    if a.is_in_key(at) {
+        match site.what {
+            SITE_CALLEE | SITE_NEW => {},
+            SITE_PATTERN => { a.read_pattern(at, mut site); site.form = if site.text == "" { 4 } else { 2 } },
+            _ => {
+                a.read_iterated(at, mut site)
+                site.text = ""
+                site.from = "undefined"
+                if site.form != 4 && site.form != 6 { site.form = 0 }
+            },
+        }
+        return
+    }
     match site.what {
         SITE_CALLEE | SITE_NEW => a.read_callee(at, mut site),
         SITE_PATTERN => a.read_pattern(at, mut site),
@@ -414,7 +530,11 @@ priv fn Ast.read_callee(a: Ast, at: u32, mut site: SiteText) {
                 .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
                 _ => NONE,
             }
-            if e == i.to_u32() { if site.form == 1 { site.form = 2 }; break }
+            if e == i.to_u32() {
+                if site.form < 3 { site.text = source_of(a, callee, false) }
+                if site.form == 1 && site.what != SITE_NEW { site.form = 2 }
+                break
+            }
         }
         return
     }
@@ -463,6 +583,19 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
                 found
             },
             .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
+            // the default of an array pattern
+            .Assign { target, value, .. } => {
+                if !(a.node(target) is .Array(_)) || a.pos(a.default_place(value)) != at { continue }
+                let called = match a.node(a.default_place(value)) { .Call { callee, .. } | .New { callee, .. } => callee, .TaggedTemplate { tag, .. } => tag, _ => NONE }
+                if a.is_parameter(i.to_u32()) {
+                    if called != NONE { site.text = source_of(a, called, false); site.form = 7 }
+                    return
+                }
+                if !a.has_text(value) || !a.is_in_pattern(i.to_u32()) { continue }
+                site.text = source_of(a, if a.node(a.bare(value)) is .New { .. } { called } else { value }, false)
+                site.form = if called != NONE { 2 } else { 1 }
+                return
+            },
             .Yield { arg, delegate: true } => {
                 if a.pos(a.place_of(arg)) != at && a.nodes[i].pos != at { continue }
                 site.text = "yield* $PART"
@@ -497,21 +630,41 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
             _ => NONE,
         }
         if e == NONE || a.pos(e) != at { continue }
-        // (behind the `=` of a pattern V8 finds only what begins at its own place)
-        if a.nodes[i].n is .Declarator { .. } && a.node(e) is .Paren(_) | .Member { .. } | .Index { .. } | .PrivateMember { .. } | .Seq(_) | .Assign { .. } | .Binary { .. } | .Logical { .. } | .TaggedTemplate { .. } { return }
+        // (behind the `=` of a pattern V8 finds only what begins at its own place: that may be a call at the start of it)
+        if a.nodes[i].n is .Declarator { .. } && a.node(e) is .Paren(_) | .Member { .. } | .Index { .. } | .PrivateMember { .. } | .Seq(_) | .Assign { .. } | .Binary { .. } | .Logical { .. } | .TaggedTemplate { .. } {
+            let first = a.starts_with_call(e)
+            if first != NONE { site.form = 7; site.text = source_of(a, first, false) }
+            return
+        }
         // of `a?.b` V8 finds no text, and then none for the loop or the pattern either
         if a.node(e) is .OptChain(_) && a.nodes[i].n is .ForOf { .. } | .Declarator { .. } { return }
         if a.node(e) is .Call { callee, .. } | .New { callee, .. } | .TaggedTemplate { tag: callee, .. } {
             // (of a pattern V8 names what is behind `new`, and of calls only a plain name)
             if !result && !(a.node(e) is .New { .. }) && !(a.node(e) is .Call { .. } && a.node(callee) is .Ident(_)) { return }
             site.form = 2
-            site.text = expr_text(a, if site.what == SITE_ASYNC_ITERATED { e } else { callee })
+            site.text = if site.what == SITE_ASYNC_ITERATED { expr_text(a, e) } else { source_of(a, callee, false) }
             return
         }
         site.form = 1
-        site.text = expr_text(a, e)
+        site.text = source_of(a, e, false)
         return
     }
+}
+
+/// What is called at the very start of expression `e` by its name, or made there with `new`; else NONE.
+priv fn Ast.starts_with_call(a: Ast, e: u32) -> u32 {
+    let at = e
+    loop {
+        at = match a.node(at) {
+            .Member { obj, .. } | .Index { obj, .. } | .PrivateMember { obj, .. } => obj,
+            .Binary { l, .. } | .Logical { l, .. } => l,
+            .Assign { target, .. } => target,
+            .Call { callee, .. } => { if a.node(callee) is .Ident(_) { return callee }; callee },
+            .New { callee, .. } => return callee,
+            _ => return NONE,
+        }
+    }
+    NONE
 }
 
 /// An expression without the parentheses around it.
@@ -519,6 +672,46 @@ priv fn Ast.bare(a: Ast, e: u32) -> u32 {
     let x = e
     while x != NONE { if a.node(x) is .Paren(y) { x = y } else { break } }
     x
+}
+
+/// The part of the default `e` of an array pattern whose place V8 gives if that cannot be iterated.
+pub fn Ast.default_place(a: Ast, e: u32) -> u32 {
+    match a.node(a.place_of(e)) { .Logical { r, .. } => a.default_place(r), _ => a.place_of(e) }
+}
+
+/// Whether it names `e` by its text.
+priv fn Ast.has_text(a: Ast, e: u32) -> bool {
+    let x = a.place_of(e)
+    match a.node(x) { .Ident(_) => true, .Logical { op, r, .. } => op == P_NULLISH && a.has_text(r), _ => a.has_place(x) }
+}
+
+/// Whether node `e` belongs to a pattern: is in lists and objects that are taken apart, not made.
+priv fn Ast.is_in_pattern(a: Ast, e: u32) -> bool {
+    let at = e
+    loop {
+        if a.is_parameter(at) { return true }
+        let around: u32 = NONE
+        for i in 0..a.nodes.len() {
+            let inside = match a.nodes[i].n {
+                .Assign { target, .. } | .Declarator { target, .. } => { if target == at { return true }; false },
+                .ForOf { left, .. } | .ForIn { left, .. } | .ForAwait { left, .. } => { if left == at { return true }; false },
+                .Try { handler, ends, .. } => { if handler != NONE && a.lists[ends.to_u64()] == at { return true }; false },
+                .Array(l) | .Object(l) => a.has_item(l, at),
+                .Spread(x) | .Paren(x) => x == at,
+                .Prop { value, .. } => value == at,
+                _ => false,
+            }
+            if inside { around = i.to_u32(); break }
+        }
+        if around == NONE { return false }
+        at = around
+    }
+    false
+}
+
+priv fn Ast.has_item(a: Ast, l: List, e: u32) -> bool {
+    for i in 0..l.len { if a.item(l, i) == e { return true } }
+    false
 }
 
 /// Whether node `e` is a parameter with its default.
@@ -584,9 +777,11 @@ pub fn Vm.throw_callee(mut vm: Vm, f: Value, construct: bool) -> Throw needs { S
 pub fn Vm.throw_wrong_trap(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
     let n = vm.frames.len()
     if n == 0 || vm.frames[n - 1].pc == 0 { return vm.throw_not_function(v) }
+    // (Reflect.apply and its like leave no trace, also when they are what another native has called)
     let k = vm.natives.len()
-    if k > 0 && vm.natives[k - 1].at.to_u64() == n {
-        let id = vm.natives[k - 1].id
+    while k > 0 && vm.natives[k - 1].at.to_u64() == n {
+        k -= 1
+        let id = vm.natives[k].id
         if id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT && id != N_REFLECT + 1 { return vm.throw_not_function(v) }
     }
     let news = match vm.code[vm.protos[vm.frames[n - 1].proto.to_u64()].code_at.to_u64() + vm.frames[n - 1].pc.to_u64() - 1] {
@@ -603,7 +798,8 @@ pub fn Vm.throw_wrong_trap(mut vm: Vm, v: Value) -> Throw needs { Stack, Native,
 /// "xs is not iterable" for the expression being iterated.
 pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
     let at = vm.source_site(SITE_ITERATED)
-    let text = vm.sites[at].text
+    // (in a computed key there is none: `Vm.read_site`)
+    let text = if vm.sites[at].form == 4 && vm.sites[at].text == "" { vm.describe_typed(v) } else { vm.sites[at].text.clone() }
     match vm.sites[at].form {
         0 => vm.throw_not_iterable(v),
         1 => vm.throw_type("$text is not iterable"),
@@ -681,7 +877,7 @@ pub fn error_width(src: [u8], pos: u64, regexp: bool) -> u64 {
 
 /// The message for the token `t`, which the grammar does not allow where it is.
 pub fn Parser.unexpected(p: Parser, t: Token) -> str {
-    let text = std.text.from_utf8_slice(p.l.src[t.start.to_u64()..t.end.to_u64()]) ?? ""
+    let text = shown_source(p.l.src[t.start.to_u64()..t.end.to_u64()])
     match t.kind {
         TK_PRIVATE => "Unexpected identifier '$text'",
         TK_EOF => "Unexpected end of input",
@@ -710,6 +906,13 @@ priv fn Vm.refused_by_trap(vm: Vm, o: u32, trap: u8) -> (bool, u32) {
         at = target
     }
     (at != o && vm.refusal == trap, at)
+}
+
+/// If `key` is the `length` of array `o`, which could be changed: the last element, when that cannot be deleted. A shorter length was refused for it, and those behind it are gone already.
+pub fn Vm.element_that_stays(mut vm: Vm, o: u32, key: PropKey) -> Option<u32> needs { Units } {
+    if !(key is .Atom(A_LENGTH)) || !vm.is_array(o) || !vm.array_len_writable(o) || vm.array_len(o) == 0 { return .None }
+    let last = vm.array_len(o) - 1
+    match vm.get_own_desc(o, .Idx(last)) { .Some(d) => if d.configurable { .None } else { .Some(last) }, _ => .None }
 }
 
 /// Why `delete` said no to strict code.

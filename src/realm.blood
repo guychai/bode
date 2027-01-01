@@ -26,6 +26,8 @@ pub struct Realm {
     referrer: str = ""
     /// The ShadowRealm object it belongs to, or NONE.
     shadow: u32 = NONE
+    /// toLocaleString() of Temporal's classes in a context: (object, locales, options). That of the main realm is in the Vm.
+    temporal_locale: Value = .Undef
     /// What Node does for a ShadowRealm: host(step, …), see lib/internal/shadow_realm.js.
     host: Value = .Undef
     /// The module map of a ShadowRealm; the others share `ModState.map`.
@@ -44,16 +46,16 @@ const REALM_WORDS: [i32; 16] = [WORDS_RX_SHAPE, WORDS_RX_PROTO, WORDS_RX_PROTO_S
     WORDS_MADE, WORDS_PROMISE, WORDS_STAMP, WORDS_FN_PROTO, WORDS_FN_STAMP, WORDS_THEN, WORDS_CTOR, WORDS_RESULT, WORDS_RESULT_PROTO]
 
 priv fn Vm.switch_seen(mut vm: Vm, from: u64, to: u64) {
-    let out = RealmSeen { rx: vm.rx.now, prom: vm.prom.now }
-    let back = vm.seen[to]
+    vm.seen[from].rx = vm.rx.now
+    vm.seen[from].prom = vm.prom.now
+    vm.rx.now = vm.seen[to].rx
+    vm.prom.now = vm.seen[to].prom
     for k in 0..16u64 {
         let w = REALM_WORDS[k].to_u64()
-        out.words[k] = vm.jit.words[w]
-        vm.jit.words[w] = back.words[k]
+        let was = vm.jit.words[w]
+        vm.jit.words[w] = vm.seen[to].words[k]
+        vm.seen[from].words[k] = was
     }
-    vm.seen[from] = out
-    vm.rx.now = back.rx
-    vm.prom.now = back.prom
 }
 
 /// Shapes have other numbers now.
@@ -78,21 +80,30 @@ pub fn Vm.enter_realm(mut vm: Vm, r: u32) {
     if vm.realm != r { vm.switch_realm(r) }
 }
 
+// (Programs call back and forth between contexts, which does this twice for each call. Few contexts have variables of `let` and `const` outside of all functions, and to
+// exchange what is empty takes as long as anything else here.)
 priv fn Vm.switch_realm(mut vm: Vm, r: u32) {
     let from = vm.realm.to_u64()
     let to = r.to_u64()
     vm.switch_seen(from, to)
+    vm.jit_switch(from, to)
     vm.realms[from].global = vm.global
     vm.global = vm.realms[to].global
+    if vm.global_lex.len() | vm.realms[to].lex.len() | vm.global_lex_names.len() | vm.realms[to].lex_names.len() != 0 { vm.switch_names(from, to) }
+    let intr = std.mem.take(mut vm.realms[to].intr)
+    vm.realms[from].intr = std.mem.replace(mut vm.intr, intr)
+    vm.realm = r
+    vm.epoch = vm.epochs.now[group_of(r)]
+}
+
+@inline(never)
+priv fn Vm.switch_names(mut vm: Vm, from: u64, to: u64) {
     let names = std.mem.replace(mut vm.realms[to].lex_names, Map.new())
     vm.realms[from].lex_names = std.mem.replace(mut vm.global_lex_names, names)
     let lex = std.mem.take(mut vm.realms[to].lex)
     vm.realms[from].lex = std.mem.replace(mut vm.global_lex, lex)
     let consts = std.mem.take(mut vm.realms[to].lex_const)
     vm.realms[from].lex_const = std.mem.replace(mut vm.global_lex_const, consts)
-    let intr = std.mem.take(mut vm.realms[to].intr)
-    vm.realms[from].intr = std.mem.replace(mut vm.intr, intr)
-    vm.realm = r
 }
 
 /// Creates a realm with fresh builtins. With a sandbox its global object consults that first.
@@ -110,11 +121,14 @@ pub fn Vm.new_realm(mut vm: Vm, sandbox: Value) -> u32 needs { Io } fails { Thro
         vm.seen.push(RealmSeen {})
     } else { vm.realms[id.to_u64()] = fresh }
     let caller = vm.realm
+    // (what is noted of a dead one with this number)
+    vm.outdate_groups(group_bit(id))
     vm.enter_realm(id)
     vm.init_realm()
     vm.jit.words[WORDS_RX_ARRAY.to_u64()] = vm.intr[I_ARRAY_PROTO].to_u64()
     if vm.intr_in(0, I_SHADOW_PROTO) != NONE { vm.install_shadow() }
     vm.install_silent_console()
+    if vm.node.natives { vm.install_natives() }
     let g = vm.global
     for name in ["print", "$262"] {
         let k = PropKey.Atom(vm.intern_str(name))
@@ -122,7 +136,7 @@ pub fn Vm.new_realm(mut vm: Vm, sandbox: Value) -> u32 needs { Io } fails { Thro
         if pi != NONE { vm.remove_prop(g, pi) }
     }
     let r = try vm.install_js_builtins()
-    if sandbox is .Obj(s) { vm.store_kind(g.to_u64(), move Kind.CtxGlobal { sandbox: s }); vm.own_shape(g, true); vm.was_changed(g) }
+    if sandbox is .Obj(s) { vm.store_kind(g.to_u64(), move Kind.CtxGlobal { sandbox: s }); vm.own_shape(g, true); vm.was_changed(g, "sandbox") }
     vm.enter_realm(caller)
     r?
     id
@@ -261,9 +275,15 @@ pub fn Vm.mark_realm(mut vm: Vm, r: u32, mut work: Vec<Value>) {
     if vm.realms[ri].live { return }
     vm.realms[ri].live = true
     if vm.realms[ri].global != NONE { work.push(.Obj(vm.realms[ri].global)) }
-    if vm.realms[ri].shadow != NONE { work.push(.Obj(vm.realms[ri].shadow)); work.push(vm.realms[ri].host) }
     for v in vm.realms[ri].lex { work.push(v) }
     for i in vm.realms[ri].intr { if i != NONE { work.push(.Obj(i)) } }
+    vm.mark_realm_rest(ri, mut work)
+}
+
+/// The roots of realm `ri` that stay in the table while it is at work.
+pub fn Vm.mark_realm_rest(mut vm: Vm, ri: u64, mut work: Vec<Value>) {
+    if vm.realms[ri].shadow != NONE { work.push(.Obj(vm.realms[ri].shadow)); work.push(vm.realms[ri].host) }
+    work.push(vm.realms[ri].temporal_locale)
     vm.stand_roots(ri, mut work)
     for j in vm.realms[ri].jobs { work.push(j.func); work.push(j.arg); work.push(j.arg2); work.push(j.ctx) }
 }
@@ -273,6 +293,7 @@ pub fn Vm.free_dead_realms(mut vm: Vm) needs { Io } {
     for i in 1..vm.realms.len() {
         if vm.realms[i].live || vm.realms[i].free { continue }
         any = true
+        vm.shapes.realms_gone += 1
         vm.realms[i] = Realm { free: true }
         vm.stands[i] = StandIns {}
         vm.seen[i] = RealmSeen {}
@@ -309,6 +330,7 @@ pub const STOP_SIGINT: u8 = 2
 pub fn Vm.check_deadline(mut vm: Vm) needs { Io } fails { Throw } {
     if vm.node.own.over { fail vm.stop_all() }
     if vm.heap_full {
+        if vm.node.v8.more.limits.len() > 0 && vm.v8_near_limit() { return }
         let hook = vm.node.full_hook
         if vm.is_callable(hook) {
             vm.node.full_hook = .Undef
@@ -334,6 +356,7 @@ pub fn Vm.check_deadline(mut vm: Vm) needs { Io } fails { Throw } {
     if vm.terminating { fail Throw {} }
     if vm.ticks < 512 { return }
     vm.ticks = 0
+    if vm.prof.due { vm.sample_signalled() }
     if vm.is_stopped() {
         vm.node.stop_word = 0
         let hook = std.mem.replace(mut vm.node.stop_hook, .Undef)
@@ -363,9 +386,10 @@ pub fn Vm.check_deadline(mut vm: Vm) needs { Io } fails { Throw } {
 @inline
 pub fn Vm.is_stopped(vm: Vm) -> bool needs { Io } { vm.node.stop_word != 0 && peek64(vm.node.stop_word) != 0 || vm.parent_ends() }
 
-/// The same for C that calls JavaScript, which may do so for a long time and never get to a place that looks: functions this short have none.
+/// The same before each native function, as the one before may have worked for long: a loop of queries would only end after dozens of them. Also for C
+/// that calls JavaScript, which may do so for a long time and never get to a place that looks: functions this short have none.
 pub fn Vm.check_stop(mut vm: Vm) needs { Io } fails { Throw } {
-    if vm.is_stopped() { vm.ticks = 512; vm.check_deadline()? }
+    if vm.is_stopped() || vm.deadline > 0.0 && vm.deadline < 1e300 && vm.past_deadline() { vm.ticks = 512; vm.check_deadline()? }
 }
 
 /// Whether what runs now is called by code that must not be entered again, such as that of the inspector itself.

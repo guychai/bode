@@ -26,6 +26,8 @@ pub const TRAP_UNALIGNED: u32 = 16
 pub const TRAP_WAIT: u32 = 17
 /// TRAP_MEMORY that no other thread can have made obsolete.
 pub const TRAP_MEMORY_SURE: u32 = 18
+/// A call through a table where there is no function; `extra` holds the type and the table.
+pub const TRAP_EMPTY: u32 = 19
 priv const LAST_TRAP: u32 = 31
 /// The exception in `vm.exc` was thrown.
 pub const EV_THROW: u32 = 32
@@ -67,6 +69,7 @@ pub fn trap_message(trap: u32) -> str {
         TRAP_TABLE => "table index is out of bounds",
         TRAP_SIGNATURE => "function signature mismatch",
         TRAP_NULL => "dereferencing a null pointer",
+        TRAP_EMPTY => "null function",
         TRAP_CAST => "illegal cast",
         TRAP_ARRAY => "array element access out of bounds",
         TRAP_ARRAY_SIZE => "requested new array is too large",
@@ -198,6 +201,8 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmB
             let ret = pc
             let prev = fp
             let f = vm.node.wasm.funcs[fun.to_u64()]
+            // (asked for before the call: a function of JavaScript may drop the last thing that holds the instance of `fun`)
+            let ty = vm.node.wasm.fast[fun.to_u64() * 2] & M32
             if vm.node.wasm.state[WS_TURNS] >> 63 != 0 { vm.node.wasm.state[WS_TURNS] = LOOP_TURNS; vm.ticks = 512 }
             if vm.deadline > 0.0 && (try vm.check_deadline()) is .Err(_) { failed = true }
             else if tail {
@@ -208,8 +213,7 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmB
                 prev = rd64(h + 8)
                 if !(f.host is .Undef) {
                     vm.wasm_note(ret, prev, inst)
-                    if (try vm.wasm_host_call(fun, base)) is .Err(_) { failed = true } else {
-                        let ty = vm.node.wasm.fast[fun.to_u64() * 2] & M32
+                    if (try vm.wasm_host_call(fun, base, how)) is .Err(_) { failed = true } else {
                         for i in 0..vm.node.wasm.types[ty].out_slots.to_u64() { wr64(fp + i * 8, rd64(base + i * 8)) }
                         base = fp
                         let (_, _, m, n) = vm.wasm_view(inst)
@@ -217,11 +221,8 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmB
                         len = n
                         fp = prev
                         pc = ret
-                        if f.builtin == BUILTIN_SUSPENDING {
-                            if how != RUN_CALL { vm.wasm_suspend(at, pc, fp, inst, fun, base, depth); return }
-                            vm.wasm_cannot_wait()
-                            failed = true
-                        } else if ret == ELSEWHERE { ev = EV_RETURN; continue }
+                        if f.builtin == BUILTIN_SUSPENDING { vm.wasm_suspend(at, pc, fp, inst, ty, base, depth); return }
+                        if ret == ELSEWHERE { ev = EV_RETURN; continue }
                         else { to = native_after(pc) }
                     }
                 } else {
@@ -230,12 +231,9 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmB
                 }
             } else if !(f.host is .Undef) {
                 vm.wasm_note(pc, fp, inst)
-                failed = (try vm.wasm_host_call(fun, base)) is .Err(_)
-                if f.builtin == BUILTIN_SUSPENDING && !failed {
-                    if how != RUN_CALL { vm.wasm_suspend(at, pc, fp, inst, fun, base, depth); return }
-                    vm.wasm_cannot_wait()
-                    failed = true
-                } else if f.builtin != 0 && !failed { vm.wasm_pause(inst, fp, pc) }
+                failed = (try vm.wasm_host_call(fun, base, how)) is .Err(_)
+                if f.builtin == BUILTIN_SUSPENDING && !failed { vm.wasm_suspend(at, pc, fp, inst, ty, base, depth); return }
+                if f.builtin != 0 && !failed { vm.wasm_pause(inst, fp, pc) }
                 if !failed { let (_, _, m, n) = vm.wasm_view(inst); mem = m; len = n; to = native_after(pc) }
             }
             if !failed && f.host is .Undef {
@@ -292,11 +290,10 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmB
             pc = w.pc
             fp = w.fp
             base = w.args
-            fun = w.fun
             let v = vm.node.wasm.waiting
             vm.node.wasm.waiting = .Empty
             if vm.node.wasm.failed { vm.exc = v; failed = true }
-            else { failed = (try vm.wasm_host_result(vm.node.wasm.fast[fun.to_u64() * 2] & M32, v, base)) is .Err(_) }
+            else { failed = (try vm.wasm_host_result(w.ty, v, base)) is .Err(_) }
             vm.node.wasm.sp = at
             if !failed && pc == ELSEWHERE { ev = EV_RETURN; continue }
             if failed && pc == ELSEWHERE {
@@ -338,7 +335,7 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmB
             len = n
         } else {
             vm.wasm_note(pc, fp, inst)
-            if ev <= LAST_TRAP { vm.wasm_trap(ev) }
+            if ev <= LAST_TRAP { vm.wasm_trap(if ev == TRAP_EMPTY && !vm.wasm_only_null(inst.to_u64()) { TRAP_SIGNATURE } else { ev }) }
             else if ev == EV_OVERFLOW { let _ = vm.throw_range("Maximum call stack size exceeded") }
             else if ev == EV_RETHROW { vm.exc = vm.wasm_ref_value(base) }
             else if ev == EV_TAG { vm.wasm_throw_tag(vm.node.wasm.instances.items[inst.to_u64()].tags[fun.to_u64()], base) }
@@ -474,12 +471,11 @@ pub fn Vm.wasm_entry(mut vm: Vm, id: u32) -> u64 needs { Io } {
 
 /// Calls function `id` with the arguments at `at`; its results are there afterwards.
 pub fn Vm.wasm_invoke(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails { Throw } {
-    if vm.node.wasm.funcs[id.to_u64()].host is .Undef { vm.wasm_run(id, at, how)? } else { vm.wasm_host_call(id, at)? }
+    if vm.node.wasm.funcs[id.to_u64()].host is .Undef { vm.wasm_run(id, at, how)? } else { vm.wasm_host_call(id, at, how)? }
 }
 
 @cold
 priv fn Vm.wasm_cannot_wait(mut vm: Vm) needs { Units } {
-    vm.node.wasm.waiting = .Empty
     vm.exc = vm.wasm_error(I_WASM_SUSPEND_ERROR, if vm.node.wasm.promising > 0 { "trying to suspend JS frames" } else { "trying to suspend without WebAssembly.promising" })
 }
 
@@ -491,7 +487,6 @@ priv fn Vm.wasm_host_result(mut vm: Vm, t: u64, v: Value, at: u64) needs { Io } 
         let hmark = vm.handles.len()
         vm.handles.push(v)
         let r = try {
-            if !(v is .Obj(_)) { fail vm.throw_type("multi-return value must be iterable") }
             let list = vm.wasm_list(v)?
             if list.len() != outs { fail vm.throw_type("multi-return length mismatch") }
             for k in 0..outs { let x = vm.wasm_from_js(list[k], vm.node.wasm.types[t].results[k])?; wr64(at + k * 8, x) }
@@ -502,11 +497,12 @@ priv fn Vm.wasm_host_result(mut vm: Vm, t: u64, v: Value, at: u64) needs { Io } 
 }
 
 /// Calls a JavaScript function that was imported, or one that is built in. What a suspending one
-/// returns is left in `waiting`.
-priv fn Vm.wasm_host_call(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
+/// returns is left in `waiting`. Where nothing can wait it is not called at all.
+priv fn Vm.wasm_host_call(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails { Throw } {
     let i = id.to_u64()
     let builtin = vm.node.wasm.funcs[i].builtin
     if builtin != 0 && builtin < BUILTIN_CONSTANT { vm.wasm_string_op(builtin, at)?; return }
+    if builtin == BUILTIN_SUSPENDING && how == RUN_CALL { vm.wasm_cannot_wait(); fail Throw {} }
     let t = vm.node.wasm.fast[i * 2] & 0xFFFFFFFF
     let host = vm.node.wasm.funcs[i].host
     let saved = vm.node.wasm.sp
@@ -582,7 +578,6 @@ pub fn Vm.wasm_enter(mut vm: Vm, id: u32, base: u64, argc: u64, how: u32) -> u64
         }
         vm.node.wasm.sp = at
         vm.wasm_invoke(id, at, how)?
-        if how == RUN_CALL && !(vm.node.wasm.waiting is .Empty) { vm.wasm_cannot_wait(); fail Throw {} }
     }
     vm.node.wasm.sp = at
     r?
@@ -601,6 +596,16 @@ pub fn Vm.wasm_results(mut vm: Vm, id: u32, at: u64) -> Value needs { Io } {
 }
 
 // ---------------------------------------------------------------- traps and exceptions
+
+/// Whether V8 says after TRAP_EMPTY that there is no function, and not that it has another type: where it looks for null by itself, as
+/// the type can have subtypes, or as the table has none but functions of that type.
+priv fn Vm.wasm_only_null(vm: Vm, inst: u64) -> bool {
+    let what = vm.node.wasm.state[WS_EXTRA]
+    let ty = (what & M32).to_u32()
+    if !vm.node.wasm.types[ty.to_u64()].is_final { return true }
+    let table = vm.node.wasm.instances.items[inst].tables[what >> 32]
+    heap_sub(vm.node.wasm.types, wt_heap(vm.node.wasm.tables.items[table.to_u64()].ty), ty)
+}
 
 /// Makes the WebAssembly.RuntimeError for a trap. WebAssembly itself cannot catch it.
 @cold

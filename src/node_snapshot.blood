@@ -20,14 +20,14 @@ const SNAP_OTHER_FLAGS: f64 = 5.0
 impl bind.Pack for BigVal {
     fn pack(x: BigVal, mut out: buf<u8>) {
         x.free.pack(mut out)
-        if !x.free { x.get().to_str_radix(16).pack(mut out) }
+        if !x.free { x.get().neg.pack(mut out); x.get().w.pack(mut out) }
     }
     fn unpack(bytes: [u8], mut r: bind.Reader) -> BigVal fails { std.Malformed } {
         let free: bool = bind.Pack.unpack(bytes, mut r)?
-        if free { return BigVal { v: std.bigint.BigInt.zero(), free } }
-        let text: str = bind.Pack.unpack(bytes, mut r)?
-        let v = try std.bigint.BigInt.parse_radix(text, 16)
-        match move v { .Ok(v) => BigVal.of(v), .Err(_) => fail std.Malformed { at: r.at } }
+        if free { return BigVal { free } }
+        let neg: bool = bind.Pack.unpack(bytes, mut r)?
+        let w: Vec<u64> = bind.Pack.unpack(bytes, mut r)?
+        BigVal.of(Big.of(neg, w))
     }
 }
 
@@ -47,7 +47,7 @@ impl bind.Pack for Obj {
     fn unpack(bytes: [u8], mut r: bind.Reader) -> Obj fails { std.Malformed } {
         let shape: u32 = bind.Pack.unpack(bytes, mut r)?
         let extensible: bool = bind.Pack.unpack(bytes, mut r)?
-        let watched: bool = bind.Pack.unpack(bytes, mut r)?
+        let watched: u8 = bind.Pack.unpack(bytes, mut r)?
         let class: u8 = bind.Pack.unpack(bytes, mut r)?
         let proto: u32 = bind.Pack.unpack(bytes, mut r)?
         let count: u32 = bind.Pack.unpack(bytes, mut r)?
@@ -55,7 +55,7 @@ impl bind.Pack for Obj {
         for i in 0..NEAR { let v: Value = bind.Pack.unpack(bytes, mut r)?; vals[i] = Cell.of(v) }
         let kind: Kind = bind.Pack.unpack(bytes, mut r)?
         let elems: Vec<Value> = bind.Pack.unpack(bytes, mut r)?
-        Obj { shape, extensible, watched, class, whole: watched, proto, count, vals, kind, elems: cells_of(elems) }
+        Obj { shape, extensible, watched, class, known: if watched != 0 { KNOWN_ALL } else { KNOWN_NAMES }, proto, count, vals, kind, elems: cells_of(elems) }
     }
 }
 
@@ -126,12 +126,13 @@ fn Vm.pack_state(vm: Vm, mut out: buf<u8>) {
     vm.sym_registry.pack(mut out)
     vm.protos.pack(mut out)
     vm.code.pack(mut out)
-    vm.fused.pack(mut out)
+    vm.fused_all().pack(mut out)
     vm.joined.pack(mut out)
     vm.tidy.spare.pack(mut out)
     vm.pack_shapes(mut out)
     vm.ics.len().pack(mut out)
     vm.epoch.pack(mut out)
+    vm.epochs.write(mut out)
     vm.scripts.len().pack(mut out)
     for s in vm.scripts { put_bytes(s.src.view_of(), mut out) }
     for s in vm.scripts { s.pack(mut out) }
@@ -144,8 +145,9 @@ fn Vm.pack_state(vm: Vm, mut out: buf<u8>) {
     vm.intr.pack(mut out)
     vm.templates.pack(mut out)
     vm.template_count.pack(mut out)
-    vm.bigints.vals.pack(mut out)
-    vm.bigints.free.pack(mut out)
+    let bigints = vm.bigints.settled()
+    bigints.vals.pack(mut out)
+    bigints.free.pack(mut out)
     vm.zones.zones.pack(mut out)
     vm.temporal_locale.pack(mut out)
     vm.rx.tables.loaded.pack(mut out)
@@ -161,7 +163,7 @@ fn Vm.pack_state(vm: Vm, mut out: buf<u8>) {
     let n = vm.node
     for v in [n.resolve, n.load, n.meta, n.dynamic, n.prepare, n.default_prepare, n.stack_get, n.stack_set, n.zone_name, n.start, n.shadow, n.waits] { v.pack(mut out) }
     for b in [n.trace_throws, n.natives, n.map_stacks, n.promise_hooked, n.zone_name_always] { b.pack(mut out) }
-    for i in [n.stack_slot, n.error_name, n.limit_name, n.node_error, n.cell] { i.pack(mut out) }
+    for i in [n.stack_slot, n.limit_name, n.node_error, n.cell] { i.pack(mut out) }
     // code that was compiled to be counted still counts
     n.coverage.slots.pack(mut out)
     n.promise_hooks.pack(mut out)
@@ -234,6 +236,7 @@ pub fn load_snapshot(bytes: [u8]) -> Vm needs { Io } fails { std.Malformed } {
     let vm = Vm.new()
     vm.objs = take(bytes, mut r)?
     vm.strs = take(bytes, mut r)?
+    vm.forget_long_names()
     vm.free_strs = take(bytes, mut r)?
     vm.str_bufs = take(bytes, mut r)?
     vm.free_str_bufs = take(bytes, mut r)?
@@ -251,6 +254,7 @@ pub fn load_snapshot(bytes: [u8]) -> Vm needs { Io } fails { std.Malformed } {
     let ics: u64 = take(bytes, mut r)?
     vm.ics = Vec.filled(ics, EMPTY_IC)
     vm.epoch = take(bytes, mut r)?
+    vm.epochs = read_epochs(bytes, mut r)?
     let scripts: u64 = take(bytes, mut r)?
     let sources: Vec<Vec<u8>> = []
     for _ in 0..scripts { sources.push(take_bytes(bytes, mut r)?) }
@@ -306,7 +310,6 @@ pub fn load_snapshot(bytes: [u8]) -> Vm needs { Io } fails { std.Malformed } {
     vm.jit.words[WORDS_HOOKED.to_u64()] = if vm.node.promise_hooked { 1 } else { 0 }
     vm.node.zone_name_always = take(bytes, mut r)?
     vm.node.stack_slot = take(bytes, mut r)?
-    vm.node.error_name = take(bytes, mut r)?
     vm.node.limit_name = take(bytes, mut r)?
     vm.node.node_error = take(bytes, mut r)?
     vm.node.cell = take(bytes, mut r)?
@@ -316,7 +319,7 @@ pub fn load_snapshot(bytes: [u8]) -> Vm needs { Io } fails { std.Malformed } {
     vm.node.floor = take(bytes, mut r)?
     let zstreams: u64 = take(bytes, mut r)?
     let crypts: u64 = take(bytes, mut r)?
-    for _ in 0..zstreams { vm.node.zstreams.push(ZStream {}) }
+    for i in 0..zstreams { vm.node.zstreams.push(ZStream {}); vm.node.zstreams_free.push(i) }
     for i in 0..crypts { vm.node.crypts.push(.Free); vm.node.crypts_free.push(i) }
     vm.unpack_deferred(bytes, mut r)?
     vm.node.cached = cached

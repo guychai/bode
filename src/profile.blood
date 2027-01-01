@@ -4,6 +4,10 @@
 /// anyway. While a CPU profile is taken, a thread sets it to 0 whenever a sample is due (`profile_clock`), and nothing else is slower for it. Without
 /// machine code nobody knows the address of the threshold: then it is 0 all the time, and each of these places looks at the clock. For
 /// allocations it is lowered to where the next sample is. What a native function takes is counted for the function that called it.
+///
+/// Samples come due at fixed times, one interval apart (`prof.last`), and none is lost if nobody looks for a while: what ran meanwhile gets all of them (`sample_due`).
+/// Where the thread begins or ends to wait, or to collect, those due so far are given out first. So a thread has as many samples as it was busy for intervals, also if it
+/// waits many thousand times a second.
 namespace bode
 
 /// A function in the tree of calls. `proto` is NONE for the root, or one of the PN_*.
@@ -19,7 +23,7 @@ pub struct Profiler {
     /// The block of memory shared with the thread that says when a sample is due, 0 if there is none.
     clock: u64 = 0
     cpu: bool = false
-    /// Nanoseconds between samples; when the last one was due; safepoints since the clock was read.
+    /// Nanoseconds between samples; when the last one that was given out was due; safepoints since the clock was read.
     interval: u64 = 1000000
     last: u64 = 0
     ticks: u32 = 0
@@ -31,12 +35,30 @@ pub struct Profiler {
     places: Vec<u32> = []
     /// How many of the samples somebody has taken away already (`profile_take`).
     taken: u64 = 0
-    /// Objects between samples of allocations; the count at the last one; samples: node, objects.
+    /// Profiles that addons take. While there are any, a sample is announced by SIGPROF, as in V8 (`sample_signalled`), at the next place that looks for
+    /// interrupts. `due` says that one is.
+    addons: u32 = 0
+    due: bool = false
+    /// What the handler of the signal gets, see `profile_raise`.
+    signal: u64 = 0
+    /// Objects between samples of allocations; the count at the last one; samples. Those of dead objects go with the next collection, unless `all` is set.
     heap: bool = false
     step: u64 = 0
     seen: u64 = 0
-    allocated: Vec<(u32, u64)> = []
+    allocated: Vec<Allocated> = []
+    all: bool = false
+    met: Met = Met {}
+    /// How many of the innermost functions of a stack a profile of allocations shows.
+    depth: u32 = 128
 }
+
+/// What the last sample saw: the object made last, the place of the next string, and whether that is one of the free ones, of which there were so many.
+@derive(Copy)
+pub struct Met { object: u32 = NONE, text: u32 = NONE, free: bool = false, left: u64 = 0 }
+
+/// So many allocations by the functions of a node. One of them stands for all: object or string `one`, or NONE. The sample is there for as long as that is.
+@derive(Copy)
+pub struct Allocated { node: u32, count: u32, one: u32, text: bool }
 
 pub fn Vm.profiling(vm: Vm) -> bool { vm.prof.cpu || vm.prof.heap }
 
@@ -49,14 +71,13 @@ pub fn Vm.safepoint(mut vm: Vm) needs { Io } {
         vm.sample_cpu()
     }
     if vm.prof.heap && vm.allocs >= vm.prof.seen + vm.prof.step {
-        let node = vm.profile_node()
-        vm.prof.allocated.push((node, vm.allocs - vm.prof.seen))
-        vm.prof.seen = vm.allocs
+        vm.sample_allocations()
     }
     if vm.allocs >= vm.pages.next && !vm.stop_only() {
+        // (an addon gets a sample only with the signal, which it may refuse, and that cannot be sent here: it has the one that is due at the next safepoint)
+        if vm.prof.cpu && vm.prof.addons == 0 { vm.sample_due() }
         vm.collect(GC_AUTOMATIC)
-        vm.prof.seen = 0
-        if vm.prof.cpu && std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.add_sample(vm.child_node(vm.node_at_root(), PN_GC), NONE) }
+        if vm.prof.cpu { vm.sample_collected() }
     }
     vm.lower_threshold()
 }
@@ -66,7 +87,47 @@ priv fn Vm.lower_threshold(mut vm: Vm) {
     vm.gc_threshold = if vm.prof.cpu && vm.prof.clock == 0 { 0 } else if vm.prof.heap { std.num.min(next, vm.prof.seen + vm.prof.step) } else { next }
 }
 
-priv fn Vm.node_at_root(mut vm: Vm) -> u32 {
+/// A sample of the allocations since the last one. The object made last stands for them, or the string made first, in turn if there is both.
+priv fn Vm.sample_allocations(mut vm: Vm) {
+    let met = vm.prof.met
+    let made = vm.last_object()
+    let text = if met.free { vm.free_strs.len() < met.left } else { met.text != NONE && vm.strs.len() > met.text.to_u64() }
+    let one = if made != met.object { made } else { NONE }
+    if text && (one == NONE || vm.prof.allocated.len() & 1 == 1) { one = met.text } else { text = false }
+    let node = vm.profile_node()
+    vm.prof.allocated.push(Allocated { node, count: std.num.min(vm.allocs - vm.prof.seen, 0xFFFFFFFF).to_u32(), one, text })
+    vm.prof.seen = vm.allocs
+    vm.meet(made)
+}
+
+/// The next sample is for what is made from here on.
+priv fn Vm.meet(mut vm: Vm, made: u32) {
+    let n = vm.free_strs.len()
+    vm.prof.met = if n > 0 { Met { object: made, text: vm.free_strs[n - 1], free: true, left: n } } else { Met { object: made, text: vm.strs.len().to_u32() } }
+}
+
+/// A collection has marked what lives. (A program that is watched all day would have more and more samples otherwise, and none would tell what fills its memory.)
+pub fn Vm.forget_dead_samples(mut vm: Vm) {
+    if vm.prof.all { return }
+    let kept: u64 = 0
+    for i in 0..vm.prof.allocated.len() {
+        let s = vm.prof.allocated[i]
+        if s.one == NONE || !(if s.text { vm.text_marked(s.one) } else { vm.is_marked(s.one.to_u64()) }) { continue }
+        vm.prof.allocated[kept] = s
+        kept += 1
+    }
+    vm.prof.allocated.truncate(kept)
+}
+
+/// What was allocated so far has its samples, or nobody wants to know.
+pub fn Vm.sample_from_here(mut vm: Vm) {
+    vm.prof.seen = vm.allocs
+    let made = vm.last_object()
+    vm.meet(made)
+    vm.lower_threshold()
+}
+
+pub fn Vm.node_at_root(mut vm: Vm) -> u32 {
     if vm.prof.nodes.len() == 0 { vm.prof.nodes.push(ProfileNode { parent: NONE, proto: PN_ROOT }) }
     0
 }
@@ -91,33 +152,71 @@ priv fn Vm.profile_node(mut vm: Vm) -> u32 {
     at
 }
 
-priv fn Vm.add_sample(mut vm: Vm, node: u32, place: u32) {
-    let now = std.perf.now_ns()
+pub fn Vm.add_sample_of(mut vm: Vm, node: u32, place: u32, now: u64) {
     vm.prof.samples.push(node)
     vm.prof.times.push(now.to_f64())
     vm.prof.places.push(place)
-    vm.prof.last = now
+}
+
+/// A single stretch of time gets no more samples than this. They lie further apart then.
+priv const STRETCH_MOST: u64 = 100000
+
+/// How many samples have come due since the last one.
+priv fn Vm.come_due(vm: Vm) -> u64 { let now = std.perf.now_ns(); if now > vm.prof.last { (now - vm.prof.last) / vm.prof.interval } else { 0 } }
+
+/// An addon gets a single one for all that have come due, or none.
+pub fn Vm.skip_due(mut vm: Vm) { vm.prof.last += vm.come_due() * vm.prof.interval }
+
+/// The next `n` samples, which have come due, are all of this node.
+priv fn Vm.give_samples(mut vm: Vm, node: u32, place: u32, n: u64) {
+    let (from, all) = (vm.prof.last, n * vm.prof.interval)
+    let given = std.num.min(n, STRETCH_MOST)
+    for i in 1..given + 1 { vm.add_sample_of(node, place, from + all / given * i) }
+    vm.prof.last = from + all
+}
+
+/// The collector was at work until now, and gets the samples that have come due.
+pub fn Vm.sample_collected(mut vm: Vm) {
+    if vm.prof.addons > 0 { vm.sample_soon(); return }
+    let n = vm.come_due()
+    if n == 0 { return }
+    let node = vm.child_node(vm.node_at_root(), PN_GC)
+    vm.give_samples(node, NONE, n)
+}
+
+/// What runs now gets the samples that have come due.
+priv fn Vm.sample_due(mut vm: Vm) {
+    let n = vm.come_due()
+    if n == 0 { return }
+    let (node, place) = vm.sample_place()
+    vm.give_samples(node, place, n)
 }
 
 pub fn Vm.sample_cpu(mut vm: Vm) {
-    let least = vm.prof.interval
     if vm.prof.clock != 0 {
         if vm.gc_threshold != 0 { return }
         vm.lower_threshold()
-        // (unless there was one just now)
-        least = least / 2
     } else {
         vm.prof.ticks += 1
         if vm.prof.ticks & 15 != 0 { return }
     }
-    if std.perf.now_ns() - vm.prof.last < least { return }
-    vm.sample_now()
+    vm.sample_soon()
 }
 
-/// The same where that is seldom asked for.
-pub fn Vm.sample_soon(mut vm: Vm) { if std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.sample_now() } }
+/// The same where that is seldom asked for. (Code of an addon can not be called everywhere: it gets its sample at the next place that looks for interrupts.)
+pub fn Vm.sample_soon(mut vm: Vm) {
+    if vm.prof.addons == 0 { vm.sample_due() } else if vm.come_due() > 0 { vm.prof.due = true; vm.ticks = 512 }
+}
 
+/// A sample at this moment, beside those that come due: a profile begins or ends with one.
 pub fn Vm.sample_now(mut vm: Vm) {
+    if vm.prof.addons == 0 { vm.sample_due() }
+    let (node, place) = vm.sample_place()
+    vm.add_sample_of(node, place, std.perf.now_ns())
+}
+
+/// What runs now: the node, and the position in the source or NONE.
+pub fn Vm.sample_place(mut vm: Vm) -> (u32, u32) {
     let node = vm.profile_node()
     let place = NONE
     if vm.frames.len() > 0 {
@@ -125,13 +224,25 @@ pub fn Vm.sample_now(mut vm: Vm) {
         let pc = std.num.max(f.pc, 1).to_u64() - 1
         if pc < vm.protos[f.proto.to_u64()].pos.len() && !vm.stands_in(f.proto) { place = vm.protos[f.proto.to_u64()].pos[pc] }
     }
-    vm.add_sample(node, place)
+    (node, place)
 }
 
-/// The event loop is about to wait, or has waited.
-pub fn Vm.sample_idle(mut vm: Vm) {
-    let root = vm.node_at_root()
-    vm.add_sample(vm.child_node(root, PN_IDLE), NONE)
+/// The event loop is about to wait (`begins`), or has waited. A long wait has two samples, at its begin and its end: a server may wait all day. Addons get one, like all of theirs with
+/// a signal.
+pub fn Vm.sample_idle(mut vm: Vm, begins: bool) needs { Io } {
+    if vm.prof.clock != 0 && vm.gc_threshold == 0 { vm.lower_threshold() }
+    let n = vm.come_due()
+    if n == 0 { return }
+    if begins {
+        if vm.prof.addons > 0 { vm.sample_signalled() } else { vm.sample_due() }
+        return
+    }
+    let node = vm.child_node(vm.node_at_root(), PN_IDLE)
+    if vm.prof.addons > 0 { vm.sample_with_signal(node, NONE); return }
+    let (first, last) = (vm.prof.last + vm.prof.interval, vm.prof.last + n * vm.prof.interval)
+    vm.add_sample_of(node, NONE, first)
+    if n > 1 { vm.add_sample_of(node, NONE, last) }
+    vm.prof.last = last
 }
 
 // The block, in words: whether the thread is to go on, to end, or has ended; the address of `vm.gc_threshold`; ns between samples.
@@ -180,17 +291,21 @@ pub fn Vm.end_clock(mut vm: Vm) needs { Io } {
 
 pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) needs { Io } {
     if cpu {
-        vm.prof.interval = std.f64.max(every, 1000.0).to_u64()
+        let interval = std.f64.max(every, 1000.0).to_u64()
+        // (what came due before is that of the profiles that go on already)
+        if vm.prof.cpu && vm.prof.addons == 0 { vm.sample_due() }
+        vm.prof.interval = interval
         if vm.prof.clock != 0 { poke64(vm.prof.clock + PC_EVERY, vm.prof.interval) }
         if vm.prof.cpu { return }
         vm.prof.cpu = true
         vm.jit_profile(true)
+        vm.prof.last = std.perf.now_ns()
         vm.sample_now()
     } else if !vm.prof.heap {
         vm.prof.heap = true
         vm.prof.step = std.f64.max(every, 1.0).to_u64()
-        vm.prof.seen = vm.allocs
         vm.prof.allocated = []
+        vm.sample_from_here()
     }
     vm.lower_threshold()
 }
@@ -224,52 +339,77 @@ pub fn Vm.profile_take(mut vm: Vm, from: u64, keep: bool) -> Value needs { Units
     data
 }
 
-/// What was recorded: [nodes, samples, times, places] with five values for each node: its parent, kind or name, script, and
-/// the line and column where the function starts. For allocations [nodes, node and number of objects ...].
+/// What a function is called in a profile. V8 has no name there for what `new Function` makes.
+pub fn Vm.profile_label(vm: Vm, proto: u32) -> u32 {
+    let name = vm.compiled_name(proto)
+    let s = vm.scripts[vm.protos[proto.to_u64()].script.to_u64()]
+    if name == A_ANONYMOUS && s.evaluated && s.name == "anonymous" { A_EMPTY } else { name }
+}
+
+/// What a script is called there: as it was loaded. One that `eval` made has only the name that a comment `//# sourceURL=` gives it, and only in profiles of time.
+pub fn Vm.profile_file(vm: Vm, script: u32, cpu: bool) -> str {
+    let s = vm.scripts[script.to_u64()]
+    if s.library { return if s.name.starts_with("node:") { s.name.clone() } else { "node:${s.name}" } }
+    if !s.evaluated { s.name.clone() } else if cpu { s.url.clone() } else { "" }
+}
+
+/// What was recorded: [nodes, samples, times, places] with six values for each node: its parent, kind or name, script,
+/// the line and column where the function starts, and what the script is called. For allocations [nodes, samples] with the node and the number of objects of each. All but the nodes are bytes, of 32
+/// bits for each value, or 64 for times: there may be millions.
 pub fn Vm.profile_data(mut vm: Vm, cpu: bool) -> Value needs { Units } { vm.profile_since(cpu, 0, 0) }
 
 priv fn Vm.profile_since(mut vm: Vm, cpu: bool, from: u64, first: u64) -> Value needs { Units } {
     let nodes: Vec<Value> = []
+    // (many functions share a script)
+    let files: Map<u32, Value> = Map.new()
     for i in from..vm.prof.nodes.len() {
         let n = vm.prof.nodes[i]
         nodes.push(if n.parent == NONE { .Num(-1.0) } else { .Num(n.parent.to_f64()) })
         if n.proto >= PN_PROGRAM {
             nodes.push(.Num((NONE - n.proto).to_f64()))
             for _ in 0..3 { nodes.push(.Num(0.0)) }
+            nodes.push(.Str(A_EMPTY))
             continue
         }
         let p = n.proto.to_u64()
         let script = vm.protos[p].script
-        let name = vm.function_label(.Undef, n.proto)
-        nodes.push(vm.str_value(name))
+        nodes.push(.Str(vm.profile_label(n.proto)))
         nodes.push(.Num(script.to_f64()))
         let (line, col) = vm.source_position(script, vm.params_start(p))
         nodes.push(.Num(line.to_f64()))
         nodes.push(.Num(col.to_f64()))
+        let file = match files.lookup(script) {
+            .Some(f) => f,
+            .None => { let name = vm.profile_file(script, cpu); let f = vm.str_value(name); vm.handles.push(f); files.insert(script, f); f },
+        }
+        nodes.push(file)
     }
     let out: Vec<Value> = [.Obj(vm.new_array(nodes))]
     if !cpu {
-        let list: Vec<Value> = []
-        for (node, count) in vm.prof.allocated { list.push(.Num(node.to_f64())); list.push(.Num(count.to_f64())) }
-        out.push(.Obj(vm.new_array(list)))
+        let list: Vec<u8> = Vec.with_capacity(vm.prof.allocated.len() * 8)
+        for s in vm.prof.allocated { push_bits(mut list, s.node.to_u64(), 4); push_bits(mut list, s.count.to_u64(), 4) }
+        out.push(vm.buffer_from(move list))
         return .Obj(vm.new_array(out))
     }
-    let samples: Vec<Value> = []
-    let times: Vec<Value> = []
-    let places: Vec<Value> = []
+    let samples: Vec<u8> = []
+    let times: Vec<u8> = []
+    let places: Vec<u8> = []
     for i in first..vm.prof.samples.len() {
-        samples.push(.Num(vm.prof.samples[i].to_f64()))
-        times.push(.Num(vm.prof.times[i]))
+        push_bits(mut samples, vm.prof.samples[i].to_u64(), 4)
+        push_bits(mut times, vm.prof.times[i].to_bits(), 8)
         let proto = vm.prof.nodes[vm.prof.samples[i].to_u64()].proto
         let line: i64 = 0
         if vm.prof.places[i] != NONE && proto < PN_PROGRAM { let (l, _) = vm.source_position(vm.protos[proto.to_u64()].script, vm.prof.places[i]); line = l }
-        places.push(.Num(line.to_f64()))
+        push_bits(mut places, line.cast_unsigned(), 4)
     }
-    out.push(.Obj(vm.new_array(samples)))
-    out.push(.Obj(vm.new_array(times)))
-    out.push(.Obj(vm.new_array(places)))
+    out.push(vm.buffer_from(move samples))
+    out.push(vm.buffer_from(move times))
+    out.push(vm.buffer_from(move places))
     .Obj(vm.new_array(out))
 }
+
+/// The lowest `n` bytes of a number, the lowest first.
+priv fn push_bits(mut to: Vec<u8>, bits: u64, n: u32) { for i in 0..n { to.push((bits >> (i * 8) & 255).to_u8()) } }
 
 // ---------------------------------------------------------------- heap snapshots
 
@@ -282,6 +422,7 @@ const HN_CLOSURE: u32 = 5
 const HN_REGEXP: u32 = 6
 const HN_NUMBER: u32 = 7
 const HN_NATIVE: u32 = 8
+const HN_CODE: u32 = 4
 const HN_SYNTHETIC: u32 = 9
 const HN_SYMBOL: u32 = 12
 const HN_BIGINT: u32 = 13
@@ -308,6 +449,9 @@ struct Snapshot {
     count: u32 = 0
     /// Numbers get nodes as well (exposeNumericValues).
     numbers: bool = false
+    /// What stands behind objects outside of the heap (lib/internal/natives.js): the node of the first, and by object which of them.
+    natives: u32 = 0
+    behind: Map<u32, u32> = Map.new()
 }
 
 priv fn Snapshot.name(mut s: Snapshot, move text: Vec<u8>) -> u32 {
@@ -427,8 +571,9 @@ priv fn Vm.heap_edges(mut vm: Vm, o: u32, variables: Map<u32, (u32, u32, u32)>, 
             if to == NONE { continue }
             let name = NONE
             if variables.lookup(o) is .Some((proto, first, count)) {
+                let vars = vm.notes_of(proto).vars
                 for k in first..first + count {
-                    let b = vm.protos[proto.to_u64()].scope_vars[k.to_u64()]
+                    let b = vars[k.to_u64()]
                     if b.is_env && b.slot.to_u64() == i && b.name < priv_binding(0) { name = s.name(vm.units_name(b.name)) }
                 }
             }
@@ -453,6 +598,24 @@ priv fn Vm.heap_edges(mut vm: Vm, o: u32, variables: Map<u32, (u32, u32, u32)>, 
         s.edge(if weak { HE_WEAK } else { HE_INTERNAL }, name, to)
         at += 1
     }
+    if s.behind.lookup(o) is .Some(n) { let name = s.text("javascript_to_native"); s.edge(HE_INTERNAL, name, n) }
+}
+
+/// Node `row` of lib/internal/natives.js: [name, bytes, object, edge, target ...]. A number as an edge is one of a list, as a target the place of another row.
+priv fn Vm.outer_node(mut vm: Vm, row: [Value], id: u32, mut s: Snapshot) needs { Units } {
+    s.count = 0
+    if row[2] is .Obj(_) { let name = s.text("native_to_javascript"); s.edge(HE_INTERNAL, name, s.node_of(row[2])) }
+    let i: u64 = 3
+    while i + 1 < row.len() {
+        let to = if row[i + 1] is .Num(n) { s.natives + n.to_u32() } else { s.node_of(row[i + 1]) }
+        match row[i] { .Num(n) => s.edge(HE_ELEMENT, n.to_u32(), to), .Str(x) => { let name = s.name(vm.units_name(x)); s.edge(HE_INTERNAL, name, to) }, _ => {} }
+        i += 2
+    }
+    let .Str(x) = row[0] else { return }
+    let label = vm.str_to_utf8(x)
+    let kind = if label.starts_with("Node / ") { HN_NATIVE } else { HN_CODE }
+    let size = if row[1] is .Num(n) { n.to_u64() } else { 0 }
+    s.nodes.push((kind, s.text(label), id, size, s.count))
 }
 
 /// Which variables the environments of living closures hold: environment -> (function, first variable, number).
@@ -504,17 +667,26 @@ priv fn push_json(mut out: Vec<u8>, text: [u8]) {
     out.push(34)
 }
 
-/// The heap as a .heapsnapshot file, on request with the numbers in it. `head` is its first member, with a hole for the counts.
-pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Vec<u8> needs { Io } {
+/// The heap as a .heapsnapshot file, on request with the numbers in it. `head` is its first member, with a hole for the counts; `natives` the rows of outer_node(),
+/// which are only made for this and not told themselves.
+pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool, natives: Value) -> Vec<u8> needs { Io } {
     vm.gc()
     if vm.profiling() { vm.prof.seen = 0; vm.lower_threshold() }
     let s = Snapshot { numbers }
     let live: Vec<u32> = []
+    let rows: Vec<Vec<Value>> = []
+    let hidden: Set<u32> = Set.new()
+    if natives is .Obj(list) {
+        let _ = hidden.insert(list)
+        for r in vm.elems_copy(list.to_u64()) { if r is .Obj(o) { let _ = hidden.insert(o); rows.push(vm.elems_copy(o.to_u64())) } }
+    }
     for i in 0..vm.objs.len() {
-        if !vm.in_use(i) { s.objects.push(NONE) } else { s.objects.push(live.len().to_u32() + 2); live.push(i.to_u32()) }
+        if !vm.in_use(i) || hidden.contains(i.to_u32()) { s.objects.push(NONE) } else { s.objects.push(live.len().to_u32() + 2); live.push(i.to_u32()) }
     }
     // the last entry says where the leaves begin
-    s.objects.push(live.len().to_u32() + 2)
+    s.natives = live.len().to_u32() + 2
+    s.objects.push(s.natives + rows.len().to_u32())
+    for i in 0..rows.len() { if rows[i][2] is .Obj(o) { s.behind.insert(o, s.natives + i.to_u32()) } }
     let empty = s.text("")
     s.edge(HE_ELEMENT, 1, 1)
     let global = s.text("global")
@@ -531,6 +703,8 @@ pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Ve
         s.edge(HE_ELEMENT, n, to)
         n += 1
     }
+    // the first is the environment, on which the others hang
+    if rows.len() > 0 { s.edge(HE_ELEMENT, n, s.natives) }
     let gc_name = s.text("(GC roots)")
     s.nodes.push((HN_SYNTHETIC, gc_name, 3, 0, s.count))
     let variables = vm.scope_names()
@@ -545,6 +719,7 @@ pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Ve
         s.nodes.push((kind, name, o * 2 + 5, size, s.count))
     }
     let ids = vm.objs.len().to_u32() * 2 + 5
+    for r in rows { vm.outer_node(r.view_of(), ids, mut s); ids += 2 }
     let i: u64 = 0
     // the text of a number is one more
     while i < s.leaves.len() {

@@ -18,6 +18,7 @@ fn Bt.make_cell(mut b: Bt, intkey: bool, rowid: i64, data: [u8]) -> Vec<u8> need
     let before: u32 = 0
     let first: u32 = 0
     while at < data.len() {
+        b.relieve()
         let no = b.allocate(before)?
         let i = b.write(no)?
         let n = std.num.min(room, data.len() - at)
@@ -34,13 +35,48 @@ fn Bt.make_cell(mut b: Bt, intkey: bool, rowid: i64, data: [u8]) -> Vec<u8> need
 /// entry there. Other cursors on this tree must be saved. The cursor is on the new entry afterwards, or
 /// saved with its key.
 pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) needs { Sys } fails { SqlErr } {
+    b.relieve()
+    let end = side < 0 && b.still(c) && (if c.index { c.near == NEAR_KEY && c.last } else { c.near == NEAR_END && rowid > c.mark })
+    b.changes(mut c)
     if c.state == CU_INVALID && c.path.len() == 0 { c.path.push(Step { no: c.root }) }
     else if c.state == CU_INVALID { c.path.truncate(1); c.path[0] = Step { no: c.root } }
-    let cell = b.make_cell(!c.index, rowid, data)?
     let d = c.path.len() - 1
     let i = b.node(c.path[d].no)?
-    b.touch(i)
     let at = c.path[d].at
+    if !b.can_undo { b.check_folder()? }
+    if b.pages[i].leaf && b.auto_vacuum == 0 && data.len() <= b.max_local(!c.index) {
+        // the usual case: an entry that fits is written into the page at once
+        let n = varint_len(data.len()) + (if c.index { 0 } else { varint_len(rowid.cast_unsigned()) }) + data.len()
+        let size = std.num.max(n, 4)
+        let p: u64 = 0
+        if side != 0 {
+            if size + 2 <= b.free_bytes(i)? {
+                b.touch(i)
+                if b.pages[i].ncell > 0 && side < 0 { at += 1; c.path[d].at = at }
+                p = b.new_cell(i, at, size)?
+            }
+        } else {
+            let old = b.cell(i, at)?
+            if old.overflow != 0 { }
+            else if old.size == size { b.touch(i); p = b.cell_at(i, at)?; if p + size > b.usable { fail corrupt() } }
+            else if size <= b.free_bytes(i)? + old.size { b.touch(i); b.drop_cell(i, at, old.size)?; p = b.new_cell(i, at, size)? }
+            // (a page that a shorter entry leaves emptier stays as it is, as in SQLite)
+        }
+        if p != 0 {
+            p = put_varint(mut b.pages[i].data, p, data.len())
+            if !c.index { p = put_varint(mut b.pages[i].data, p, rowid.cast_unsigned()) }
+            b.pages[i].data.copy_from_slice(p, data, 0, data.len())
+            for k in n..4 { b.pages[i].data[p + data.len() + k - n] = 0 }
+            c.version = b.version
+            c.skip = 0
+            c.state = CU_VALID
+            if end { b.know(mut c, if c.index { NEAR_KEY } else { NEAR_END }, if c.index { -1 } else { rowid }, -1) }
+            return
+        }
+    }
+    let cell = b.make_cell(!c.index, rowid, data)?
+    i = b.node(c.path[d].no)?
+    b.touch(i)
     if side == 0 {
         // replaced where it is; in an inner index page the child stays
         let old = b.cell(i, at)?
@@ -52,6 +88,17 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
             whole.push_bytes(cell[0..real])
             cell = move whole
         }
+        if cell.len() == old.size && old.overflow == 0 && b.pages[i].leaf {
+            // as long as the old one: written over it
+            let to = b.cell_at(i, at)?
+            if to + cell.len() > b.usable { fail corrupt() }
+            b.pages[i].data.copy_from_slice(to, cell.view_of(), 0, cell.len())
+            if b.auto_vacuum != 0 { b.map_cell(c.path[d].no, cell.view_of(), true, b.pages[i].intkey)? }
+            c.version = b.version
+            c.skip = 0
+            c.state = CU_VALID
+            return
+        }
         b.drop_cell(i, at, old.size)?
     } else if b.pages[i].ncell > 0 && side < 0 { at += 1; c.path[d].at = at }
     c.version = b.version
@@ -61,7 +108,7 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
     i = b.node(c.path[d].no)?
     if cell.len() + 2 <= b.free_bytes(i)? {
         b.put_cell(i, at, cell.view_of())?
-        if side == 0 { b.balance(mut c, [], false)? }
+        if end && !c.index { b.know(mut c, NEAR_END, rowid, -1) }
         return
     }
     if c.index { c.key.clear(); c.key.push_bytes(data) } else { c.rowid = rowid }
@@ -69,6 +116,8 @@ pub fn Bt.insert(mut b: Bt, mut c: Cursor, side: i32, rowid: i64, data: [u8]) ne
     c.state = CU_SAVED
     c.path.clear()
 }
+/// The tree is about to change: what cursors know of their places there is no longer so.
+fn Bt.changes(mut b: Bt, mut c: Cursor) { c.near = 0; let k = (c.root & 63).to_u64(); b.edits[k] = b.edits[k].wrapping_add(1) }
 /// The size of a leaf cell without the padding of very short ones.
 fn cell_size(b: Bt, cell: [u8], index: bool) -> u64 {
     let r = b.read_cell(cell, 0, true, !index)
@@ -77,13 +126,15 @@ fn cell_size(b: Bt, cell: [u8], index: bool) -> u64 {
 
 /// Deletes the entry under the cursor. Afterwards the cursor stands between the entries around it.
 pub fn Bt.delete(mut b: Bt, mut c: Cursor) needs { Sys } fails { SqlErr } {
+    b.relieve()
     if c.state != CU_VALID || c.version != b.version || c.skip != 0 { b.restore(mut c)?; if c.state == CU_INVALID || c.skip != 0 { return } }
+    b.changes(mut c)
     let i = b.top(c)?
     if b.pages[i].leaf { b.delete_leaf(mut c)?; return }
     // an entry of an inner page: the one before it, which is in a leaf, takes its place
+    let child = b.child(i, c.path[c.path.len() - 1].at)?
     let key: Vec<u8> = []
     b.data(mut c, mut key)?
-    let child = b.child(i, c.path[c.path.len() - 1].at)?
     b.down(mut c, child)?
     b.to_right(mut c)?
     let other: Vec<u8> = []
@@ -112,7 +163,7 @@ fn Bt.delete_leaf(mut b: Bt, mut c: Cursor) needs { Sys } fails { SqlErr } {
     let old = b.cell(i, at)?
     let simple = d == 0 || (b.free_bytes(i)? + old.size + 2) * 3 <= b.usable * 2
     if !simple { if c.index { c.key.clear(); let key: Vec<u8> = []; b.data(mut c, mut key)?; c.key = move key } else { c.rowid = old.rowid } }
-    i = b.write(no)?
+    i = b.edit(no)?
     b.drop_cell(i, at, old.size)?
     let left = b.pages[i].ncell
     if old.overflow != 0 { b.free_overflow(old)? }
@@ -164,7 +215,7 @@ fn Bt.balance(mut b: Bt, mut c: Cursor, move first: Vec<Over>, full: bool) needs
             // the root's content moves to a new page under it
             let child = b.allocate(no)?
             let k = b.write(child)?
-            let r = b.write(no)?
+            let r = b.edit(no)?
             let h = b.pages[r].hdr
             let kind = b.pages[r].data[h]
             let ncell = b.pages[r].ncell
@@ -173,6 +224,7 @@ fn Bt.balance(mut b: Bt, mut c: Cursor, move first: Vec<Over>, full: bool) needs
             for x in 0..b.page_size { b.pages[k].data[x] = 0 }
             let top = be16(from, h + 5).to_u64()
             if top == 0 { top = 65536 }
+            if top > b.usable { fail corrupt() }
             b.pages[k].data.copy_from_slice(top, from.view_of(), top, b.usable - top)
             let head = (if b.pages[r].leaf { 8u64 } else { 12u64 }) + ncell * 2
             b.pages[k].data.copy_from_slice(0, from.view_of(), h, head)
@@ -180,7 +232,7 @@ fn Bt.balance(mut b: Bt, mut c: Cursor, move first: Vec<Over>, full: bool) needs
             b.parse(k)?
             b.map_page(child)?
             b.set_map(child, PM_NODE, no)?
-            r = b.write(no)?
+            r = b.edit(no)?
             b.empty_node(r, kind & 0xF7)?
             b.pages[r].data.put_u32_be(h + 8, child)
             c.path[0].at = 0
@@ -189,9 +241,8 @@ fn Bt.balance(mut b: Bt, mut c: Cursor, move first: Vec<Over>, full: bool) needs
         }
         let parent = c.path[d - 1].no
         let at = c.path[d - 1].at
-        let p = b.write(parent)?
-        i = b.write(no)?
-        i = b.node(no)?
+        let p = b.edit(parent)?
+        i = b.edit(no)?
         if over.len() == 1 && b.pages[i].leaf && b.pages[i].intkey && over[0].at == b.pages[i].ncell && parent != 1 && b.pages[p].ncell == at && b.pages[i].ncell > 0 {
             // appending: the new row gets a page of its own
             let next = b.allocate(no)?
@@ -204,8 +255,7 @@ fn Bt.balance(mut b: Bt, mut c: Cursor, move first: Vec<Over>, full: bool) needs
             let sep: Vec<u8> = []
             sep.push_u32_be(no)
             push_varint(mut sep, last.cast_unsigned())
-            p = b.write(parent)?
-            p = b.node(parent)?
+            p = b.edit(parent)?
             over = []
             b.pages[p].data.put_u32_be(b.pages[p].hdr + 8, next)
             let n = b.pages[p].ncell
@@ -223,7 +273,11 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
     let first: u64 = if n < 2 || at == 0 { 0 } else if at == n { n - 2 } else { at - 1 }
     let count: u64 = if n < 2 { n + 1 } else { 3 }
     let old: Vec<u32> = []
-    for k in 0..count { old.push(b.child(p, first + k)?) }
+    for k in 0..count {
+        let q = b.child(p, first + k)?
+        if q == parent || old.contains(q) { fail corrupt() }
+        old.push(q)
+    }
     // all cells in order, with the dividers between them
     let buf: Vec<u8> = Vec.with_capacity(b.page_size * (count + 1))
     let ats: Vec<u64> = []
@@ -240,15 +294,20 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
         let from = b.cell_at(p, first + k)?
         dividers.push(b.pages[p].data.slice(from, from + cell.size))
     }
+    let most = b.small_most()
     for k in 0..count {
         let i = b.node(old[k])?
         if k == 0 { leaf = b.pages[i].leaf; intkey = b.pages[i].intkey; kind = b.pages[i].data[b.pages[i].hdr] }
         else if b.pages[i].data[b.pages[i].hdr] != kind { fail corrupt() }
         let extra: u64 = 0
+        let _ = b.free_bytes(i)?
         let mine = old[k] == no
         let c: u64 = 0
         let total = b.pages[i].ncell + (if mine { over.len() } else { 0 })
         let o: u64 = 0
+        // the page as a whole, and where its cells are in it
+        let base = buf.len()
+        buf.push_bytes(b.pages[i].data[0..b.usable])
         for x in 0..total {
             if mine && o < over.len() && over[o].at == x {
                 ats.push(buf.len())
@@ -259,15 +318,16 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
                 continue
             }
             let from = b.cell_at(i, c)?
-            let size = b.read_cell(b.pages[i].data.view_of(), from, leaf, intkey).size
+            let size = b.size_at(b.pages[i].data.view_of(), from, leaf, intkey, most)
             if from + size > b.usable { fail corrupt() }
-            ats.push(buf.len())
+            ats.push(base + from)
             lens.push(size)
-            buf.push_bytes(b.pages[i].data[from..from + size])
+            extra += size + 2
             c += 1
         }
         ends.push(ats.len())
-        sizes.push(b.usable - 12 + (if leaf { 4 } else { 0 }) - b.free_bytes(i)? + extra)
+        // counted from the cells: a damaged page may say something else of its free space
+        sizes.push(extra)
         if !leaf { right = b.right(i) }
         if k + 1 < count && !(leaf && intkey) {
             let from = buf.len()
@@ -295,6 +355,7 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
     while i < k {
         while sz[i] > room {
             if i + 1 >= k { k = i + 2; if k > count + 3 { fail corrupt() }; if sz.len() < k { sz.push(0); cnt.push(total) } else { sz[k - 1] = 0; cnt[k - 1] = total } }
+            if cnt[i] == 0 { fail corrupt() }
             let s = 2 + lens[cnt[i] - 1].to_i64()
             sz[i] -= s
             if !table { s = if cnt[i] < total { 2 + lens[cnt[i]].to_i64() } else { 0 } }
@@ -339,8 +400,7 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
     for j in 0..k { if j < count { new.push(old[j]) } else { let q = b.allocate(old[count - 1])?; new.push(q); b.set_map(q, PM_NODE, parent)? } }
     for j in k..count { b.release_page(old[j])? }
     new.sort()
-    p = b.write(parent)?
-    p = b.node(parent)?
+    p = b.edit(parent)?
     // the old dividers go
     for _ in 0..count - 1 { let s = b.cell(p, first)?.size; b.drop_cell(p, first, s)? }
     let left: Vec<Over> = []
@@ -351,13 +411,25 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
         let to = cnt[j]
         let top = b.usable
         let cells = b.pages[i].cells
-        for x in from..to {
-            top -= lens[x]
-            b.pages[i].data.copy_from_slice(top, buf.view_of(), ats[x], lens[x])
-            b.pages[i].data.put_u16_be(cells + (x - from) * 2, top.to_u16())
+        let x = from
+        while x < to {
+            // cells that lay one before the other go there together
+            let start = ats[x]
+            let n = lens[x]
+            b.pages[i].data.put_u16_be(cells + (x - from) * 2, (top - n).to_u16())
+            x += 1
+            while x < to && ats[x] + lens[x] == start {
+                start = ats[x]
+                n += lens[x]
+                b.pages[i].data.put_u16_be(cells + (x - from) * 2, (top - n).to_u16())
+                x += 1
+            }
+            top -= n
+            b.pages[i].data.copy_from_slice(top, buf.view_of(), start, n)
         }
         if top < cells + (to - from) * 2 { fail corrupt() }
         b.pages[i].ncell = to - from
+        b.pages[i].free = -1
         b.pages[i].data.put_u16_be(b.pages[i].hdr + 3, (to - from).to_u16())
         b.pages[i].data.put_u16_be(b.pages[i].hdr + 5, (top & 0xFFFF).to_u16())
         from = to
@@ -398,7 +470,7 @@ fn Bt.spread(mut b: Bt, parent: u32, at: u64, no: u32, over: Vec<Over>, is_root:
             b.defragment(i)?
             let data = b.pages[i].data.clone()
             let ncell = b.pages[i].ncell
-            r = b.write(parent)?
+            r = b.edit(parent)?
             let head = (if leaf { 8u64 } else { 12u64 }) + ncell * 2
             let top = be16(data, 5).to_u64()
             if top == 0 { top = 65536 }
@@ -427,7 +499,9 @@ pub fn Bt.create_tree(mut b: Bt, index: bool) -> u32 needs { Sys } fails { SqlEr
         return no
     }
     // roots are kept together at the start of the file
-    let want = b.header(META_LARGEST_ROOT)? + 1
+    let want = b.header(META_LARGEST_ROOT)?
+    if want > b.n_pages { fail corrupt() }
+    want += 1
     while b.map_of(want) == want || want == b.lock_page() { want += 1 }
     b.version += 1
     let no = b.allocate_from(want, true, 0)?
@@ -450,9 +524,11 @@ pub fn Bt.create_tree(mut b: Bt, index: bool) -> u32 needs { Sys } fails { SqlEr
     no
 }
 
-/// Deletes all entries of a tree; `drop` also gives its root back. Returns how many entries there were.
+/// Deletes all entries of a tree; `drop` also gives its root back. Returns how many entries there were. Cursors on other trees stay valid.
 pub fn Bt.clear_tree(mut b: Bt, root: u32, drop: bool) -> u64 needs { Sys } fails { SqlErr } {
-    b.version += 1
+    if drop { b.version += 1 }
+    let k = (root & 63).to_u64()
+    b.edits[k] = b.edits[k].wrapping_add(1)
     let n = b.clear_node(root, 0)?
     if drop { return n }
     let i = b.write(root)?
@@ -462,6 +538,7 @@ pub fn Bt.clear_tree(mut b: Bt, root: u32, drop: bool) -> u64 needs { Sys } fail
 }
 fn Bt.clear_node(mut b: Bt, no: u32, depth: u64) -> u64 needs { Sys } fails { SqlErr } {
     if depth > 40 { fail corrupt() }
+    b.relieve()
     let i = b.node(no)?
     let n = b.pages[i].ncell
     let leaf = b.pages[i].leaf
@@ -470,8 +547,9 @@ fn Bt.clear_node(mut b: Bt, no: u32, depth: u64) -> u64 needs { Sys } fails { Sq
     let cells: Vec<Cell> = []
     let below: Vec<u32> = []
     for c in 0..n {
-        if !leaf { below.push(b.child(i, c)?) }
-        if leaf || !intkey { let e = b.cell(i, c)?; if e.overflow != 0 { cells.push(e) } }
+        // what a damaged cell refers to stays as it is, so that a damaged index can still be made anew
+        if !leaf { if (try b.child(i, c)) is .Ok(q) { below.push(q) } }
+        if leaf || !intkey { if (try b.cell(i, c)) is .Ok(e) && e.overflow != 0 { cells.push(e) } }
     }
     if !leaf { below.push(b.right(i)) }
     for e in cells { b.free_overflow(e)? }
@@ -480,6 +558,7 @@ fn Bt.clear_node(mut b: Bt, no: u32, depth: u64) -> u64 needs { Sys } fails { Sq
 }
 /// Drops a tree. In an auto-vacuum database another root may move into its place: then its old number.
 pub fn Bt.drop_tree(mut b: Bt, root: u32) -> u32 needs { Sys } fails { SqlErr } {
+    if root < 2 || root > b.n_pages { fail corrupt() }
     let _ = b.clear_tree(root, true)?
     if b.auto_vacuum == 0 { b.release_page(root)?; return 0 }
     let last = b.header(META_LARGEST_ROOT)?
@@ -500,14 +579,15 @@ pub fn Bt.drop_tree(mut b: Bt, root: u32) -> u32 needs { Sys } fails { SqlErr } 
 }
 
 /// How many entries a tree has.
-pub fn Bt.count(mut b: Bt, root: u32) -> u64 needs { Sys } fails { SqlErr } { if b.n_pages == 0 { 0 } else { b.count_node(root, 0)? } }
-fn Bt.count_node(mut b: Bt, no: u32, depth: u64) -> u64 needs { Sys } fails { SqlErr } {
+pub fn Bt.count(mut b: Bt, root: u32, index: bool) -> u64 needs { Sys } fails { SqlErr } { if b.n_pages == 0 { 0 } else { b.count_node(root, index, 0)? } }
+fn Bt.count_node(mut b: Bt, no: u32, index: bool, depth: u64) -> u64 needs { Sys } fails { SqlErr } {
     if depth > 40 { fail corrupt() }
     let i = b.node(no)?
     let n = b.pages[i].ncell
+    if b.pages[i].intkey == index || (n == 0 && depth > 0) { fail corrupt() }
     if b.pages[i].leaf { return n }
     let total: u64 = if b.pages[i].intkey { 0 } else { n }
-    for c in 0..n + 1 { i = b.node(no)?; let q = b.child(i, c)?; total += b.count_node(q, depth + 1)? }
+    for c in 0..n + 1 { i = b.node(no)?; let q = b.child(i, c)?; total += b.count_node(q, index, depth + 1)? }
     total
 }
 
@@ -547,21 +627,26 @@ fn Bt.final_size(b: Bt, from: u32, free: u32) -> u32 {
     let maps = (free.to_i64() - from.to_i64() + b.map_of(from).to_i64() + per.to_i64()) / per.to_i64()
     let end = from.to_i64() - free.to_i64() - maps
     if from > b.lock_page() && end < b.lock_page().to_i64() { end -= 1 }
+    // (more than there are: for the caller to refuse)
+    if end < 1 { return std.u32.MAX }
     let n = end.to_u32()
     while b.is_map(n) || n == b.lock_page() { n -= 1 }
     n
 }
 /// Frees the last page of the file. False when there is nothing left to do.
 fn Bt.vacuum_step(mut b: Bt, end: u32, last: u32, whole: bool) -> bool needs { Sys } fails { SqlErr } {
+    b.relieve()
     if !b.is_map(last) && last != b.lock_page() {
         if b.header(36)? == 0 { return false }
         let (kind, up) = b.get_map(last)?
         if kind == PM_ROOT { fail corrupt() }
         if kind == PM_FREE { if !whole { let _ = b.allocate_from(last, true, 0)? } }
         else {
+            let had = b.n_pages
             let to = b.allocate_from(0, false, if whole { 0 } else { end })?
-            while whole && to > end { to = b.allocate_from(0, false, 0)? }
-            if to == 0 { fail corrupt() }
+            while whole && to > end && to <= had { to = b.allocate_from(0, false, 0)? }
+            // a new page at the end: the list had fewer than the header says
+            if to == 0 || to > had { fail corrupt() }
             b.move_page(last, kind, up, to)?
         }
     }
@@ -578,6 +663,7 @@ pub fn Bt.vacuum_free(mut b: Bt, n: u32) -> i64 needs { Sys } fails { SqlErr } {
     if b.auto_vacuum == 0 || b.n_pages == 0 { return 0 }
     let free = b.header(36)?
     if free == 0 { return 0 }
+    if free >= b.n_pages { fail corrupt() }
     b.version += 1
     if b.auto_vacuum == 1 && n == 0 {
         let from = b.n_pages
@@ -598,7 +684,8 @@ pub fn Bt.vacuum_free(mut b: Bt, n: u32) -> i64 needs { Sys } fails { SqlErr } {
         let left = b.header(36)?
         if left == 0 { break }
         let end = b.final_size(b.n_pages, left)
-        if b.n_pages <= end { break }
+        if end > b.n_pages { fail corrupt() }
+        if b.n_pages == end { break }
         if !b.vacuum_step(end, b.n_pages, false)? { break }
         did += 1
     }
@@ -632,5 +719,5 @@ pub fn Bt.meta(mut b: Bt, n: u64) -> u32 needs { Sys } fails { SqlErr } { if b.n
 pub fn Bt.set_meta(mut b: Bt, n: u64, v: u32) needs { Sys } fails { SqlErr } { b.set_header(36 + n * 4, v)? }
 
 /// A tree for the rows of one statement: nothing of it is ever written to a file or taken back.
-pub fn Bt.scratch() -> Bt { let b = Bt.temporary(); b.reading = true; b.writing = true; b }
+pub fn Bt.scratch() -> Bt { let b = Bt.temporary(); b.temp_file = true; b.reading = true; b.writing = true; b }
 pub fn Bt.scratch_root(mut b: Bt, index: bool) -> u32 needs { Sys } fails { SqlErr } { b.create_header()?; b.create_tree(index)? }

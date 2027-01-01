@@ -35,6 +35,7 @@ pub fn Vm.install_error(mut vm: Vm) needs { Units } {
             vm.def_getter(p, "stack", N_ERROR + 22, N_ERROR + 23)
         }
     }
+    vm.intr[I_ERROR] = error_ctor
     let _ = vm.def_method(error_ctor, "captureStackTrace", 2, N_ERROR + 24)
     let _ = vm.def_method(error_ctor, "isError", 1, N_ERROR + 21)
     vm.def_value(error_ctor, "stackTraceLimit", .Num(10.0), F_DEFAULT)
@@ -94,11 +95,11 @@ pub fn Vm.native_error(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         let .Obj(o) = a0 else { fail vm.throw_type("invalid_argument") }
         if vm.objs[o.to_u64()].kind is .Proxy { .. } { fail vm.throw_type("invalid_argument") }
         if vm.node.on {
-            if !vm.capture_into(o, vm.arg(base, argc, 1))? { fail vm.throw_type("Cannot define property stack, object is not extensible") }
+            if !vm.capture_into(o, vm.arg(base, argc, 1))? { fail vm.define_refused(o, .Atom(A_STACK)) }
             return .Undef
         }
         let st = vm.stack_header(o)
-        if !vm.define_own(o, .Atom(A_STACK), data_desc(st, F_HIDDEN))? { fail vm.throw_type("Cannot define property stack, object is not extensible") }
+        if !vm.define_own(o, .Atom(A_STACK), data_desc(st, F_HIDDEN))? { fail vm.define_refused(o, .Atom(A_STACK)) }
         return .Undef
     }
     fail vm.throw_type("unknown Error native")
@@ -305,6 +306,33 @@ priv fn Vm.has_plain_species(mut vm: Vm, o: u32) -> bool needs { Units } {
 /// Whether a hole in the list of `o` is one in a copy too: nothing else has that element.
 priv fn Vm.holes_stay(mut vm: Vm, o: u32) -> bool { vm.is_array(o) && vm.prop_count(o.to_u64()) == 0 && vm.protos_index_free(o) }
 
+/// How many arguments `o` has if it is an `arguments` that still has them all as its first properties, with the `length` that says so. NONE for others.
+pub fn Vm.args_count(vm: Vm, o: u32) -> u32 {
+    let oi = o.to_u64()
+    if !(vm.objs[oi].kind is .Arguments) { return NONE }
+    for i in 0..vm.prop_count(oi) {
+        if vm.prop_flags(oi, i) & F_ACCESSOR != 0 { return NONE }
+        if vm.prop_key(oi, i) is .Idx(k) { if k.to_u64() != i { return NONE } }
+        else { return if vm.prop_key(oi, i) is .Atom(a) && a == A_LENGTH && vm.prop_value(oi, i) is .Num(x) && x == i.to_f64() { i.to_u32() } else { NONE } }
+    }
+    NONE
+}
+
+/// The same if going through `o` is what it is for all of them, too: its own iterator, and those of arrays do what they always did.
+pub fn Vm.args_in_line(mut vm: Vm, o: u32) -> u32 needs { Units } {
+    let n = vm.args_count(o)
+    if n == NONE || vm.raw_kinds().kinds & RAW_ARRAY == 0 { return NONE }
+    let at = vm.find_prop(o, .Sym(SYM_ITERATOR))
+    if at == NONE || vm.data_value(o.to_u64(), at.to_u64()).obj_id() != vm.intr[I_ARRAY_VALUES] { NONE } else { n }
+}
+
+/// Arguments `from` to `to` of such an object as an array.
+pub fn Vm.args_to_list(mut vm: Vm, o: u32, from: u64, to: u64) -> u32 needs { Units } {
+    let a = vm.array_of(to - from)
+    for i in from..to { vm.fill(a.to_u64(), i - from, vm.prop_value(o.to_u64(), i)) }
+    a
+}
+
 /// `part_of_list` with holes, if they stay such.
 priv fn Vm.part_with_holes(mut vm: Vm, o: u32, from: u64, to: u64) -> u32 needs { Units } {
     let a = vm.array_of(to - from)
@@ -367,7 +395,21 @@ priv fn Vm.dense_find(vm: Vm, o: u32, from: u64, v: Value, nan: bool) -> (u64, b
     (std.num.max(n, from), false)
 }
 
-/// The same for a value that only equals itself: `cell`, in the first `n` elements of object `oi`. What stands in the lower half of `undefined`, `null` and
+/// The same backwards from `from` on, as lastIndexOf does: -1 and false if there is nothing left to search.
+priv fn Vm.dense_last(vm: Vm, o: u32, from: u64, v: Value) -> (i64, bool) needs { Units } {
+    let oi = o.to_u64()
+    if from >= vm.dense_len(o) { return (from.to_i64(), false) }
+    let i = from.to_i64()
+    while i >= 0 {
+        let w = vm.objs[oi].elems[i.to_u64()].get()
+        if w is .Empty { return (i, false) }
+        if vm.strict_equals(w, v) { return (i, true) }
+        i -= 1
+    }
+    (-1, false)
+}
+
+/// The same as `dense_find` for a value that only equals itself: `cell`, in the first `n` elements of object `oi`. What stands in the lower half of `undefined`, `null` and
 /// holes means nothing, and of a boolean only its first byte does: machine code leaves the rest as it finds it.
 @inline
 priv fn Vm.cell_find(vm: Vm, oi: u64, from: u64, n: u64, cell: Cell) -> (u64, bool) {
@@ -389,6 +431,13 @@ pub fn Vm.is_simple_array(vm: Vm, o: u32) -> bool {
     let oi = o.to_u64()
     let .Array { len, len_writable } = vm.objs[oi].kind else { return false }
     len_writable && vm.objs[oi].elems.len() == len.to_u64() && vm.prop_count(oi) == 0 && vm.objs[oi].extensible && len < 4000000000
+}
+
+/// True when all elements of array `o` are in its list, for those who only read them: also of a frozen one.
+pub fn Vm.is_whole_array(vm: Vm, o: u32) -> bool {
+    let oi = o.to_u64()
+    let .Array { len, .. } = vm.objs[oi].kind else { return false }
+    vm.objs[oi].elems.len() == len.to_u64() && vm.prop_count(oi) == 0 && len < 4000000000
 }
 
 /// Puts `v` into the elements from `start` to `end` of a plain array, whose room is made at once. False with nothing done for anything else, also if
@@ -536,12 +585,19 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             vm.object_to_string(.Obj(o))?
         },
         14 => {
-            if (a0 is .Undef | .Num(_)) && (a1 is .Undef | .Num(_)) && vm.is_simple_array(o) && vm.has_plain_species(o) {
+            if (a0 is .Undef | .Num(_)) && (a1 is .Undef | .Num(_)) && vm.is_whole_array(o) && vm.has_plain_species(o) {
                 let n = vm.objs[o.to_u64()].elems.len()
                 let from = vm.relative_index(a0, n, 0)?
                 let to = std.num.max(vm.relative_index(a1, n, n)?, from)
                 let part = vm.part_with_holes(o, from, to)
                 if part != NONE { return .Obj(part) }
+            }
+            if (a0 is .Undef | .Num(_)) && (a1 is .Undef | .Num(_)) {
+                let n = vm.args_count(o)
+                if n != NONE {
+                    let from = vm.relative_index(a0, n.to_u64(), 0)?
+                    return .Obj(vm.args_to_list(o, from, std.num.max(vm.relative_index(a1, n.to_u64(), n.to_u64())?, from)))
+                }
             }
             let len = vm.length_of(o)?
             let start = vm.relative_index(a0, len, 0)?
@@ -570,10 +626,13 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             if len == 0 { return .Num(-1.0) }
             let start = vm.relative_index(a1, len, 0)?
-            let (at, found) = vm.dense_find(o, start, a0, false)
-            if found { return if at < len { .Num(at.to_f64()) } else { .Num(-1.0) } }
-            let i = at
+            let i = start
             while i < len {
+                // (again after each hole)
+                let (at, found) = vm.dense_find(o, i, a0, false)
+                if at >= len { break }
+                if found { return .Num(at.to_f64()) }
+                i = at
                 if vm.has_index(o, i)? {
                     let v = vm.get_index(o, i)?
                     if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
@@ -593,6 +652,10 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             }
             let i = from
             while i >= 0 {
+                let (at, found) = vm.dense_last(o, i.to_u64(), a0)
+                if found { return .Num(at.to_f64()) }
+                i = at
+                if i < 0 { break }
                 let iu = i.to_u64()
                 if vm.has_index(o, iu)? {
                     let v = vm.get_index(o, iu)?
@@ -606,10 +669,12 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             if len == 0 { return .Bool(false) }
             let start = vm.relative_index(a1, len, 0)?
-            let (at, found) = vm.dense_find(o, start, a0, true)
-            if found { return .Bool(at < len) }
-            let i = at
+            let i = start
             while i < len {
+                let (at, found) = vm.dense_find(o, i, a0, true)
+                if at >= len { break }
+                if found { return .Bool(true) }
+                i = at
                 let v = vm.get_index(o, i)?
                 if vm.same_value_zero(v, a0) { return .Bool(true) }
                 i += if v is .Undef { vm.holes(o, i, false, len - i, mut met) } else { 1 }
@@ -831,9 +896,9 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         35 => {
             if !(a0 is .Undef) && !vm.is_callable(a0) { fail vm.throw_type("The comparison function must be either a function or undefined: ${vm.describe(a0)}") }
             let len = vm.length_of(o)?
-            if len < 2 { return .Obj(o) }
+            if len < 2 || (a0 is .Undef && vm.sort_few(o)) { return .Obj(o) }
             let items: Vec<Value> = []
-            if vm.is_simple_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
+            if vm.is_whole_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
                 items = vm.elems_copy(o.to_u64())
                 for v in items { vm.handles.push(v) }
             } else {
@@ -925,7 +990,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             let _ = vm.array_for_copy(len)?
             let items: Vec<Value> = []
-            if vm.is_simple_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
+            if vm.is_whole_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
                 items = vm.elems_copy(o.to_u64())
                 for v in items { vm.handles.push(v) }
             } else { for i in 0..len {
@@ -983,6 +1048,14 @@ priv fn Vm.move_index(mut vm: Vm, o: u32, from: u64, to: u64, back: bool, left: 
     if vm.has_index(o, from)? { let v = vm.get_index(o, from)?; vm.set_index(o, to, v)?; return 1 }
     vm.delete_index(o, to)?
     vm.holes_of_two(o, from, back, to, back, left, mut met)
+}
+
+/// Adds what a callback of flatMap gave to array `a` of ours: the elements, if that is an array. (Both are held by the caller.)
+pub fn Vm.flat_push(mut vm: Vm, a: u32, v: Value) needs { Io } fails { Throw } {
+    if v is .Obj(o) && vm.is_array_value(v)? {
+        let len = vm.length_of(o)?
+        let _ = vm.flatten_into(a, true, o, len, vm.array_len(a).to_u64(), 0.0, .Undef, .Undef)?
+    } else { vm.array_push(a, v) }
 }
 
 /// FlattenIntoArray; returns the next target index.
@@ -1126,8 +1199,10 @@ pub fn Vm.array_from(mut vm: Vm, c: Value, items: Value, mapfn: Value, this_arg:
 priv fn Vm.join_once(mut vm: Vm, o: u32, len: u64, sep: Vec<u16>, local: Option<(Value, Value)>) -> Value needs { Io } fails { Throw } {
     if len == 0 || vm.joins.contains(o) { return vm.new_str([]) }
     vm.joins.push(o)
+    vm.jit.words[WORDS_JOINING] = vm.joins.len()
     let r = try vm.join_elements(o, len, sep, local)
     vm.joins.truncate(vm.joins.len() - 1)
+    vm.jit.words[WORDS_JOINING] = vm.joins.len()
     match r { .Ok(v) => v, .Err(_) => fail Throw {} }
 }
 

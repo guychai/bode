@@ -71,6 +71,13 @@ pub struct Tidy {
     held: Vec<u64> = []
     /// And the numbers of symbols, which are others.
     held_syms: Vec<u64> = []
+    /// The same without what lies in frames that hold nothing (`Vm.frames_at_rest`), if there are any: for objects.
+    held_objs: Vec<u64> = []
+    /// How many times JavaScript was called from Blood and is not done, and where on the stack the first of these calls is.
+    runs: u32 = 0
+    run_top: u64 = 0
+    /// Where the one waits that runs the jobs, or 0 (`Vm.rests`).
+    rest_at: u64 = 0
     /// A module was freed since the last time.
     lost_module: bool = false
     /// DEFER_*, or 0 (defer.blood).
@@ -80,6 +87,8 @@ pub struct Tidy {
     /// For tests, BODE_GC: every collection is tidy; and how many allocations there are between two, or 0.
     always: bool = false
     mixed: bool = false
+    /// Unused shapes are let go each time.
+    shapes: bool = false
     /// None is tidy for now.
     off: bool = false
     pace: u64 = 0
@@ -96,16 +105,17 @@ pub const NO_SCRIPT: u32 = 4294967295
 
 /// BODE_GC=always: looks for dead code and names in every collection, `mixed`: in every second one. A number is how many allocations there are between
 /// two. For tests: they make what is freed too early show soon. `log` tells what each collection took,
-/// `dead` overwrites the dead.
+/// `shapes` looks for unused shapes each time, `dead` overwrites the dead, `rest` gives back memory whenever the program sleeps, and stops in the middle of it as if somebody came.
 pub fn Vm.tidy_options(mut vm: Vm) needs { Io } {
     vm.pages_begin()
     if vm.env_var("BODE_DEFER") is .Some(d) {
         if std.bytes.ends_with(d, "again") { vm.tidy.again = true; d = if d == "always,again" { "always" } else { "" } }
         vm.tidy.defer = if d == "always" { DEFER_ALWAYS } else if d == "never" { DEFER_NEVER } else if d == "keep" { DEFER_KEEP } else { 0 }
     }
+    vm.heap.peaks = vm.env_var("BODE_HEAP") is .Some(h) && h == "peak"
     let .Some(v) = vm.env_var("BODE_GC") else { return }
     for w in v.split(",") {
-        if w == "always" { vm.tidy.always = true } else if w == "mixed" { vm.tidy.mixed = true } else if w == "log" { vm.heap.log = true } else if w == "dead" { vm.heap.overwrite = true } else if (try std.num.parse_f64(w)) is .Ok(n) { vm.tidy.pace = n.to_u64(); vm.pace(vm.tidy.pace) }
+        if w == "always" { vm.tidy.always = true } else if w == "rest" { vm.heap.naps = 1 } else if w == "mixed" { vm.tidy.mixed = true } else if w == "log" { vm.heap.log = true } else if w == "dead" { vm.heap.overwrite = true } else if w == "shapes" { vm.tidy.shapes = true } else if (try std.num.parse_f64(w)) is .Ok(n) { vm.tidy.pace = n.to_u64(); vm.pace(vm.tidy.pace) }
     }
 }
 
@@ -320,17 +330,20 @@ pub fn Vm.code_gap(mut vm: Vm, n: u64) -> u32 { if n == 0 { NONE } else { take_g
 pub fn Vm.tidy_begin(mut vm: Vm) needs { Io } {
     vm.tidy.code_had = vm.code_bytes()
     vm.tidy.scripts = Vec.filled(vm.scripts.len(), false)
-    vm.tidy.looked = []
+    // (what the image has stays, so what sleeps in it need not be asked)
+    vm.tidy.looked = vm.asleep.shut.clone()
+    for g in 0..vm.asleep.marks.len() { vm.tidy.looked[g] |= vm.asleep.marks[g] }
     vm.tidy.progs = Vec.filled(vm.rx.progs.len(), false)
+    for i in 0..vm.asleep.progs { vm.tidy.progs[i] = true }
     for i in 0..vm.rx.held.len() { vm.tidy.progs[vm.rx.held[i].to_u64()] = true }
-    for i in 0..vm.scripts.len() { if vm.scripts[i].lazy { vm.tidy.scripts[i] = true } }
+    for i in 0..vm.scripts.len() { if vm.scripts[i].lazy || vm.of_image(i.to_u32()) { vm.tidy.scripts[i] = true } }
     for i in 0..vm.frames.len() { vm.keep_proto(vm.frames[i].proto) }
     for p in vm.node.wrappers.values() { vm.keep_proto(p) }
     if vm.dbg.syntax != NONE && vm.dbg.syntax_script != NONE { vm.keep_script(vm.dbg.syntax_script) }
     vm.kept_begin()
     let thrown = vm.node.thrown.clone()
     vm.keep_sites(thrown.view_of())
-    for i in 0..vm.syms.len() { vm.syms[i].mark = false }
+    for i in 0..vm.syms.len() { vm.syms[i].mark = i < vm.asleep.syms }
     vm.pin_stack()
 }
 
@@ -413,28 +426,54 @@ pub fn Vm.tidy_trace(mut vm: Vm, mut work: Vec<Value>) -> bool {
 pub fn Vm.stack_numbers(mut vm: Vm) needs { Io } {
     let most = vm.objs.len()
     for n in [vm.strs.len(), vm.bigints.vals.len(), vm.protos.len(), vm.rx.progs.len()] { most = std.num.max(most, n) }
-    let held = Vec.filled(most / 64 + 1, 0u64)
-    let limit = held.len() * 64
-    let (first, n_syms) = (SYM_BASE.to_u64(), vm.syms.len())
-    let syms = Vec.filled(n_syms / 64 + 1, 0u64)
+    let n = most / 64 + 1
+    vm.tidy.held = Vec.filled(n, 0u64)
+    vm.tidy.held_syms = Vec.filled(vm.syms.len() / 64 + 1, 0u64)
     // (a ucontext_t; registers that callers rely on are in it or below on the stack)
     let words: Vec<u64> = Vec.filled(1024, 0u64)
     let to = Native.words_at(mut words, 0, 0)
     let _ = Native.getcontext(to)
-    let (p, n) = (stack_here() & 0xFFFFFFFFFFFFFFF8, 1024u64)
-    loop {
-        for i in 0..n {
-            let w = words[i]
-            if w == 0 { continue }
-            let (low, high) = (w & 0xFFFFFFFF, w >> 32)
-            if low < limit { held[low / 64] |= 1u64 << (low % 64).to_u32() }
-            if high < limit { held[high / 64] |= 1u64 << (high % 64).to_u32() }
-            for x in [low, high] { if x >= first && x - first < n_syms { syms[(x - first) / 64] |= 1u64 << ((x - first) % 64).to_u32() } }
-        }
-        if p >= vm.stack_top { break }
-        n = std.num.min((vm.stack_top - p + 7) / 8, 1024)
+    let (p, top, up) = (stack_here() & 0xFFFFFFFFFFFFFFF8, vm.stack_top, vm.tidy.run_top & 0xFFFFFFFFFFFFFFF8)
+    vm.tidy.held_objs = []
+    let rest = if vm.tidy.runs > 0 { vm.frames_at_rest(p) & 0xFFFFFFFFFFFFFFF8 } else { up }
+    if rest < p || rest >= up || up >= top {
+        vm.note_numbers(words, 1024)
+        vm.note_stack(mut words, p, top)
+        return
+    }
+    let registers = words.clone()
+    // (those of the interpreter say no more than its frames)
+    if rest > p { vm.note_numbers(registers, 1024) }
+    vm.note_stack(mut words, p, rest)
+    vm.note_stack(mut words, up, top)
+    vm.tidy.held_objs = vm.tidy.held.clone()
+    vm.note_numbers(registers, 1024)
+    vm.note_stack(mut words, rest, up)
+}
+
+/// Notes the numbers on the stack between `from` and `end`.
+priv fn Vm.note_stack(mut vm: Vm, mut words: Vec<u64>, from: u64, end: u64) needs { Io } {
+    let to = Native.words_at(mut words, 0, 0)
+    let p = from
+    while p < end {
+        let n = std.num.min((end - p + 7) / 8, 1024)
         let _ = Native.move_bytes(to, p, n * 8)
+        vm.note_numbers(words, n)
         p += n * 8
+    }
+}
+
+priv fn Vm.note_numbers(mut vm: Vm, words: Vec<u64>, n: u64) {
+    let (held, syms) = (std.mem.take(mut vm.tidy.held), std.mem.take(mut vm.tidy.held_syms))
+    let limit = held.len() * 64
+    let (first, n_syms) = (SYM_BASE.to_u64(), vm.syms.len())
+    for i in 0..n {
+        let w = words[i]
+        if w == 0 { continue }
+        let (low, high) = (w & 0xFFFFFFFF, w >> 32)
+        if low < limit { held[low / 64] |= 1u64 << (low % 64).to_u32() }
+        if high < limit { held[high / 64] |= 1u64 << (high % 64).to_u32() }
+        for x in [low, high] { if x >= first && x - first < n_syms { syms[(x - first) / 64] |= 1u64 << ((x - first) % 64).to_u32() } }
     }
     vm.tidy.held = move held
     vm.tidy.held_syms = move syms
@@ -492,8 +531,9 @@ pub fn Vm.pin_objects(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
         return
     }
     let n = vm.objs.len()
+    let rest = vm.tidy.held_objs.len() > 0
     for at in 0..vm.tidy.held.len() {
-        let bits = vm.tidy.held[at]
+        let bits = if rest { vm.tidy.held_objs[at] } else { vm.tidy.held[at] }
         while bits != 0 {
             let o = at * 64 + std.u64.trailing_zeros(bits)
             if o < n && vm.in_use(o) { work.push(.Obj(o.to_u32())) }
@@ -547,9 +587,11 @@ pub fn Vm.tidy_names(mut vm: Vm) {
     for p in 0..vm.protos.len() {
         let s = vm.protos[p].script
         if s == NO_SCRIPT || !vm.tidy.scripts[s.to_u64()] { continue }
+        // (names in code of the image are the image's own, and stay)
+        if vm.protos[p].code_at.to_u64() < vm.asleep.code && vm.of_image(s) { continue }
         vm.mark_name(vm.protos[p].name)
         vm.mark_name(vm.protos[p].inferred)
-        for i in 0..vm.protos[p].scope_vars.len() { vm.mark_name(vm.protos[p].scope_vars[i].name) }
+        vm.mark_noted(p)
         if vm.protos[p].code_at == NOT_COMPILED { continue }
         let at = vm.protos[p].code_at.to_u64()
         for i in at..at + vm.protos[p].pos.len() { vm.mark_op(vm.code[i]) }
@@ -557,7 +599,7 @@ pub fn Vm.tidy_names(mut vm: Vm) {
     vm.mark_waiting()
     vm.mark_names(vm.jit.names.clone())
     for s in vm.jit.brands.items_view() { vm.syms[sym_at(s)].mark = true }
-    // the originals of fused instructions, and side tables; names that only dead ones have go the next time
+    // the originals of fused instructions (but for those of the image), and side tables; names that only dead ones have go the next time
     for i in 0..vm.fused.len() { vm.mark_op(vm.fused[i].op) }
     for (_, op) in vm.joined.entries() { vm.mark_op(op) }
     for (_, op) in vm.tidy.spare.fused.entries() { vm.mark_op(op) }
@@ -628,7 +670,7 @@ pub fn Vm.tidy_sweep(mut vm: Vm) needs { Io } {
         vm.free_code(move freed)
         vm.free_tables(move gone)
         let gaps: Vec<Gap> = []
-        for p in 0..vm.protos.len() { if vm.protos[p].script == NO_SCRIPT { gaps.push(Gap { at: p.to_u32(), len: 1 }) } }
+        for p in 0..vm.protos.len() { if vm.protos[p].script == NO_SCRIPT && !vm.jit.withheld.contains(p.to_u32()) { gaps.push(Gap { at: p.to_u32(), len: 1 }) } }
         let end = vm.join_gaps(mut gaps, vm.protos.len())
         vm.protos.truncate(end)
         largest_last(mut gaps)
@@ -680,16 +722,10 @@ priv fn Vm.free_tables(mut vm: Vm, move gone: Spare) {
 priv fn Vm.free_code(mut vm: Vm, move freed: Vec<Gap>) needs { Io } {
     let _ = vm.join_gaps(mut freed, 0)
     vm.jit.words[WORDS_HANDS.to_u64()] = 0
-    if vm.fused.len() > 0 {
-        // both lists are in order
-        let kept: Vec<Fused> = Vec.with_capacity(vm.fused.len())
-        let g: u64 = 0
-        for f in vm.fused {
-            while g < freed.len() && freed[g].at + freed[g].len <= f.at { g += 1 }
-            if g == freed.len() || f.at < freed[g].at { kept.push(f) }
-        }
-        vm.fused = move kept
-    }
+    if vm.fused.len() > 0 { vm.fused = fused_outside(vm.fused, freed) }
+    // (the library's functions mostly stay)
+    let first = vm.fused_first.len()
+    if first > 0 && freed.len() > 0 && freed[0].at <= vm.fused_first[first - 1].at { vm.fused_first = fused_outside(vm.fused_first, freed) }
     for g in vm.tidy.spare.code { freed.push(g) }
     let end = vm.join_gaps(mut freed, vm.code.len())
     vm.code.truncate(end)
@@ -768,6 +804,7 @@ pub fn Vm.tidy_end(mut vm: Vm) {
     if vm.jit.places.len() > 0 { vm.jit_clear_places() }
     // the names of groups live only as long as an object has them
     vm.rx_forget_groups()
+    vm.json_forget()
     vm.tidy.scripts = []
     vm.tidy.looked = []
     vm.tidy.progs = []

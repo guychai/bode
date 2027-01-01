@@ -173,6 +173,24 @@ pub fn StrPool.no_more(mut p: StrPool) {
     p.index = NameIndex {}
 }
 
+/// Makes what finds a text in it again, if `no_more` freed that. (Nobody asks for the hash of one that has its atom.)
+pub fn StrPool.find_again(mut p: StrPool) {
+    let n = p.ends.len()
+    if p.keys.len() == n { return }
+    p.hashes = Vec.filled(n, 0u32)
+    p.keys = Vec.with_capacity(n + 16)
+    p.index = NameIndex.with_room(n)
+    let from: u64 = 0
+    for id in 0..n {
+        let to = p.ends[id].to_u64()
+        let (q, key, plain) = (0u64, 0u64, to - from <= 8)
+        for c in p.text[from..to] { q = quick_step(q, c.to_u64()); if c == 0 || c >= 0x80 { plain = false }; if plain { key = (key << 8) | c.to_u64() } }
+        p.keys.push(if plain { key } else { 0 })
+        p.index.add(quick_hash(q), id.to_u32())
+        from = to
+    }
+}
+
 @inline
 priv fn StrPool.from(p: StrPool, i: u64) -> u64 { if i == 0 { 0 } else { p.ends[i - 1].to_u64() } }
 
@@ -334,6 +352,24 @@ pub fn wtf8_of(u: [u16]) -> Vec<u8> {
     for x in b.view_of() { out.push(x) }
     out
 }
+
+/// The units of a source text: what `wtf8_of` made of them, so that a half of a pair is one here, too.
+pub fn units_of_source(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let (from, i) = (0u64, 0u64)
+    while i + 2 < b.len() {
+        if b[i] != 0xED || b[i + 1] < 0xA0 || b[i + 1] > 0xBF || b[i + 2] & 0xC0 != 0x80 { i += 1; continue }
+        out.append_copy(decode_utf8(b[from..i]))
+        out.push(0xD000 | ((b[i + 1] & 0x3F).to_u16() << 6) | (b[i + 2] & 0x3F).to_u16())
+        i += 3
+        from = i
+    }
+    if from == 0 { return decode_utf8(b) }
+    out.append_copy(decode_utf8(b[from..]))
+    out
+}
+/// A part of a source text to be shown. Halves of pairs become U+FFFD.
+pub fn shown_source(b: [u8]) -> str { std.bytes.to_str(b) ?? utf8_of(units_of_source(b).view_of()) }
 
 /// How many units there are before the first that is not ASCII.
 pub fn ascii_units(u: [u16]) -> u64 {
@@ -864,8 +900,8 @@ priv fn Lexer.scan_number(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
         let is_big = l.peek_at(0) == 'n'
         if is_big { l.pos += 1 }
         l.check_after_number()?
-        let v: f64 = 0.0
-        for d in digits.view_of() { v = v * radix.to_f64() + hex_val(d).to_f64() }
+        let v = Binary {}
+        for d in digits.view_of() { v.add(hex_val(d), radix.trailing_zeros().to_u64()) }
         if is_big {
             let raw = std.bytes.Bytes.new()
             raw.push_byte('0')
@@ -875,13 +911,13 @@ priv fn Lexer.scan_number(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
             let id = l.pool.intern_str(s)
             return Token { kind: TK_BIGINT, end: l.pos.to_u32(), sval: id, ..t }
         }
-        return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v, ..t }
+        return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v.value(), ..t }
     }
     // Legacy octal (0777) / non-octal decimal (089).
     if b == '0' && b1 >= '0' && b1 <= '9' {
         l.pos += 1
         let octal = true
-        let v: f64 = 0.0
+        let v = Binary {}
         while l.pos < l.src.len() && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
             let d = l.src[l.pos]
             if d >= '8' { octal = false }
@@ -889,9 +925,9 @@ priv fn Lexer.scan_number(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
             l.pos += 1
         }
         if octal {
-            for d in digits.view_of() { v = v * 8.0 + (d - '0').to_f64() }
+            for d in digits.view_of() { v.add((d - '0').to_u32(), 3) }
             l.check_after_number()?
-            return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v, legacy_octal: true, ..t }
+            return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v.value(), legacy_octal: true, ..t }
         }
         // decimal with leading zero: may continue with fraction/exponent
         if l.peek_at(0) == '_' { fail error_at(l.pos, l.pos + 1, "Invalid or unexpected token") }
@@ -1139,14 +1175,14 @@ pub fn Lexer.rescan_regex(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
     let body: Vec<u16> = []
     let in_class = false
     loop {
-        if l.pos >= l.src.len() { fail SyntaxError { pos: t.start, msg: "Invalid regular expression: missing /", end: t.start + 1 } }
+        if l.pos >= l.src.len() { fail SyntaxError { pos: t.start, msg: "Invalid regular expression: missing /", end: t.end } }
         let (c, len) = l.cp_at(l.pos)
-        if is_line_terminator(c) { fail SyntaxError { pos: t.start, msg: "Invalid regular expression: missing /", end: t.start + 1 } }
+        if is_line_terminator(c) { fail SyntaxError { pos: t.start, msg: "Invalid regular expression: missing /", end: t.end } }
         if c == '\\' {
             push_code_point(mut body, c)
             l.pos += 1
             let (c2, len2) = l.cp_at(l.pos)
-            if is_line_terminator(c2) || l.pos >= l.src.len() { fail SyntaxError { pos: t.start, msg: "Invalid regular expression: missing /", end: t.start + 1 } }
+            if is_line_terminator(c2) || l.pos >= l.src.len() { fail SyntaxError { pos: t.start, msg: "Invalid regular expression: missing /", end: t.end } }
             push_code_point(mut body, c2)
             l.pos += len2
             continue

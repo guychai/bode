@@ -10,6 +10,7 @@
 //   path, and no name of the user or the machine is in it. Binaries are public.
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +40,18 @@ const states = [[[], {}], [[], { LANG: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', HOME: di
   [['--stack-trace-limit=2', '--no-deprecation'], {}], [['--trace-deprecation', '--unhandled-rejections=warn'], {}], [['--throw-deprecation'], {}], [['--max-old-space-size=99', '--enable-source-maps'], {}], [['--use-strict', '--no-warnings'], {}], [['--expose-internals'], {}],
   [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--pending-deprecation'], {}], [['--use-strict'], {}], [[`--localstorage-file=${dir}/storage`], {}], [['--experimental-web-worker'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
 const plainly = (r) => ({ ...r, stderr: r.stderr.replace(/(\[?node:|\[|[xX] |MODULE_TIMER |process |\()\d+(?=\)|:|\]| )/g, '$1N').replace(/[\d.]+ ?ms/g, 'T') });
+// and what the modules of the network and their like find out when they are loaded, which is while the image is made
+const loaded = file('loaded.cjs', 'const tls = require("tls"), http = require("http"), https = require("https"), { constants } = require("crypto"); const proxy = (a) => a.options.proxyEnv && [a.options.proxyEnv.http_proxy, a.options.proxyEnv.https_proxy]; ' +
+  'console.log(tls.DEFAULT_CIPHERS === constants.defaultCipherList, constants.defaultCipherList, tls.DEFAULT_MIN_VERSION, tls.DEFAULT_MAX_VERSION, proxy(http.globalAgent), proxy(https.globalAgent), http.globalAgent === http.globalAgent, Object.keys(http), Object.keys(https), ' +
+  'http.maxHeaderSize, require("cluster").schedulingPolicy, tls.getCACertificates("extra").length, require("dns").getDefaultResultOrder(), Object.keys(require("vm")), require("net").getDefaultAutoSelectFamily()); ' +
+  'http.createServer((q, r) => r.end("x")).listen(0, "127.0.0.1", async function() { const { port } = this.address(); process.env.NODE_USE_ENV_PROXY || console.log(await (await fetch(`http://127.0.0.1:${port}/`)).text()); this.close(); this.closeAllConnections(); });');
+const proxies = { http_proxy: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:8' };
+for (const [args, env] of [[[], {}], [['--tls-min-v1.3'], {}], [['--tls-max-v1.2', '--tls-min-v1.0'], {}], [['--tls-cipher-list=TLS_AES_128_GCM_SHA256'], {}], [['--experimental-vm-modules'], {}], [['--dns-result-order=ipv4first'], {}], [['--max-http-header-size=9999'], {}],
+  [['--no-network-family-autoselection'], {}], [['--use-env-proxy'], proxies], [[], { NODE_USE_ENV_PROXY: '1', ...proxies }], [[], { NODE_USE_ENV_PROXY: '1', http_proxy: 'http://a b' }], [[], proxies], [[], { NODE_CLUSTER_SCHED_POLICY: 'none' }],
+  [[], { NODE_EXTRA_CA_CERTS: '/nowhere.pem' }], [[], { NODE_DEBUG: 'fetch' }], [[], { NODE_DEBUG: 'http,net' }]]) {
+  const have = (how) => { const r = run([...args, loaded], { ...env, BODE_IMAGE: how }); return { ...r, stderr: r.stderr.replace(/^    at .*\n/gm, '').replace(/\d+/g, 'N') }; };
+  assert.deepStrictEqual(have('need'), have('off'), JSON.stringify([args, env]));
+}
 for (const [args, env] of states) assert.deepStrictEqual(plainly(run([...args, state], env)), plainly(run([...args, state], { ...env, BODE_IMAGE: 'off' })), JSON.stringify([args, env]));
 // these are common, or cost little to be told of later, so programs with them are to start as fast as others
 for (const args of [['--max-old-space-size=99'], ['--stack-size=900'], ['--expose-gc'], ['--enable-source-maps'], ['--permission'], ['--conditions=x'], ['--no-deprecation'], ['--pending-deprecation'], ['--use-strict'], ['--experimental-eventsource'],
@@ -98,6 +111,10 @@ for (const most of [3e6, 8e6, 30e6]) {
 const many = file('many.cjs', 'const all = []; for (let i = 0; i < 700000; i++) all.push({ i }); console.log(all.length, process.resourceUsage().maxRSS)');
 const under = (how) => run(['-c', 'ulimit -d 600000 && exec "$@"', 'sh', bin, many], { BODE_IMAGE: how }, { program: '/bin/sh' });
 for (const how of ['off', 'need']) { const r = under(how); assert.ok(r.status === 0 && r.stdout.startsWith('700000 '), `ulimit -d 600000, ${how}: ${JSON.stringify(r)}`); }
+// the tables are mapped there too, and not copied
+const resident = file('resident.cjs', 'console.log(process.memoryUsage().rss / 1048576)');
+const [free, tight] = ['unlimited', '3000000'].map((most) => Number(run(['-c', `ulimit -d ${most} && exec "$@"`, 'sh', bin, resident], { BODE_IMAGE: 'need' }, { program: '/bin/sh' }).stdout));
+assert.ok(free > 0 && tight < free + 6, `${tight} MB resident with a limit on data, ${free} without`);
 // (the table of the objects must be able to grow without a copy, whatever its size)
 const sizes = file('sizes.cjs', 'const all = []; for (let i = 0; i < Number(process.argv[2]); i++) all.push({}); all.length = 0; for (let i = 0; i < 700000; i++) all.push({ i }); console.log(all.length)');
 for (let more = 0; more < 64; more++) {
@@ -144,7 +161,9 @@ const make = (name, env, options) => {
   assert.strictEqual(r.status, 0, r.stderr);
   return fs.readFileSync(out);
 };
-const here = make('here', { ...process.env });
+// (long and random values: a short one, such as the number of a process, can be there by chance. What bode itself is told stays as it is)
+const around = Object.fromEntries(Object.entries(process.env).map(([name, value]) => [name, /^(NODE_|BODE_|LD_)/.test(name) ? value : `${name.toLowerCase()}-${randomBytes(16).toString('hex')}`]));
+const here = make('here', around);
 const there = make('there', canary, { cwd: strange, program: elsewhere });
 if (!here.equals(there)) {
   let at = 0;
@@ -160,7 +179,7 @@ for (let n = 0; n < 16; n++) {
 }
 const secret = { 'the name of the host': os.hostname(), 'the name of the user': os.userInfo().username, 'the home directory': os.homedir(), 'the directory': process.cwd(), 'the directory of the binary': path.dirname(bin), 'the directory for the image': dir };
 for (const name in canary) { if (name.startsWith('CANARY')) secret[`the name of ${name}`] = name; secret[`${name} of the second one`] = canary[name]; }
-for (const name in process.env) secret[`the variable ${name}`] = process.env[name];
+for (const name in around) secret[`the variable ${name}`] = around[name];
 const texts = [here.toString('latin1'), here.toString('utf16le'), here.subarray(1).toString('utf16le')];
 // (what is a word of the library, too, tells nothing; that is so for short values such as a number, and for some names)
 const lib = path.resolve(import.meta.dirname, '../lib'), words = fs.readdirSync(lib, { recursive: true }).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(lib, f), 'utf8')).join('\n');

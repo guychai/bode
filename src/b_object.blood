@@ -47,8 +47,7 @@ pub fn Vm.prevent_extensions(mut vm: Vm, o: u32) -> bool needs { Io } fails { Th
     // a typed array whose length can change cannot be made non-extensible, nor the global object of a context with a
     // sandbox: what it has is what that has
     if !vm.ta_is_fixed(o) || vm.objs[o.to_u64()].kind is .CtxGlobal { .. } { return false }
-    // arrays: freeze dense storage semantics are unaffected; mark non-extensible
-    vm.objs[o.to_u64()].extensible = false
+    vm.shut(o)
     true
 }
 
@@ -84,7 +83,8 @@ pub fn Vm.set_integrity(mut vm: Vm, o: u32, frozen: bool) -> bool needs { Io } f
 
 pub fn Vm.test_integrity(mut vm: Vm, o: u32, frozen: bool) -> bool needs { Io } fails { Throw } {
     if vm.is_extensible(o)? { return false }
-    if vm.objs[o.to_u64()].kind is .Ordinary {
+    let listed = vm.list_frozen(o)
+    if vm.objs[o.to_u64()].kind is .Ordinary || listed {
         // (a deleted one left no flags)
         let plain = true
         for i in 0..vm.prop_count(o.to_u64()) {
@@ -110,6 +110,7 @@ pub fn Vm.test_integrity(mut vm: Vm, o: u32, frozen: bool) -> bool needs { Io } 
 
 pub fn Vm.define_own_or_throw(mut vm: Vm, o: u32, k: PropKey, d: Desc) -> bool needs { Io } fails { Throw } {
     if !vm.define_own(o, k, d)? {
+        if d.has_value && !d.has_enumerable && !d.has_configurable && vm.element_that_stays(o, k) is .Some(i) { fail vm.delete_refused(o, .Idx(i)) }
         fail vm.define_refused(o, k)
     }
     true
@@ -373,6 +374,13 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         },
         26 | 27 => {
             let o = vm.to_object(a0)?
+            // most objects have no symbols, which is quickly seen
+            if id - N_OBJECT == 27 && vm.objs[o.to_u64()].kind is .Ordinary | .Array { .. } {
+                let any = false
+                for i in 0..vm.prop_count(o.to_u64()) { if vm.prop_at(o.to_u64(), i).key is .Sym(_) { any = true; break } }
+                if !any { return .Obj(vm.new_array([])) }
+            }
+            if id - N_OBJECT == 26 { if vm.quick_names(o) is .Some(v) { return v } }
             let keys = vm.own_property_keys(o)?
             let sel: Vec<PropKey> = []
             for k in keys {
@@ -445,6 +453,7 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         },
         40 => {
             if a0.is_nullish() { fail vm.throw_type("undefined is not iterable") }
+            if vm.object_of_pairs(a0)? is .Some(r) { return .Obj(r) }
             let r = vm.new_object()
             vm.handles.push(.Obj(r))
             let (it, next) = vm.get_iterator(a0)?
@@ -483,6 +492,43 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
     }
 }
 
+/// `Object.fromEntries` of a map, or of an array of arrays with two elements or more, where no code of the program can run; none, with nothing done, for others.
+priv fn Vm.object_of_pairs(mut vm: Vm, from: Value) -> Option<u32> needs { Io } fails { Throw } {
+    let kind = vm.raw_kind(from)
+    if kind & (RAW_ARRAY | RAW_MAP) == 0 || vm.raw_kinds().kinds & kind == 0 { return .None }
+    let o = from.obj_id()
+    let of_map = kind == RAW_MAP
+    let n = if of_map { vm.coll_len(o) } else { vm.dense_len(o) }
+    if of_map {
+        for i in 0..n { if vm.coll_key(o, i) is .Obj(_) { return .None } }
+    } else {
+        if n != vm.array_len(o).to_u64() { return .None }
+        for i in 0..n {
+            let .Obj(p) = vm.dense_get(o, i) else { return .None }
+            if vm.dense_len(p) < 2 || vm.dense_get(p, 1) is .Empty { return .None }
+            // (the text of an object is made by its own code)
+            if vm.dense_get(p, 0) is .Empty | .Obj(_) { return .None }
+        }
+    }
+    let r = vm.new_object()
+    vm.handles.push(.Obj(r))
+    for i in 0..n {
+        let (k, v): (Value, Value) = (.Empty, .Undef)
+        if of_map {
+            k = vm.coll_key(o, i)
+            if k is .Empty { continue }
+            v = vm.coll_val(o, i)
+        } else {
+            let p = vm.dense_get(o, i).obj_id()
+            k = vm.dense_get(p, 0)
+            v = vm.dense_get(p, 1)
+        }
+        let key = vm.to_property_key(k)?
+        let _ = vm.create_data_prop(r, key, v)?
+    }
+    .Some(r)
+}
+
 pub fn Vm.define_properties(mut vm: Vm, o: u32, props: Value) needs { Io } fails { Throw } {
     let p = vm.to_object(props)?
     vm.handles.push(.Obj(p))
@@ -502,41 +548,115 @@ pub fn Vm.define_properties(mut vm: Vm, o: u32, props: Value) needs { Io } fails
     for i in 0..ks.len() { let _ = vm.define_own_or_throw(o, ks[i], descs[i])? }
 }
 
-/// Object.prototype.toString
-pub fn Vm.object_to_string(mut vm: Vm, this: Value) -> Value needs { Io } fails { Throw } {
-    // (names, which most programs compare with a literal next)
-    if this is .Undef { return .Str(vm.intern_str("[object Undefined]")) }
-    if this is .Null { return .Str(vm.intern_str("[object Null]")) }
-    let o = vm.to_object(this)?
-    let builtin = if vm.is_array_value(.Obj(o))? { "[object Array]" } else {
-        match vm.objs[o.to_u64()].class {
-            CLASS_ARGUMENTS => "[object Arguments]",
-            CLASS_FUNCTION => "[object Function]",
-            CLASS_ERROR => "[object Error]",
-            CLASS_BOOLEAN => "[object Boolean]",
-            CLASS_NUMBER => "[object Number]",
-            CLASS_STRING => "[object String]",
-            CLASS_DATE => "[object Date]",
-            CLASS_REGEXP => "[object RegExp]",
-            _ => if vm.is_callable(.Obj(o)) { "[object Function]" } else { "[object Object]" },
-        }
+/// What Object.prototype.toString calls object `o`, which is no proxy for an array, if that has no tag.
+pub fn Vm.tag_name(vm: Vm, o: u32) -> u32 {
+    if vm.objs[o.to_u64()].kind is .Array { .. } { return A_IS_ARRAY }
+    match vm.objs[o.to_u64()].class {
+        CLASS_ARGUMENTS => A_IS_ARGUMENTS,
+        CLASS_FUNCTION => A_IS_FUNCTION,
+        CLASS_ERROR => A_IS_ERROR,
+        CLASS_BOOLEAN => A_IS_BOOLEAN,
+        CLASS_NUMBER => A_IS_NUMBER,
+        CLASS_STRING => A_IS_STRING,
+        CLASS_DATE => A_IS_DATE,
+        CLASS_REGEXP => A_IS_REGEXP,
+        _ => if vm.is_callable(.Obj(o)) { A_IS_FUNCTION } else { A_IS_OBJECT },
     }
-    let tag = vm.get(o, .Sym(SYM_TO_STRING_TAG))?
-    if tag is .Str(ts) {
-        let s: str = "[object ${vm.str_to_utf8(ts)}]"
-        return vm.str_value(s)
-    }
-    .Str(vm.intern_str(builtin))
 }
 
+/// What `o` has as its tag for Object.prototype.toString: undefined if nothing, and Empty if only running code of the program would tell.
+priv fn Vm.plain_tag(mut vm: Vm, o: u32) -> Value needs { Units } {
+    let at = o
+    loop {
+        if vm.objs[at.to_u64()].kind is .Proxy { .. } { return .Empty }
+        let i = vm.find_prop(at, .Sym(SYM_TO_STRING_TAG))
+        if i != NONE {
+            if vm.prop_flags(at.to_u64(), i.to_u64()) & F_ACCESSOR == 0 { return vm.prop_value(at.to_u64(), i.to_u64()) }
+            // (the getter of typed arrays has nothing for others)
+            if vm.builtin_id(vm.prop_getter(at.to_u64(), i.to_u64())) != N_TYPED + 24 { return .Empty }
+            return if vm.objs[o.to_u64()].kind is .TypedArray { kind, .. } { .Str(vm.typed_tag(kind)) } else { .Undef }
+        }
+        let .Obj(next) = vm.proto_at(at.to_u64()) else { return .Undef }
+        at = next
+    }
+}
+
+/// Object.prototype.toString. Programs ask it for the kind of a value, and compare with a literal next: so the usual answers are texts that are there already.
+pub fn Vm.object_to_string(mut vm: Vm, this: Value) -> Value needs { Io } fails { Throw } {
+    let (from, builtin) = match this {
+        .Undef => return .Str(A_IS_UNDEFINED),
+        .Null | .Empty => return .Str(A_IS_NULL),
+        // (no object is made for these unless a getter wants one)
+        .Str(_) => (vm.intr[I_STRING_PROTO], A_IS_STRING),
+        .Num(_) => (vm.intr[I_NUMBER_PROTO], A_IS_NUMBER),
+        .Bool(_) => (vm.intr[I_BOOLEAN_PROTO], A_IS_BOOLEAN),
+        .Sym(_) => (vm.intr[I_SYMBOL_PROTO], A_IS_OBJECT),
+        .BigInt(_) => (vm.intr[I_BIGINT_PROTO], A_IS_OBJECT),
+        .Obj(o) => (o, if vm.is_array_for(this, "Object.prototype.toString")? { A_IS_ARRAY } else {
+            vm.tag_name(o)
+        }),
+    }
+    let tag = vm.plain_tag(from)
+    if tag is .Empty { let o = vm.to_object(this)?; tag = vm.get(o, .Sym(SYM_TO_STRING_TAG))? }
+    let .Str(ts) = tag else { return .Str(builtin) }
+    let told = vm.tag_told(ts)
+    if told != NONE { return .Str(told) }
+    vm.fits(vm.str_len(ts) + 9)?
+    let units = vm.tag_units(ts)
+    if units.len() > TAG_MOST || !vm.strs[ts.to_u64()].atom { return vm.new_str(move units) }
+    let id = vm.intern(units)
+    vm.tell_tag(ts, id)
+    .Str(id)
+}
+
+/// The numbers of texts end before the first of these, which stand for the kinds of typed arrays in `JitState.tags_told`.
+const TOLD_KINDS: u32 = 0xFFFFFF00
+const TOLD_PLACES: u64 = 32
+
+/// What was told of `key` last, or NONE.
+priv fn Vm.tag_told(vm: Vm, key: u32) -> u32 {
+    let e = key.to_u64() % TOLD_PLACES
+    if e < vm.jit.tags_told.len() && vm.jit.tags_told[e].0 == key { vm.jit.tags_told[e].1 } else { NONE }
+}
+
+priv fn Vm.tell_tag(mut vm: Vm, key: u32, id: u32) {
+    while vm.jit.tags_told.len() < TOLD_PLACES { vm.jit.tags_told.push((NONE, NONE)) }
+    vm.jit.tags_told[key.to_u64() % TOLD_PLACES] = (key, id)
+}
+
+/// The name of the typed arrays of this kind.
+priv fn Vm.typed_tag(mut vm: Vm, kind: u8) -> u32 needs { Units } {
+    let key = TOLD_KINDS + kind.to_u32()
+    let told = vm.tag_told(key)
+    if told != NONE { return told }
+    let id = vm.intern_str(ta_name(kind))
+    vm.tell_tag(key, id)
+    id
+}
+
+priv fn Vm.tag_units(vm: Vm, s: u32) -> Vec<u16> needs { Units } {
+    let units = utf16_of("[object ")
+    vm.append_str(mut units, s)
+    units.push(93)
+    units
+}
+
+/// Longer answers are no names, and nothing for machine code.
+pub const TAG_MOST: u64 = 60
+
+/// What it says of an object with tag `s`, as a name that stays: that is for machine code.
+pub fn Vm.tag_answer(mut vm: Vm, s: u32) -> u32 needs { Units } { vm.intern_kept(vm.tag_units(s)) }
+
 /// IsArray (sees through proxies).
-pub fn Vm.is_array_value(mut vm: Vm, v: Value) -> bool needs { Io } fails { Throw } {
+pub fn Vm.is_array_value(mut vm: Vm, v: Value) -> bool needs { Io } fails { Throw } { vm.is_array_for(v, "IsArray")? }
+/// The same for a function called `who` in the error.
+priv fn Vm.is_array_for(mut vm: Vm, v: Value, who: str) -> bool needs { Io } fails { Throw } {
     let at = v
     while at is .Obj(o) {
         match vm.objs[o.to_u64()].kind {
             .Array { .. } => return true,
             .Proxy { target, .. } => {
-                if target == NONE { fail vm.throw_type("Cannot perform 'IsArray' on a proxy that has been revoked") }
+                if target == NONE { fail vm.throw_type("Cannot perform '$who' on a proxy that has been revoked") }
                 at = .Obj(target)
             },
             _ => break,
@@ -577,7 +697,7 @@ pub fn Vm.list_from_array_like(mut vm: Vm, v: Value) -> Vec<Value> needs { Io } 
     for i in 0..n {
         let e = vm.get(o, .Idx(i.to_u32()))?
         // (until the built-in function that wants the list is over)
-        vm.handles.push(e)
+        if !(e is .Undef | .Num(_)) { vm.handles.push(e) }
         out.push(e)
     }
     out
@@ -746,7 +866,7 @@ pub fn Vm.function_text(mut vm: Vm, o: u32) -> Vec<u16> needs { Units } {
         let src = vm.scripts[p.script.to_u64()].src.view_of()
         let a = p.src_start.to_u64()
         let b = p.src_end.to_u64()
-        if b > a && b <= src.len() && !vm.is_built_in(proto) { return utf16_of(std.text.from_utf8_slice(src[a..b]) ?? "") }
+        if b > a && b <= src.len() && !vm.is_built_in(proto) { return units_of_source(src[a..b]) }
     }
     let name = if vm.objs[o.to_u64()].kind is .Bound { .. } { "" } else if vm.peek_data(o, .Atom(A_NAME)) is .Str(s) { vm.str_to_utf8(s) } else { "" }
     utf16_of("function $name() { [native code] }")
@@ -763,13 +883,16 @@ pub fn Vm.function_to_string(mut vm: Vm, this: Value) -> Value needs { Io } fail
                 let a = p.src_start.to_u64()
                 let b = p.src_end.to_u64()
                 if b > a && b <= src.len() {
-                    let txt = std.text.from_utf8_slice(src[a..b]) ?? ""
                     // compiled from a body (CommonJS, vm.compileFunction): V8 starts it on a new line
                     if vm.scripts[si].wrapper == proto {
                         let cut = vm.scripts[si].prefix.to_u64()
-                        txt = "${std.text.from_utf8_slice(src[a..cut]) ?? ""}\n${std.text.from_utf8_slice(src[cut..b]) ?? ""}"
+                        let u = units_of_source(src[a..cut])
+                        u.push(10)
+                        u.append_copy(units_of_source(src[cut..b]))
+                        return vm.new_str(move u)
                     }
-                    return vm.str_value(txt)
+                    let u = units_of_source(src[a..b])
+                    return vm.new_str(move u)
                 }
             }
             let name = if vm.peek_data(o, .Atom(A_NAME)) is .Str(s) { vm.str_to_utf8(s) } else { "" }

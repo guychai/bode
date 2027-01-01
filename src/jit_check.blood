@@ -32,11 +32,13 @@ priv const CHECK_LATER: u32 = 37
 pub struct CheckAt { proto: u32, pc: u32, owner: u32, piece: u32, what: u8, count: u32, slots: u32, slots_end: u32, facts: u32, facts_end: u32, levels: u32, levels_end: u32, seen: Seen, filed: [u64; 2], times: u32 = 0 }
 /// One of the functions that are active there (`Level`). `live` is about the instruction that it is at, as `JitFun.live`.
 @derive(Copy)
-pub struct CheckLevel { proto: u32, base: u32, low: u32, high: u32, scoped: bool, this_id: u32, live: u64 }
+pub struct CheckLevel { proto: u32, base: u32, low: u32, high: u32, scoped: bool, scopes: u32, this_id: u32, live: u64 }
 
 /// `slots` are those that are not simply at home and of any type.
 pub struct Checks { at: Vec<CheckAt> = [], slots: Vec<LateSlot> = [], ks: Vec<Value> = [], facts: Vec<Fact> = [], levels: Vec<CheckLevel> = [] }
 
+/// Room from the start, which takes addresses only: some tests take all that is left from the process, and what is noted here must not end it then.
+pub fn Checks.room(mut a: Checks) { a.at.reserve(1 << 18); a.slots.reserve(1 << 20); a.ks.reserve(1 << 18); a.facts.reserve(1 << 20); a.levels.reserve(1 << 19) }
 pub fn Checks.clear(mut a: Checks) { a.at.clear(); a.slots.clear(); a.ks.clear(); a.facts.clear(); a.levels.clear() }
 
 // ---------------------------------------------------------------- while translating
@@ -56,9 +58,9 @@ pub fn Jc.check(mut c: Jc, what: u8) {
     for f in c.facts { c.checks.facts.push(f) }
     for j in 0..c.outer.len() {
         let l = c.outer[j]
-        c.checks.levels.push(CheckLevel { proto: c.bodies[l.body.to_u64()].proto, base: l.base.to_u32(), low: l.low.to_u32(), high: l.high.to_u32(), scoped: l.scoped, this_id: l.this_id, live: c.opened[c.bodies[l.body.to_u64()].open.to_u64()].live[l.next.to_u64()] })
+        c.checks.levels.push(CheckLevel { proto: c.bodies[l.body.to_u64()].proto, base: l.base.to_u32(), low: l.low.to_u32(), high: l.high.to_u32(), scoped: l.scoped, scopes: l.scopes.len().to_u32(), this_id: l.this_id, live: c.opened[c.bodies[l.body.to_u64()].open.to_u64()].live[l.next.to_u64()] })
     }
-    c.checks.levels.push(CheckLevel { proto: c.f.proto, base: c.at.base.to_u32(), low: c.at.low.to_u32(), high: c.at.high.to_u32(), scoped: c.at.scoped, this_id: c.at.this_id, live: c.f.live[c.pc.to_u64()] })
+    c.checks.levels.push(CheckLevel { proto: c.f.proto, base: c.at.base.to_u32(), low: c.at.low.to_u32(), high: c.at.high.to_u32(), scoped: c.at.scoped, scopes: c.at.scopes.len().to_u32(), this_id: c.at.this_id, live: c.f.live[c.pc.to_u64()] })
     let filed = [0u64, 0u64]
     for i in 0..c.slots.len() { if c.slots[i].filed && c.slots[i].ty == TY_INT { filed[i / 64] = filed[i / 64] | (1u64 << (i % 64).to_u32()) } }
     let id = c.first_check.to_u64() + c.checks.at.len()
@@ -118,6 +120,8 @@ pub fn Vm.jit_verify(mut vm: Vm, n: u64) -> u64 needs { Io } {
     if objs != peek64(words.wrapping_add(l.v_objs.to_i64().cast_unsigned())) { vm.jit_wrong(a, "r13 is not where the objects are") }
     if frame != peek64(words.wrapping_add(l.v_frames.to_i64().cast_unsigned())) + fi * l.frame_size.to_u64() { vm.jit_wrong(a, "r12 is not where the frame is") }
     if base != peek64(words.wrapping_add(l.v_stack.to_i64().cast_unsigned())) + vm.frames[fi].locals.to_u64() * 16 { vm.jit_wrong(a, "r14 is not where the locals are") }
+    let of = if a.owner.to_u64() < vm.jit.funs.len() { vm.jit.funs[a.owner.to_u64()].realm } else { vm.realm }
+    if of != vm.realm || vm.frames[fi].realm != vm.realm { vm.jit_wrong(a, "code for realm ${of} runs in realm ${vm.realm}, with a frame of realm ${vm.frames[fi].realm}") }
     let count = a.count.to_u64()
     let w = Found { slots: Vec.filled(count, Slot {}), values: Vec.filled(count, .Empty), dead: Vec.filled(count, false), words, objs, base, frame }
     for j in a.slots.to_u64()..a.slots_end.to_u64() {
@@ -137,7 +141,15 @@ pub fn Vm.jit_verify(mut vm: Vm, n: u64) -> u64 needs { Io } {
     }
     for j in a.levels.to_u64() + 1..a.levels_end.to_u64() {
         let v = vm.jit.checks.levels[j]
-        if vm.jit_closure_of(w, v) == NONE { vm.jit_wrong(a, "slot ${v.base} is not the function #${v.proto} that is called there") }
+        let f = vm.jit_closure_of(w, v)
+        if f == NONE { vm.jit_wrong(a, "slot ${v.base} is not the function #${v.proto} that is called there"); continue }
+        // the word that names the scope of a function without a frame: a path that never wrote it may have come here
+        if !v.scoped { continue }
+        let k = (j - a.levels.to_u64()).to_u32()
+        let e = vm.jit_scope_of(a, w, k)
+        for _ in 0..v.scopes { e = vm.jit_scope_above(e) }
+        let around = if vm.objs[f.to_u64()].kind is .Closure { env, .. } { env } else { NONE }
+        if e != around { vm.jit_wrong(a, "the word for the scope of level $k leads to $e after ${v.scopes} of its own, and the function #${v.proto} was made in $around") }
     }
     for j in a.facts.to_u64()..a.facts_end.to_u64() { let f = vm.jit.checks.facts[j]; vm.jit_verify_fact(a, w, f) }
     if a.seen.at != NONE && a.seen.at.to_u64() < count && !w.dead[a.seen.at.to_u64()] {
@@ -355,7 +367,7 @@ priv fn Vm.jit_units_of(vm: Vm, w: Found, s: u32) -> u64 needs { Io } {
 pub fn fact_name(kind: u8) -> str {
     match kind {
         CA_ADDR => "ADDR", CA_SHAPE => "SHAPE", CA_ELEMS => "ELEMS", CA_BYTES => "BYTES", CA_ENV => "ENV", CA_EPOCH => "EPOCH", CA_UNITS => "UNITS", CA_GLOBAL => "GLOBAL", CA_ARRAY => "ARRAY", CA_OPEN => "OPEN",
-        CA_WHOLE => "WHOLE", CA_FUN => "FUN", CA_ROOM => "ROOM", CA_LIST => "LIST", CA_SAME => "SAME", CA_COLL => "COLL", CA_WAS => "WAS", CA_PLAIN => "PLAIN", CA_BESIDE => "BESIDE", CA_LEAST => "LEAST", CA_ROOT => "ROOT", CA_NUM => "NUM", CA_HAS => "HAS", CA_DBL => "DBL", CA_VAR_NUM => "VAR_NUM", CA_VAR_DBL => "VAR_DBL", CA_FROM => "FROM", CA_GROWS => "GROWS", _ => "?",
+        CA_WHOLE => "WHOLE", CA_FUN => "FUN", CA_ROOM => "ROOM", CA_LIST => "LIST", CA_SAME => "SAME", CA_COLL => "COLL", CA_WAS => "WAS", CA_PLAIN => "PLAIN", CA_BESIDE => "BESIDE", CA_AWAY => "AWAY", CA_IN => "IN", CA_LEAST => "LEAST", CA_ROOT => "ROOT", CA_NUM => "NUM", CA_HAS => "HAS", CA_DBL => "DBL", CA_VAR_NUM => "VAR_NUM", CA_VAR_DBL => "VAR_DBL", CA_FROM => "FROM", CA_GROWS => "GROWS", CA_WRITES => "WRITES", CA_ATOM => "ATOM", _ => "?",
     }
 }
 
@@ -408,6 +420,11 @@ priv fn Vm.jit_verify_fact(mut vm: Vm, a: CheckAt, w: Found, f: Fact) needs { Io
         if x != at && y > 0 { vm.jit_no_fact(a, f, "its units are at $at, and the register is $x") }
         return
     }
+    if f.kind == CA_ATOM {
+        let .Str(s) = v else { vm.jit_no_fact(a, f, "that is ${vm.value_text(v)}"); return }
+        if f.v == 1 && !vm.strs[s.to_u64()].atom { vm.jit_no_fact(a, f, "text $s is none") }
+        return
+    }
     let .Obj(id) = v else { vm.jit_no_fact(a, f, "that is ${vm.value_text(v)}"); return }
     let o = id.to_u64()
     if !vm.jit_is_there(v) { vm.jit_no_fact(a, f, "object $o is not there"); return }
@@ -418,8 +435,20 @@ priv fn Vm.jit_verify_fact(mut vm: Vm, a: CheckAt, w: Found, f: Fact) needs { Io
         CA_ELEMS => {
             let (at, n) = (peek64(there + l.o_elems.to_u64()), vm.objs[o].elems.len())
             if !(vm.objs[o].kind is .Array { .. }) { vm.jit_no_fact(a, f, "object $o is no array") }
-            if y != n { vm.jit_no_fact(a, f, "it has $n, and the register is $y") }
+            if y != n && f.r2 != NO_REG { vm.jit_no_fact(a, f, "it has $n, and the register is $y") }
             if x != at && n > 0 { vm.jit_no_fact(a, f, "they are at $at, and the register is $x") }
+        },
+        CA_AWAY => {
+            let k = (WORDS_BESIDE + (f.v & 7).to_i32() * 2).to_u64()
+            let (at, n) = (peek64(there + l.o_elems.to_u64()), vm.objs[o].elems.len())
+            if !(vm.objs[o].kind is .Array { .. }) { vm.jit_no_fact(a, f, "object $o is no array") }
+            if vm.jit.words[k + 1] != n { vm.jit_no_fact(a, f, "it has $n, and in memory is ${vm.jit.words[k + 1]}") }
+            if vm.jit.words[k] != at && n > 0 { vm.jit_no_fact(a, f, "they are at $at, and in memory is ${vm.jit.words[k]}") }
+        },
+        CA_IN => {
+            if !(vm.objs[o].kind is .Array { .. }) { vm.jit_no_fact(a, f, "object $o is no array") }
+            else if y >= vm.objs[o].elems.len() { vm.jit_no_fact(a, f, "it has ${vm.objs[o].elems.len()}, and the register is $y") }
+            else if vm.objs[o].elems[y].get() is .Empty { vm.jit_no_fact(a, f, "there is a hole at $y") }
         },
         CA_BYTES if f.v == DATA_VIEW => {
             let .Some(t) = vm.dv_view(v) else { vm.jit_no_fact(a, f, "object $o is no DataView"); return }
@@ -430,7 +459,7 @@ priv fn Vm.jit_verify_fact(mut vm: Vm, a: CheckAt, w: Found, f: Fact) needs { Io
         },
         CA_BYTES => {
             let t = vm.ta_view(id)
-            if t.oob || t.tracks || t.kind.to_u32() != f.v { vm.jit_no_fact(a, f, "it is of kind ${t.kind}, or not so any more"); return }
+            if t.oob || t.kind.to_u32() != f.v { vm.jit_no_fact(a, f, "it is of kind ${t.kind}, or not so any more"); return }
             let at = peek64(peek64(w.words.wrapping_add(l.v_bufs.to_i64().cast_unsigned())) + t.slot.to_u64() * std.mem.size_of<Vec<u8>>())
             if y != t.len && f.r2 != NO_REG { vm.jit_no_fact(a, f, "it has ${t.len}, and the register is $y") }
             if x != at + t.offset && t.len > 0 { vm.jit_no_fact(a, f, "they are at ${at + t.offset}, and the register is $x") }
@@ -444,23 +473,25 @@ priv fn Vm.jit_verify_fact(mut vm: Vm, a: CheckAt, w: Found, f: Fact) needs { Io
                 (peek64(peek64(w.words.wrapping_add(l.v_bufs.to_i64().cast_unsigned())) + t.slot.to_u64() * std.mem.size_of<Vec<u8>>()) + t.offset, t.len, DATA_VIEW)
             } else {
                 let t = vm.ta_view(id)
-                if t.oob || t.tracks { vm.jit_no_fact(a, f, "its bytes are gone, or come and go"); return }
+                if t.oob { vm.jit_no_fact(a, f, "its bytes are gone"); return }
                 (peek64(peek64(w.words.wrapping_add(l.v_bufs.to_i64().cast_unsigned())) + t.slot.to_u64() * std.mem.size_of<Vec<u8>>()) + t.offset, t.len, t.kind.to_u32())
             }
             if kind != f.v >> 3 { vm.jit_no_fact(a, f, "it is of kind $kind") }
             if vm.jit.words[k + 1] != n { vm.jit_no_fact(a, f, "it has $n, and in memory is ${vm.jit.words[k + 1]}") }
             if vm.jit.words[k] != at && n > 0 { vm.jit_no_fact(a, f, "they are at $at, and in memory is ${vm.jit.words[k]}") }
         },
-        CA_LEAST => { let t = vm.ta_view(id); if t.oob || t.tracks || t.len < f.v.to_u64() { vm.jit_no_fact(a, f, "it has ${t.len}") } },
+        CA_LEAST => { let t = vm.ta_view(id); if t.oob || t.len < f.v.to_u64() { vm.jit_no_fact(a, f, "it has ${t.len}") } },
         CA_GROWS => {
             let bad = !vm.objs[o].extensible || !(vm.objs[o].kind is .Array { len_writable, .. } && len_writable) || !vm.protos_index_free(id)
             for j in 0..vm.prop_count(o) { if vm.prop_key(o, j) is .Idx(_) { bad = true } }
             if bad { vm.jit_no_fact(a, f, "object $o takes none") }
         },
+        CA_WRITES => if !(vm.objs[o].kind is .Array { len_writable, .. } && len_writable) { vm.jit_no_fact(a, f, "object $o is none, or its length stays") },
         CA_ARRAY => if !(vm.objs[o].kind is .Array { .. }) { vm.jit_no_fact(a, f, "object $o is none") },
         CA_OPEN => {
-            if !vm.objs[o].extensible || vm.objs[o].watched { vm.jit_no_fact(a, f, "object $o, ${vm.value_text(.Obj(o.to_u32()))}, is ${if vm.objs[o].watched { "watched" } else { "not extensible" }}") }
-            if f.v.to_u64() > NEAR + vm.objs[o].elems.cap() { vm.jit_no_fact(a, f, "it has room for ${vm.objs[o].elems.cap()} beside itself") }
+            if !vm.objs[o].extensible || vm.objs[o].watched != 0 { vm.jit_no_fact(a, f, "object $o, ${vm.value_text(.Obj(o.to_u32()))}, is ${if vm.objs[o].watched != 0 { "watched" } else { "not extensible" }}") }
+            let near = peek64(there + l.o_elems.to_u64()) == there + l.o_near.to_u64()
+            if f.v.to_u64() > NEAR + (if near { NEAR } else { vm.objs[o].elems.cap() }) { vm.jit_no_fact(a, f, "it has room for ${vm.objs[o].elems.cap()} beside itself") }
         },
         CA_WHOLE => if !(vm.objs[o].kind is .Array { len, .. } && len.to_u64() == vm.objs[o].elems.len()) { vm.jit_no_fact(a, f, "object $o is not so long as it has elements, or no array") },
         CA_FROM => {

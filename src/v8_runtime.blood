@@ -22,6 +22,16 @@ pub struct V8More {
     message_traces: bool = false
     /// Contexts that say they allow no code from strings. Node allows it to all that addons make.
     no_codegen: Vec<u32> = []
+    /// The functions of Isolate::AddNearHeapLimitCallback with their data; the limit before the first of them gave more, and with how many bytes in use it comes back.
+    limits: Vec<(u64, u64)> = []
+    limit_first: u64 = 0
+    limit_back: u64 = 0
+    /// An addon has asked for the frame of AsyncLocalStorage; the table of its entries, and for how many words there is room (`v8_show_frame`).
+    frame_shown: bool = false
+    frame_table: u64 = 0
+    frame_room: u64 = 0
+    /// Node runs with --no-async-context-frame.
+    frame_hidden: bool = false
     /// Collections since the hooks were called.
     collected: u32 = 0
     hashes: u32 = 0
@@ -43,6 +53,7 @@ pub struct V8More {
     listeners: Vec<u64> = []
     /// Streams of zlib's C functions.
     zstreams: Vec<ZStream> = []
+    zstreams_free: Vec<u64> = []
 }
 
 pub fn V8More.mark_roots(m: V8More, mut work: Vec<Value>) { let _ = m.hashes; let _ = work.len() }
@@ -73,11 +84,9 @@ pub fn load_image(name: str, dir: str, image: std.bytes.Bytes) -> u64 needs { Io
         let .Ok(n) = try Libc.write(fd, all[done..]) else { return 0 }
         done += n.to_u64()
     }
-    let lib: u64 = 0
-    provide { std.mem.Arena } {
-        let path = std.ffi.CStr.from_bytes(std.bytes.of_str("$dir$fd")) ?? c""
-        lib = Native.dlopen(path, 0x102)
-    }
+    let path = c_copy("$dir$fd")
+    let lib = Native.dlopen_at(path, 0x102)
+    Native.free(path)
     let _ = try Libc.close(fd)
     lib
 }
@@ -201,6 +210,31 @@ priv fn Vm.v8_answer(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
     0
 }
 
+/// The heap is full: asks the function that was added last for a higher limit. False if it gives none.
+pub fn Vm.v8_near_limit(mut vm: Vm) -> bool needs { Io } {
+    let limit = vm.heap_limit
+    if vm.node.v8.more.limit_first == 0 { vm.node.v8.more.limit_first = limit }
+    let (call, data) = vm.node.v8.more.limits[vm.node.v8.more.limits.len() - 1]
+    // it may need memory itself
+    vm.heap_full = false
+    vm.heap_limit = 0
+    let level = vm.v8_level_open()
+    let more = vm.v8_talk(call, data, limit, vm.node.v8.more.limit_first, 0)
+    let _ = vm.v8_level_close(level)
+    vm.heap_limit = std.num.max(limit, more)
+    if more <= limit { vm.heap_full = true; return false }
+    vm.collect(GC_AUTOMATIC)
+    // what it left for RequestInterrupt() comes soon
+    vm.ticks = 512
+    true
+}
+
+/// The current frame of AsyncLocalStorage as addons see it.
+pub fn Vm.v8_frame_data(vm: Vm) -> Value {
+    let frame = vm.async_context()
+    if vm.node.v8.more.frame_hidden && frame is .Obj(o) && vm.map_slot(o) != NOT_FOUND { .Undef } else { frame }
+}
+
 /// Calls the hooks for collections that have happened.
 pub fn Vm.v8_collected(mut vm: Vm) needs { Io } {
     if vm.node.v8.more.collected == 0 { return }
@@ -314,7 +348,7 @@ priv fn Vm.v8_script_of(vm: Vm, slot: u64) -> u32 needs { Io } { vm.protos[vm.v8
 
 /// Text of a comment like `//# sourceMappingURL=…`, or undefined.
 priv fn Vm.v8_magic_comment(mut vm: Vm, script: u32, what: str) -> Value {
-    let src = std.bytes.to_str(vm.scripts[script.to_u64()].src.view_of()) ?? ""
+    let src = shown_source(vm.scripts[script.to_u64()].src.view_of())
     let found = Value.Undef
     for line in src.split("\n") {
         if !line.starts_with("//# $what=") { continue }
@@ -472,7 +506,7 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         },
         V_SCRIPT_RUN | V_SCRIPT_RUN_WITH => { let v = vm.v8_run(vm.v8_object(a.at(0)))?; vm.v8_local(v) },
         V_SCRIPT_GET_UNBOUND_SCRIPT => vm.v8_script(VD_UNBOUND_SCRIPT, vm.v8_data_ptr(vm.v8_object(a.at(0))).to_u32()),
-        V_SCRIPT_GET_RESOURCE_NAME | V_UNBOUND_SCRIPT_GET_SCRIPT_NAME => vm.v8_str_local(vm.scripts[vm.v8_script_of(a.at(0)).to_u64()].name),
+        V_SCRIPT_GET_RESOURCE_NAME | V_UNBOUND_SCRIPT_GET_SCRIPT_NAME => { let name = vm.scripts[vm.v8_script_of(a.at(0)).to_u64()].name.clone(); vm.v8_str_local(name) },
         V_UNBOUND_SCRIPT_BIND_TO_CURRENT_CONTEXT => vm.v8_script(VD_SCRIPT, vm.v8_data_ptr(vm.v8_object(a.at(0))).to_u32()),
         V_UNBOUND_SCRIPT_GET_ID | V_UNBOUND_SCRIPT_SCRIPT_ID | V_SCRIPT_SCRIPT_ID => vm.v8_script_of(a.at(0)).to_u64(),
         V_UNBOUND_SCRIPT_GET_LINE_NUMBER => { let (line, _) = vm.source_position(vm.v8_script_of(a.at(0)), a.uint32(1)); (line - 1).cast_unsigned() & 0xFFFFFFFF },
@@ -608,8 +642,8 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_ISOLATE_ADJUST_AMOUNT_OF_EXTERNAL_ALLOCATED_MEMORY | V_ISOLATE_ADJUST_AMOUNT_OF_EXTERNAL_ALLOCATED_MEMORY_IMPL => {
             let by = a.at(1).cast_signed()
             vm.node.napi.external_memory += by
-            // much of it brings the next collection closer
-            if by > 0 { vm.allocs += by.to_u64() / 1024 }
+            // V8 collects once there are 64 MB more than after the last collection; here that is about as many bytes as for the least number of objects (`gc`)
+            if by > 0 { vm.allocs += by.to_u64() / 320 }
             vm.node.napi.external_memory.cast_unsigned()
         },
         // HeapStatistics: total, for code, physical, available, used, limit, malloced, external, peak, contexts, detached, globals, used globals, zap
@@ -617,7 +651,7 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_ISOLATE_GET_HEAP_STATISTICS => {
             let used = vm.heap_used_about()
             let s = a.at(1)
-            let limit: u64 = if vm.heap_limit > 0 { vm.heap_limit } else { 4345298944 }
+            let limit: u64 = if vm.v8_host("heapLimit", [])? is .Num(n) { n.to_u64() } else { 0 }
             for (i, v) in [(0u64, used), (2, used), (3, limit - std.num.min(used, limit)), (4, used), (5, limit), (7, std.num.max(vm.node.napi.external_memory, 0).to_u64()), (9, vm.realms.len()), (11, vm.node.v8.globals.len() * 16)] { poke64(s + i * 8, v) }
             0
         },
@@ -671,15 +705,36 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_ISOLATE_ADD_MESSAGE_LISTENER | V_ISOLATE_ADD_MESSAGE_LISTENER_WITH_ERROR_LEVEL => { vm.node.v8.more.listeners.push(a.at(1)); 1 },
         V_ISOLATE_SET_CAPTURE_STACK_TRACE_FOR_UNCAUGHT_EXCEPTIONS => { vm.node.v8.more.message_traces = a.at(1) & 1 != 0; 0 },
         V_ISOLATE_REMOVE_MESSAGE_LISTENERS | V_ISOLATE_SET_FATAL_ERROR_HANDLER | V_ISOLATE_SET_OOM_ERROR_HANDLER | V_ISOLATE_SET_ABORT_ON_UNCAUGHT_EXCEPTION_CALLBACK
-        | V_ISOLATE_ADD_NEAR_HEAP_LIMIT_CALLBACK | V_ISOLATE_REMOVE_NEAR_HEAP_LIMIT_CALLBACK | V_ISOLATE_AUTOMATICALLY_RESTORE_INITIAL_HEAP_LIMIT | V_ISOLATE_SET_ALLOW_ATOMICS_WAIT
+        | V_ISOLATE_SET_ALLOW_ATOMICS_WAIT
         | V_ISOLATE_CONTEXT_DISPOSED_NOTIFICATION | V_ISOLATE_DATE_TIME_CONFIGURATION_CHANGE_NOTIFICATION | V_ISOLATE_LOCALE_CONFIGURATION_CHANGE_NOTIFICATION | V_ISOLATE_CLEAR_KEPT_OBJECTS
         | V_ISOLATE_ADD_CALL_COMPLETED_CALLBACK | V_ISOLATE_REMOVE_CALL_COMPLETED_CALLBACK | V_ISOLATE_ADD_BEFORE_CALL_ENTERED_CALLBACK | V_ISOLATE_REMOVE_BEFORE_CALL_ENTERED_CALLBACK
         | V_ISOLATE_SET_WASM_STREAMING_CALLBACK | V_ISOLATE_SET_ALLOW_WASM_CODE_GENERATION_CALLBACK | V_ISOLATE_SET_JIT_CODE_EVENT_HANDLER | V_ISOLATE_SET_EMBEDDER_ROOTS_HANDLER
         | V_ISOLATE_INCREASE_HEAP_LIMIT_FOR_DEBUGGING | V_ISOLATE_RESTORE_ORIGINAL_HEAP_LIMIT => 0,
+        V_ISOLATE_ADD_NEAR_HEAP_LIMIT_CALLBACK => { vm.node.v8.more.limits.push((a.at(1), a.at(2))); 0 },
+        // (this, function, the limit from now on or 0)
+        V_ISOLATE_REMOVE_NEAR_HEAP_LIMIT_CALLBACK => {
+            for i in 0..vm.node.v8.more.limits.len() { if vm.node.v8.more.limits[i].0 == a.at(1) { let _ = try vm.node.v8.more.limits.remove(i); break } }
+            let used = vm.heap_used_about()
+            if a.at(2) > 0 && vm.heap_limit > 0 { vm.heap_limit = std.num.min(vm.heap_limit, std.num.max(a.at(2), used + used / 4)) }
+            0
+        },
+        // (this, part of the limit)
+        V_ISOLATE_AUTOMATICALLY_RESTORE_INITIAL_HEAP_LIMIT => {
+            if vm.node.v8.more.limit_first == 0 { vm.node.v8.more.limit_first = vm.heap_limit }
+            vm.node.v8.more.limit_back = (vm.node.v8.more.limit_first.to_f64() * a.double()).to_u64()
+            0
+        },
         V_ISOLATE_GET_STACK_TRACE_LIMIT => vm.stack_limit(),
         V_ISOLATE_GET_HASH_SEED => 0x626f6465,
-        V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => vm.v8_local(vm.async_context()),
-        V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => { let _ = vm.async_cell(); vm.set_async_context(vm.v8_value(a.at(1))); 0 },
+        V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => {
+            if !vm.node.v8.more.frame_shown {
+                vm.node.v8.more.frame_hidden = !vm.to_boolean(vm.v8_host("hasFrames", [])?)
+                vm.node.v8.more.frame_shown = true
+            }
+            vm.v8_show_frame()
+            vm.v8_local(vm.v8_frame_data())
+        },
+        V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => { let _ = vm.async_cell(); vm.set_async_context(vm.v8_value(a.at(1))); if vm.node.v8.more.frame_shown { vm.v8_show_frame() }; 0 },
         V_V8_GET_VERSION => vm.native_text(vm.text_of(vm.v8_process_version("v8")?)),
         V_V8_DISPOSE | V_V8_DISPOSE_PLATFORM => 1,
         V_V8_SET_FATAL_ERROR_HANDLER | V_V8_SET_DCHECK_ERROR_HANDLER | V_V8_SET_FATAL_MEMORY_ERROR_CALLBACK | V_V8_SET_SNAPSHOT_DATA_BLOB => 0,

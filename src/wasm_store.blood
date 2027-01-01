@@ -299,8 +299,8 @@ pub fn Vm.wasm_new_exn(mut vm: Vm, t: u32, move vals: Vec<u64>) -> u32 {
 
 pub const WASM_PAGE: u64 = 65536
 
-/// Pages that a memory may have at most: one less than 4 GB, as the last byte of a buffer needs an index.
-pub const WASM_MAX_PAGES: u64 = 65535
+/// Pages that a memory may have at most: 4 GB.
+pub const WASM_MAX_PAGES: u64 = 65536
 
 /// Whether the process can have `n` more bytes.
 pub fn can_allocate(n: u64) -> bool needs { Libc } {
@@ -312,6 +312,26 @@ pub fn can_allocate(n: u64) -> bool needs { Libc } {
     true
 }
 
+/// Whether the process can have `n` more bytes for a text or a message and still go on after that. An allocation that fails ends the process, which nobody can catch;
+/// so what may be large asks first, from 64 KB on, and leaves SPARE for all the small things that do not ask.
+pub fn can_spare(n: u64) -> bool needs { Libc } {
+    if n < ASK_FROM { return true }
+    can_allocate(n + SPARE)
+}
+const ASK_FROM: u64 = 65536
+/// For whoever takes many pieces: `left` is what may be taken of the spare memory before asking again, as that takes 4 µs. It begins with NOT_ASKED. For a large one (ASK_ALWAYS)
+/// that is nothing beside the work, so it is asked for in any case.
+const ASK_ALWAYS: u64 = 1 << 22
+pub const NOT_ASKED: u64 = 1 << 18
+pub fn take_spare(mut left: u64, n: u64) -> bool needs { Libc } {
+    if n <= left && n < ASK_ALWAYS { left -= n; return true }
+    if !can_spare(n + ASK_FROM) { left = 0; return false }
+    left = SPARE / 2
+    true
+}
+/// (`can_allocate` asks the system from here on)
+const SPARE: u64 = 1 << 24
+
 /// A memory; None if there is not enough room for it.
 pub fn Vm.wasm_new_memory(mut vm: Vm, l: WasmLimits) -> Option<u32> needs { Io } {
     if l.min > WASM_MAX_PAGES || !can_allocate(l.min * WASM_PAGE) { return .None }
@@ -322,7 +342,7 @@ pub fn Vm.wasm_new_memory(mut vm: Vm, l: WasmLimits) -> Option<u32> needs { Io }
 
 pub fn Vm.wasm_mem_len(vm: Vm, m: u32) -> u64 needs { std.Unsafe } {
     let at = vm.node.wasm.memories.items[m.to_u64()].len_at
-    if at != 0 { return rd64(at) }
+    if at != 0 { return observe64(at) }
     vm.bufs.data[vm.node.wasm.memories.items[m.to_u64()].slot.to_u64()].len()
 }
 
@@ -372,7 +392,7 @@ pub fn Vm.wasm_mem_grow(mut vm: Vm, m: u32, by: u64) -> i64 needs { Io } {
         old = vm.wasm_mem_len(m)
         let most = std.num.min(max, vm.bufs.data[slot.to_u64()].len() / WASM_PAGE)
         let ok = by <= most && old / WASM_PAGE + by <= most
-        if ok { wr64(vm.node.wasm.memories.items[i].len_at, old + by * WASM_PAGE) }
+        if ok { publish64(vm.node.wasm.memories.items[i].len_at, old + by * WASM_PAGE) }
         unlock_slot(lock)
         if by > 0 { vm.node.wasm.memories.items[i].buffer = NONE }
         return if ok { (old / WASM_PAGE).to_i64() } else { -1 }
@@ -382,33 +402,34 @@ pub fn Vm.wasm_mem_grow(mut vm: Vm, m: u32, by: u64) -> i64 needs { Io } {
     vm.allocs += by * 256
     if vm.node.wasm.memories.items[i].shared || vm.node.wasm.memories.items[i].resizable {
         // a resizable buffer grows with it, a shared one stays as long as it was
-        vm.bufs.data[slot.to_u64()].resize_u8(old + by * WASM_PAGE, 0u8)
+        if !grow_bytes(mut vm.bufs.data[slot.to_u64()], old + by * WASM_PAGE, max * WASM_PAGE) { return -1 }
         if !vm.node.wasm.memories.items[i].resizable { vm.node.wasm.memories.items[i].buffer = NONE }
         return pages.to_i64()
     }
-    vm.wasm_mem_replace(i, by * WASM_PAGE)
-    pages.to_i64()
+    if vm.wasm_mem_replace(i, by * WASM_PAGE, max * WASM_PAGE) { pages.to_i64() } else { -1 }
 }
 
-/// Moves the bytes to a new buffer slot, `more` bytes longer; the ArrayBuffer over them is detached.
-priv fn Vm.wasm_mem_replace(mut vm: Vm, i: u64, more: u64) {
+/// Moves the bytes to a new buffer slot, `more` bytes longer, of `most` that there can ever be; the ArrayBuffer over them is detached. False, with nothing done, if the system has no room.
+priv fn Vm.wasm_mem_replace(mut vm: Vm, i: u64, more: u64, most: u64) -> bool needs { Io } {
     let slot = vm.node.wasm.memories.items[i].slot
     let buffer = vm.node.wasm.memories.items[i].buffer
+    let n = vm.bufs.data[slot.to_u64()].len() + more
+    if more > 0 && !grow_bytes(mut vm.bufs.data[slot.to_u64()], n, most) { return false }
     let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
-    if more > 0 { bytes.resize_u8(bytes.len() + more, 0u8) }
     if buffer == NONE { vm.bufs.data[slot.to_u64()] = bytes } else {
         vm.detach_buffer(buffer)
         vm.buf_release(slot)
         vm.node.wasm.memories.items[i].slot = vm.buf_new(move bytes)
         vm.node.wasm.memories.items[i].buffer = NONE
     }
+    true
 }
 
 /// Makes the buffer of a memory resizable, or of fixed length again.
-pub fn Vm.wasm_mem_switch(mut vm: Vm, m: u32, resizable: bool) {
+pub fn Vm.wasm_mem_switch(mut vm: Vm, m: u32, resizable: bool) needs { Io } {
     let i = m.to_u64()
     if vm.node.wasm.memories.items[i].resizable == resizable { return }
-    if vm.node.wasm.memories.items[i].buffer != NONE && !vm.node.wasm.memories.items[i].shared { vm.wasm_mem_replace(i, 0) }
+    if vm.node.wasm.memories.items[i].buffer != NONE && !vm.node.wasm.memories.items[i].shared { let _ = vm.wasm_mem_replace(i, 0, 0) }
     vm.node.wasm.memories.items[i].buffer = NONE
     vm.node.wasm.memories.items[i].resizable = resizable
 }
@@ -423,17 +444,20 @@ pub fn Vm.wasm_buffer_resize(mut vm: Vm, o: u32, n: u64) -> Option<bool> needs {
     .None
 }
 
-/// The ArrayBuffer over a memory, the same one until the memory grows.
+/// The ArrayBuffer over a memory, the same one until the memory grows. Another thread may have made it grow, or another object over the same memory.
 pub fn Vm.wasm_mem_buffer(mut vm: Vm, m: u32) -> Value needs { Io } {
     let i = m.to_u64()
     let had = vm.node.wasm.memories.items[i].buffer
-    if had != NONE { return .Obj(had) }
-    let slot = vm.node.wasm.memories.items[i].slot
     let len = vm.wasm_mem_len(m)
+    if had != NONE {
+        let .ArrayBuffer { max_len, .. } = vm.objs[had.to_u64()].kind else { return .Obj(had) }
+        if vm.node.wasm.memories.items[i].len_at == 0 || vm.node.wasm.memories.items[i].resizable || max_len == len { return .Obj(had) }
+    }
+    let slot = vm.node.wasm.memories.items[i].slot
     let shared = vm.node.wasm.memories.items[i].shared
     let resizable = vm.node.wasm.memories.items[i].resizable
     let p = vm.proto_of(if shared { I_SHARED_BUFFER_PROTO } else { I_ARRAY_BUFFER_PROTO })
-    let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: if resizable { std.num.min(vm.node.wasm.memories.items[i].max, WASM_MAX_PAGES + 1) * WASM_PAGE } else { len }, resizable }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_LOCKED_BUFFER })
+    let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: if resizable { std.num.min(vm.node.wasm.memories.items[i].max, WASM_MAX_PAGES) * WASM_PAGE } else { len }, resizable }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_LOCKED_BUFFER })
     vm.bufs.aliases.push(slot)
     // as in V8, nothing can be added to the buffer of a shared memory
     if shared { vm.objs[o.to_u64()].extensible = false }
@@ -451,6 +475,7 @@ pub fn Vm.wasm_mark_ref(vm: Vm, r: u64, mut work: Vec<Value>) {
         REF_OBJ => { if i < vm.objs.len() && !(vm.objs[i].kind is .Free) { work.push(.Obj(i.to_u32())) } },
         REF_STR => { if i < vm.strs.len() { work.push(.Str(i.to_u32())) } },
         REF_BIG => { if i < vm.bigints.vals.len() { work.push(.BigInt(i.to_u32())) } },
+        REF_SYM => { if i >= SYM_BASE.to_u64() && i - SYM_BASE.to_u64() < vm.syms.len() { work.push(.Sym(i.to_u32())) } },
         REF_FUNC => {
             if i < vm.node.wasm.funcs.len() {
                 let inst = vm.node.wasm.funcs[i].inst
@@ -479,7 +504,11 @@ pub fn Vm.wasm_mark(vm: Vm, kind: u8, slot: u32, mut work: Vec<Value>) {
         WK_INSTANCE => { for s in vm.node.wasm.instances.items[i].elems { for r in s { vm.wasm_mark_ref(r, mut work) } } },
         WK_FIBER => {
             for r in vm.node.wasm.fibers.items[i].words { vm.wasm_mark_ref(r, mut work) }
-            for r in vm.node.wasm.fibers.items[i].returns { work.push(.Obj(vm.node.wasm.instances.items[r.callee.to_u64()].handle)) }
+            for r in vm.node.wasm.fibers.items[i].returns {
+                work.push(.Obj(vm.node.wasm.instances.items[r.callee.to_u64()].handle))
+                // the function that was called from JavaScript: its frame may be gone, but its type is asked for in the end
+                if r.pc == 1 { vm.wasm_mark_ref(ref_to(REF_FUNC, r.caller), mut work) }
+            }
         },
         WK_EXCEPTION => { for r in vm.node.wasm.exns.items[i].vals { vm.wasm_mark_ref(r, mut work) } },
         WK_STRUCT => { for r in vm.node.wasm.heap.items[i].words { vm.wasm_mark_ref(r, mut work) } },
@@ -657,6 +686,28 @@ pub fn Vm.wasm_ref_from_js(vm: Vm, v: Value, t: u32) -> Option<u64> {
     if vm.wasm_ref_is(r, t) { .Some(r) } else { .None }
 }
 
+/// What V8 says of a value of JavaScript that is not of type `t`, one of references.
+pub fn Vm.wasm_refusal(vm: Vm, v: Value, t: u32) -> str {
+    let h = t & WT_HEAP
+    let null = v is .Null
+    if h == HT_EXN || h == HT_NOEXN && null { return "invalid type (ref ${if null { "null " } else { "" }}${if h == HT_EXN { "exn" } else { "noexn" }})" }
+    if h == HT_NONE || h == HT_NOFUNC || h == HT_NOEXTERN || h == HT_NOEXN { return "only null allowed for null types" }
+    if h < HT_ABSTRACT {
+        if vm.wasm_func_id(v) != NONE { return "assigned exported function has to be a subtype of the expected type" }
+        let made = if v is .Obj(o) { vm.objs[o.to_u64()].kind is .Wasm { kind: WK_STRUCT | WK_ARRAY, .. } } else { false }
+        return if made { "object is not a subtype of expected type" } else { "JS object does not match expected wasm type" }
+    }
+    match h {
+        HT_FUNC => "function-typed object must be null (if nullable) or a Wasm function object",
+        HT_EXTERN => "null is not allowed for (ref extern)",
+        HT_ANY => "null is not allowed for (ref any)",
+        HT_EQ => "eqref object must be null (if nullable), or a wasm struct/array, or a Number that fits in i31ref range",
+        HT_I31 => "i31ref object must be null (if nullable) or a Number that fits in i31ref range",
+        HT_STRUCT => "structref object must be null (if nullable) or a wasm struct",
+        _ => "arrayref object must be null (if nullable) or a wasm array",
+    }
+}
+
 /// any.convert_extern: numbers that fit are small integers now.
 pub fn ref_internal(r: u64) -> u64 {
     let tag = r >> 48
@@ -673,7 +724,7 @@ pub fn ref_external(r: u64) -> u64 { if r >> 48 == REF_I31 { ref_of(.Num(i31_sig
 pub fn Vm.wasm_to_js(mut vm: Vm, bits: u64, t: u32) -> Value needs { Io } {
     match t {
         WT_I32 => .Num(bits.to_u32().to_i32().to_f64()),
-        WT_I64 => vm.bigint_value(std.bigint.BigInt.from_i64(bits.to_i64())),
+        WT_I64 => vm.bigint_value(Big.from_i64(bits.to_i64())),
         WT_F32 => .Num(single_of(bits.to_u32())),
         WT_F64 => .Num(double_of(bits)),
         _ => vm.wasm_ref_value(bits),

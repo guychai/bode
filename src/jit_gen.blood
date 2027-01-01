@@ -174,7 +174,7 @@ pub fn Vm.jit_gen_start(vm: Vm, mut c: Jc) -> u32 {
     c.a.lea(RDX, c.home(v + 1))
     c.a.imm(RBX, id.to_i64() | (depth.to_i64() << 32))
     c.a.lea_label(RAX, on)
-    c.a.jmp_to(vm.jit.gen_out)
+    c.a.jmp_to(if vm.protos[c.f.proto.to_u64()].closures >= 2 { vm.jit.gen_out_new } else { vm.jit.gen_out })
     c.a.bind(on)
     c.resumes[k].0 = on
     c.exits[k].depth = (depth + 2).to_u32()
@@ -199,9 +199,7 @@ pub fn Vm.jit_gen_end(vm: Vm, mut c: Jc) -> u32 {
 priv fn Vm.jit_need_gen(mut vm: Vm, mut c: Jc, i: u64, o: u32) {
     let (l, top) = (c.l, vm.intr[I_GENERATOR_PROTO])
     let d = c.object_at(i)
-    let p = vm.proto_at(o.to_u64()).obj_id()
-    let bare = p != NONE && vm.prop_count(o.to_u64()) == 0 && vm.prop_count(p.to_u64()) == 0 && vm.proto_at(p.to_u64()).obj_id() == top
-    if c.noted(JR_SHAPE) == 0 || !bare || l.packed == 0 || top >= 0x80000000 || c.slots[i].at == AT_CONST { vm.jit_need_look(mut c, i, d, vm.shape_of(o)) } else {
+    if c.noted(JR_SHAPE) == 0 || !vm.is_bare_gen(o) || l.packed == 0 || top >= 0x80000000 || c.slots[i].at == AT_CONST { vm.jit_need_look(mut c, i, d, vm.shape_of(o)) } else {
         let out = c.side(JR_SHAPE)
         let e = c.take()
         c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_gen.to_u8())
@@ -219,6 +217,28 @@ priv fn Vm.jit_need_gen(mut vm: Vm, mut c: Jc, i: u64, o: u32) {
         c.a.jcc(CC_NE, out)
     }
     c.need_epoch()
+}
+
+/// Whether `o` is a generator without properties, whose prototype has none either and is made as usual: it has all from %GeneratorPrototype%.
+priv fn Vm.is_bare_gen(vm: Vm, o: u32) -> bool {
+    let p = vm.proto_at(o.to_u64()).obj_id()
+    vm.gen_kind(.Obj(o)) == GK_GEN && p != NONE && vm.prop_count(o.to_u64()) == 0 && vm.prop_count(p.to_u64()) == 0 && vm.proto_at(p.to_u64()).obj_id() == vm.intr[I_GENERATOR_PROTO]
+}
+
+/// Method `a` of a generator, where those that came before had other prototypes. NONE, with nothing done but checks, for all else.
+pub fn Vm.jit_get_of_gen(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs { Units } {
+    let (i, top, key) = (c.top(), vm.intr[I_GENERATOR_PROTO], vm.key_of_atom(a))
+    let o = c.object(i)
+    if c.noted(JR_SHAPE) == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 2 || o == NONE || c.slots[i].at == AT_CONST || !vm.is_bare_gen(o) || vm.is_restless(key) { return NONE }
+    vm.watch_for(top, key, false)
+    let .Some((h, at)) = vm.locate(top, a) else { return NONE }
+    if at == IC_ABSENT || at & IC_ACCESSOR != 0 { return NONE }
+    let holder = if h == NONE { top } else { h }
+    if !vm.jit_pin(holder, at) || !c.need(i, TY_OBJ) { return NONE }
+    vm.jit_need_gen(mut c, i, o)
+    if !keep { c.pop() }
+    c.push_k(vm.prop_value(holder.to_u64(), at.to_u64()))
+    c.pc + 1
 }
 
 /// What a loop asks for first, of an object that is its own iterator, as generators are. NONE, with nothing done, if it is no such object.
@@ -291,7 +311,8 @@ pub fn Vm.jit_await(mut vm: Vm, mut c: Jc) -> u32 {
         c.a.times(RCX, RCX, l.obj_size.to_i32())
         c.a.add(RCX, R13)
         c.a.cmp8_mi(mem(RCX, l.o_kind.to_i32()), l.k_promise.to_u8())
-        c.a.jcc(CC_NE, slow)
+        let other = if vm.jit.thenless == 0 { slow } else { c.a.label() }
+        c.a.jcc(CC_NE, other)
         c.a.cmp32_mi(mem(RCX, l.o_count.to_i32()), 0)
         c.a.jcc(CC_NE, slow)
         c.a.cmp32_mi(mem(RCX, l.o_proto.to_i32()), vm.intr[I_PROMISE_PROTO].cast_signed())
@@ -304,6 +325,16 @@ pub fn Vm.jit_await(mut vm: Vm, mut c: Jc) -> u32 {
         c.a.load64(RDX, mem(RCX, l.promise_result.to_i32() + 8))
         c.a.store64(m, RAX)
         c.a.store64(m.plus(8), RDX)
+        if other != slow {
+            // an object that is known to have no `then` is its own outcome
+            c.a.jmp(done)
+            c.a.bind(other)
+            for r in [RSI, RDI] { c.a.push(r) }
+            c.a.mov(RSI, RCX)
+            c.a.call_to(vm.jit.thenless)
+            for r in [RDI, RSI] { c.a.pop(r) }
+            c.a.jcc(CC_NE, slow)
+        }
         c.a.bind(done)
         c.pop()
         c.push(Slot { ty: TY_SOME })
@@ -576,7 +607,9 @@ pub fn Vm.jit_shared_generators(mut vm: Vm, mut a: Asm) {
     vm.jit.gen_close = a.here()
     vm.jit_shared_gen_close(mut a)
     vm.jit.gen_out = a.here()
-    vm.jit_shared_gen_out(mut a)
+    vm.jit_shared_gen_out(mut a, false)
+    vm.jit.gen_out_new = a.here()
+    vm.jit_shared_gen_out(mut a, true)
 }
 
 /// How far the jump for the end of a generator is behind the place where a loop goes on with a value: the length of a jump.
@@ -1015,7 +1048,9 @@ priv fn Vm.jit_shared_gen_close(vm: Vm, mut a: Asm) {
 }
 
 /// The generator function of the present frame, whose part of the stack ends at address rdx, gives its caller a generator that will go on at address rax. rbx as above.
-priv fn Vm.jit_shared_gen_out(vm: Vm, mut a: Asm) {
+/// `fresh` for functions that are made anew each time, as those that compilers make of async functions: their generators have another prototype each time, and get no shape,
+/// which would have to be made for it, until somebody asks (`jit_need_gen` does not).
+priv fn Vm.jit_shared_gen_out(vm: Vm, mut a: Asm, fresh: bool) {
     let l = vm.jit.layout
     let (slow, undo) = (a.label(), a.label())
     let frame = mem(R10, l.g_frame.to_i32())
@@ -1045,7 +1080,7 @@ priv fn Vm.jit_shared_gen_out(vm: Vm, mut a: Asm) {
     a.mov(RSI, RAX)
     a.push(RBX)
     a.load32(RAX, mem(R12, l.f_func.to_i32() + 8))
-    vm.root_for_new(mut a, undo)
+    if fresh { vm.proto_for_new(mut a, undo) } else { vm.root_for_new(mut a, undo) }
     a.push(RDI)
     a.imm(RDX, 0)
     a.call_to(vm.jit.alloc)

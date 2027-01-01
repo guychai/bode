@@ -2,7 +2,7 @@
 ///
 /// `for...of` and patterns keep two values: the iterator and its `next`. When going through a value can only mean what the library does, they are the
 /// position, a number, and the value itself; nobody can tell the difference, since a program does not get to see the iterator. Only a `return`
-/// that a program added to the library's iterators would: one is made for it then (raw_close).
+/// that a program added to the library's iterators would: one is made for it then (raw_close), unless it is the library itself that goes through a list.
 namespace bode
 
 /// What is known of a realm's iterators as long as `vm.epoch` is `epoch`: a bit in `kinds` for each RAW_* whose way of going through it is the
@@ -103,13 +103,34 @@ pub fn Vm.raw_kind(mut vm: Vm, v: Value) -> u8 needs { Units } {
                 _ => return 0,
             }
             let .Obj(p) = vm.proto_at(i) else { return 0 }
-            if p != vm.intr[slot] || (vm.prop_count(i) > 0 && vm.find_prop(o, .Sym(SYM_ITERATOR)) != NONE) { return 0 }
+            if vm.prop_count(i) > 0 && vm.find_prop(o, .Sym(SYM_ITERATOR)) != NONE { return 0 }
+            if p != vm.intr[slot] && (kind == RAW_ARRAY || !vm.derived_iterates(p, vm.intr[slot])) { return 0 }
             kind
         },
         .Str(_) => RAW_STRING,
         _ => 0,
     }
 }
+
+/// Whether objects with prototype `p` find the iterator of `base`, the library's prototype of maps or sets: those of a class derived from that, which has none of its own.
+@inline(never)
+priv fn Vm.derived_iterates(mut vm: Vm, p: u32, base: u32) -> bool needs { Units } {
+    if base == NONE { return false }
+    let next = p
+    for _ in 0..DERIVED_MOST {
+        if next == base { return true }
+        // (nothing here runs code of the program: it is looked for, and a proxy ends the search)
+        if !(vm.objs[next.to_u64()].kind is .Ordinary) || vm.find_prop(next, .Sym(SYM_ITERATOR)) != NONE { return false }
+        // (machine code relies on that until `vm.epoch` changes)
+        vm.watch(next)
+        let .Obj(above) = vm.proto_at(next.to_u64()) else { return false }
+        next = above
+    }
+    false
+}
+
+/// So many classes may lie between an object and Map or Set.
+priv const DERIVED_MOST: u32 = 4
 
 /// RAW_TYPED if typed array `o` finds the library's way to go through it, on the prototype that all of them share.
 @inline(never)
@@ -124,8 +145,16 @@ priv fn Vm.raw_kind_typed(mut vm: Vm, o: u32) -> u8 needs { Units } {
 /// as `[...v]` and `Array.from(v)` do. A string or map gives new strings and arrays, which only the list holds. An iterator is at its end then.
 pub fn Vm.plain_values(mut vm: Vm, v: Value) -> Option<Vec<Value>> needs { Units } {
     let kind = vm.raw_kind(v)
+    if kind == 0 && v is .Obj(o) {
+        let n = vm.args_in_line(o)
+        if n != NONE {
+            let r: Vec<Value> = []
+            for i in 0..n.to_u64() { r.push(vm.prop_value(o.to_u64(), i)) }
+            return .Some(move r)
+        }
+    }
     if kind == 0 || kind & (RAW_SET | RAW_MAP) != 0 {
-        let .Some((m, from, which)) = vm.plain_entries(v, kind) else { return .None }
+        let .Some((m, from, which)) = vm.plain_entries(v, kind) else { return if kind == 0 { vm.plain_places(v) } else { .None } }
         let r: Vec<Value> = []
         vm.coll_values(m, from, which, mut r)
         vm.allocs += big_list_cost(r.len())
@@ -144,6 +173,26 @@ pub fn Vm.plain_values(mut vm: Vm, v: Value) -> Option<Vec<Value>> needs { Units
         },
         _ => { let n = vm.ta_view(o).len; r.reserve(n); for i in 0..n { r.push(vm.ta_get(o, i)) } },
     }
+    vm.allocs += big_list_cost(r.len())
+    .Some(move r)
+}
+
+/// The same for what `keys()` of an array gives, as in `[...Array(n).keys()]`.
+priv fn Vm.plain_places(mut vm: Vm, v: Value) -> Option<Vec<Value>> needs { Units } {
+    let .Obj(o) = v else { return .None }
+    let i = o.to_u64()
+    let Kind.BuiltinIter { target: t, pos, kind: 0, src: 0, done: false, .. } = vm.objs[i].kind else { return .None }
+    if t == NONE || vm.prop_count(i) > 0 || !vm.is_array(t) { return .None }
+    let .Obj(p) = vm.proto_at(i) else { return .None }
+    if p != vm.intr[I_ARRAY_ITER_PROTO] || vm.raw_kinds().kinds & RAW_ARRAY == 0 { return .None }
+    let .Some((h, at)) = vm.locate_key(p, .Sym(SYM_ITERATOR)) else { return .None }
+    if h == NONE || at == IC_ABSENT || at & IC_ACCESSOR != 0 || vm.builtin_id(vm.prop_at(h.to_u64(), at.to_u64()).value) != N_ARRAY + 50 { return .None }
+    let n = vm.array_len(t).to_u64()
+    // (so many are better made one by one: the list has a limit)
+    if n > 1 << 24 { return .None }
+    let r: Vec<Value> = Vec.with_capacity(n - std.num.min(pos, n))
+    for k in std.num.min(pos, n)..n { r.push(.Num(k.to_f64())) }
+    vm.store_kind(i, move Kind.BuiltinIter { target: t, kind: 0, src: 0, done: true, text: false, pos: std.num.max(pos, n) })
     vm.allocs += big_list_cost(r.len())
     .Some(move r)
 }
@@ -222,15 +271,27 @@ pub fn Vm.raw_step(mut vm: Vm, at: u64) -> Value needs { Io } fails { Throw } {
 /// The end of going through `v` before its last value, with the position at `x`.
 pub fn Vm.raw_close(mut vm: Vm, x: f64, v: Value) needs { Io } fails { Throw } {
     let kind = vm.raw_kind_only(v)
-    if vm.raw_kinds().free & kind != 0 {
+    if vm.raw_kinds().free & kind != 0 || vm.library_iterates(v) {
         if kind & (RAW_SET | RAW_MAP) != 0 { vm.coll_hold(v.obj_id(), -1) }
         return
     }
     let it = vm.raw_iterator(x, v)
+    // (a getter of the program may be what gives `return`)
+    let held = vm.handles.len()
     vm.handles.push(it)
-    let r = try vm.iter_close(it)
-    vm.handles.truncate(vm.handles.len() - 1)
+    let r = try vm.raw_close_by(it)
+    vm.handles.truncate(held)
     r?
+}
+
+/// Calls the `return` of `it`, which `vm.handles` holds, if it has one. Errors are those of loops and patterns: only these get to see them.
+priv fn Vm.raw_close_by(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
+    // (the library going through a typed array, which only its iterator tells)
+    if vm.library_iterates(it) { return }
+    let ret = vm.get_v(it, .Atom(A_RETURN))?
+    if ret.is_nullish() { return }
+    vm.handles.push(ret)
+    vm.iter_close_by(it, ret)?
 }
 
 /// The iterator that going through `v` with the position at `x` stands for.

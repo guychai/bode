@@ -8,7 +8,8 @@
 /// `vm.jit.marking`: address and room of the list of objects still to look at (numbers of 32 bits); address, room and
 /// length of the list of what is left to `Vm.jit_mark` (a tag of Value in the upper half, or SHAPE_TAG); address of `vm.shapes.seen`;
 /// the object there was no room for; address of the marks; how many values the lists of the objects have, and how many of them the long ones;
-/// address of `vm.jit.realms_met`: a byte for each realm, which is not 0 once a function of that was seen; address of the marks of strings.
+/// address of `vm.jit.realms_met`: a byte for each realm, which is not 0 once a function of that was seen; address of the marks of strings;
+/// minus how many objects and values may still be looked at until the loop has to come back (`Vm.asked`).
 namespace bode
 
 /// How many objects wait in each ring; a power of two.
@@ -19,6 +20,8 @@ const MARK_SPARE: i32 = 40
 const SHAPE_TAG: u32 = 0x100
 /// The same for the number of a realm that lives, as it turned out.
 const REALM_TAG: u32 = 0x101
+/// How many objects and values are looked at before the collector asks whether somebody waits: 0.1 to 0.3 ms.
+const MARK_TURNS: i64 = 8192
 /// Objects with more properties and elements than this are followed here, as the lists would need room for all of them.
 const MARK_LARGE: u64 = 0x10000
 
@@ -28,7 +31,9 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     if vm.jit.grey.len() == 0 { vm.jit.grey = Vec.filled(16384, 0u64) }
     if vm.jit.odd.len() == 0 { vm.jit.odd = Vec.filled(4096, 0u64) }
     let l = vm.jit.layout
-    let state: Vec<u64> = Vec.filled(12, 0u64)
+    let state: Vec<u64> = Vec.filled(13, 0u64)
+    let turns = (if vm.heap.yields { 0 - (if vm.heap.naps != 0 { MARK_TURNS / 16 } else { MARK_TURNS }) } else { -0x4000000000000000i64 }).cast_unsigned()
+    state[12] = turns
     vm.jit.realms_met = Vec.filled(vm.realms.len() / 8 + 1, 0u64)
     for r in 0..vm.realms.len() { if vm.realms[r].live { vm.jit.realms_met[r / 8] |= 1u64 << (r % 8 * 8).to_u32() } }
     let n: u64 = 0
@@ -68,6 +73,11 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
             }
         }
         if n == 0 { continue }
+        if state[12].cast_signed() >= 0 {
+            state[12] = turns
+            if vm.asked() { vm.heap.gave_up = true; break }
+            continue
+        }
         // no room for the next object
         let o = state[6]
         if vm.objs[o].elems.len() + vm.prop_count(o) > MARK_LARGE { n = vm.jit_mark_large(o, n, mut work) }
@@ -76,7 +86,8 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     }
     vm.heap.values += state[8]
     vm.heap.long += state[9]
-    if vm.jit.checked { vm.jit_check_marks() }
+    // (what was given up has not seen all)
+    if vm.jit.checked && !vm.heap.gave_up { vm.jit_check_marks() }
     if vm.jit.grey.len() > 0x80000 { vm.jit.grey = [] }
     if vm.jit.odd.len() > 0x80000 { vm.jit.odd = [] }
 }
@@ -116,7 +127,7 @@ priv fn Vm.jit_check_marks(mut vm: Vm) needs { Io } {
     let refs: Vec<Value> = []
     let lost: u32 = NONE
     for i in 0..vm.objs.len() {
-        if !vm.is_marked(i) { continue }
+        if !vm.is_marked(i) || vm.objs[i].kind is .Free { continue }
         refs.push(vm.proto_at(i))
         for k in 0..std.num.min(vm.prop_count(i), NEAR) { refs.push(vm.objs[i].vals[k].get()) }
         // (names stay without a mark)
@@ -224,6 +235,8 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
 
     // follows object rbp
     a.bind(turn)
+    a.add64_mi(mem(R8, 96), 1)
+    a.jcc(CC_NS, full)
     a.imul_i(RAX, RAX, size)
     a.lea(RBX, mem_x(R13, RAX, 0, 0))
     a.lea(RAX, mem(RSI, MARK_SPARE))
@@ -242,7 +255,7 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     // the names, if no object of this shape came by
     let named = a.label()
     a.load32(RDX, mem(RBX, l.o_shape.to_i32()))
-    a.and32_i(RDX, (~DICT_BIT).cast_signed())
+    a.and32_i(RDX, SHAPE_PLACE.to_i32())
     a.cmp8_mi(mem_x(R11, RDX, 0, 0), 0)
     a.jcc(CC_NE, named)
     a.store8_i(mem_x(R11, RDX, 0, 0), 1)
@@ -259,6 +272,7 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     let kind = a.label()
     a.jcc(CC_E, kind)
     a.add_to(mem(R8, 64), R14)
+    a.add_to(mem(R8, 96), R14)
     let short = a.label()
     a.cmp_i(R14, BIG_LIST.to_i32())
     a.jcc(CC_B, short)
@@ -437,6 +451,13 @@ pub fn Vm.jit_count_blocks(mut vm: Vm) {
         vm.jit.blocks[at + BLOCK_BEFORE.to_u64()] = vm.jit.blocks[at + BLOCK_TAKEN.to_u64()]
         vm.jit.blocks[at + BLOCK_TAKEN.to_u64()] = 0
     }
+}
+
+/// The program sleeps: all of them go back to the C library.
+pub fn Vm.jit_drop_blocks(mut vm: Vm) needs { Io } {
+    if vm.jit.blocks.len() == 0 { return }
+    for k in 1..BLOCK_CLASSES { vm.jit.blocks[k * BLOCK_WORDS + BLOCK_BEFORE.to_u64()] = 0 }
+    vm.jit_trim_blocks(true)
 }
 
 /// What the lists have too much of goes back to the C library: some of it, or with `all` everything.
@@ -663,20 +684,11 @@ pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_shared_let_go(mut a, late_at, classes, blocks)
 }
 
-/// `Vm.map_release` of the dead map or set at address rbx, whose place is free then; to `late`, with nothing done, if that takes more than to wipe it: one that has a lot of
-/// memory gives it back. Changes rax and rdx.
-priv fn sweep_map(mut a: Asm, l: JitLayout, late: u32) {
+/// `MapStore.wipe` of the store at address rdi; to `no`, with nothing done, if it has so much memory that it is to give that
+/// back. Changes rcx and rdx.
+pub fn wipe_store(mut a: Asm, l: JitLayout, no: u32) {
     let (keys, vals, table) = (l.m_keys.to_i32(), l.m_vals.to_i32(), l.m_table.to_i32())
-    let (no, used, clean, free) = (a.label(), a.label(), a.label(), a.label())
-    let end = a.label()
-    a.push(RCX)
-    a.push(RDI)
-    a.load64(RDX, mem(R15, l.v_free_maps + 8))
-    a.cmp_m(RDX, mem(R15, l.v_free_maps + 16))
-    a.jcc(CC_AE, no)
-    a.load32(RAX, mem(RBX, l.map_slot.to_i32()))
-    a.imul_i(RDI, RAX, l.store_size.to_i32())
-    a.add_m(RDI, mem(R15, l.v_maps))
+    let (used, clean, free) = (a.label(), a.label(), a.label())
     a.load64(RCX, mem(RDI, table + 8))
     a.test(RCX, RCX)
     a.jcc(CC_NE, used)
@@ -691,16 +703,24 @@ priv fn sweep_map(mut a: Asm, l: JitLayout, late: u32) {
     a.jcc(CC_A, no)
     a.cmp64_mi(mem(RDI, vals + 16), FEW_ENTRIES.to_i32())
     a.jcc(CC_A, no)
+    let small = a.label()
+    a.cmp_i(RCX, KEPT_PLACES.to_i32())
+    a.jcc(CC_BE, small)
+    a.load64(RDX, mem(RDI, l.m_used.to_i32()))
+    a.imul_i(RDX, RDX, KEPT_SHARE.to_i32())
+    a.cmp(RDX, RCX)
+    a.jcc(CC_B, no)
+    a.bind(small)
     a.store64_i(mem(RDI, keys + 8), 0)
     a.store64_i(mem(RDI, vals + 8), 0)
     a.cmp64_mi(mem(RDI, l.m_used.to_i32()), 0)
     a.jcc(CC_E, clean)
-    // two places of the table at once, whose number is a power of two
+    // eight places of the table at once, whose number is a power of two from eight on
     a.load64(RDX, mem(RDI, table))
     let next = a.label()
     a.bind(next)
-    a.store64_i(mem_x(RDX, RCX, 2, -8), -1)
-    a.sub_i(RCX, 2)
+    for i in 0..4u64 { a.store64_i(mem_x(RDX, RCX, 2, -8 * (i + 1).to_i32()), -1) }
+    a.sub_i(RCX, 8)
     a.jcc(CC_NE, next)
     a.bind(clean)
     a.store64_i(mem(RDI, l.m_live.to_i32()), 0)
@@ -709,6 +729,21 @@ priv fn sweep_map(mut a: Asm, l: JitLayout, late: u32) {
     a.store32_i(mem(RDI, l.m_iters.to_i32()), 0)
     a.store32_i(mem(RDI, l.m_views.to_i32()), 0)
     a.store64_i(mem(RDI, l.m_first.to_i32()), 0)
+}
+
+/// `Vm.map_release` of the dead map or set at address rbx, whose place is free then; to `late`, with nothing done, if that takes more than to wipe it: one that has a lot of
+/// memory gives it back. Changes rax and rdx.
+priv fn sweep_map(mut a: Asm, l: JitLayout, late: u32) {
+    let (no, end) = (a.label(), a.label())
+    a.push(RCX)
+    a.push(RDI)
+    a.load64(RDX, mem(R15, l.v_free_maps + 8))
+    a.cmp_m(RDX, mem(R15, l.v_free_maps + 16))
+    a.jcc(CC_AE, no)
+    a.load32(RAX, mem(RBX, l.map_slot.to_i32()))
+    a.imul_i(RDI, RAX, l.store_size.to_i32())
+    a.add_m(RDI, mem(R15, l.v_maps))
+    wipe_store(mut a, l, no)
     a.load64(RDX, mem(R15, l.v_free_maps + 8))
     a.load64(RCX, mem(R15, l.v_free_maps))
     a.store32(mem_x(RCX, RDX, 2, 0), RAX)

@@ -7,23 +7,30 @@
 namespace bode
 
 pub const TEXT_MOST: u64 = 1024
+
+/// `join` of longer lists is for the native one.
+const JOINED_MOST: u64 = 32
 /// Blood takes vectors of up to so many bytes in sizes of `room_for`, and larger ones as they are.
 const ROUNDED_MOST: u64 = 4096
 /// The end of a part that goes on to the end of the string.
 pub const TEXT_END: i64 = 0x7FFFFFFF
 
-/// Joins of up to so many units are remembered until the next collection, and the texts of integers. Programs make the same keys over and over: `'k' + i`,
+/// Joins of up to so many units are remembered until the next collection, and the texts of numbers. Programs make the same keys over and over: `'k' + i`,
 /// `x + ',' + y`. Then there is one string for them, which also remembers its name (NAMED_FROM).
 const REMEMBERED_MOST: u64 = 32
-/// Places in each of the two tables in `vm.jit.joins`, first that of the integers. A place has what was joined, or the integer, and the string. The last one wins.
+/// Places in each of the three tables in `vm.jit.joins`, first that of the numbers and last that of texts in another case (`Vm.jit_shared_case`). A place has what was joined, or the integer, or the bits of a number with a
+/// fraction, which no integer of 53 bits has, and the string. The last one wins.
 const JOINS: u64 = 512
 const NO_JOIN: u64 = 0x7FFFFFFFFFFFFFFF
 
 /// Empties the tables: a collection may free the strings. Their memory stays where it is, as machine code knows the address.
 pub fn Vm.forget_joins(mut vm: Vm) {
-    if vm.jit.joins.len() == 0 { vm.jit.joins = Vec.filled(JOINS * 4, NO_JOIN); return }
-    for i in 0..JOINS * 2 { vm.jit.joins[i * 2] = NO_JOIN }
+    if vm.jit.joins.len() == 0 { vm.jit.joins = Vec.filled(JOINS * 6, NO_JOIN); return }
+    for i in 0..JOINS * 3 { vm.jit.joins[i * 2] = NO_JOIN }
 }
+
+/// Where `join_place` finds what is known of `key`.
+pub fn join_at(key: u64) -> u64 { (key.wrapping_mul(0x9E3779B97F4A7C15) >> (64 - 9)) * 2 }
 
 /// The place in the table at `table` for the 64 bits in `key`: rcx. Changes nothing else.
 priv fn join_place(mut a: Asm, table: u64, key: u8) {
@@ -40,10 +47,14 @@ priv fn join_place(mut a: Asm, table: u64, key: u8) {
 pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.concat = 0
-    vm.jit.concat_ways = [0; 4]
+    vm.jit.concat_ways = [0; 8]
+    vm.jit.onto = [[0; 8]; 2]
     vm.jit.slice = 0
+    vm.jit.piece = 0
     vm.jit.trim = 0
     vm.jit.cases = [0; 2]
+    vm.jit.join = 0
+    vm.jit.few_text = 0
     let malloc = Native.dlsym(0, c"malloc")
     if l.packed != 0 && malloc != 0 {
         vm.forget_joins()
@@ -53,6 +64,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit.new_text = make
         vm.jit.char_text = a.here()
         jit_shared_char(mut a, make)
+        vm.jit.few_text = a.here()
+        jit_shared_few(mut a, make)
         vm.jit.slice = a.here()
         vm.jit_shared_slice(mut a, make, false)
         vm.jit.substring = a.here()
@@ -60,18 +73,36 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit.trim = a.here()
         vm.jit_shared_trim(mut a, vm.jit.slice)
         vm.jit.cases[0] = a.here()
-        vm.jit_shared_case(mut a, make, false)
+        vm.jit_shared_case(mut a, make, joins + JOINS * 32, false)
         vm.jit.cases[1] = a.here()
-        vm.jit_shared_case(mut a, make, true)
+        vm.jit_shared_case(mut a, make, joins + JOINS * 32, true)
         vm.jit.concat_ways = vm.jit_shared_concat(mut a, make, joins + JOINS * 16)
         vm.jit.concat = vm.jit.concat_ways[0]
+        for (k, slice) in [(0u64, vm.jit.slice), (1, vm.jit.substring)] {
+            // (part 3 is SUM_OURS and SUM_GOES_ON)
+            for part in 0u64..SUM_SHARED.to_u64() {
+                vm.jit.onto[k][part] = a.here()
+                vm.jit_shared_sum_piece(mut a, make, slice, vm.jit.concat_ways[part], part.to_u8(), k == 1)
+            }
+        }
         vm.jit.digits = a.here()
         vm.jit_shared_digits(mut a, make, joins, false)
+        vm.jit.fraction = a.here()
+        jit_shared_fraction(mut a, make, joins, vm.jit.digits)
+        vm.jit.join = a.here()
+        vm.jit_shared_join(mut a, make)
+        vm.jit.fixed = a.here()
+        jit_shared_fixed(mut a, make)
         vm.jit.digits_by = a.here()
         vm.jit_shared_digits(mut a, make, joins, true)
     }
     vm.jit.order = a.here()
     vm.jit_shared_order(mut a)
+    a.align()
+    let table = a.here()
+    for i in 0..128u64 { a.data(ASCII_ORDER[i]) }
+    vm.jit.collate = a.here()
+    vm.jit_shared_collate(mut a, table)
     vm.jit.number = a.here()
     vm.jit_shared_number(mut a)
     vm.jit.seek = a.here()
@@ -175,6 +206,23 @@ priv fn jit_shared_char(mut a: Asm, make: u64) {
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, out)
     a.store16(mem(RDI, 0), RSI)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// The same of rdx units, two to four, the first of which are the lower bits of rax.
+priv fn jit_shared_few(mut a: Asm, make: u64) {
+    let out = a.label()
+    a.push(RSI)
+    a.push(RDI)
+    a.mov(RSI, RAX)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    // (no block has less than 64 bytes)
+    a.store64(mem(RDI, 0), RSI)
     a.bind(out)
     a.pop(RDI)
     a.pop(RSI)
@@ -421,6 +469,16 @@ pub fn copy_units(mut a: Asm) {
     a.bind(done)
 }
 
+/// The string at `at` has units of its own, and a link that begins with it is read or gets longer: if it is a short one that got links since something was added to it
+/// before, what is added to it is copied from now on.
+priv fn copied_again(mut a: Asm, l: JitLayout, at: u8, no: u32) {
+    a.cmp32_mi(mem(at, l.s_next.to_i32()), WAS_BEGUN.to_i32())
+    a.jcc(CC_NE, no)
+    a.cmp32_mi(mem(at, l.s_len.to_i32()), LINK_FROM.to_i32())
+    a.jcc(CC_AE, no)
+    a.store32_i(mem(at, l.s_next.to_i32()), WAS_READ.to_i32())
+}
+
 /// Sets `to` to the place of the string whose number is at `m`.
 priv fn string_at(mut a: Asm, l: JitLayout, to: u8, m: Mem) {
     a.load32(to, m)
@@ -518,8 +576,12 @@ pub fn Vm.jit_shared_flat(mut vm: Vm, mut a: Asm) needs { Io } {
     a.mov(RSI, RBX)
     a.bind(down)
     a.load32(RAX, mem(RSI, l.s_buf.to_i32()))
+    let shares = a.label()
     a.cmp32_i(RAX, -1)
-    a.jcc(CC_E, fresh)
+    a.jcc(CC_NE, shares)
+    copied_again(mut a, l, RSI, fresh)
+    a.jmp(fresh)
+    a.bind(shares)
     a.cmp32_mi(mem(RSI, l.s_next.to_i32()), 0)
     a.jcc(CC_E, leaf)
     a.jcc(CC_L, fresh)
@@ -555,7 +617,7 @@ pub fn Vm.jit_shared_flat(mut vm: Vm, mut a: Asm) needs { Io } {
     let sized = a.label()
     let some = a.label()
     let blocks = Native.words_at(mut vm.jit.blocks, 0, 0)
-    let bytes = LINK_FROM * 2
+    let bytes = SHARE_FROM * 2
     while bytes <= ROUNDED_MOST {
         let next = a.label()
         a.cmp_i(R11, bytes.to_i32())
@@ -799,9 +861,12 @@ priv fn Vm.jit_shared_trim(vm: Vm, mut a: Asm, slice: u64) {
 
 /// String eax with its letters in lower or upper case: its number in rax, which is the same one if nothing changes, or -1; also for text that is not ASCII.
 /// Changes only rax, rcx and rdx.
-priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
+///
+/// The names of headers are written with capitals and looked up without, over and over: the table at `table` has what came of a short text, until the next collection.
+/// So there is one string for it, which remembers its name (NAMED_FROM) as well.
+priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, table: u64, upper: bool) {
     let l = vm.jit.layout
-    let saved = [RBX, RSI, RDI, R8, R9]
+    let saved = [RBX, RSI, RDI, R8, R9, R10]
     for r in saved { a.push(r) }
     let out = a.label()
     let fail = a.label()
@@ -813,6 +878,24 @@ priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
     a.load32(R9, mem(RBX, l.s_len.to_i32()))
     a.cmp_i(R9, TEXT_MOST.to_i32())
     a.jcc(CC_A, fail)
+    // r10: what it is noted under, or 0
+    let (long, new) = (a.label(), a.label())
+    a.imm(R10, 0)
+    a.cmp_i(R9, REMEMBERED_MOST.to_i32())
+    a.jcc(CC_A, long)
+    a.mov(R10, R8)
+    a.shl_i(R10, 32)
+    // (no string has such a number: these are the two directions)
+    let way: i64 = if upper { 0xFFFFFFFD } else { 0xFFFFFFFE }
+    a.imm(RCX, way)
+    a.add(R10, RCX)
+    join_place(mut a, table, R10)
+    a.cmp_m(R10, mem(RCX, 0))
+    a.jcc(CC_NE, new)
+    a.load32(RAX, mem(RCX, 8))
+    a.jmp(out)
+    a.bind(new)
+    a.bind(long)
     text_units(mut a, l, vm.jit.flat, RSI, RBX)
     // rdi: whether there is a letter to change
     a.imm(RDI, 0)
@@ -852,6 +935,11 @@ priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
     a.jmp(next)
     a.bind(same)
     a.mov(RAX, R8)
+    a.test(R10, R10)
+    a.jcc(CC_E, out)
+    join_place(mut a, table, R10)
+    a.store64(mem(RCX, 0), R10)
+    a.store64(mem(RCX, 8), RAX)
     a.jmp(out)
     a.bind(fail)
     a.imm(RAX, -1)
@@ -883,6 +971,12 @@ priv fn begin_buffer(mut a: Asm, l: JitLayout, make: u64, begin: u32, twice: u32
     a.bind(twice)
     a.mov(R9, RDX)
     a.add(RDX, RDX)
+    a.cmp_i(RDX, TEXT_MOST.to_i32())
+    a.jcc(CC_BE, sized)
+    // (the most that there is here, if some more go in)
+    a.cmp_i(R9, (TEXT_MOST - LINK_SHORT).to_i32())
+    a.jcc(CC_A, fail)
+    a.imm(RDX, TEXT_MOST.to_i64())
     a.jmp(sized)
     a.bind(begin)
     a.mov(R9, RDX)
@@ -915,7 +1009,7 @@ priv fn begin_buffer(mut a: Asm, l: JitLayout, make: u64, begin: u32, twice: u32
     let kept = a.label()
     a.cmp32_mi(mem(RBX, l.s_buf.to_i32()), -1)
     a.jcc(CC_NE, kept)
-    a.store32_i(mem(RBX, l.s_next.to_i32()), WAS_JOINED.to_i32())
+    a.store32_i(mem(RBX, l.s_next.to_i32()), WAS_BEGUN.to_i32())
     a.bind(kept)
     // the block of the new string becomes that of the buffer
     a.mov(RBX, R8)
@@ -957,12 +1051,187 @@ priv fn last_join() -> Mem { mem(R15, (WORDS_LAST_JOIN * 8).to_i32()) }
 
 /// Units that a join has room for beyond its own, if another one is known to follow.
 const ROOM_TO_GO_ON: i32 = 16
+/// The same for a sum that goes to a variable (SUM_STAYS). It is no other number here.
+const ROOM_TO_STAY: i32 = 32
+/// Such a sum gets a buffer twice its length if what it begins with is shorter than this.
+const TWICE_MOST: i32 = 256
+
+/// The place in WORDS_SUMS of the string whose number is in `s`, which is not rcx. Changes rcx.
+priv fn sum_place(mut a: Asm, s: u8) -> Mem {
+    a.mov32(RCX, s)
+    a.and32_i(RCX, SUMS.to_i32() - 1)
+    mem_x(R15, RCX, 2, (WORDS_SUMS * 8).to_i32())
+}
+
+/// No string is one that only a variable has. Changes nothing else, flags included.
+pub fn forget_sums(mut a: Asm) { forget_own_sums(mut a); a.store64_i(shared_sum(), 0) }
+
+priv fn forget_own_sums(mut a: Asm) { for k in 0..SUMS / 2 { a.store64_i(mem(R15, ((WORDS_SUMS + k) * 8).to_i32()), 0) } }
+
+pub fn Vm.forget_sums(mut vm: Vm) { for k in 0..SUMS / 2 { vm.jit.words[WORDS_SUMS + k] = 0 }; vm.jit.words[WORDS_SHARED_SUM] = 0 }
+
+/// The interpreter begins or goes on, which may read any variable.
+@inline
+pub fn Vm.forget_shared_sum(mut vm: Vm) { vm.jit.words[WORDS_SHARED_SUM] = 0 }
+
+priv fn shared_sum() -> Mem { mem(R15, (WORDS_SHARED_SUM * 8).to_i32()) }
+
+/// The same as `shares_text` for a variable that functions share: any of them may be the one with that text, and any value of unknown type may be it.
+pub fn Vm.jit_shares_out(vm: Vm, mut c: Jc) {
+    if vm.jit_reads_sum(c) || vm.jit_only_looks(c) { return }
+    c.a.store64_i(shared_sum(), 0)
+}
+
+/// A variable was just read, and its value is on top: if a text grows in it, somebody else may have that from now on.
+pub fn Jc.shares_text(mut c: Jc) {
+    if c.f.shares.len() == 0 || !c.f.shares[c.pc.to_u64()] { return }
+    let i = c.top()
+    if c.slots[i].at == AT_CONST || !(c.slots[i].ty == TY_STR || c.slots[i].ty == TY_ANY || c.slots[i].ty == TY_SOME) { return }
+    forget_own_sums(mut c.a)
+}
+
+/// Goes to `no` unless string eax is one that may be written behind, for a sum with the flags `part`: it was made by the sum before and nobody else has it. Changes rcx.
+priv fn may_grow(mut a: Asm, part: u8, no: u32) {
+    if part < SUM_STAYS { a.cmp32_m(RAX, last_join()) } else if part == SUM_SHARED { a.cmp32_m(RAX, shared_sum()) } else { let at = sum_place(mut a, RAX); a.cmp32_m(RAX, at) }
+    a.jcc(CC_NE, no)
+    // (whoever gets it now may do with it what they like)
+    if part == SUM_LEAVES || part == SUM_LEAVES_ON { let at = sum_place(mut a, RAX); a.store32_i(at, 0) }
+    if part == SUM_LEAVES_ON { a.store32(last_join(), RAX) }
+}
+
+/// `Vm.jit_shared_slice` of string edx, from rcx to the integer that was pushed before the call, and string eax with that behind it: rax, or -1. Changes only rax, rcx, rdx and
+/// xmm0. A short piece is copied from where it is, and there is no string for it: to the end of the first one, if that may grow and has room, or else to a new string, if both are
+/// short. All others are made one after the other, `usual` being the way of `Vm.jit_shared_concat` for `part`.
+priv fn Vm.jit_shared_sum_piece(vm: Vm, mut a: Asm, make: u64, slice: u64, usual: u64, part: u8, sub: bool) {
+    let l = vm.jit.layout
+    let (no, other, nothing, buffer, write, both) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let saved = [RCX, RBX, RSI, RDI, R8, R9]
+    a.push(RCX)
+    for r in 1..saved.len() { a.push(saved[r]) }
+    a.load64(RDI, mem(RSP, saved.len().to_i32() * 8 + 8))
+    a.times(RBX, RDX, l.str_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_strs))
+    a.load32(RSI, mem(RBX, l.s_len.to_i32()))
+    // both ends within the text; rdi: how many units
+    a.imm(R9, 0)
+    for r in [RCX, RDI] {
+        let plus = a.label()
+        a.test(r, r)
+        a.jcc(CC_NS, plus)
+        if sub { a.mov(r, R9) } else { a.add(r, RSI); a.cmov(CC_S, r, R9) }
+        a.bind(plus)
+        a.cmp(r, RSI)
+        a.cmov(CC_G, r, RSI)
+    }
+    a.sub(RDI, RCX)
+    // (the lesser one comes first in `substring`: that is seldom so)
+    a.jcc(CC_L, if sub { other } else { nothing })
+    a.jcc(CC_E, nothing)
+    a.cmp_i(RDI, LINK_SHORT.to_i32())
+    a.jcc(CC_AE, other)
+    text_units(mut a, l, vm.jit.flat, RSI, RBX)
+    a.lea(RSI, mem_x(RSI, RCX, 1, 0))
+    a.times(RBX, RAX, l.str_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_strs))
+    a.load32(R9, mem(RBX, l.s_len.to_i32()))
+    a.lea(R8, mem_x(R9, RDI, 0, 0))
+    if part != 0 && part != SUM_GOES_ON {
+        may_grow(mut a, part, both)
+        a.load32(RCX, mem(RBX, l.s_buf.to_i32()))
+        a.cmp32_i(RCX, -1)
+        a.jcc(CC_NE, buffer)
+        a.cmp_m(R8, mem(RBX, l.s_own.to_i32() + 16))
+        a.jcc(CC_A, both)
+        a.store64(mem(RBX, l.s_own.to_i32() + 8), R8)
+        a.load64(RCX, mem(RBX, l.s_own.to_i32()))
+        a.bind(write)
+        a.store32(mem(RBX, l.s_len.to_i32()), R8)
+        a.lea(R8, mem_x(RCX, R9, 1, 0))
+        a.mov(RCX, RDI)
+        a.mov(RDI, R8)
+        a.mov32(R9, RAX)
+        copy_units(mut a)
+        // (the last one of a chain is like any other text)
+        if part == SUM_OURS { a.store32_i(last_join(), -1) }
+        a.mov(RAX, R9)
+        if part == SUM_STAYS { a.bind(nothing) }
+        for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+        a.ret()
+        // one in a buffer that ends there
+        a.bind(buffer)
+        a.cmp32_mi(mem(RBX, l.s_next.to_i32()), 0)
+        a.jcc(CC_NE, other)
+        a.imul_i(RCX, RCX, l.strbuf_size.to_i32())
+        a.add_m(RCX, mem(R15, l.v_str_bufs))
+        a.cmp_m(R9, mem(RCX, l.sb_units.to_i32() + 8))
+        a.jcc(CC_NE, other)
+        a.cmp_m(R8, mem(RCX, l.sb_units.to_i32() + 16))
+        a.jcc(CC_A, other)
+        a.store64(mem(RCX, l.sb_units.to_i32() + 8), R8)
+        a.load64(RCX, mem(RCX, l.sb_units.to_i32()))
+        a.jmp(write)
+    }
+    // rax and rbx: the first text, of r9 units, rsi and rdi: the piece, r8: how many units both have. (With nothing before it the piece is a string as any other.)
+    a.bind(both)
+    a.lea(RCX, mem(R9, -1))
+    a.cmp_i(RCX, GROW_FROM.to_i32() - 1)
+    a.jcc(CC_AE, other)
+    // (texts of one unit are there already, and so may be this one)
+    a.cmp_i(RDI, 1)
+    a.jcc(CC_E, other)
+    a.push(RDX)
+    a.push(RSI)
+    a.push(RDI)
+    a.mov(R9, RBX)
+    let room = if part == SUM_STAYS { ROOM_TO_STAY } else if part & SUM_GOES_ON != 0 { ROOM_TO_GO_ON } else { 0 }
+    a.lea(RDX, mem(R8, room))
+    a.call_to(make)
+    a.mov32(RBX, RAX)
+    text_units(mut a, l, 0, RSI, R9)
+    a.load32(RCX, mem(R9, l.s_len.to_i32()))
+    let none = a.label()
+    a.cmp32_i(RBX, -1)
+    a.jcc(CC_E, none)
+    copy_units(mut a)
+    a.load64(RCX, mem(RSP, 0))
+    a.load64(RSI, mem(RSP, 8))
+    copy_units(mut a)
+    a.times(RCX, RBX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.store32(mem(RCX, l.s_len.to_i32()), R8)
+    a.store64(mem(RCX, l.s_own.to_i32() + 8), R8)
+    a.store32_i(mem(RCX, l.s_next.to_i32()), WAS_JOINED.to_i32())
+    if part == SUM_STAYS { let at = sum_place(mut a, RBX); a.store32(at, RBX) }
+    else if part & SUM_GOES_ON != 0 { a.store32(last_join(), RBX) }
+    a.bind(none)
+    a.mov32(RAX, RBX)
+    a.add_i(RSP, 24)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    if part != SUM_STAYS { a.bind(nothing) }
+    a.bind(other)
+    for i in 1..saved.len() { a.pop(saved[saved.len() - i]) }
+    a.bind(no)
+    a.pop(RCX)
+    a.push(RAX)
+    a.mov32(RAX, RDX)
+    a.load64(RDX, mem(RSP, 16))
+    a.call_to(slice)
+    a.mov32(RDX, RAX)
+    a.pop(RAX)
+    let fail = a.label()
+    a.cmp32_i(RDX, -1)
+    a.jcc(CC_E, fail)
+    a.jmp_to(usual)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.ret()
+}
 
 /// `Vm.jit_shared_concat` where string eax comes right from a join: if it was made by that and has room, what is short is written behind it. Everything else goes to `usual`.
-priv fn jit_join_more(mut a: Asm, l: JitLayout, usual: u64) {
+priv fn jit_join_more(mut a: Asm, l: JitLayout, usual: u64, part: u8, more: bool) {
     let (no, buffer, write, other) = (a.label(), a.label(), a.label(), a.label())
-    a.cmp32_m(RAX, last_join())
-    a.jcc(CC_NE, no)
+    may_grow(mut a, part, no)
     let saved = [RBX, RSI, RDI, R8, R9]
     for r in saved { a.push(r) }
     a.mov32(R8, RDX)
@@ -973,6 +1242,7 @@ priv fn jit_join_more(mut a: Asm, l: JitLayout, usual: u64) {
     a.lea(R9, mem(RCX, -1))
     a.cmp_i(R9, LINK_SHORT.to_i32() - 1)
     a.jcc(CC_AE, other)
+    // (so short a one is no link: SHARE_FROM)
     a.mov32(RBX, RAX)
     a.imul_i(RBX, RBX, l.str_size.to_i32())
     a.add_m(RBX, mem(R15, l.v_strs))
@@ -991,6 +1261,7 @@ priv fn jit_join_more(mut a: Asm, l: JitLayout, usual: u64) {
     text_units(mut a, l, 0, RSI, R8)
     a.mov32(R9, RAX)
     copy_units(mut a)
+    if part == SUM_OURS && !more { a.store32_i(last_join(), -1) }
     a.mov(RAX, R9)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
@@ -1010,39 +1281,151 @@ priv fn jit_join_more(mut a: Asm, l: JitLayout, usual: u64) {
     a.bind(other)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.bind(no)
+    // (with nothing added the sum is the first text itself)
+    if part == SUM_OURS && !more { a.store32_i(last_join(), -1) }
     a.jmp_to(usual)
 }
 
 /// Strings eax and edx after each other, as `Vm.concat` does it: the number of the result in rax, or -1. Changes only rax, rcx, rdx and xmm0. Gives where it is for each
 /// of the flags of `Op.AddPart`.
-priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) -> [u64; 4] {
+priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) -> [u64; 8] {
     let l = vm.jit.layout
-    let ways: [u64; 4] = [0; 4]
+    let ways: [u64; 8] = [0; 8]
     let whole = a.label()
+    // a sum that goes to a variable is not looked for among the known ones, nor noted there: it is to grow
+    let stays = a.here()
+    a.store32_i(last_join(), -1)
+    jit_append_few(mut a, l, true)
+    a.imm(RCX, ROOM_TO_STAY.to_i64())
+    a.jmp(whole)
     for more in [false, true] {
         let way = a.here()
         ways[if more { SUM_GOES_ON.to_u64() } else { 0 }] = way
         // (each sum that goes on does so. The others need not, as only what follows one of these looks at the word.)
         if more { a.store32_i(last_join(), -1) }
         vm.jit_known_join(mut a, table)
+        jit_append_few(mut a, l, more)
         a.imm(RCX, if more { ROOM_TO_GO_ON.to_i64() } else { 0 })
         if !more { a.jmp(whole) } else { vm.jit_new_join(mut a, make, table, whole) }
     }
     for more in [0u64, SUM_GOES_ON.to_u64()] {
         let way = a.here()
-        jit_join_more(mut a, l, ways[more])
+        jit_join_more(mut a, l, ways[more], SUM_OURS, more != 0)
         ways[more | SUM_OURS.to_u64()] = way
     }
+    for part in [SUM_STAYS, SUM_SHARED] {
+        let new = a.here()
+        if part == SUM_SHARED { a.push(RAX) }
+        a.call_to(stays)
+        if part == SUM_SHARED { a.pop(RCX) }
+        let (old, done) = (a.label(), a.label())
+        a.cmp32_m(RAX, last_join())
+        a.jcc(CC_NE, old)
+        a.store32_i(last_join(), -1)
+        if part == SUM_SHARED { a.store32(shared_sum(), RAX) } else { let at = sum_place(mut a, RAX); a.store32(at, RAX) }
+        a.ret()
+        a.bind(old)
+        if part == SUM_SHARED {
+            // behind nothing the sum is the added text itself, which another variable has too, and reading that one forgot nothing (`JitFun.outs`)
+            a.cmp32(RAX, RCX)
+            a.jcc(CC_E, done)
+            a.store64_i(shared_sum(), 0)
+        }
+        a.bind(done)
+        a.ret()
+        ways[part.to_u64()] = a.here()
+        jit_join_more(mut a, l, new, part, true)
+    }
+    ways[SUM_LEAVES.to_u64()] = a.here()
+    jit_join_more(mut a, l, ways[0], SUM_LEAVES, false)
+    ways[SUM_LEAVES_ON.to_u64()] = a.here()
+    jit_join_more(mut a, l, ways[SUM_GOES_ON.to_u64()], SUM_LEAVES_ON, true)
     ways
+}
+
+/// Of `jit_shared_concat`, for loops that make a text of many small ones: gives the string if the first one ends its buffer, which has room for the second, one of fewer
+/// than LINK_SHORT units. If not, this changes only rcx and goes on behind this.
+priv fn jit_append_few(mut a: Asm, l: JitLayout, more: bool) {
+    let (usual, other, one, copied) = (a.label(), a.label(), a.label(), a.label())
+    a.imul_i(RCX, RAX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RCX, l.s_buf.to_i32()), -1)
+    a.jcc(CC_E, usual)
+    a.cmp32_mi(mem(RCX, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, usual)
+    let saved = [RBX, RSI, RDI, R8, R9]
+    for r in saved { a.push(r) }
+    a.mov(RBX, RCX)
+    a.imul_i(RSI, RDX, l.str_size.to_i32())
+    a.add_m(RSI, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RSI, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, other)
+    a.load32(R8, mem(RBX, l.s_len.to_i32()))
+    a.load32(R9, mem(RSI, l.s_len.to_i32()))
+    a.lea(RCX, mem(R9, -1))
+    a.cmp_i(RCX, LINK_SHORT.to_i32() - 1)
+    a.jcc(CC_AE, other)
+    a.load32(RDI, mem(RBX, l.s_buf.to_i32()))
+    a.imul_i(RDI, RDI, l.strbuf_size.to_i32())
+    a.add_m(RDI, mem(R15, l.v_str_bufs))
+    a.cmp_m(R8, mem(RDI, l.sb_units.to_i32() + 8))
+    a.jcc(CC_NE, other)
+    a.add(R9, R8)
+    a.cmp_m(R9, mem(RDI, l.sb_units.to_i32() + 16))
+    a.jcc(CC_A, other)
+    a.cmp_i(R9, MAX_STRING.to_i32())
+    a.jcc(CC_A, other)
+    a.load64(RCX, mem(R15, l.v_allocs))
+    a.cmp_m(RCX, mem(R15, l.v_threshold))
+    a.jcc(CC_AE, other)
+    a.cmp64_mi(mem(R15, l.v_free_strs + 8), 0)
+    a.jcc(CC_E, other)
+    a.store64(mem(RDI, l.sb_units.to_i32() + 8), R9)
+    a.load64(RDI, mem(RDI, l.sb_units.to_i32()))
+    a.lea(RDI, mem_x(RDI, R8, 1, 0))
+    a.load64(RSI, mem(RSI, l.s_own.to_i32()))
+    a.mov(RCX, R9)
+    a.sub(RCX, R8)
+    a.cmp_i(RCX, 1)
+    a.jcc(CC_E, one)
+    copy_units(mut a)
+    a.jmp(copied)
+    a.bind(one)
+    a.load16(RAX, mem(RSI, 0))
+    a.store16(mem(RDI, 0), RAX)
+    a.bind(copied)
+    a.load32(R8, mem(RBX, l.s_buf.to_i32()))
+    a.imm(RSI, 0)
+    write_string(mut a, l, R8, RSI, R9)
+    if more { a.store32(last_join(), RAX) }
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    a.bind(other)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.bind(usual)
 }
 
 /// Of `jit_shared_concat`: gives the string if the table has it, and goes on behind this if not. Changes nothing else but rcx.
 priv fn Vm.jit_known_join(vm: Vm, mut a: Asm, table: u64) {
     let l = vm.jit.layout
-    // whoever has just been here with these two; what begins with a longer text was not noted
-    let new = a.label()
+    // nothing before or behind the other one: sums begin so, and what is put into a text may be empty
+    let (new, only, both) = (a.label(), a.label(), a.label())
     a.mov32(RAX, RAX)
     a.mov32(RDX, RDX)
+    a.imul_i(RCX, RAX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RCX, l.s_len.to_i32()), 0)
+    a.jcc(CC_E, only)
+    a.imul_i(RCX, RDX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RCX, l.s_len.to_i32()), 0)
+    a.jcc(CC_NE, both)
+    a.ret()
+    a.bind(only)
+    a.mov(RAX, RDX)
+    a.ret()
+    a.bind(both)
+    // whoever has just been here with these two; what begins with a longer text was not noted
     a.imul_i(RCX, RAX, l.str_size.to_i32())
     a.add_m(RCX, mem(R15, l.v_strs))
     a.cmp32_mi(mem(RCX, l.s_len.to_i32()), REMEMBERED_MOST.to_i32())
@@ -1088,34 +1471,67 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
     a.jcc(CC_AE, long)
     a.cmp_i(R10, GROW_FROM.to_i32())
     a.jcc(CC_B, copy)
-    // one that was joined before, or is in a buffer (and neither a link nor a part, being so short)
+    // one that was joined before, or is in a buffer, or a link to one that is, or a sum that goes to a variable
     a.load32(RCX, mem(RBP, l.s_len.to_i32()))
+    // (a short second one is appended below by what does not ask whether it is a link: `Vm.concat` puts such a one together first. None below SHARE_FROM units is one)
+    let (asked, asked_long, second_known, second_known_long) = (a.label(), a.label(), a.label(), a.label())
+    a.cmp_i(RCX, SHARE_FROM.to_i32())
+    a.jcc(CC_AE, asked)
+    a.bind(second_known)
     a.load32(R11, mem(RBX, l.s_buf.to_i32()))
-    let own = a.label()
+    let (own, shared, usual) = (a.label(), a.label(), a.label())
     a.cmp32_i(R11, -1)
     a.jcc(CC_E, own)
+    a.cmp32_mi(mem(RBX, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, shared)
     a.imul_i(R11, R11, l.strbuf_size.to_i32())
     a.add_m(R11, mem(R15, l.v_str_bufs))
     a.cmp_m(R10, mem(R11, l.sb_units.to_i32() + 8))
-    a.jcc(CC_NE, copy)
+    a.jcc(CC_NE, shared)
     a.cmp_m(RDX, mem(R11, l.sb_units.to_i32() + 16))
     a.jcc(CC_A, twice)
     need_text(mut a, l, fail)
     a.jmp(append)
+    // something else came behind it in the buffer already: many texts begin with this one, which stays where it is. (A sum that goes on writes behind its copy.)
+    a.bind(shared)
+    a.cmp_i(R10, SHARE_FROM.to_i32())
+    a.jcc(CC_B, copy)
+    a.cmp64_mi(mem(RSP, 0), 0)
+    a.jcc(CC_E, usual)
+    a.jmp(copy)
     a.bind(own)
+    let (stays, grown) = (a.label(), a.label())
+    a.cmp64_mi(mem(RSP, 0), ROOM_TO_STAY)
+    a.jcc(CC_E, stays)
     a.cmp32_mi(mem(RBX, l.s_next.to_i32()), WAS_GROWN.to_i32())
-    a.jcc(CC_NE, copy)
+    a.jcc(CC_B, copy)
+    a.jcc(CC_E, grown)
+    a.cmp32_mi(mem(RBX, l.s_next.to_i32()), WAS_BEGUN.to_i32())
+    a.jcc(CC_E, shared)
+    a.jmp(copy)
+    a.bind(grown)
     a.cmp_i(RCX, LINK_SHORT.to_i32())
     a.jcc(CC_B, begin)
+    a.jmp(copy)
+    a.bind(stays)
+    a.cmp_i(RCX, LINK_SHORT.to_i32())
+    a.jcc(CC_AE, copy)
+    // (a longer one often gets only one thing at its end)
+    a.cmp_i(R10, TWICE_MOST)
+    a.jcc(CC_B, twice)
+    a.jmp(begin)
     a.bind(copy)
     // r11: the two numbers, as in the table
     a.mov(R11, R8)
     a.shl_i(R11, 32)
     a.add(R11, R9)
     // (what goes to the table is no longer only theirs who asked for it)
-    let exact = a.label()
+    let (exact, room) = (a.label(), a.label())
+    a.cmp64_mi(mem(RSP, 0), ROOM_TO_STAY)
+    a.jcc(CC_E, room)
     a.cmp_i(RDX, REMEMBERED_MOST.to_i32())
     a.jcc(CC_BE, exact)
+    a.bind(room)
     a.add_m(RDX, mem(RSP, 0))
     a.bind(exact)
     a.call_to(make)
@@ -1145,23 +1561,46 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
     a.add_i(RDX, 1)
     a.bind(counted)
     a.store32(mem(R8, l.s_next.to_i32()), RDX)
+    // (rcx is what the first one was)
+    let unmarked = a.label()
+    a.cmp_i(R10, SHARE_FROM.to_i32())
+    a.jcc(CC_B, unmarked)
+    a.cmp32_i(RCX, WAS_GROWN.to_i32())
+    a.jcc(CC_AE, unmarked)
+    a.cmp64_mi(mem(RSP, 0), 0)
+    a.jcc(CC_NE, unmarked)
+    a.cmp32_mi(mem(RBX, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, unmarked)
+    a.store32_i(mem(RBX, l.s_next.to_i32()), WAS_BEGUN.to_i32())
+    a.bind(unmarked)
     a.load32(RDX, mem(RBP, l.s_len.to_i32()))
     a.add(RDX, R10)
     a.store32(mem(R8, l.s_len.to_i32()), RDX)
     a.store64(mem(R8, l.s_own.to_i32() + 8), RDX)
     a.cmp32_i(RDX, REMEMBERED_MOST.to_i32())
     a.jcc(CC_A, made)
+    a.cmp64_mi(mem(RSP, 0), ROOM_TO_STAY)
+    a.jcc(CC_E, made)
     join_place(mut a, table, R11)
     a.store64(mem(RCX, 0), R11)
     a.store64(mem(RCX, 8), RAX)
     a.jmp(out)
     begin_buffer(mut a, l, make, begin, twice, fail, made, out)
+    for (from, back) in [(asked, second_known), (asked_long, second_known_long)] {
+        a.bind(from)
+        a.cmp32_mi(mem(RBP, l.s_buf.to_i32()), -1)
+        a.jcc(CC_E, back)
+        a.cmp32_mi(mem(RBP, l.s_next.to_i32()), 0)
+        a.jcc(CC_E, back)
+        a.cmp_i(RCX, LINK_FROM.to_i32())
+        a.jcc(CC_B, fail)
+        a.jmp(back)
+    }
     // rbx and rbp are the places of the two, r8 and r9 their numbers, r10 the length of the first and rdx that of both
     a.bind(long)
     a.cmp_i(RDX, MAX_STRING.to_i32())
     a.jcc(CC_A, fail)
     // (two long ones of about one length are for `Vm.concat`)
-    let usual = a.label()
     a.cmp_i(RDX, LARGE_TEXT.to_i32())
     a.jcc(CC_B, usual)
     a.load32(RCX, mem(RBP, l.s_len.to_i32()))
@@ -1172,6 +1611,9 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
     need_text(mut a, l, fail)
     let (link, linked, other) = (a.label(), a.label(), a.label())
     a.load32(RCX, mem(RBP, l.s_len.to_i32()))
+    a.cmp_i(RCX, SHARE_FROM.to_i32())
+    a.jcc(CC_AE, asked_long)
+    a.bind(second_known_long)
     a.load32(RAX, mem(RBX, l.s_buf.to_i32()))
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, other)
@@ -1184,8 +1626,16 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
     a.add_m(R11, mem(R15, l.v_str_bufs))
     a.cmp_m(R10, mem(R11, l.sb_units.to_i32() + 8))
     a.jcc(CC_NE, link)
+    let fits = a.label()
     a.cmp_m(RDX, mem(R11, l.sb_units.to_i32() + 16))
-    a.jcc(CC_A, fail)
+    a.jcc(CC_BE, fits)
+    // (a longer buffer for a short second one that is neither a link nor a part)
+    a.cmp32_mi(mem(RBP, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, fail)
+    a.cmp_i(RCX, LINK_SHORT.to_i32())
+    a.jcc(CC_B, twice)
+    a.jmp(fail)
+    a.bind(fits)
     a.cmp_i(RCX, APPEND_MOST.to_i32())
     a.jcc(CC_A, link)
     a.cmp32_mi(mem(RBP, l.s_buf.to_i32()), -1)
@@ -1213,6 +1663,8 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
     a.jcc(CC_AE, far)
     a.cmp32_mi(mem(RBX, l.s_next.to_i32()), WAS_JOINED.to_i32())
     a.jcc(CC_E, far)
+    a.cmp32_mi(mem(RBX, l.s_next.to_i32()), WAS_BEGUN.to_i32())
+    a.jcc(CC_E, far)
     a.cmp_i(R10, BUFFER_AT_ONCE.to_i32())
     a.jcc(CC_BE, begin)
     a.bind(far)
@@ -1229,6 +1681,15 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
     a.bind(linked)
     a.cmp_i(RCX, LINK_SHORT.to_i32())
     a.jcc(CC_AE, link)
+    let goes_on = a.label()
+    a.cmp_i(R10, LINK_FROM.to_i32())
+    a.jcc(CC_AE, goes_on)
+    a.imul_i(RAX, RAX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RAX, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, goes_on)
+    copied_again(mut a, l, RAX, goes_on)
+    a.bind(goes_on)
     a.mov(RSI, RBX)
     a.imm(RDI, SHORTS_IN_ROW.to_i64())
     string_at(mut a, l, RAX, mem(RSI, l.s_next.to_i32()))
@@ -1292,8 +1753,7 @@ priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
 }
 
 /// The digits of the integer in rax, which has at most 53 bits, by ten or, with `any`, by the base in rdx, 2 to 36: the number of a string in rax,
-/// or -1. Changes only rax, rcx and rdx. Those by ten are remembered in the table at
-/// `table`.
+/// or -1. Changes only rax, rcx, rdx, xmm0 and xmm1. Those by ten are remembered in the table at `table`.
 priv fn Vm.jit_shared_digits(vm: Vm, mut a: Asm, make: u64, table: u64, any: bool) {
     let _ = vm
     // 53 digits and a sign at most, or 16 and a sign
@@ -1322,6 +1782,38 @@ priv fn Vm.jit_shared_digits(vm: Vm, mut a: Asm, make: u64, table: u64, any: boo
     }
     let saved = [RBX, RSI, RDI, R8, R9]
     for r in saved { a.push(r) }
+    if !any {
+        let (long, done) = (a.label(), a.label())
+        // up to eight digits at once
+        a.cmp_i(RAX, 100000000)
+        a.jcc(CC_AE, long)
+        a.mov(R8, RAX)
+        a.mov(RBX, RAX)
+        eight_digits(mut a, RBX, RCX, RDX)
+        a.lowest_bit64(RCX, RBX)
+        a.and_i(RCX, -8)
+        a.shr_c(RBX)
+        a.shr_i(RCX, 3)
+        a.imm(RDX, 8)
+        a.sub(RDX, RCX)
+        a.imm(RCX, 0x3030303030303030)
+        a.or64(RBX, RCX)
+        a.call_to(make)
+        a.cmp32_i(RAX, -1)
+        a.jcc(CC_E, done)
+        // (every block has room for 32 units)
+        a.from_bits(0, RBX)
+        a.fzero(1)
+        a.vec(UNPACK_BYTES, 0, 1)
+        a.store128(mem(RDI, 0), 0)
+        join_place(mut a, table, R8)
+        a.store64(mem(RCX, 0), R8)
+        a.store64(mem(RCX, 8), RAX)
+        a.bind(done)
+        for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+        a.ret()
+        a.bind(long)
+    }
     // from the last one, as units on the machine's stack
     a.sub_i(RSP, room)
     a.lea(RSI, mem(RSP, room))
@@ -1378,6 +1870,489 @@ priv fn Vm.jit_shared_digits(vm: Vm, mut a: Asm, make: u64, table: u64, any: boo
     a.ret()
 }
 
+/// Eight decimal digits: the number below 10^8 in register `x` becomes a byte for each, the first one lowest. Changes `s` and `u`.
+priv fn eight_digits(mut a: Asm, x: u8, s: u8, u: u8) {
+    // two halves of four digits, then of two, then of one, all at once: x / 10^n by a multiplication and a shift that is exact for so few digits
+    a.imul_i(s, x, 109951163)
+    a.shr_i(s, 40)
+    a.imul_i(u, s, 10000)
+    a.sub(x, u)
+    a.shl_i(x, 32)
+    a.or64(x, s)
+    for (by, right, mask, tens, left) in [(10486i32, 20u8, 0x0000007F0000007Fi64, 100i32, 16u8), (103, 10, 0x000F000F000F000F, 10, 8)] {
+        a.imul_i(s, x, by)
+        a.shr_i(s, right)
+        a.imm(u, mask)
+        a.and64(s, u)
+        a.imul_i(u, s, tens)
+        a.sub(x, u)
+        a.shl_i(x, left)
+        a.or64(x, s)
+    }
+}
+
+/// The text of rbx * 10^rsi, with 1 to 22 digits behind the point: a new string in rax. rbx has 17 digits at most, and with `trim` those at the end that are 0 are left out.
+/// The sign of r8 is that of the text. There is room for 24 units at `units` on the machine's stack, and for one before them. Goes to `out` with -1 if there is no string.
+/// Changes all but r8.
+priv fn digits_with_point(mut a: Asm, make: u64, units: i32, trim: bool, out: u32) {
+    // rbx * 10^rsi: rdx gets the first digit of 17, r10 the next eight, and rbx the last
+    a.mov(RAX, RBX)
+    a.imm(RCX, 0xABCC77118461CEFDu64.cast_signed())
+    a.multiply64u(RCX)
+    a.shr_i(RDX, 26)
+    a.mov(R10, RDX)
+    a.imul_i(RDX, RDX, 100000000)
+    a.sub(RBX, RDX)
+    a.mov(RAX, R10)
+    a.multiply64u(RCX)
+    a.shr_i(RDX, 26)
+    a.imul_i(RAX, RDX, 100000000)
+    a.sub(R10, RAX)
+    a.shl_i(RDX, 56)
+    eight_digits(mut a, R10, RAX, RCX)
+    eight_digits(mut a, RBX, RAX, RCX)
+    a.fzero(1)
+    a.imm(R11, 0x3030303030303030)
+    for (r, at) in [(RDX, 0i32), (R10, 16), (RBX, 32)] {
+        a.mov(RAX, r)
+        a.or64(RAX, R11)
+        a.from_bits(0, RAX)
+        a.vec(UNPACK_BYTES, 0, 1)
+        a.store128(mem(RSP, units + at), 0)
+    }
+    if !trim { a.imm(RDX, 23) } else {
+        // rdx: the place of the last digit that is not 0
+        let last = a.label()
+        a.imm(R11, 16)
+        a.highest_bit64(RCX, RBX)
+        a.jcc(CC_NE, last)
+        a.imm(R11, 8)
+        a.highest_bit64(RCX, R10)
+        a.jcc(CC_NE, last)
+        a.imm(R11, 0)
+        a.imm(RCX, 56)
+        a.bind(last)
+        a.shr_i(RCX, 3)
+        a.lea(RDX, mem_x(R11, RCX, 0, 0))
+    }
+    // r10: the first place behind the point; rbx: the first digit, of which one is before the point at least
+    a.lea(R10, mem(RSI, 24))
+    a.lea(RCX, mem(R10, -1))
+    a.imm(RBX, 7)
+    a.cmp(RCX, RBX)
+    a.cmov(CC_L, RBX, RCX)
+    let (zeros, first, down, point, signed) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.bind(zeros)
+    a.cmp(RBX, RCX)
+    a.jcc(CC_GE, first)
+    a.cmp16_mi(mem_x(RSP, RBX, 1, units), 48)
+    a.jcc(CC_NE, first)
+    a.add_i(RBX, 1)
+    a.jmp(zeros)
+    a.bind(first)
+    // those before the point go one place down
+    a.lea(RSI, mem_x(RSP, RBX, 1, units - 2))
+    a.sub(RDX, RBX)
+    a.add_i(RDX, 2)
+    a.bind(down)
+    a.cmp(RBX, R10)
+    a.jcc(CC_GE, point)
+    a.load16(RAX, mem_x(RSP, RBX, 1, units))
+    a.store16(mem_x(RSP, RBX, 1, units - 2), RAX)
+    a.add_i(RBX, 1)
+    a.jmp(down)
+    a.bind(point)
+    a.imm(RAX, 46)
+    a.store16(mem_x(RSP, R10, 1, units - 2), RAX)
+    a.test(R8, R8)
+    a.jcc(CC_NS, signed)
+    a.sub_i(RSI, 2)
+    a.imm(RAX, 45)
+    a.store16(mem(RSI, 0), RAX)
+    a.add_i(RDX, 1)
+    a.bind(signed)
+    a.mov(R9, RDX)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(RBX, RAX)
+    a.mov(RCX, R9)
+    copy_units(mut a)
+    a.mov(RAX, RBX)
+}
+
+/// The rcx elements at rdx as one text, with the string eax between them: the number of a string in rax, -1 if the interpreter has to do it this time, and -2 if there
+/// are more than JOINED_MOST, if one is neither a text nor a number, undefined or null, or if it all gets long. Changes rax, rcx, rdx, xmm0 and xmm1.
+priv fn Vm.jit_shared_join(vm: Vm, mut a: Asm, make: u64) {
+    let l = vm.jit.layout
+    let (many, all, next, have, other, nothing) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let (refuse, fail, empty, copy, copied, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.cmp_i(RCX, JOINED_MOST.to_i32())
+    a.jcc(CC_A, many)
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    a.sub_i(RSP, (JOINED_MOST * 4).to_i32())
+    // rbx: the elements, r8: how many, r9: which one, r10: the length of all, r11: what goes between them. The strings that they are come to the stack.
+    a.mov(RBX, RDX)
+    a.mov(R8, RCX)
+    a.mov32(R11, RAX)
+    a.imm(R9, 0)
+    a.imm(R10, 0)
+    a.test(R8, R8)
+    a.jcc(CC_E, empty)
+    a.bind(next)
+    a.load64(RAX, mem_x(RBX, R9, 3, 0))
+    a.mov(RCX, RAX)
+    a.shr_i(RCX, 32)
+    a.cmp32_i(RCX, upper_half(l.text))
+    a.jcc(CC_NE, other)
+    a.mov32(RAX, RAX)
+    a.bind(have)
+    a.store32(mem_x(RSP, R9, 2, 0), RAX)
+    a.imul_i(RCX, RAX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RCX, l.s_len.to_i32()))
+    a.add(R10, RCX)
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_B, next)
+    a.jmp(all)
+    a.bind(other)
+    a.cmp32_i(RCX, upper_half(l.undef))
+    a.jcc(CC_E, nothing)
+    a.cmp32_i(RCX, upper_half(l.null))
+    a.jcc(CC_E, nothing)
+    a.cmp32_i(RCX, CELL_TAGS.cast_signed())
+    a.jcc(CC_AE, refuse)
+    a.call_to(vm.jit.fraction)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.mov32(RAX, RAX)
+    a.jmp(have)
+    a.bind(nothing)
+    a.imm(RAX, A_EMPTY.to_i64())
+    a.jmp(have)
+    a.bind(all)
+    // (one alone is itself)
+    a.load32(RAX, mem(RSP, 0))
+    a.cmp_i(R8, 1)
+    a.jcc(CC_E, out)
+    a.imul_i(RCX, R11, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.load32(RAX, mem(RCX, l.s_len.to_i32()))
+    a.lea(RCX, mem(R8, -1))
+    a.imul(RAX, RCX)
+    a.add(R10, RAX)
+    a.jcc(CC_E, empty)
+    a.cmp_i(R10, TEXT_MOST.to_i32())
+    a.jcc(CC_A, refuse)
+    // (a single character is one that is there already)
+    a.cmp_i(R10, 1)
+    a.jcc(CC_E, fail)
+    a.mov(RDX, R10)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.mov(R10, RAX)
+    a.imm(R9, 0)
+    a.jmp(copied)
+    a.bind(copy)
+    a.mov32(RDX, R11)
+    copy_string(mut a, l, vm.jit.flat)
+    a.bind(copied)
+    a.load32(RDX, mem_x(RSP, R9, 2, 0))
+    copy_string(mut a, l, vm.jit.flat)
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_B, copy)
+    a.mov(RAX, R10)
+    a.jmp(out)
+    a.bind(empty)
+    a.imm(RAX, A_EMPTY.to_i64())
+    a.jmp(out)
+    a.bind(refuse)
+    a.imm(RAX, -2)
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.bind(out)
+    a.add_i(RSP, (JOINED_MOST * 4).to_i32())
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    a.bind(many)
+    a.imm(RAX, -2)
+    a.ret()
+}
+
+/// Copies the units of string rdx to rdi, which goes on after them. Changes rax, rcx, rdx, rsi and xmm0.
+priv fn copy_string(mut a: Asm, l: JitLayout, flat: u64) {
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    text_units(mut a, l, flat, RSI, RDX)
+    a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    copy_units(mut a)
+}
+
+/// Array.prototype.join of a short list of texts and numbers. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_join(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let (i, x) = (base + 1, base + 2)
+    let o = c.object(i)
+    let made = c.fact(CA_ARRAY, c.identity(i)) is .Some(_)
+    if c.join == 0 || vm.ascii.len() == 0 || c.noted(JR_RANGE) >= 2 || c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.objs[o.to_u64()].kind is .Array { .. })) { return NONE }
+    let comma = argc == 0 || (c.slots[x].at == AT_CONST && c.slots[x].k is .Undef)
+    if !comma && c.guess(x) != TY_STR { return NONE }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) || (!comma && !c.need(x, TY_STR)) { return NONE }
+    let (p, n) = c.elements(i)
+    let at = c.object_at(i)
+    let sep = if comma { NO_REG } else { c.reg(x) }
+    let d = c.take()
+    let slow = c.other_way()
+    let never = c.side(JR_RANGE)
+    // (elements at the end that were never written are not in the list)
+    c.a.cmp32_m(n, mem(at, c.l.array_len.to_i32()))
+    c.a.jcc(CC_NE, never)
+    // (within the `toString` of an element an array can be asked for that is being joined)
+    c.a.cmp64_mi(vm_word(WORDS_JOINING), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.mov(RDX, p)
+    c.a.mov(RCX, n)
+    if comma { c.a.imm(RAX, vm.ascii[44].to_i64()) } else { c.a.mov32(RAX, sep) }
+    c.a.call_to(c.join)
+    c.a.cmp32_i(RAX, -2)
+    c.a.jcc(CC_E, never)
+    c.take_text(d, slow)
+    c.pops(argc + 2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// x.toFixed(cl) for the bits of `x` in rax and 1 to 15 digits: a string in rax, or -1, also for numbers from 2^52 on and very small ones. Changes rax, rcx, rdx, xmm0
+/// and xmm1.
+priv fn jit_shared_fixed(mut a: Asm, make: u64) {
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    let (room, units) = (72i32, 16i32)
+    a.sub_i(RSP, room)
+    let (slow, out, zero, more, digits) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.mov(R8, RAX)
+    a.extend32(RSI, RCX)
+    let tens = a.label()
+    a.lea_label(R9, tens)
+    a.load64(R9, mem_x(R9, RSI, 3, 0))
+    a.neg(RSI)
+    a.imm(RBX, 0)
+    a.lea(RDX, mem_x(RAX, RAX, 0, 0))
+    a.test(RDX, RDX)
+    a.jcc(CC_E, zero)
+    // rax * 2^-rcx is the number
+    a.mov(RCX, RDX)
+    a.shr_i(RCX, 53)
+    a.neg(RCX)
+    a.add_i(RCX, 1075)
+    a.lea(RDX, mem(RCX, -1))
+    a.cmp_i(RDX, 116)
+    a.jcc(CC_AE, slow)
+    a.shl_i(RAX, 12)
+    a.shr_i(RAX, 12)
+    a.imm(RDX, 1 << 52)
+    a.or64(RAX, RDX)
+    // the exact product, and half of the last place
+    a.multiply64u(R9)
+    a.imm(R10, 1)
+    a.cmp_i(RCX, 64)
+    a.jcc(CC_A, more)
+    a.sub_i(RCX, 1)
+    a.shl_c(R10)
+    a.add(RAX, R10)
+    a.setcc(CC_B, R10)
+    a.add(RDX, R10)
+    // (in two steps, as 64 at once would be none)
+    a.shr_c(RAX)
+    a.shr_i(RAX, 1)
+    a.neg(RCX)
+    a.add_i(RCX, 63)
+    a.mov(RBX, RDX)
+    a.shl_c(RBX)
+    a.or64(RBX, RAX)
+    // (what is above 64 bits: too long)
+    a.neg(RCX)
+    a.add_i(RCX, 63)
+    a.shr_c(RDX)
+    a.shr_i(RDX, 1)
+    a.jcc(CC_NE, slow)
+    a.jmp(digits)
+    a.bind(more)
+    a.sub_i(RCX, 65)
+    a.shl_c(R10)
+    a.add(RDX, R10)
+    a.shr_c(RDX)
+    a.shr_i(RDX, 1)
+    a.mov(RBX, RDX)
+    a.bind(digits)
+    a.imm(RAX, 100000000000000000)
+    a.cmp(RBX, RAX)
+    let fits = a.label()
+    a.jcc(CC_B, fits)
+    a.bind(slow)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(zero)
+    // (-0 has no sign)
+    a.imm(R8, 0)
+    a.bind(fits)
+    digits_with_point(mut a, make, units, false, out)
+    a.bind(out)
+    a.add_i(RSP, room)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    a.bind(tens)
+    for i in 0..16u64 { let w = if i == 0 { 1 } else { WHOLE_TENS[i] }; for k in 0..8u64 { a.data((w >> (k * 8) & 0xFF).to_u8()) } }
+}
+
+/// The upper half of rax << cl times r9, with its last bit set if there is anything below that one. Changes rax and rdx.
+priv fn upper_product(mut a: Asm, to: u8) {
+    a.shl_c(RAX)
+    a.multiply64u(R9)
+    a.cmp_i(RAX, 1)
+    a.setcc(CC_A, RAX)
+    a.or64(RDX, RAX)
+    a.mov(to, RDX)
+}
+
+/// The text of the number in rax, the bits of a double, as `jit_shared_digits` gives that of an integer. -1 also for those that are not written as digits with a point
+/// among them: below 10^-6, from 2^53 on, NaN. Changes rax, rcx, rdx, xmm0 and xmm1. The way is that of `shortest` (decimal.blood); the powers of ten that
+/// it needs here are exact and have at most 64 bits.
+priv fn jit_shared_fraction(mut a: Asm, make: u64, table: u64, whole: u64) {
+    let (slow, part, new) = (a.label(), a.label(), a.label())
+    a.from_bits(0, RAX)
+    a.to_int(RCX, 0)
+    a.from_int(1, RCX)
+    a.fcmp(0, 1)
+    a.jcc(CC_P, slow)
+    a.jcc(CC_NE, part)
+    a.imm(RAX, 1 << 53)
+    a.add(RAX, RCX)
+    a.shr_i(RAX, 54)
+    a.jcc(CC_NE, slow)
+    a.mov(RAX, RCX)
+    a.jmp_to(whole)
+    a.bind(slow)
+    a.imm(RAX, -1)
+    a.ret()
+    a.bind(part)
+    a.lea(RDX, mem_x(RAX, RAX, 0, 0))
+    a.imm(RCX, (std.f64.to_bits(0.000001) * 2).cast_signed())
+    a.cmp(RDX, RCX)
+    a.jcc(CC_B, slow)
+    a.imm(RCX, (std.f64.to_bits(9007199254740992.0) * 2).cast_signed())
+    a.cmp(RDX, RCX)
+    a.jcc(CC_AE, slow)
+    join_place(mut a, table, RAX)
+    a.cmp_m(RAX, mem(RCX, 0))
+    a.jcc(CC_NE, new)
+    a.load32(RAX, mem(RCX, 8))
+    a.ret()
+    a.bind(new)
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    // 24 digits as units, with room before them for a sign
+    let (room, units) = (72i32, 16i32)
+    a.sub_i(RSP, room)
+    a.mov(R8, RAX)
+    // rbx * 2^rcx is the number, and r10 whether it is a power of two
+    a.mov(RBX, RAX)
+    a.shl_i(RBX, 12)
+    a.shr_i(RBX, 12)
+    a.imm(RDX, 1 << 52)
+    a.test(RBX, RBX)
+    a.setcc(CC_E, R10)
+    a.or64(RBX, RDX)
+    a.mov(RCX, RAX)
+    a.shr_i(RCX, 52)
+    a.and_i(RCX, 0x7FF)
+    a.sub_i(RCX, 1075)
+    // rsi: the power of ten, which is negative; rcx: how far everything is shifted
+    a.imul_i(RSI, RCX, 1262611)
+    a.imul_i(RDX, R10, 524031)
+    a.sub(RSI, RDX)
+    a.sar_i(RSI, 22)
+    a.mov(R11, RSI)
+    a.neg(R11)
+    a.imul_i(RDX, R11, 1741647)
+    a.sar_i(RDX, 19)
+    a.lea(RCX, mem_x(RCX, RDX, 0, 1))
+    let powers = a.label()
+    a.lea_label(R9, powers)
+    a.load64(R9, mem_x(R9, R11, 3, 0))
+    a.shl_i(RBX, 2)
+    // the products: r11 for the smallest number that means this one, rdi for itself, r9 for the largest
+    a.lea(RAX, mem_x(RBX, R10, 0, -2))
+    upper_product(mut a, R11)
+    a.mov(RAX, RBX)
+    upper_product(mut a, RDI)
+    a.lea(RAX, mem(RBX, 2))
+    upper_product(mut a, R9)
+    // an odd one does not get the numbers just between it and the next
+    a.mov(R10, R8)
+    a.and_i(R10, 1)
+    a.add(R11, R10)
+    a.sub(R9, R10)
+    // one digit less, if just one such number is near enough
+    let (longer, middle, digits) = (a.label(), a.label(), a.label())
+    a.mov(RBX, RDI)
+    a.shr_i(RBX, 2)
+    a.mov(RAX, RBX)
+    a.imm(RCX, 0xCCCCCCCCCCCCCCCDu64.cast_signed())
+    a.multiply64u(RCX)
+    a.shr_i(RDX, 3)
+    a.lea(RCX, mem_x(RDX, RDX, 2, 0))
+    a.shl_i(RCX, 3)
+    a.cmp(R11, RCX)
+    a.setcc(CC_BE, RAX)
+    a.add_i(RCX, 40)
+    a.cmp(RCX, R9)
+    a.setcc(CC_BE, RCX)
+    a.cmp(RAX, RCX)
+    a.jcc(CC_E, longer)
+    a.lea(RBX, mem_x(RDX, RCX, 0, 0))
+    a.add_i(RSI, 1)
+    a.jmp(digits)
+    a.bind(longer)
+    a.mov(RCX, RDI)
+    a.and_i(RCX, -4)
+    a.cmp(R11, RCX)
+    a.setcc(CC_BE, RAX)
+    a.add_i(RCX, 4)
+    a.cmp(RCX, R9)
+    a.setcc(CC_BE, RCX)
+    a.cmp(RAX, RCX)
+    a.jcc(CC_E, middle)
+    a.add(RBX, RCX)
+    a.jmp(digits)
+    a.bind(middle)
+    // the nearer one, or the even one
+    a.and_i(RDI, 3)
+    a.mov(RAX, RBX)
+    a.and_i(RAX, 1)
+    a.add(RAX, RDI)
+    a.cmp_i(RAX, 2)
+    a.setcc(CC_A, RAX)
+    a.add(RBX, RAX)
+    a.bind(digits)
+    let out = a.label()
+    digits_with_point(mut a, make, units, true, out)
+    join_place(mut a, table, R8)
+    a.store64(mem(RCX, 0), R8)
+    a.store64(mem(RCX, 8), RAX)
+    a.bind(out)
+    a.add_i(RSP, room)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    // 10^0 to 10^23
+    a.bind(powers)
+    for i in 0..24u64 { let w = POWERS[(i.to_i64() - POWERS_FROM).to_u64() * 2]; for k in 0..8u64 { a.data((w >> (k * 8) & 0xFF).to_u8()) } }
+}
+
 /// Sets the flags as if the strings eax and edx were two integers in their order. Changes only rax, rcx and rdx.
 priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
@@ -1415,14 +2390,176 @@ priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     a.ret()
 }
 
-/// Integers of so many digits are exact.
-const DIGITS_MOST: i32 = 15
+/// `compare_ascii` for the strings eax and edx: rax is their order, or 2 if there is something else than ASCII to look at. rcx is `collate_ways` of the key. `table` is
+/// the address of `ASCII_ORDER`. Changes rcx and rdx as well, nothing else.
+priv fn Vm.jit_shared_collate(vm: Vm, mut a: Asm, table: u64) {
+    let l = vm.jit.layout
+    let saved = [RSI, RDI, R8, R9, R10, R11, RBX, RCX]
+    for r in saved { a.push(r) }
+    for r in [RAX, RDX] { a.mov32(r, r); a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
+    a.load32(R8, mem(RAX, l.s_len.to_i32()))
+    a.load32(R9, mem(RDX, l.s_len.to_i32()))
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    text_units(mut a, l, vm.jit.flat, RDI, RDX)
+    let (words, single, differ, next, letters, no, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    // where they differ first
+    a.mov(RCX, R8)
+    a.cmp(R9, R8)
+    a.cmov(CC_L, RCX, R9)
+    a.xor32(R10, R10)
+    a.bind(words)
+    a.lea(R11, mem(R10, 4))
+    a.cmp(R11, RCX)
+    a.jcc(CC_A, single)
+    a.load64(RAX, mem_x(RSI, R10, 1, 0))
+    a.cmp_m(RAX, mem_x(RDI, R10, 1, 0))
+    a.jcc(CC_NE, single)
+    a.mov(R10, R11)
+    a.jmp(words)
+    a.bind(single)
+    a.cmp(R10, RCX)
+    a.jcc(CC_AE, differ)
+    a.load16(RAX, mem_x(RSI, R10, 1, 0))
+    a.cmp16_m(RAX, mem_x(RDI, R10, 1, 0))
+    a.jcc(CC_NE, differ)
+    a.add_i(R10, 1)
+    a.jmp(single)
+    a.bind(differ)
+    let far = a.label()
+    a.imm(RAX, 0)
+    a.cmp(R8, R9)
+    a.jcc(CC_NE, far)
+    a.cmp(R10, R8)
+    a.jcc(CC_E, out)
+    a.bind(far)
+    // (what is before it may be read together with a mark)
+    let good = a.label()
+    a.test(R10, R10)
+    a.jcc(CC_E, good)
+    a.cmp16_mi(mem_x(RSI, R10, 1, -2), 0x300)
+    a.jcc(CC_AE, no)
+    a.bind(good)
+    a.imm(RCX, table.cast_signed())
+    a.xor32(RBX, RBX)
+    let round = a.label()
+    a.bind(round)
+    for (to, units, len) in [(RAX, RSI, R8), (RDX, RDI, R9)] {
+        let ended = a.label()
+        a.xor32(to, to)
+        a.cmp(R10, len)
+        a.jcc(CC_AE, ended)
+        a.load16(to, mem_x(units, R10, 1, 0))
+        a.cmp32_i(to, 128)
+        a.jcc(CC_AE, no)
+        a.load8(to, mem_x(RCX, to, 0, 0))
+        a.test(to, to)
+        a.jcc(CC_E, no)
+        a.bind(ended)
+    }
+    a.mov32(R11, RAX)
+    a.xor32(R11, RDX)
+    a.jcc(CC_NE, letters)
+    a.test(RAX, RAX)
+    a.jcc(CC_NE, next)
+    // both ended: the case decides, if it counts
+    a.mov(RAX, RBX)
+    a.cmp8_mi(mem(RSP, 0), 0)
+    a.jcc(CC_NE, out)
+    a.imm(RAX, 0)
+    a.jmp(out)
+    a.bind(letters)
+    a.and32_i(R11, 127)
+    let decides = a.label()
+    a.jcc(CC_NE, decides)
+    a.test(RBX, RBX)
+    a.jcc(CC_NE, next)
+    a.cmp(RAX, RDX)
+    a.setcc(CC_AE, RBX)
+    a.lea(RBX, mem_x(RBX, RBX, 0, -1))
+    a.bind(next)
+    a.add_i(R10, 1)
+    a.jmp(round)
+    // (a mark behind it could make another letter of it)
+    a.bind(decides)
+    a.add_i(R10, 1)
+    for (units, len) in [(RSI, R8), (RDI, R9)] {
+        let ended = a.label()
+        a.cmp(R10, len)
+        a.jcc(CC_AE, ended)
+        a.cmp16_mi(mem_x(units, R10, 1, 0), 128)
+        a.jcc(CC_AE, no)
+        a.bind(ended)
+    }
+    a.and32_i(RAX, 127)
+    a.and32_i(RDX, 127)
+    // digits that are numbers, `is_digit_rank`
+    let letters_all = a.label()
+    a.cmp8_mi(mem(RSP, 1), 0)
+    a.jcc(CC_E, letters_all)
+    for r in [RAX, RDX] {
+        a.lea(R11, mem(r, -34))
+        a.cmp32_i(R11, 10)
+        a.jcc(CC_B, no)
+    }
+    a.bind(letters_all)
+    a.cmp(RAX, RDX)
+    a.setcc(CC_AE, RAX)
+    a.lea(RAX, mem_x(RAX, RAX, 0, -1))
+    a.jmp(out)
+    a.bind(no)
+    a.imm(RAX, 2)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
 
-/// The number that string edx stands for, in xmm0: by the rules of `Number` if rcx is 0, of `parseInt` in decimal if not. rax is 0 if this is not
-/// for here, as with signs, spaces, points and long texts. Changes rcx and rdx as well, nothing else.
+/// What `jit_shared_collate` has to know of a key: 1 if the case counts, and 0x100 if digits are numbers.
+priv fn collate_ways(key: u64) -> i64 { (if key & COLL_STRENGTH >= COLL_VARIANT { 1i64 } else { 0i64 }) | (if key & COLL_NUMERIC != 0 { 0x100i64 } else { 0i64 }) }
+
+/// The order of the texts in slots `x` and `y` by the rules of `key`, a constant, or of the key in slot `k`: the result of a call with `pops` operands. NONE, with nothing done
+/// but checks, if it is to be called: for texts other than ASCII and for rules that need tables.
+pub fn Vm.jit_collate(mut vm: Vm, mut c: Jc, base: u64, id: u32, x: u64, y: u64, key: u64, k: u64, pops: u64) -> u32 needs { Units } {
+    if key & COLL_PLAIN == 0 || c.noted(JR_TYPE) >= 3 { return NONE }
+    if c.guess(x) != TY_STR || c.guess(y) != TY_STR { return NONE }
+    // (two that differ in other letters say that most do)
+    let v = if c.slots[x].at == AT_CONST { c.slots[x].k } else { c.slots[x].hint }
+    let w = if c.slots[y].at == AT_CONST { c.slots[y].k } else { c.slots[y].hint }
+    if v is .Str(s) && w is .Str(t) && s != t && compare_ascii(vm.chars(s), vm.chars(t), text_difference(vm.chars(s), vm.chars(t)), key | COLL_LETTERS) == 2 { return NONE }
+    if !c.need_native(base, id) || (k != NO_OPERAND && !c.need_int(k)) || !c.need(x, TY_STR) || !c.need(y, TY_STR) { return NONE }
+    let d = c.take()
+    let r = if k == NO_OPERAND { NO_REG } else { c.reg(k) }
+    let (s, t) = (c.reg(x), c.reg(y))
+    let slow = c.other_way()
+    if k == NO_OPERAND { c.a.imm(RCX, collate_ways(key)) } else {
+        // another key may come by; one that says the same is as good
+        c.a.mov32(RAX, r)
+        c.a.and32_i(RAX, (COLL_PLAIN | COLL_NUMERIC | COLL_STRENGTH).to_i32())
+        c.a.cmp32_i(RAX, (key & (COLL_PLAIN | COLL_NUMERIC | COLL_STRENGTH)).to_i32())
+        c.a.jcc(CC_NE, slow)
+        c.a.imm(RCX, collate_ways(key))
+    }
+    c.a.mov32(RAX, s)
+    c.a.mov32(RDX, t)
+    c.a.call_to(c.collate)
+    c.a.cmp_i(RAX, 2)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(d, RAX)
+    c.done_int(pops, d, 8)
+}
+
+/// So long a text of digits and a point is a number that fits in 63 bits, times a power of ten.
+const DIGITS_MOST: i32 = 19
+/// Whose rules `jit_shared_number` takes.
+pub const READ_NUMBER: i64 = 0
+pub const READ_INT: i64 = 1
+pub const READ_FLOAT: i64 = 2
+
+/// The number that string edx stands for, in xmm0: by the rules of `Number`, of `parseInt` in decimal or of `parseFloat`, as rcx says. rax is 0 if this is not for here, as
+/// with spaces, exponents and long texts. Changes rcx and rdx as well, nothing else.
 priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
-    for r in [RSI, R8, R9] { a.push(r) }
+    let saved = [RBX, RSI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
     let (out, none, slow, exact, empty) = (a.label(), a.label(), a.label(), a.label(), a.label())
     a.mov32(RDX, RDX)
     a.imul_i(RDX, RDX, l.str_size.to_i32())
@@ -1430,17 +2567,31 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     text_units(mut a, l, vm.jit.flat, RSI, RDX)
     a.load32(R8, mem(RDX, l.s_len.to_i32()))
     a.imm(RAX, 0)
+    // rbx: whether it is negative; r10: how much of the text was left behind the point, if there was one
+    a.imm(RBX, 0)
+    a.imm(R10, -1)
     a.test(R8, R8)
     a.jcc(CC_E, empty)
-    // what begins with a letter is no number, but for Infinity
     a.load16(RDX, mem(RSI, 0))
+    // what begins with a letter is no number, but for Infinity
     a.lea(R9, mem(RDX, -48))
     a.cmp32_i(R9, 9)
-    let digits = a.label()
+    let (digits, letter, plain) = (a.label(), a.label(), a.label())
     a.jcc(CC_BE, digits)
-    let letter = a.label()
-    a.test(RCX, RCX)
-    a.jcc(CC_NE, letter)
+    a.cmp32_i(RDX, 45)
+    a.jcc(CC_NE, plain)
+    a.imm(RBX, 1)
+    a.sub_i(R8, 1)
+    a.jcc(CC_E, slow)
+    a.add_i(RSI, 2)
+    a.load16(RDX, mem(RSI, 0))
+    a.sub_i(RDX, 48)
+    a.cmp32_i(RDX, 9)
+    a.jcc(CC_BE, digits)
+    a.jmp(slow)
+    a.bind(plain)
+    a.cmp_i(RCX, READ_INT.to_i32())
+    a.jcc(CC_E, letter)
     a.cmp32_i(RDX, 73)
     a.jcc(CC_E, slow)
     a.bind(letter)
@@ -1452,25 +2603,41 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     a.bind(digits)
     a.cmp_i(R8, DIGITS_MOST)
     a.jcc(CC_A, slow)
-    let next = a.label()
-    let other = a.label()
+    let (next, other, rest) = (a.label(), a.label(), a.label())
     a.bind(next)
     a.load16(RDX, mem(RSI, 0))
     a.lea(R9, mem(RDX, -48))
     a.cmp32_i(R9, 9)
     a.jcc(CC_A, other)
-    a.imul_i(RAX, RAX, 10)
-    a.add(RAX, R9)
+    a.lea(RAX, mem_x(RAX, RAX, 2, 0))
+    a.lea(RAX, mem_x(R9, RAX, 1, 0))
+    a.bind(rest)
     a.add_i(RSI, 2)
     a.sub_i(R8, 1)
     a.jcc(CC_NE, next)
     a.jmp(exact)
-    // parseInt stops here, but 0x1 is in another base
     a.bind(other)
+    let (float, first) = (a.label(), a.label())
+    a.cmp_i(RCX, READ_INT.to_i32())
+    a.jcc(CC_NE, float)
+    // parseInt stops here, but 0x1 is in another base
+    a.or32_i(RDX, 32)
+    a.cmp32_i(RDX, 120)
+    a.jcc(CC_E, slow)
+    a.jmp(exact)
+    a.bind(float)
+    a.cmp32_i(RDX, 46)
+    a.jcc(CC_NE, first)
+    a.cmp_i(R10, -1)
+    a.jcc(CC_NE, first)
+    a.lea(R10, mem(R8, -1))
+    a.jmp(rest)
+    // parseFloat stops too, if there is no exponent
+    a.bind(first)
     a.test(RCX, RCX)
     a.jcc(CC_E, slow)
     a.or32_i(RDX, 32)
-    a.cmp32_i(RDX, 120)
+    a.cmp32_i(RDX, 101)
     a.jcc(CC_E, slow)
     a.jmp(exact)
     a.bind(empty)
@@ -1485,15 +2652,104 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     a.imm(RAX, 0)
     a.jmp(out)
     a.bind(exact)
+    // rax: the digits as a number, which has 63 bits at most; r10: how many of them are behind the point
+    let (whole, signed, made) = (a.label(), a.label(), a.label())
+    a.test(RAX, RAX)
+    a.jcc(CC_S, slow)
+    a.jcc(CC_E, whole)
+    a.sub(R10, R8)
+    a.jcc(CC_G, made)
+    a.bind(whole)
     a.from_int(0, RAX)
+    a.test(RBX, RBX)
+    let done = a.label()
+    a.jcc(CC_E, done)
+    a.fbits(RAX, 0)
+    a.jmp(signed)
+    a.bind(made)
+    // as `nearest` (decimal.blood) does it, for powers from 10^-19 to 10^-1: r8 gets the digits with their first bit in front, rdx:rax the product
+    let powers = a.label()
+    a.highest_bit64(RCX, RAX)
+    a.imm(R9, 63)
+    a.sub(R9, RCX)
+    a.mov(RCX, R9)
+    a.shl_c(RAX)
+    a.mov(R8, RAX)
+    a.lea_label(RSI, powers)
+    a.mov(RCX, R10)
+    a.shl_i(RCX, 4)
+    a.add(RSI, RCX)
+    a.load64(RCX, mem(RSI, 0))
+    a.multiply64u(RCX)
+    let near = a.label()
+    a.lea(RCX, mem(RDX, 1))
+    a.and_i(RCX, 0x1FF)
+    a.jcc(CC_NE, near)
+    a.push(RDX)
+    a.mov(R11, RAX)
+    a.mov(RAX, R8)
+    a.load64(RCX, mem(RSI, 8))
+    a.multiply64u(RCX)
+    a.mov(RAX, R11)
+    a.pop(R11)
+    a.add(RAX, RDX)
+    a.setcc(CC_B, RCX)
+    a.lea(RDX, mem_x(R11, RCX, 0, 0))
+    a.bind(near)
+    // r9: the exponent; rcx: how far the 54 bits are from their place
+    a.imul_i(R11, R10, -1741647)
+    a.sar_i(R11, 19)
+    a.sub(R11, R9)
+    a.mov(R9, RDX)
+    a.shr_i(R9, 63)
+    a.lea(RCX, mem(R9, 9))
+    a.lea(R9, mem_x(R9, R11, 0, 63 + 1023 - 1))
+    a.mov(R8, RDX)
+    a.shr_c(R8)
+    // just between two numbers it is the even one, and else the nearer one
+    let upwards = a.label()
+    a.cmp_i(RAX, 1)
+    a.jcc(CC_A, upwards)
+    a.cmp_i(R10, 4)
+    a.jcc(CC_A, upwards)
+    a.mov(RAX, R8)
+    a.and_i(RAX, 3)
+    a.cmp_i(RAX, 1)
+    a.jcc(CC_NE, upwards)
+    a.mov(RAX, R8)
+    a.shl_c(RAX)
+    a.cmp(RAX, RDX)
+    a.jcc(CC_NE, upwards)
+    a.sub_i(R8, 1)
+    a.bind(upwards)
+    a.lea(RAX, mem(R8, 1))
+    a.shr_i(RAX, 1)
+    a.shl_i(R9, 52)
+    a.add(RAX, R9)
+    a.bind(signed)
+    a.shl_i(RBX, 63)
+    a.or64(RAX, RBX)
+    a.from_bits(0, RAX)
+    a.bind(done)
     a.imm(RAX, 1)
     a.bind(out)
-    for r in [R9, R8, RSI] { a.pop(r) }
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
+    // 10^0 to 10^-19, the last word just above the power
+    a.bind(powers)
+    for i in 0..20u64 {
+        for half in 0..2u64 {
+            let w = POWERS[(-POWERS_FROM - i.to_i64()).to_u64() * 2 + half] + (if half == 1 && i > 0 { 1 } else { 0 })
+            for k in 0..8u64 { a.data((w >> (k * 8) & 0xFF).to_u8()) }
+        }
+    }
 }
 
-/// Longer texts are searched by the native function.
-const SEEK_MOST: u64 = 256
+/// So many places are looked at here, and so many backwards. What is not found there is searched by the native function, which has little to do for a place, but costs a call.
+const SEEK_MOST: u64 = 4096
+const SEEK_BACK: u64 = 64
+/// So many times the text may begin as the one that is looked for and go on otherwise.
+const SEEK_VAIN: u64 = 32
 /// Where a text may be found: anywhere, at the start, or at the end.
 pub const SEEK_ALL: i64 = 0
 const SEEK_START: i64 = 1
@@ -1503,8 +2759,8 @@ const SEEK_LAST: i64 = 3
 /// A place behind the end of every text.
 const SEEK_NOWHERE: i64 = 0x7FFFFFFF
 
-/// Looks for string edx in string eax where the lowest two bits of rcx say: rax is where it begins, -1 if it is not there, and -2 if the text is long.
-/// SEEK_ALL and SEEK_LAST begin at the place that the other bits tell, and for SEEK_START that is where it has to be. Changes rcx and rdx as well, nothing else.
+/// Looks for string edx in string eax where the lowest two bits of rcx say: rax is where it begins, -1 if it is not there, and -2 if it is not found here.
+/// SEEK_ALL and SEEK_LAST begin at the place that the other bits tell, and for SEEK_START that is where it has to be. Changes rcx, rdx, xmm0 and xmm1 as well, nothing else.
 priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
     let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
@@ -1536,66 +2792,136 @@ priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     a.sub(R10, R9)
     a.jcc(CC_L, none)
     let ready = a.label()
-    let all = a.label()
     let last = a.label()
     a.cmp_i(RCX, SEEK_LAST.to_i32())
     a.jcc(CC_E, last)
-    a.imm(RAX, 0)
     a.cmp_i(RCX, SEEK_START.to_i32())
+    let all = a.label()
     a.jcc(CC_L, all)
-    let end = a.label()
-    a.jcc(CC_NE, end)
+    a.mov(RAX, R10)
+    let one = a.label()
+    a.jcc(CC_NE, one)
     a.mov(RAX, R11)
     a.cmp(RAX, R8)
     a.cmov(CC_G, RAX, R8)
     a.cmp(RAX, R10)
     a.jcc(CC_G, none)
-    a.mov(R10, RAX)
+    a.bind(one)
+    a.mov(R8, RAX)
+    a.imm(R10, -1)
     a.jmp(ready)
-    a.bind(end)
-    a.mov(RAX, R10)
-    a.jmp(ready)
-    a.bind(all)
-    a.mov(RAX, R11)
-    a.cmp(RAX, R8)
-    a.cmov(CC_G, RAX, R8)
-    a.sub(R8, RAX)
-    a.cmp_i(R8, SEEK_MOST.to_i32())
-    a.jcc(CC_A, many)
-    a.jmp(ready)
+    // backwards. r8: the last place to look at, r10: the answer if it is not there either
     a.bind(last)
     a.mov(RAX, R11)
     a.cmp(RAX, R10)
     a.cmov(CC_G, RAX, R10)
-    a.cmp_i(RAX, SEEK_MOST.to_i32())
-    a.jcc(CC_A, many)
+    a.imm(R8, 0)
+    a.imm(R10, -1)
+    a.cmp_i(RAX, SEEK_BACK.to_i32() * 4)
+    a.jcc(CC_LE, ready)
+    a.lea(R8, mem(RAX, -SEEK_BACK.to_i32()))
+    a.imm(R10, -2)
     a.bind(ready)
-    // r8: the way to the next place
-    a.imm(R8, 1)
-    a.imm(RDX, -1)
-    a.cmp_i(RCX, SEEK_LAST.to_i32())
-    a.cmov(CC_E, R8, RDX)
     let next = a.label()
     let unit = a.label()
     let other = a.label()
+    let over = a.label()
     a.bind(next)
-    // (without a sign: before the start is far behind the end)
-    a.cmp(RAX, R10)
-    a.jcc(CC_A, none)
     a.imm(RCX, 0)
     a.bind(unit)
     a.cmp(RCX, R9)
     a.jcc(CC_E, out)
     a.lea(R11, mem_x(RAX, RCX, 0, 0))
     a.load16(RBX, mem_x(RSI, R11, 1, 0))
-    a.load16(RDX, mem_x(RDI, RCX, 1, 0))
-    a.cmp32(RBX, RDX)
+    a.cmp16_m(RBX, mem_x(RDI, RCX, 1, 0))
     a.jcc(CC_NE, other)
     a.add_i(RCX, 1)
     a.jmp(unit)
     a.bind(other)
-    a.add(RAX, R8)
-    a.jmp(next)
+    a.sub_i(RAX, 1)
+    a.cmp(RAX, R8)
+    a.jcc(CC_GE, next)
+    a.bind(over)
+    a.mov(RAX, R10)
+    a.jmp(out)
+    // forwards. r8: the last place to look at, r10 as above, r11: the last one from where eight units can be read, rbx: the first unit, rdx: how often it may be there in vain
+    a.bind(all)
+    a.mov(RAX, R11)
+    a.cmp(RAX, R8)
+    a.cmov(CC_G, RAX, R8)
+    a.cmp(RAX, R10)
+    a.jcc(CC_G, none)
+    a.test(R9, R9)
+    a.jcc(CC_E, out)
+    a.lea(R11, mem_x(R10, R9, 0, -8))
+    a.lea(R8, mem(RAX, SEEK_MOST.to_i32()))
+    a.imm(RCX, -2)
+    a.cmp(R8, R10)
+    a.cmov(CC_GE, R8, R10)
+    a.imm(R10, -1)
+    a.cmov(CC_L, R10, RCX)
+    a.imm(RDX, SEEK_VAIN.to_i64())
+    a.load16(RBX, mem(RDI, 0))
+    let maybe = a.label()
+    a.cmp16_m(RBX, mem_x(RSI, RAX, 1, 0))
+    a.jcc(CC_E, maybe)
+    let wide = a.label()
+    a.bind(wide)
+    a.vec(0x0F6E, 1, RBX)
+    a.vec(0x0F61, 1, 1)
+    a.vec_n(0x0F70, 1, 1, 0)
+    let eight = a.label()
+    let tail = a.label()
+    let there = a.label()
+    a.bind(eight)
+    a.cmp(RAX, R11)
+    a.jcc(CC_G, tail)
+    a.load128(0, mem_x(RSI, RAX, 1, 0))
+    a.equal16(0, 1)
+    a.mask8(RCX, 0)
+    a.test32(RCX, RCX)
+    a.jcc(CC_NE, there)
+    a.add_i(RAX, 8)
+    a.cmp(RAX, R8)
+    a.jcc(CC_LE, eight)
+    a.jmp(over)
+    a.bind(there)
+    a.lowest_bit(RCX, RCX)
+    a.shr32_i(RCX, 1)
+    a.add(RAX, RCX)
+    a.cmp(RAX, R8)
+    a.jcc(CC_G, over)
+    a.jmp(maybe)
+    let further = a.label()
+    a.bind(further)
+    a.add_i(RAX, 1)
+    a.bind(tail)
+    a.cmp(RAX, R8)
+    a.jcc(CC_G, over)
+    a.cmp16_m(RBX, mem_x(RSI, RAX, 1, 0))
+    a.jcc(CC_NE, further)
+    // its first unit is here: so are the others?
+    a.bind(maybe)
+    a.imm(RCX, 1)
+    let compare = a.label()
+    let vain = a.label()
+    a.bind(compare)
+    a.cmp(RCX, R9)
+    a.jcc(CC_E, out)
+    a.lea(RBX, mem_x(RAX, RCX, 0, 0))
+    a.load16(RBX, mem_x(RSI, RBX, 1, 0))
+    a.cmp16_m(RBX, mem_x(RDI, RCX, 1, 0))
+    a.jcc(CC_NE, vain)
+    a.add_i(RCX, 1)
+    a.jmp(compare)
+    a.bind(vain)
+    a.sub_i(RDX, 1)
+    a.jcc(CC_E, many)
+    a.load16(RBX, mem(RDI, 0))
+    a.add_i(RAX, 1)
+    a.cmp(RAX, R8)
+    a.jcc(CC_G, over)
+    a.jmp(wide)
     a.bind(many)
     a.imm(RAX, -2)
     a.jmp(out)
@@ -1621,26 +2947,189 @@ priv fn Jc.has_digits(c: Jc, i: u64) -> bool {
     t == TY_INT || (t == TY_NUM && c.noted(JR_RANGE) == 0)
 }
 
-/// `a + b` where one is a string and the other a string or an integer; NONE if they are not.
+/// Whether temporary `i` is a boolean, null or undefined; then it becomes the word for that. (Who begins the present instruction again, with the word, gets the same.)
+priv fn Jc.makes_word(mut c: Jc, i: u64) -> bool {
+    let t = c.guess(i)
+    if c.is_local(i) || !(t == TY_BOOL || t == TY_NULL || t == TY_UNDEF) || c.noted(JR_TYPE) >= 3 || !c.need(i, t) { return false }
+    if t != TY_BOOL {
+        c.becomes(i, const_slot(.Str(if t == TY_NULL { A_NULL } else { A_UNDEFINED })))
+        return true
+    }
+    let r = c.reg(i)
+    let d = c.take()
+    c.a.imm(d, A_FALSE.to_i64())
+    c.a.imm(RAX, A_TRUE.to_i64())
+    c.a.test32(r, r)
+    c.a.cmov(CC_NE, d, RAX)
+    c.hold(d)
+    c.becomes(i, Slot { ty: TY_STR, at: AT_REG, reg: d, dirty: true })
+    true
+}
+
+/// Whether temporary `i` is a text, a boolean, undefined or null; then it becomes the number for that.
+pub fn Jc.makes_number(mut c: Jc, i: u64) -> bool {
+    let t = c.guess(i)
+    if c.is_local(i) || !(t == TY_STR || t == TY_BOOL || t == TY_NULL || t == TY_UNDEF) || c.noted(JR_TYPE) >= 3 || !c.need(i, t) { return false }
+    if t == TY_STR {
+        let d = c.number_of(i, READ_NUMBER)
+        c.hold(d + 16)
+        c.becomes(i, Slot { ty: TY_NUM, at: AT_XMM, reg: d, dirty: true })
+    } else if t != TY_BOOL || c.slots[i].at == AT_CONST {
+        c.becomes(i, const_slot(.Num(if t == TY_UNDEF { std.f64.NAN } else if c.slots[i].k is .Bool(true) { 1.0 } else { 0.0 })))
+    } else {
+        let r = c.reg(i)
+        let d = c.take()
+        c.a.mov32(d, r)
+        c.hold(d)
+        c.becomes(i, Slot { ty: TY_INT, bits: 1, at: AT_REG, reg: d, dirty: true })
+    }
+    true
+}
+
+/// The same for both operands `a` and `b` of an operator that looks at them as numbers, or, if `texts`, not when both are texts, and, if `joins`, not when one is.
+/// (`null` and `undefined` are rare here, and code for them would be a part of all that calls a function which sees them once: webpack had a fifth more of it)
+pub fn Jc.make_numbers(mut c: Jc, a: u64, b: u64, texts: bool, joins: bool) -> bool {
+    if c.noted(JR_TYPE) >= 3 { return false }
+    let few: u32 = 0
+    for i in [a, b] {
+        let t = c.guess(i)
+        if t == TY_STR { few += 1 } else if !(is_num(t) || t == TY_BOOL) { return false }
+    }
+    if (few == 2 && texts) || (few > 0 && joins) { return false }
+    // what a text or a word stands for depends on the other one, so first it must be certain what both are
+    for i in [a, b] { let t = c.guess(i); if !c.need(i, if is_num(t) { TY_NUM } else { t }) { return false } }
+    for i in [a, b] { if !is_num(c.guess(i)) && !c.makes_number(i) { return false } }
+    true
+}
+
+/// Whether slot `i` is a number whose text machine code can make: an integer, or one with a fraction as long as few were too large or too small for that.
+priv fn Jc.has_text(c: Jc, i: u64) -> bool { c.has_digits(i) || (c.fraction != 0 && (c.guess(i) == TY_INT || c.guess(i) == TY_NUM) && c.noted(JR_SLOW) < 3) }
+
+/// Makes sure that it is one, and gives the register it is in: one for integers, or one for doubles.
+priv fn Jc.need_text(mut c: Jc, i: u64) -> Option<(u8, bool)> {
+    if c.has_digits(i) { return if c.need_int(i) { .Some((c.reg(i), true)) } else { .None } }
+    if c.slots[i].ty == TY_INT { return .Some((c.reg(i), true)) }
+    if !c.need(i, TY_NUM) { return .None }
+    .Some((c.xmm(i), false))
+}
+
+/// The text of the number in `r`, as `need_text` gave it: eax, or -1.
+priv fn Jc.make_text(mut c: Jc, r: u8, whole: bool) {
+    if whole { c.a.mov(RAX, r) } else { c.a.fbits(RAX, r) }
+    c.a.call_to(if whole { c.digits } else { c.fraction })
+}
+
+priv fn Jc.is_empty_text(c: Jc, i: u64) -> bool { c.slots[i].at == AT_CONST && (c.slots[i].k is .Str(s) && s == A_EMPTY) }
+
+/// Whether one of temporaries `a` and `b` is a text, and the other, whose type is not known, becomes one: a number, `true`, `null` and such. Of anything else the interpreter makes the sum.
+priv fn Jc.takes_any(mut c: Jc, a: u64, b: u64) -> bool {
+    let i = if c.slots[a].ty <= TY_SOME && c.guess(b) == TY_STR { a } else { b }
+    let text = if i == a { b } else { a }
+    if c.slots[i].ty > TY_SOME || c.is_local(i) || c.guess(text) != TY_STR { return false }
+    if c.slots[text].ty != TY_STR { if c.slots[text].ty > TY_SOME { return false }; c.presume(text, TY_STR) }
+    let d = c.take()
+    let slow = c.other_way()
+    let (words, truth, void, done) = (c.a.label(), c.a.label(), c.a.label(), c.a.label())
+    c.send_home(i)
+    let from = c.home(i)
+    c.a.cmp8_mi(from, c.tag(TY_STR))
+    let number = c.a.label()
+    c.a.jcc(CC_NE, number)
+    c.a.load32(d, from.plus(8))
+    c.a.jmp(done)
+    c.a.bind(number)
+    c.a.cmp8_mi(from, c.tag(TY_NUM))
+    c.a.jcc(CC_NE, words)
+    c.a.load64(RAX, from.plus(8))
+    c.a.call_to(c.fraction)
+    c.take_text(d, slow)
+    c.a.jmp(done)
+    c.a.bind(words)
+    c.a.cmp8_mi(from, c.tag(TY_BOOL))
+    c.a.jcc(CC_E, truth)
+    c.a.imm(d, A_UNDEFINED.to_i64())
+    c.a.cmp8_mi(from, c.tag(TY_UNDEF))
+    c.a.jcc(CC_E, done)
+    c.a.imm(d, A_NULL.to_i64())
+    c.a.cmp8_mi(from, c.tag(TY_NULL))
+    c.a.jcc(CC_E, done)
+    c.a.jmp(slow)
+    c.a.bind(truth)
+    c.a.imm(d, A_FALSE.to_i64())
+    c.a.imm(RCX, A_TRUE.to_i64())
+    c.a.cmp8_mi(from.plus(8), 0)
+    c.a.cmov(CC_NE, d, RCX)
+    c.a.bind(done)
+    c.hold(d)
+    c.becomes(i, Slot { ty: TY_STR, at: AT_REG, reg: d, dirty: true })
+    true
+}
+
+/// JSON.stringify of a number or a boolean: the text of that. NONE, with nothing done but checks, for all else, also for numbers that have none in JSON.
+pub fn Jc.json_of(mut c: Jc, base: u64, id: u32) -> u32 {
+    let x = base + 2
+    let word = c.guess(x) == TY_BOOL
+    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !(word || c.has_text(x)) || !c.need_native(base, id) { return NONE }
+    let d = NO_REG
+    if word {
+        if !c.makes_word(x) { return NONE }
+        d = c.reg(x)
+        c.hold(d)
+    } else {
+        let .Some((r, whole)) = c.need_text(x) else { return NONE }
+        d = c.take()
+        let slow = c.other_way()
+        c.make_text(r, whole)
+        c.take_text(d, slow)
+    }
+    c.pops(3)
+    if word { c.let_go(d) }
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// `a + b` where one is a string and the other a string, a number or a word like `true`; NONE if they are not.
 pub fn Jc.add_texts(mut c: Jc) -> u32 {
     let b = c.top()
     let a = b - 1
+    if c.concat != 0 && c.noted(JR_TYPE) < 3 {
+        // (first it must be certain that the other one is a text: a number and `true` are added)
+        if c.guess(a) == TY_STR { if c.need(a, TY_STR) { let _ = c.makes_word(b) } } else if c.guess(b) == TY_STR { if c.need(b, TY_STR) { let _ = c.makes_word(a) } }
+    }
+    // where the other one was of many types it is looked at each time: every function that escapes texts begins with `'' + x`
+    let any = c.noted(JR_TYPE) >= 3 && c.concat != 0 && c.fraction != 0 && c.noted(JR_SLOW) < 3 && c.takes_any(a, b)
     let (ta, tb) = (c.guess(a), c.guess(b))
-    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || (ta != TY_STR && tb != TY_STR) { return NONE }
-    for i in [a, b] { if c.guess(i) != TY_STR && !c.has_digits(i) { return NONE } }
-    for i in [a, b] { if !(if c.guess(i) == TY_STR { c.need(i, TY_STR) } else { c.need_int(i) }) { return NONE } }
-    let x = c.reg(a)
-    let y = c.reg(b)
+    if c.concat == 0 || (c.noted(JR_TYPE) >= 3 && !any) || (ta != TY_STR && tb != TY_STR) { return NONE }
+    for i in [a, b] { if c.guess(i) != TY_STR && !c.has_text(i) { return NONE } }
+    let (first, second) = (c.guess(a) != TY_STR, c.guess(b) != TY_STR)
+    let number = (NO_REG, true)
+    for (i, is) in [(a, first), (b, second)] {
+        if !is { if !c.need(i, TY_STR) { return NONE } } else if c.need_text(i) is .Some(r) { number = r } else { return NONE }
+    }
+    let x = if first { NO_REG } else { c.reg(a) }
+    let y = if second { NO_REG } else { c.reg(b) }
     let d = c.take()
+    // `'' + x` makes a text of anything
+    let (none, all) = (c.is_empty_text(a), c.is_empty_text(b))
+    if !first && !second && (none || all) {
+        c.a.mov32(d, if none { y } else { x })
+        // (that one may belong to others too, so nothing may be put behind it; but for a sum that was here before, which knows)
+        if c.part & SUM_GOES_ON != 0 && (none || c.part & SUM_OURS == 0) { c.a.store32_i(last_join(), -1) }
+        // (nor may the variable that it came from grow where it is)
+        if c.part == SUM_SHARED && none { c.a.store64_i(shared_sum(), 0) }
+        if c.part == SUM_LEAVES || c.part == SUM_LEAVES_ON { forget_own_sums(mut c.a) }
+        c.pops(2)
+        c.push_reg(TY_STR, d)
+        return c.pc + 1
+    }
     let slow = c.other_way()
-    let number = if c.slots[a].ty != TY_STR { x } else if c.slots[b].ty != TY_STR { y } else { NO_REG }
-    if number != NO_REG {
-        c.a.mov(RAX, number)
-        c.a.call_to(c.digits)
+    if first || second {
+        let (r, whole) = number
+        c.make_text(r, whole)
         c.take_text(d, slow)
     }
-    c.a.mov32(RAX, if number == x { d } else { x })
-    c.a.mov32(RDX, if number == y && number != x { d } else { y })
+    c.a.mov32(RAX, if first { d } else { x })
+    c.a.mov32(RDX, if second { d } else { y })
     c.a.call_to(c.concat_ways[c.part.to_u64()])
     c.take_text(d, slow)
     c.pops(2)
@@ -1648,16 +3137,51 @@ pub fn Jc.add_texts(mut c: Jc) -> u32 {
     c.pc + 1
 }
 
-/// The value on top becomes a text, if it was one or an integer when this was compiled. False if not, with nothing done but checks.
+/// `text.concat(...)` of texts, integers and words like `true`, as compilers for old engines make it of templates. NONE, with nothing done that counts, if it is to be called.
+pub fn Jc.join_texts(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let first = base + 1
+    if c.concat == 0 || argc == 0 || argc > 8 || c.noted(JR_TYPE) >= 3 || c.guess(first) != TY_STR { return NONE }
+    for i in first + 1..first + 1 + argc {
+        let t = c.guess(i)
+        if !(t == TY_STR || t == TY_BOOL || t == TY_NULL || t == TY_UNDEF || c.has_digits(i)) { return NONE }
+    }
+    if !c.need_native(base, id) || !c.need(first, TY_STR) { return NONE }
+    let d = c.take()
+    let x = c.reg(first)
+    c.a.mov32(d, x)
+    let pins = c.pins
+    for i in first + 1..first + 1 + argc {
+        c.pins = pins
+        let digits = c.has_digits(i)
+        if !(if digits { c.need_int(i) } else if c.guess(i) == TY_STR { c.need(i, TY_STR) } else { c.makes_word(i) }) { return NONE }
+        let y = c.reg(i)
+        let slow = c.other_way()
+        c.a.mov(RAX, y)
+        if digits {
+            c.a.call_to(c.digits)
+            c.a.cmp32_i(RAX, -1)
+            c.a.jcc(CC_E, slow)
+        }
+        c.a.mov32(RDX, RAX)
+        c.a.mov32(RAX, d)
+        c.a.call_to(c.concat)
+        c.take_text(d, slow)
+    }
+    c.pops(argc + 2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// The value on top becomes a text, if it was one or a number when this was compiled. False if not, with nothing done but checks.
 priv fn Jc.makes_text(mut c: Jc) -> bool {
     let i = c.top()
     if c.guess(i) == TY_STR && c.noted(JR_TYPE) < 3 { return c.need(i, TY_STR) }
-    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !c.has_digits(i) || !c.need_int(i) { return false }
-    let r = c.reg(i)
+    if c.makes_word(i) { return true }
+    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !c.has_text(i) { return false }
+    let .Some((r, whole)) = c.need_text(i) else { return false }
     let d = c.take()
     let slow = c.other_way()
-    c.a.mov(RAX, r)
-    c.a.call_to(c.digits)
+    c.make_text(r, whole)
     c.take_text(d, slow)
     c.pop()
     c.push_reg(TY_STR, d)
@@ -1671,7 +3195,7 @@ pub fn Vm.jit_text_of(mut vm: Vm, mut c: Jc, to: u32) -> u32 needs { Units } {
     if c.slots[i].ty == TY_STR { return to }
     if t == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() }
     let mixed = c.noted(JR_TYPE) > 0 || t == TY_UNKNOWN
-    if (t == TY_STR && !mixed) || is_num(t) { return if c.makes_text() { to } else { c.step() } }
+    if (t == TY_STR && !mixed) || is_num(t) || ((t == TY_BOOL || t == TY_NULL || t == TY_UNDEF) && !mixed) { return if c.makes_text() { to } else { c.step() } }
     if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ { return c.step() }
     if mixed && c.slots[i].ty != TY_OBJ {
         let text = c.a.label()
@@ -1736,7 +3260,7 @@ pub fn Jc.text_done(mut c: Jc) -> u32 {
 }
 
 /// String.prototype.slice, substring and substr with integers. NONE, with nothing done but checks, if it is to be called.
-pub fn Jc.part_of_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+pub fn Vm.jit_part_of_text(vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     if c.slice == 0 || argc < 1 || argc > 2 || c.guess(base + 1) != TY_STR || c.noted(JR_RANGE) >= 2 { return NONE }
     let x = base + 2
     let open = argc == 1 || c.slots[x + 1].ty == TY_UNDEF
@@ -1744,12 +3268,15 @@ pub fn Jc.part_of_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     for i in x..last + 1 { let t = c.guess(i); if t != TY_INT && t != TY_NUM { return NONE } }
     if !c.need_native(base, id) || !c.need(base + 1, TY_STR) { return NONE }
     for i in x..last + 1 { if !c.need_int(i) { return NONE } }
+    // right behind a text, without a string of its own
+    let (onto, part) = vm.jit_joined_to(mut c, base)
     let s = c.reg(base + 1)
     let from = c.reg(x)
     let to = if open { NO_REG } else { c.reg(x + 1) }
+    let first = if onto == NONE { NO_REG } else { c.reg(base - 1) }
     let d = c.take()
     let slow = c.other_way()
-    c.a.mov32(RAX, s)
+    if onto == NONE { c.a.mov32(RAX, s) }
     c.a.mov(RCX, from)
     if open { c.a.imm(RDX, TEXT_END) } else { c.a.mov(RDX, to) }
     if id == N_STRING + 22 && !open {
@@ -1760,9 +3287,124 @@ pub fn Jc.part_of_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
         c.a.jcc(CC_S, slow)
         c.a.add(RDX, RCX)
     }
+    if onto != NONE {
+        c.a.push(RDX)
+        c.a.mov32(RAX, first)
+        c.a.mov32(RDX, s)
+        c.a.call_to(c.onto[if id == N_STRING + 21 { 1 } else { 0 }][part.to_u64()])
+        c.a.pop(RCX)
+        c.take_text(d, slow)
+        c.pops(argc + 3)
+        c.push_reg(TY_STR, d)
+        return onto
+    }
     c.a.call_to(if id == N_STRING + 21 { c.substring } else { c.slice })
     c.take_text(d, slow)
     c.pops(argc + 2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// Where what is called now, with its function in slot `base`, gives a text that is the second operand of a sum with one that may grow: the instruction behind that sum, and
+/// its flags. The first operand is in a register then. NONE if it is not so.
+priv fn Vm.jit_joined_to(vm: Vm, mut c: Jc, base: u64) -> (u32, u8) {
+    let none = (NONE, 0u8)
+    if c.concat == 0 || base <= c.at.high || c.guess(base - 1) != TY_STR || c.noted(JR_TYPE) >= 3 { return none }
+    let at = c.pc.to_u64() + 1
+    if at + 1 >= c.f.ways.len() || c.f.ways[at] >= 2 { return none }
+    // (in a template a text goes on at the target)
+    if vm.jit_op_at(c.at.start + at) is .TextOf(t) { at = t.to_u64() }
+    if at + 1 >= c.f.ways.len() || !(vm.jit_op_at(c.at.start + at) is .Add) { return none }
+    let part = vm.jit_sum_part(c, at)
+    if c.onto[0][part.to_u64()] == 0 || !c.need(base - 1, TY_STR) { return none }
+    (at.to_u32() + 1, part)
+}
+
+/// Most units of a ready text that `padStart`, `padEnd` and `repeat` take a piece of.
+priv const READY_MOST: u64 = 64
+
+/// `text`, over and over, `n` units of it, as an atom that stays.
+priv fn Vm.ready_text(mut vm: Vm, text: [u16], n: u64) -> u32 {
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { out.push(text[i % text.len()]) }
+    vm.intern_kept(out)
+}
+
+/// padStart and padEnd to a constant length, with nothing said or a constant text: a piece of a ready text is joined with it. NONE, with nothing done but checks, if it
+/// is to be called.
+pub fn Vm.jit_pad_text(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 needs { Units } {
+    let x = base + 2
+    if c.slice == 0 || c.concat == 0 || argc < 1 || argc > 2 || c.guess(base + 1) != TY_STR || c.noted(JR_TYPE) >= 3 { return NONE }
+    let .Some(want) = c.const_int(x) else { return NONE }
+    if want < 1 || want > READY_MOST.to_i64() { return NONE }
+    let n = want.to_u64()
+    let fill: Vec<u16> = [32]
+    if argc == 2 && c.slots[x + 1].ty != TY_UNDEF {
+        if c.slots[x + 1].at != AT_CONST { return NONE }
+        let .Str(f) = c.slots[x + 1].k else { return NONE }
+        fill = vm.units(f)
+        if fill.len() == 0 { return NONE }
+    }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_STR) { return NONE }
+    let s = c.reg(base + 1)
+    let l = c.l
+    let d = c.take()
+    let slow = c.other_way()
+    let done = c.a.label()
+    c.a.mov32(d, s)
+    c.a.imul_i(RDX, s, l.str_size.to_i32())
+    c.a.add_m(RDX, mem(R15, l.v_strs))
+    c.a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    c.a.imm(RDX, want)
+    c.a.sub(RDX, RCX)
+    c.a.jcc(CC_LE, done)
+    if n <= 4 {
+        c.a.imm(RAX, vm.ready_text(fill.view_of(), 1).to_i64())
+        for k in 2..n + 1 {
+            c.a.imm(RCX, vm.ready_text(fill.view_of(), k).to_i64())
+            c.a.cmp_i(RDX, k.to_i32())
+            c.a.cmov(CC_E, RAX, RCX)
+        }
+    } else {
+        c.a.imm(RAX, vm.ready_text(fill.view_of(), n).to_i64())
+        c.a.imm(RCX, 0)
+        c.a.call_to(c.slice)
+        c.a.cmp32_i(RAX, -1)
+        c.a.jcc(CC_E, slow)
+    }
+    if id == N_STRING + 28 { c.a.mov32(RDX, s) } else {
+        c.a.mov32(RDX, RAX)
+        c.a.mov32(RAX, s)
+    }
+    c.a.call_to(c.concat)
+    c.take_text(d, slow)
+    c.a.bind(done)
+    c.pops(argc + 2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// `repeat` of a constant short text, as for indentation: a piece of a ready text while that is long enough. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_repeat_text(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 needs { Units } {
+    let x = base + 2
+    if c.slice == 0 || c.slots[base + 1].at != AT_CONST || c.noted(JR_RANGE) >= 2 || !(c.guess(x) == TY_INT || c.guess(x) == TY_NUM) { return NONE }
+    let .Str(f) = c.slots[base + 1].k else { return NONE }
+    let n = vm.str_len(f)
+    if n == 0 || n > READY_MOST / 8 || !c.need_native(base, id) || !c.need_int(x) { return NONE }
+    let times = READY_MOST / n
+    let u = vm.units(f)
+    let count = c.reg(x)
+    let d = c.take()
+    let slow = c.other_way()
+    // (a negative one is above it too)
+    c.a.cmp_i(count, times.to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.imul_i(RDX, count, n.to_i32())
+    c.a.imm(RCX, 0)
+    c.a.imm(RAX, vm.ready_text(u.view_of(), n * times).to_i64())
+    c.a.call_to(c.slice)
+    c.take_text(d, slow)
+    c.pops(3)
     c.push_reg(TY_STR, d)
     c.pc + 1
 }
@@ -1855,13 +3497,13 @@ pub fn Jc.trim_text(mut c: Jc, base: u64, id: u32) -> u32 {
     c.pc + 1
 }
 
-/// The number that the string in slot `i` stands for, by the rules of `Number` or of `parseInt`: in a register that is taken with it.
-pub fn Jc.number_of(mut c: Jc, i: u64, whole: bool) -> u8 {
+/// The number that the string in slot `i` stands for, by the rules that `how` says (READ_NUMBER): in a register that is taken with it.
+pub fn Jc.number_of(mut c: Jc, i: u64, how: i64) -> u8 {
     let r = c.reg(i)
     let d = c.take_x()
     let slow = c.other_way()
     c.a.mov32(RDX, r)
-    c.a.imm(RCX, if whole { 1 } else { 0 })
+    c.a.imm(RCX, how)
     c.a.call_to(c.number)
     c.a.test(RAX, RAX)
     c.a.jcc(CC_E, slow)
@@ -1869,7 +3511,7 @@ pub fn Jc.number_of(mut c: Jc, i: u64, whole: bool) -> u8 {
     d
 }
 
-/// `Number(x)` of a string, a number or a boolean, `isNaN(x)` and `parseInt(text)` in decimal. NONE, with nothing done but checks, if they are to be called.
+/// `Number(x)` of a string, a number or a boolean, `isNaN(x)`, `parseFloat(x)` and `parseInt(x)` in decimal. NONE, with nothing done but checks, if they are to be called.
 pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let x = base + 2
     let t = c.guess(x)
@@ -1883,7 +3525,7 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
             return c.pc + 1
         }
         let d = c.take()
-        let s = if t == TY_STR { c.number_of(x, false) } else { c.xmm(x) }
+        let s = if t == TY_STR { c.number_of(x, READ_NUMBER) } else { c.xmm(x) }
         c.a.fcmp(s, s)
         c.a.setcc(CC_P, d)
         c.pops(3)
@@ -1897,7 +3539,7 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
         c.a.mov32(d, r)
         return c.done_int(argc + 2, d, 1)
     }
-    if id == N_NUMBER && (t == TY_NUM || t == TY_INT) {
+    if (id == N_NUMBER || id == N_GLOBAL + 3) && (t == TY_NUM || t == TY_INT) {
         if !c.need_native(base, id) || !c.need(x, TY_NUM) { return NONE }
         if c.slots[x].ty == TY_INT {
             let bits = c.slots[x].bits
@@ -1905,36 +3547,90 @@ pub fn Jc.as_number(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
             return c.done_int(argc + 2, r, bits)
         }
         let s = c.xmm(x)
-        return c.done_x(argc + 2, s)
+        if id == N_NUMBER { return c.done_x(argc + 2, s) }
+        // (the text of -0 is that of 0)
+        let d = c.take_x()
+        c.a.fzero(d)
+        c.a.fadd(d, s)
+        return c.done_x(argc + 2, d)
+    }
+    if id == N_GLOBAL + 2 && (t == TY_NUM || t == TY_INT) && (argc == 1 || c.const_int(x + 1) is .Some(10)) {
+        // its text begins with the digits before the point, unless that has an exponent
+        if !c.need_native(base, id) || !c.need(x, TY_NUM) { return NONE }
+        if c.slots[x].ty == TY_INT {
+            let bits = c.slots[x].bits
+            let r = c.reg(x)
+            return c.done_int(argc + 2, r, bits)
+        }
+        let s = c.xmm(x)
+        let d = c.take_x()
+        let slow = c.other_way()
+        c.a.imm(RAX, 0x7FFFFFFFFFFFFFFF)
+        c.a.from_bits(0, RAX)
+        c.a.fand(0, s)
+        for (edge, cc) in [(0.000001f64, CC_B), (1e21f64, CC_AE)] {
+            c.a.imm(RAX, std.f64.to_bits(edge).cast_signed())
+            c.a.from_bits(1, RAX)
+            c.a.fcmp(0, 1)
+            // (below is also what NaN is)
+            c.a.jcc(cc, slow)
+        }
+        c.a.fround(d, s, 3)
+        return c.done_x(argc + 2, d)
     }
     if t != TY_STR || (argc == 2 && !(c.slots[x + 1].at == AT_CONST && c.slots[x + 1].k is .Num(n) && n == 10.0)) { return NONE }
     if !c.need_native(base, id) || !c.need(x, TY_STR) { return NONE }
-    let d = c.number_of(x, id == N_GLOBAL + 2)
+    let d = c.number_of(x, if id == N_GLOBAL + 2 { READ_INT } else if id == N_GLOBAL + 3 { READ_FLOAT } else { READ_NUMBER })
     c.pops(argc + 2)
     c.push_x(d)
     c.pc + 1
 }
 
-/// `String(x)` of a string or an integer, or `x.toString()` and `x.toString(16)` of an integer.
+/// `String(x)` of a string or a number, or `x.toString()` of a number and `x.toString(16)` of an integer.
 pub fn Jc.as_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let method = id == N_NUMBER + 10
     let by: i32 = if !method || argc == 0 { 10 } else if c.slots[base + 2].at == AT_CONST && c.slots[base + 2].k is .Num(n) && n >= 2.0 && n <= 36.0 && std.f64.trunc(n) == n { n.to_i32() } else { return NONE }
     let x = if method { base + 1 } else { base + 2 }
-    if c.concat != 0 && c.noted(JR_TYPE) < 3 && c.has_digits(x) {
-        if !c.need_native(base, id) || !c.need_int(x) { return NONE }
-        let r = c.reg(x)
+    if c.concat != 0 && c.noted(JR_TYPE) < 3 && if by == 10 { c.has_text(x) } else { c.has_digits(x) } {
+        if !c.need_native(base, id) { return NONE }
+        let .Some((r, whole)) = c.need_text(x) else { return NONE }
         let d = c.take()
         let slow = c.other_way()
-        c.a.mov(RAX, r)
-        if by != 10 { c.a.imm(RDX, by.to_i64()) }
-        c.a.call_to(if by == 10 { c.digits } else { c.digits_by })
+        if by == 10 { c.make_text(r, whole) } else {
+            c.a.mov(RAX, r)
+            c.a.imm(RDX, by.to_i64())
+            c.a.call_to(c.digits_by)
+        }
         c.take_text(d, slow)
         c.pops(argc + 2)
         c.push_reg(TY_STR, d)
         return c.pc + 1
     }
+    let t = c.guess(x)
+    if !method && argc == 1 && c.concat != 0 && c.noted(JR_TYPE) < 3 && (t == TY_BOOL || t == TY_NULL || t == TY_UNDEF) {
+        if !c.need_native(base, id) || !c.makes_word(x) { return NONE }
+        c.drop_under(2)
+        return c.pc + 1
+    }
     if method || c.guess(base + 2) != TY_STR || !c.need_native(base, id) || !c.need(base + 2, TY_STR) { return NONE }
     c.drop_under(2)
+    c.pc + 1
+}
+
+/// `x.toFixed(n)` of a number, for a constant from 1 to 15. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.as_fixed(mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, by) = (base + 1, c.slots[base + 2])
+    let n: u64 = if by.at == AT_CONST && by.k is .Num(n) && n >= 1.0 && n <= 15.0 && std.f64.trunc(n) == n { n.to_u64() } else { return NONE }
+    if c.fixed_text == 0 || c.noted(JR_TYPE) >= 3 || !is_num(c.guess(x)) || !c.need_native(base, id) || !c.need(x, TY_NUM) { return NONE }
+    let s = c.xmm(x)
+    let d = c.take()
+    let slow = c.other_way()
+    c.a.fbits(RAX, s)
+    c.a.imm(RCX, n.to_i64())
+    c.a.call_to(c.fixed_text)
+    c.take_text(d, slow)
+    c.pops(3)
+    c.push_reg(TY_STR, d)
     c.pc + 1
 }
 

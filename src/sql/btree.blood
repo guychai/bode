@@ -19,6 +19,8 @@ pub const CU_INVALID: u8 = 0
 pub const CU_VALID: u8 = 1
 /// The place is in `key` and `rowid`; `skip` says what the next move means.
 pub const CU_SAVED: u8 = 2
+/// What it was on may be gone: a rollback took back a change of the schema.
+pub const CU_LOST: u8 = 3
 
 @derive(Copy)
 pub struct Step { no: u32 = 0, at: u64 = 0 }
@@ -37,9 +39,20 @@ pub struct Cursor {
     key: Vec<u8> = []
     /// How the keys of an index compare.
     info: KeyInfo = KeyInfo {}
-    /// Whether the last seek of an insert went to the very end, for appending.
-    at_end: bool = false
+    /// What is known of the place, so that the next seek need not begin at the root: see Bt.still().
+    near: u8 = 0
+    mark: i64 = 0
+    side: i32 = 0
+    edits: u32 = 0
+    /// In an index: the page is the last one.
+    last: bool = false
 }
+/// On the last row of the table, whose rowid is `mark`: larger ones go behind it.
+const NEAR_END: u8 = 1
+/// Where a seek for the rowid `mark` ended, with the answer `side`.
+const NEAR_ROW: u8 = 2
+/// In an index: where a seek for a key ended without finding it, with the answer `side`. `mark` is for whoever asked, to know the key again.
+pub const NEAR_KEY: u8 = 3
 
 /// A cell as it lies in a page.
 @derive(Copy)
@@ -50,12 +63,20 @@ fn corrupt() -> SqlErr { plain_err(CORRUPT) }
 // ---------------------------------------------------------------- pages
 
 /// The place of a page whose b-tree header is read.
-@inline
+@inline(always)
 pub fn Bt.node(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
     let i = b.page(no)?
     if !b.pages[i].init { b.parse(i)? }
     i
 }
+/// The same for a page that is about to be changed.
+pub fn Bt.edit(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
+    if !b.can_undo { b.check_folder()? }
+    let i = b.node(no)?
+    b.touch(i)
+    i
+}
+@inline(never)
 fn Bt.parse(mut b: Bt, i: u64) fails { SqlErr } {
     let h: u64 = if b.pages[i].no == 1 { 100 } else { 0 }
     let kind = b.pages[i].data[h]
@@ -67,14 +88,17 @@ fn Bt.parse(mut b: Bt, i: u64) fails { SqlErr } {
     b.pages[i].intkey = k == 5
     b.pages[i].ncell = be16(b.pages[i].data, h + 3).to_u64()
     b.pages[i].cells = h + (if leaf { 8 } else { 12 })
-    if b.pages[i].cells + b.pages[i].ncell * 2 > b.usable { fail corrupt() }
+    // (the smallest cell and its pointer take 6 bytes)
+    if b.pages[i].cells + b.pages[i].ncell * 2 > b.usable || b.pages[i].ncell > (b.usable - 8) / 6 { fail corrupt() }
+    b.pages[i].free = -1
     b.pages[i].init = true
 }
 /// The offset of cell `c` of the page at `i`.
-@inline
+@inline(always)
 pub fn Bt.cell_at(b: Bt, i: u64, c: u64) -> u64 fails { SqlErr } {
+    if c >= b.pages[i].ncell { fail corrupt() }
     let at = be16(b.pages[i].data, b.pages[i].cells + c * 2).to_u64()
-    if at + 4 > b.usable || c >= b.pages[i].ncell { fail corrupt() }
+    if at + 4 > b.usable { fail corrupt() }
     at
 }
 fn Bt.right(b: Bt, i: u64) -> u32 { be32(b.pages[i].data, b.pages[i].hdr + 8) }
@@ -95,8 +119,10 @@ fn Bt.local_part(b: Bt, len: u64, table_leaf: bool) -> u64 {
 pub fn Bt.read_cell(b: Bt, d: [u8], at: u64, leaf: bool, intkey: bool) -> Cell {
     let p = at
     if !leaf { p += 4 }
-    if intkey && !leaf { let (k, e) = varint(d, p); return Cell { rowid: k.cast_signed(), at: e, size: e - at } }
-    let (len, e) = varint(d, p)
+    if intkey && !leaf { let (k, e) = varint(d, p); return Cell { rowid: k.cast_signed(), at: e, size: std.num.max(e, p + 1) - at } }
+    let (whole, e) = varint(d, p)
+    // lengths have 32 bits
+    let len = whole & 0xFFFFFFFF
     p = e
     let rowid: i64 = 0
     if intkey { let (k, e2) = varint(d, p); rowid = k.cast_signed(); p = e2 }
@@ -114,9 +140,31 @@ pub fn Bt.read_cell(b: Bt, d: [u8], at: u64, leaf: bool, intkey: bool) -> Cell {
 pub fn Bt.cell(b: Bt, i: u64, c: u64) -> Cell fails { SqlErr } {
     let at = b.cell_at(i, c)?
     let r = b.read_cell(b.pages[i].data.view_of(), at, b.pages[i].leaf, b.pages[i].intkey)
-    if r.at + r.local > b.usable { fail corrupt() }
+    if at + r.size > b.usable || r.at + r.local > b.usable { fail corrupt() }
+    // the rest is in other pages: there must be some, and room for it in the file
+    if r.local < r.len && (r.overflow == 0 || r.len > b.n_pages.to_u64() * b.page_size) { fail corrupt() }
     r
 }
+/// How long the cell at `at` is, as read_cell() says; quicker for the usual ones, which are small. `most`: see small_most().
+@inline
+fn Bt.size_at(b: Bt, d: [u8], at: u64, leaf: bool, intkey: bool, most: u64) -> u64 {
+    if leaf && at + 11 < d.len() {
+        let n = d[at].to_u64()
+        if n <= most {
+            if !intkey { return std.num.max(n + 1, 4) }
+            let p = at + 1
+            while p < at + 9 && d[p] >= 0x80 { p += 1 }
+            return std.num.max(p + 1 - at + n, 4)
+        }
+    } else if !leaf && !intkey && at + 4 < d.len() {
+        let n = d[at + 4].to_u64()
+        if n <= most { return n + 5 }
+    }
+    b.read_cell(d, at, leaf, intkey).size
+}
+/// Payloads up to this length have a length of one byte, and lie in the page as a whole.
+@inline
+fn Bt.small_most(b: Bt) -> u64 { std.num.min(b.max_local(false), 127) }
 /// Appends `n` bytes of a cell's payload from `from` on.
 pub fn Bt.payload(mut b: Bt, i: u64, c: Cell, from: u64, n: u64, mut out: Vec<u8>) needs { Sys } fails { SqlErr } {
     let left = n
@@ -143,16 +191,24 @@ pub fn Bt.payload(mut b: Bt, i: u64, c: Cell, from: u64, n: u64, mut out: Vec<u8
 
 // ---------------------------------------------------------------- cursors
 
-pub fn Cursor.reset(mut c: Cursor) { c.state = CU_INVALID; c.path.clear() }
+/// Whether what a cursor knows of its place is still so: nobody has changed the tree meanwhile. Trees whose roots
+/// share a counter only lose what they know.
+@inline
+pub fn Bt.still(b: Bt, c: Cursor) -> bool { c.near != 0 && c.state == CU_VALID && c.skip == 0 && c.version == b.version && c.edits == b.edits[(c.root & 63).to_u64()] }
+fn Bt.know(b: Bt, mut c: Cursor, near: u8, mark: i64, side: i32) { c.near = near; c.mark = mark; c.side = side; c.edits = b.edits[(c.root & 63).to_u64()] }
+
+pub fn Cursor.reset(mut c: Cursor) { if c.state == CU_LOST { return }; c.state = CU_INVALID; c.path.clear() }
 
 /// The place in `pages` of the page the cursor is on.
-@inline
+@inline(always)
 pub fn Bt.top(mut b: Bt, c: Cursor) -> u64 needs { Sys } fails { SqlErr } { b.node(c.path[c.path.len() - 1].no)? }
 
 fn Bt.start(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } {
+    if c.state == CU_LOST { fail plain_err(ABORT_ROLLBACK) }
     c.path.clear()
     c.version = b.version
     c.skip = 0
+    c.near = 0
     if b.n_pages == 0 { c.state = CU_INVALID; return false }
     let i = b.node(c.root)?
     if b.pages[i].intkey == c.index { fail corrupt() }
@@ -168,7 +224,8 @@ fn Bt.start(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } {
 fn Bt.down(mut b: Bt, mut c: Cursor, no: u32) needs { Sys } fails { SqlErr } {
     if c.path.len() > 40 { fail corrupt() }
     let i = b.node(no)?
-    if b.pages[i].intkey == c.index { fail corrupt() }
+    // (only a root may be empty: else rows are lost)
+    if b.pages[i].intkey == c.index || b.pages[i].ncell == 0 { fail corrupt() }
     c.path.push(Step { no })
 }
 fn Bt.to_left(mut b: Bt, mut c: Cursor) needs { Sys } fails { SqlErr } {
@@ -196,8 +253,10 @@ pub fn Bt.first(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr }
     true
 }
 pub fn Bt.last(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } {
+    if c.near == NEAR_END && b.still(c) { return true }
     if !b.start(mut c)? { return false }
     b.to_right(mut c)?
+    if !c.index { let i = b.top(c)?; let x = b.row_at(i, b.pages[i].ncell - 1)?; b.know(mut c, NEAR_END, x, -1) }
     true
 }
 /// To the next entry; false at the end.
@@ -208,6 +267,7 @@ pub fn Bt.next(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } 
         if c.skip > 0 { c.skip = 0; return true }
         c.skip = 0
     }
+    c.near = 0
     let d = c.path.len() - 1
     let i = b.top(c)?
     c.path[d].at += 1
@@ -236,6 +296,7 @@ pub fn Bt.prev(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } 
         if c.skip < 0 { c.skip = 0; return true }
         c.skip = 0
     }
+    c.near = 0
     let i = b.top(c)?
     if !b.pages[i].leaf {
         let child = b.child(i, c.path[c.path.len() - 1].at)?
@@ -259,10 +320,19 @@ pub fn Bt.prev(mut b: Bt, mut c: Cursor) -> bool needs { Sys } fails { SqlErr } 
     true
 }
 
+/// Whether the cursor of a table is on the row with this rowid.
+pub fn Bt.is_on(mut b: Bt, c: Cursor, rowid: i64) -> bool needs { Sys } fails { SqlErr } {
+    if c.state != CU_VALID || c.version != b.version || c.skip != 0 { return false }
+    let i = b.top(c)?
+    let at = c.path[c.path.len() - 1].at
+    b.pages[i].leaf && at < b.pages[i].ncell && b.row_at(i, at)? == rowid
+}
 /// To the entry with this rowid or one next to it: 0 if it is there, -1 if the cursor is on a smaller
 /// one, 1 on a larger one. An empty tree leaves the cursor invalid and gives -1.
 pub fn Bt.seek_row(mut b: Bt, mut c: Cursor, rowid: i64) -> i32 needs { Sys } fails { SqlErr } {
+    if b.still(c) { if c.near == NEAR_END { if rowid > c.mark { return -1 } } else if rowid == c.mark { return c.side } }
     if !b.start(mut c)? { return -1 }
+    let right = true
     while true {
         let i = b.top(c)?
         let n = b.pages[i].ncell
@@ -270,25 +340,35 @@ pub fn Bt.seek_row(mut b: Bt, mut c: Cursor, rowid: i64) -> i32 needs { Sys } fa
         let d = c.path.len() - 1
         let lo: u64 = 0
         let hi = n
+        let page: [u8] = b.pages[i].data
+        let cells = b.pages[i].cells
         // the first cell whose key is not smaller
         while lo < hi {
-            let mid = (lo + hi) / 2
-            let at = b.cell_at(i, mid)?
+            let mid = (lo + hi - 1) / 2
+            let ptr = page[cells + mid * 2..cells + mid * 2 + 2]
+            let at = (ptr[0].to_u64() << 8) | ptr[1].to_u64()
+            if at + 4 > b.usable { fail corrupt() }
             let p = at
-            if leaf { while p < at + 9 && b.pages[i].data[p] >= 0x80 { p += 1 }; p += 1 } else { p += 4 }
-            let (k, _) = varint(b.pages[i].data.view_of(), p)
+            if !leaf { p += 4 } else if page[p] < 0x80 { p += 1 } else { while p < at + 9 && page[p] >= 0x80 { p += 1 }; p += 1 }
+            let (k, _) = varint(page, p)
             let key = k.cast_signed()
             if key < rowid { lo = mid + 1 } else {
                 hi = mid
-                if key == rowid && leaf { c.path[d].at = mid; return 0 }
+                if key == rowid && leaf { c.path[d].at = mid; b.know(mut c, NEAR_ROW, rowid, 0); return 0 }
             }
         }
         if leaf {
             if n == 0 { fail corrupt() }
-            if lo == n { c.path[d].at = n - 1; return -1 }
+            if lo == n {
+                c.path[d].at = n - 1
+                if right { let x = b.row_at(i, n - 1)?; b.know(mut c, NEAR_END, x, -1) } else { b.know(mut c, NEAR_ROW, rowid, -1) }
+                return -1
+            }
             c.path[d].at = lo
+            b.know(mut c, NEAR_ROW, rowid, 1)
             return 1
         }
+        if lo < n { right = false }
         c.path[d].at = lo
         let child = b.child(i, lo)?
         b.down(mut c, child)?
@@ -297,23 +377,30 @@ pub fn Bt.seek_row(mut b: Bt, mut c: Cursor, rowid: i64) -> i32 needs { Sys } fa
 }
 
 /// Compares the record at the cursor's cell with a key: like compare(record, key). Columns after those of
-/// the key do not count; `tie` is what equality means then.
+/// the key do not count; `tie` is what equality means then. CMP_BAD: the record is damaged.
+pub const CMP_BAD: i32 = 99
 pub fn record_cmp(rec: [u8], key: [Val], info: KeyInfo, tie: i32) -> i32 {
     let (head, at) = varint(rec, 0)
+    if head > rec.len() { return CMP_BAD }
     let body = head
     for k in 0..key.len() {
-        if at >= head || at >= rec.len() { return tie }
+        // (the first column counts even if the header says that there is none)
+        if k > 0 && at >= head || at >= rec.len() { return tie }
         let (t, next) = varint(rec, at)
         at = next
         let len = serial_len(t)
         let r: i32 = 0
+        if len > rec.len() - std.num.min(body, rec.len()) && (if t < 12 { key[k].is_number() } else if (t & 1) == 1 { key[k].is_text() } else { key[k] is .Blob(_) }) { return CMP_BAD }
         // without making a copy, for the usual cases
         if t >= 12 && info.enc == UTF8 && (t & 1) == 1 && info.coll[k] == COLL_BINARY {
             match key[k] {
-                .Text(b) | .Json(b) => { let end = std.num.min(rec.len(), body + len); r = bytes_cmp(rec[std.num.min(body, end)..end], b.view_of()) },
+                .Text(b) | .Json(b) => { let end = std.num.min(rec.len(), body.saturating_add(len)); r = bytes_cmp(rec[std.num.min(body, end)..end], b.view_of()) },
                 .Blob(_) => r = -1,
                 _ => r = 1,
             }
+        } else if t > 0 && t < 10 && t != 7 && key[k] is .Int(y) {
+            let x = decode_int(rec, t, body)
+            r = if x < y { -1 } else if x > y { 1 } else { 0 }
         } else { r = compare(decode(rec, t, body, info.enc), key[k], info.coll[k], info.enc) }
         if r != 0 {
             let o = info.order[k]
@@ -324,16 +411,52 @@ pub fn record_cmp(rec: [u8], key: [Val], info: KeyInfo, tie: i32) -> i32 {
             }
             return r
         }
-        body += len
+        body = body.saturating_add(len)
     }
     tie
+}
+
+/// How many entries behind that under the cursor, which lies in a leaf, are in the same page and compare as `most` or less with the key. The
+/// cursor goes to the last of them. What is not in the page as a whole, or damaged, is left to those who take one after the other.
+pub fn Bt.count_run(mut b: Bt, mut c: Cursor, key: [Val], most: i32) -> u64 needs { Sys } fails { SqlErr } {
+    if c.state != CU_VALID || c.version != b.version || c.skip != 0 { return 0 }
+    let d = c.path.len() - 1
+    let i = b.top(c)?
+    if !b.pages[i].leaf || b.pages[i].intkey { return 0 }
+    let from = c.path[d].at
+    let at = from + 1
+    let end = b.pages[i].ncell
+    let cells = b.pages[i].cells
+    let local = b.max_local(false)
+    let page: [u8] = b.pages[i].data
+    while at < end {
+        let place = be16(b.pages[i].data, cells + at * 2).to_u64()
+        if place + 4 > b.usable { break }
+        let (len, p) = varint(page, place)
+        if len == 0 || len > local || p + len > b.usable { break }
+        let r = record_cmp(page[p..p + len], key, c.info, 0)
+        if r == CMP_BAD || r > most { break }
+        at += 1
+    }
+    c.path[d].at = at - 1
+    at - 1 - from
 }
 
 /// To the entry with this key or one next to it, as seek_row(). `tie`: what an entry counts as that is
 /// equal in all columns of the key (0 stops at any of them).
 pub fn Bt.seek_key(mut b: Bt, mut c: Cursor, key: [Val], tie: i32) -> i32 needs { Sys } fails { SqlErr } {
+    if c.near == NEAR_KEY && c.last && key.len() == c.info.n && b.still(c) {
+        // behind the entry that was put at the end last? Keys often come in order
+        let i = b.top(c)?
+        let n = b.pages[i].ncell
+        if n > 0 && b.pages[i].leaf {
+            let e = b.cell(i, n - 1)?
+            if e.overflow == 0 && record_cmp(b.pages[i].data[e.at..e.at + e.len], key, c.info, tie) < 0 { c.path[c.path.len() - 1].at = n - 1; c.mark = -1; c.side = -1; return -1 }
+        }
+    }
     if !b.start(mut c)? { return -1 }
     let buf: Vec<u8> = []
+    let last = true
     while true {
         let i = b.top(c)?
         let n = b.pages[i].ncell
@@ -342,8 +465,20 @@ pub fn Bt.seek_key(mut b: Bt, mut c: Cursor, key: [Val], tie: i32) -> i32 needs 
         let lo: u64 = 0
         let hi = n
         let r: i32 = 0
+        let most = b.small_most()
+        let before: u64 = if leaf { 1 } else { 5 }
         while lo < hi {
-            let mid = (lo + hi) / 2
+            let mid = (lo + hi - 1) / 2
+            let from = b.cell_at(i, mid)? + before
+            // (an entry has 4 bytes at least, and so one of a leaf ends in the page if its length does)
+            let short = if from <= b.usable { b.pages[i].data[from - 1].to_u64() } else { most + 1 }
+            if short <= most && from + short <= b.usable {
+                r = record_cmp(b.pages[i].data[from..from + short], key, c.info, tie)
+                if r == 0 { c.path[d].at = mid; return 0 }
+                if r == CMP_BAD { fail corrupt() }
+                if r < 0 { lo = mid + 1 } else { hi = mid }
+                continue
+            }
             let e = b.cell(i, mid)?
             if e.overflow == 0 { r = record_cmp(b.pages[i].data[e.at..e.at + e.len], key, c.info, tie) }
             else {
@@ -354,15 +489,19 @@ pub fn Bt.seek_key(mut b: Bt, mut c: Cursor, key: [Val], tie: i32) -> i32 needs 
                 r = record_cmp(buf.view_of(), key, c.info, tie)
             }
             if r == 0 { c.path[d].at = mid; return 0 }
+            if r == CMP_BAD { fail corrupt() }
             if r < 0 { lo = mid + 1 } else { hi = mid }
         }
         if leaf {
             if n == 0 { fail corrupt() }
-            if lo == n { c.path[d].at = n - 1; return -1 }
+            c.last = last && lo == n
+            if lo == n { c.path[d].at = n - 1; b.know(mut c, NEAR_KEY, -1, -1); return -1 }
             c.path[d].at = lo
+            b.know(mut c, NEAR_KEY, -1, 1)
             return 1
         }
         c.path[d].at = lo
+        if lo < n { last = false }
         let child = b.child(i, lo)?
         b.down(mut c, child)?
     }
@@ -374,8 +513,10 @@ pub fn Bt.seek_key(mut b: Bt, mut c: Cursor, key: [Val], tie: i32) -> i32 needs 
 pub fn Bt.rowid(mut b: Bt, mut c: Cursor) -> i64 needs { Sys } fails { SqlErr } {
     if c.state != CU_VALID || c.version != b.version { b.restore(mut c)?; if c.state == CU_INVALID { return 0 } }
     let i = b.top(c)?
-    b.cell(i, c.path[c.path.len() - 1].at)?.rowid
+    b.row_at(i, c.path[c.path.len() - 1].at)?
 }
+/// The rowid of a cell: what comes after it may be damaged.
+fn Bt.row_at(b: Bt, i: u64, k: u64) -> i64 fails { SqlErr } { b.read_cell(b.pages[i].data.view_of(), b.cell_at(i, k)?, b.pages[i].leaf, b.pages[i].intkey).rowid }
 /// The payload under the cursor.
 pub fn Bt.data(mut b: Bt, mut c: Cursor, mut out: Vec<u8>) needs { Sys } fails { SqlErr } {
     if c.state != CU_VALID || c.version != b.version { b.restore(mut c)?; if c.state == CU_INVALID { return } }
@@ -383,6 +524,60 @@ pub fn Bt.data(mut b: Bt, mut c: Cursor, mut out: Vec<u8>) needs { Sys } fails {
     let e = b.cell(i, c.path[c.path.len() - 1].at)?
     if e.len > b.n_pages.to_u64() * b.page_size { fail corrupt() }
     b.payload(i, e, 0, e.len, mut out)?
+}
+/// The payload from byte `from` on: all of it if that is at most `whole` bytes, otherwise the first `start`. Returns how long all of the payload is.
+/// From its beginning less is given where the pages with the rest are damaged: the columns before are still there.
+pub fn Bt.data_at(mut b: Bt, mut c: Cursor, from: u64, start: u64, whole: u64, mut out: Vec<u8>) -> u64 needs { Sys } fails { SqlErr } {
+    if c.state != CU_VALID || c.version != b.version { b.restore(mut c)?; if c.state == CU_INVALID { return 0 } }
+    let i = b.top(c)?
+    let at = b.cell_at(i, c.path[c.path.len() - 1].at)?
+    if from == 0 && b.pages[i].leaf {
+        // most are short and in the page as a whole
+        let (len, p) = varint(b.pages[i].data.view_of(), at)
+        if len <= whole && len <= b.max_local(false) && p + 9 < b.pages[i].data.len() {
+            if b.pages[i].intkey { let end = p + 8; while p < end && b.pages[i].data[p] >= 0x80 { p += 1 }; p += 1 }
+            if p + len <= b.usable { out.push_bytes(b.pages[i].data[p..p + len]); return len }
+        }
+    }
+    let e = b.read_cell(b.pages[i].data.view_of(), at, b.pages[i].leaf, b.pages[i].intkey)
+    if from >= e.len { return e.len }
+    let n = if e.len - from <= whole { e.len - from } else { start }
+    if at + e.size > b.usable || e.at + e.local > b.usable {
+        if from > 0 { fail corrupt() }
+        // no further than the page: what lies behind it cannot be read
+        let end = std.num.min(e.at + std.num.min(e.local, n), b.page_size)
+        if e.at < end { out.push_bytes(b.pages[i].data[e.at..end]) }
+        return e.len
+    }
+    if e.local < e.len {
+        let lost = e.overflow == 0 || e.len > b.n_pages.to_u64() * b.page_size
+        if from == 0 {
+            if lost { out.push_bytes(b.pages[i].data[e.at..e.at + std.num.min(e.local, n)]); return e.len }
+            if (try b.payload(i, e, 0, n, mut out)) is .Err(x) { if (x.code & 0xFF) != CORRUPT { fail x } }
+            return e.len
+        }
+        if lost { fail corrupt() }
+    }
+    out.reserve(n)
+    b.payload(i, e, from, n, mut out)?
+    e.len
+}
+
+/// The record under the cursor if it lies in the page as a whole, as most do: the place of the page, where the record begins and how long it is.
+/// A length of 0 stands for all others.
+@inline
+pub fn Bt.record_here(mut b: Bt, c: Cursor) -> (u64, u64, u64) needs { Sys } fails { SqlErr } {
+    if c.state != CU_VALID || c.version != b.version { return (0, 0, 0) }
+    let i = b.top(c)?
+    if !b.pages[i].leaf { return (0, 0, 0) }
+    let (len, p) = varint(b.pages[i].data.view_of(), b.cell_at(i, c.path[c.path.len() - 1].at)?)
+    if b.pages[i].intkey {
+        let end = std.num.min(p + 8, b.usable - 1)
+        while p < end && b.pages[i].data[p] >= 0x80 { p += 1 }
+        p += 1
+    }
+    if len > b.max_local(false) || p + len > b.usable { return (0, 0, 0) }
+    (i, p, len)
 }
 
 /// Notes where the cursor is, before the tree under it changes.
@@ -402,6 +597,7 @@ pub fn Bt.save(mut b: Bt, mut c: Cursor) needs { Sys } fails { SqlErr } {
 pub fn Bt.restore(mut b: Bt, mut c: Cursor) needs { Sys } fails { SqlErr } {
     if c.state == CU_VALID && c.version == b.version { return }
     if c.state == CU_INVALID { return }
+    if c.state == CU_LOST { fail plain_err(ABORT_ROLLBACK) }
     if c.state == CU_VALID { c.state = CU_INVALID; return }
     let before = c.skip
     let r: i32 = 0
@@ -476,6 +672,7 @@ fn Bt.allocate_from(mut b: Bt, near: u32, exact: bool, most: u32) -> u32 needs {
     if free >= b.n_pages { fail corrupt() }
     if free > 0 {
         let trunk = b.header(32)?
+        if trunk < 2 { fail corrupt() }
         let before: u32 = 0
         let turns: u32 = 0
         while trunk != 0 {
@@ -494,6 +691,7 @@ fn Bt.allocate_from(mut b: Bt, near: u32, exact: bool, most: u32) -> u32 needs {
                 } else {
                     // its first leaf takes over
                     let first = be32(b.pages[b.page(trunk)?].data, 8)
+                    if first < 2 || first > b.n_pages { fail corrupt() }
                     let rest: Vec<u8> = []
                     let q = b.page(trunk)?
                     rest.push_bytes(b.pages[q].data[12..8 + n * 4])
@@ -545,11 +743,13 @@ fn Bt.allocate_from(mut b: Bt, near: u32, exact: bool, most: u32) -> u32 needs {
 pub fn Bt.release_page(mut b: Bt, no: u32) needs { Sys } fails { SqlErr } {
     if no < 2 || no > b.n_pages { fail corrupt() }
     let free = b.header(36)?
-    b.set_header(36, free + 1)?
+    b.set_header(36, free.wrapping_add(1))?
     if b.secure_delete == 1 { let _ = b.fresh(no)? }
     b.set_map(no, PM_FREE, 0)?
     let trunk = b.header(32)?
-    if free > 0 && trunk != 0 {
+    if free > 0 {
+        // (pages that are counted, but are not there, would never be used again)
+        if trunk < 2 || trunk > b.n_pages { fail corrupt() }
         let t = b.page(trunk)?
         let n = be32(b.pages[t].data, 4).to_u64()
         if n > b.usable / 4 - 2 { fail corrupt() }
@@ -580,23 +780,28 @@ fn Bt.free_overflow(mut b: Bt, c: Cell) needs { Sys } fails { SqlErr } {
 
 // ---------------------------------------------------------------- the room inside of a page
 
-fn Bt.free_bytes(b: Bt, i: u64) -> u64 fails { SqlErr } {
+fn Bt.free_bytes(mut b: Bt, i: u64) -> u64 fails { SqlErr } {
+    if b.pages[i].free >= 0 { return b.pages[i].free.to_u64() }
     let h = b.pages[i].hdr
     let top = be16(b.pages[i].data, h + 5).to_u64()
     if top == 0 { top = 65536 }
     let n = b.pages[i].data[h + 7].to_u64()
     let end = b.pages[i].cells + b.pages[i].ncell * 2
-    if top < end { fail corrupt() }
+    if top < end || top > b.usable { fail corrupt() }
     n += top - end
+    // free blocks: behind the space in the middle, in ascending order, and never next to each other
     let at = be16(b.pages[i].data, h + 1).to_u64()
-    let turns: u64 = 0
+    let least = top
     while at != 0 {
-        if at + 4 > b.usable || turns > b.usable { fail corrupt() }
-        n += be16(b.pages[i].data, at + 2).to_u64()
+        if at < least || at + 4 > b.usable { fail corrupt() }
+        let size = be16(b.pages[i].data, at + 2).to_u64()
+        if at + size > b.usable { fail corrupt() }
+        n += size
+        least = at + size + 4
         at = be16(b.pages[i].data, at).to_u64()
-        turns += 1
     }
-    if n > b.usable { fail corrupt() }
+    if n + end > b.usable { fail corrupt() }
+    b.pages[i].free = n.to_i64()
     n
 }
 /// Moves all cells of a page to its end.
@@ -624,7 +829,7 @@ fn Bt.make_room(mut b: Bt, i: u64, n: u64) -> u64 fails { SqlErr } {
     let gap = b.pages[i].cells + b.pages[i].ncell * 2
     let top = be16(b.pages[i].data, h + 5).to_u64()
     if top == 0 { top = 65536 }
-    if top < gap { fail corrupt() }
+    if top < gap || top > b.usable { fail corrupt() }
     // a free block that fits, if the cell pointer still has room
     if gap + 2 <= top {
         let before = h + 1
@@ -632,6 +837,7 @@ fn Bt.make_room(mut b: Bt, i: u64, n: u64) -> u64 fails { SqlErr } {
         while at != 0 {
             if at + 4 > b.usable { fail corrupt() }
             let size = be16(b.pages[i].data, at + 2).to_u64()
+            if at + size > b.usable { fail corrupt() }
             if size >= n {
                 let rest = size - n
                 if rest < 4 {
@@ -646,6 +852,7 @@ fn Bt.make_room(mut b: Bt, i: u64, n: u64) -> u64 fails { SqlErr } {
             }
             before = at
             at = be16(b.pages[i].data, at).to_u64()
+            if at != 0 && at <= before { fail corrupt() }
         }
     }
     if gap + 2 + n > top {
@@ -667,7 +874,8 @@ fn Bt.give_back(mut b: Bt, i: u64, from: u64, n: u64) fails { SqlErr } {
     let before = h + 1
     let at = be16(b.pages[i].data, before).to_u64()
     let top = be16(b.pages[i].data, h + 5).to_u64()
-    while at != 0 && at < start { before = at; at = be16(b.pages[i].data, at).to_u64(); if at != 0 && at <= before { fail corrupt() } }
+    while at != 0 && at < start { before = at; at = be16(b.pages[i].data, at).to_u64(); if (at != 0 && at <= before) || at + 4 > b.usable { fail corrupt() } }
+    if at + 4 > b.usable { fail corrupt() }
     let frag: u64 = 0
     let end = start + size
     let next = at
@@ -703,14 +911,21 @@ fn Bt.give_back(mut b: Bt, i: u64, from: u64, n: u64) fails { SqlErr } {
 
 /// Puts a cell into a page that has room for it.
 fn Bt.put_cell(mut b: Bt, i: u64, c: u64, cell: [u8]) fails { SqlErr } {
-    let at = b.make_room(i, cell.len())?
+    let at = b.new_cell(i, c, cell.len())?
     b.pages[i].data.copy_from_slice(at, cell, 0, cell.len())
+}
+/// Makes a place for cell `c` with `size` bytes and gives its offset; its bytes are not written yet.
+fn Bt.new_cell(mut b: Bt, i: u64, c: u64, size: u64) -> u64 fails { SqlErr } {
+    let at = b.make_room(i, size)?
     let p = b.pages[i].cells + c * 2
     let n = b.pages[i].ncell
     b.pages[i].data.copy_within(p + 2, p, (n - c) * 2)
     b.pages[i].data.put_u16_be(p, at.to_u16())
     b.pages[i].ncell = n + 1
+    // (none left by this count: it is made anew, and checked)
+    if b.pages[i].free >= 0 { b.pages[i].free -= size.to_i64() + 2 }
     b.pages[i].data.put_u16_be(b.pages[i].hdr + 3, (n + 1).to_u16())
+    at
 }
 fn Bt.drop_cell(mut b: Bt, i: u64, c: u64, size: u64) fails { SqlErr } {
     let at = b.cell_at(i, c)?
@@ -719,7 +934,9 @@ fn Bt.drop_cell(mut b: Bt, i: u64, c: u64, size: u64) fails { SqlErr } {
     b.give_back(i, at, size)?
     let h = b.pages[i].hdr
     b.pages[i].ncell = n
+    if b.pages[i].free >= 0 { b.pages[i].free += size.to_i64() + 2 }
     if n == 0 {
+        b.pages[i].free = -1
         for k in 0..4u64 { b.pages[i].data[h + 1 + k] = 0 }
         b.pages[i].data[h + 7] = 0
         b.pages[i].data.put_u16_be(h + 5, (b.usable & 0xFFFF).to_u16())

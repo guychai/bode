@@ -53,7 +53,8 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `tests/` | Baselines of both test suites, and smoke tests |
 
 Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/zone_names.blood`, `src/zone_data.blood`,
-`src/temporal_calendar_tables.blood`, `src/words.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
+`src/temporal_calendar_tables.blood`, `src/words.bin`, `src/collation.bin`, `lib/internal/tls/root_certs.js`, `lib/internal/intl/locales/`, `lib/internal/intl/dates/`,
+`lib/internal/intl/numbers/`, `lib/internal/intl/zones/`, `parents.js`, `places.js`, `rules.js`, `tags.js` and `shared.js` there.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
 
@@ -68,14 +69,17 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
 node tools/cachetest.mjs                                  # byte code in the compile cache: used, refused when damaged; after changes of the byte code, the compiler or src/code_cache.blood
-node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
+node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees; with --gc rest,dead after changes of what a sleeping program does (Vm.rest)
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
+BODE_JIT=always,narrow node tools/smoketest.mjs            # the same with machine code for old processors, without AVX2 and all that is newer; after any change of what asks for them (`Vm.has_avx2`)
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
 tools/cputest.sh                                          # no instruction newer than x86-64-v2 in the binary, and does it work on an emulated processor of 2009? In a container; after changes of the build, of vectors, or of what asks the processor; on GitHub
+tools/packtest.sh                                         # what tools/pack.sh makes to be installed: npm, npx, `-g` and addons in containers without Node and network, against Node's own tarball; needs docker; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
-node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
+node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap; --turns 3: how much processor time each takes, with both
+node tools/doctest.mjs fs vm#28                           # the examples of Node's documentation, by pages or alone, with Node and with bode; what stays is in tests/docs/stays.txt; needs bubblewrap
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
@@ -86,25 +90,40 @@ node tools/jitfuzz.mjs --views --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --bound --count 300                # the same, mostly with bound functions and `f.call(...)`; after any change of calls
 node tools/jitfuzz.mjs --names --count 300                # the same, mostly with `for…in`; after any change of key_lists.blood
 node tools/jitfuzz.mjs --hashes --count 300              # the same, mostly with what hash functions do: many numbers, shifts, typed arrays at constant indexes
+node tools/jitfuzz.mjs --products --count 300            # the same, mostly with sums of products that are cut to 32 bits, of factors that are not always small integers
 node tools/jitfuzz.mjs --pairs --count 300                # the same, mostly with small objects that are returned and taken apart at once; after any change of jit_unmade.blood or of exits
+node tools/jitfuzz.mjs --indexes --count 300              # the same, mostly with indexes of plain objects and of what is above them; after any change of who hears of a change of a prototype
 node tools/jitfuzz.mjs --spreads --count 300              # the same, mostly with objects made of others: spreads, `Object.assign`, the rest in a pattern; after any change of how objects are made
 node tools/jitfuzz.mjs --lasts --count 300               # the same, mostly with variables read for the last time as operands of calls; after any change of what machine code holds in registers
 node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with loops whose variables change their type once they are hot; after any change of how machine code is entered
 node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
+node tools/jitfuzz.mjs --contexts --count 100             # the same, while contexts of node:vm come, change their built-ins and go; after any change of epochs.blood, realm.blood or of what is watched
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
+node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
+node tools/worldfuzz.mjs --realms --count 50              # the same, where code of several contexts works with each other's objects
 node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
+node tools/withfuzz.mjs --count 200                       # random programs with names inside of `with`, likewise; after any change of scope_dynamic.blood or `jit_probe`
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
+node tools/wasmgcfuzz.mjs --count 60                      # random modules with structs, arrays, casts and references that JavaScript holds, likewise, also while the collector overwrites what it frees; after changes of the garbage-collected part of WebAssembly
+node tools/wasmdamage.mjs --count 30                      # the modules of WebAssembly's suite with bytes changed and hostile imports, likewise; after changes of the checks of modules, or of the JavaScript side
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
+node tools/collationfuzz.mjs                              # sorting by the rules of languages (Intl.Collator, localeCompare): the place of every character, and random texts, likewise; after changes of src/collation.blood
+node tools/datefuzz.mjs                                   # dates, times and ranges of them in all languages and calendars, with random options, likewise; after changes of lib/internal/intl/patterns.js, datetime.js, zones.js or calendar.js
+node tools/numfuzz.mjs                                    # numbers, currencies, units and ranges in all languages, with random options, likewise; after changes of lib/internal/intl/number.js, numerals.js or plurals.js
 node tools/bigintfuzz.mjs                                 # random BigInts of all sizes, likewise
+node tools/sqlitefuzz.mjs --count 100                     # random programs of node:sqlite with next to no memory, and databases whose writer is killed, loses power or goes on after errors of the disk, which both programs then open; needs strace; after changes of src/sql/
 node tools/zlibfuzz.mjs                                   # what deflate and gzip give with all settings, likewise; after changes of src/node_deflate.blood or src/node_zlib.blood
+node tools/packfuzz.mjs                                   # does what bode packs with Brotli, Zstandard, gzip and deflate come out again as it went in, unpacked by Node, and the other way round; after changes there
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/exittest.mjs                                   # what leaves machine code each time and never gets better code, which only takes time and fails no other test; what stays so is in tests/exits/stays.txt with the reason; after changes of the JIT
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
+node tools/answerfuzz.mjs --count 5 --cases 100           # servers that answer fetch and http.request with damaged, doubled, early and lying messages on kept connections, likewise; "WRONG" must never be there: a request got what was not for it; after changes of lib/internal/fetch/ or lib/_http_client.js
+node tools/wsfuzz.mjs --count 5 --cases 200               # frames of WebSocket and streams of EventSource as a hostile server sends them, likewise; after changes of lib/internal/fetch/
 node tools/h2fuzz.mjs --count 20                          # frames of HTTP/2 as a hostile peer sends them, likewise; after changes of src/h2_*.blood or lib/internal/http2/
 node tools/tlsfuzz.mjs --count 5 --cases 100              # a man in the middle who damages TLS connections, likewise; "WRONG" must never be there; after changes of lib/internal/tls/ or src/tls_record.blood
 node tools/apifuzz.mjs --count 20                         # built-in functions with hostile arguments, which detach, shrink, freeze and throw while a function works, likewise
@@ -116,9 +135,17 @@ node tools/wycheproof.mjs                                 # the published vector
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
+node tools/bench/apps.mjs --bin ./old --bin ./bode --bin node   # the same for whole applications: cold start, throughput, times under steady load, memory; --each and --profile say where it goes. Installs npm packages: on GitHub
+node tools/bench/apps.mjs nest --layers 30 --bin ./bode --bin node   # whose time a request takes, seen from outside: packages, library, engine and system calls, own code or shared. For names of the engine's functions build with `tools/build.sh ./bode-symbols --symbols`; with `--bin ./bode,BODE_JIT=ops` also by instruction
+node tools/bench/connections.mjs --bin ./old --bin ./bode --bin node   # what connections cost at both ends: handshakes of TLS, answers over https and HTTP/2, messages of WebSockets
+node tools/bench/memory.mjs --bin ./old --bin ./bode --bin node    # how much memory programs and servers take at most and at the end, or 10 s after a burst
+node tools/bench/contexts.mjs --bin ./old --bin ./bode --bin node   # how fast functions of one script run in several contexts of node:vm, one after the other and by turns, and what a call into another one costs; --many 200,1000,400: many that stay
+node tools/bench/pauses.mjs --bin ./bode --bin ./old --bin node    # how long a request waits for the collector where many objects live, at work and at rest
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+node tools/scopefuzz.mjs --count 100                      # hot functions with sloppy `eval`, `with`, `arguments` and closures whose scopes change late, likewise; after changes of scopes, names or `arguments`
+node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 
 - GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time
@@ -147,8 +174,8 @@ node tools/costfuzz.mjs --shard 1/6                       # functions that get t
 
 A change of its own, with all test suites. What belongs to the version, in this order:
 
-1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one).
-2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, after it `gen_intl`, and `gen_words`
+1. `mise.toml`, the tag in `tools/fetch_node_tests.sh`, `VERSION` and the versions beside it in `lib/internal/process.js`, and the texts that name the version (`git grep -F` for the old one). In `tools/pack.sh` the version, that of the npm that comes with it, and the sums of both.
+2. The data that is asked of Node, with the new Node: `gen_unicode_tables`, `gen_unicode_text`, `gen_encodings`, `gen_idna`, `gen_calendar_tables`, `gen_zones`, `gen_dates`, after it `gen_numbers` and `gen_zone_names`, `gen_intl`, and `gen_words` and `gen_collation`
    (all in `tools/`; the head of each says how to run it). What has not changed there comes out the same.
 3. Root certificates: `NSS` and its sum in `tools/gen_roots.mjs`, which says where to find them. It leaves out what has expired on the day that it runs, where Node's list has what was valid when that was made:
    made again later, it can have fewer. The smoke test `tls_roots` tells.

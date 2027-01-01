@@ -41,10 +41,17 @@ pub struct MapHeap {
 }
 
 /// Up to so many entries, memory is kept for the next collection of entries.
-pub const FEW_ENTRIES: u64 = 32
+pub const FEW_ENTRIES: u64 = 128
+
+/// A table of more places than this is only kept if one in `KEPT_SHARE` was taken: wiping it takes longer than a new small one.
+pub const KEPT_PLACES: u64 = 128
+pub const KEPT_SHARE: u64 = 32
 
 /// Empty collections that are made beforehand at most.
 const STORES_AHEAD: u64 = 64
+
+/// So many get memory beforehand where collections are filled.
+const WARMED: u64 = 16
 
 pub fn Vm.new_map_store(mut vm: Vm) -> u32 {
     if vm.maps.free.len() == 0 {
@@ -57,6 +64,19 @@ pub fn Vm.new_map_store(mut vm: Vm) -> u32 {
     let slot = vm.maps.free.pop() ?? 0
     if vm.jit.words[WORDS_WARM] > 0 { vm.jit.words[WORDS_WARM] -= 1 }
     slot
+}
+
+/// Memory for the next few collections, if they have none: where one was made of a list, more are, and machine code only fills what has memory (`Vm.jit_new_filled`).
+priv fn Vm.warm_maps(mut vm: Vm) needs { Units } {
+    let n = vm.maps.free.len()
+    if n == 0 || vm.heap.exact || vm.maps.data[vm.maps.free[n - 1].to_u64()].table.len() > 0 { return }
+    let more = std.num.min(n, WARMED)
+    // (in the order in which they are taken, so that their memory is met in a row)
+    for i in 0..more {
+        let si = vm.maps.free[n - 1 - i].to_u64()
+        if vm.maps.data[si].table.len() == 0 { vm.maps.data[si] = MapStore { keys: Vec.with_capacity(4), vals: Vec.with_capacity(4), table: vm.build_table([], 1) } }
+    }
+    vm.jit.words[WORDS_WARM] = std.num.max(vm.jit.words[WORDS_WARM], more)
 }
 
 /// Many maps and sets live for a moment and have few entries: the next one gets the memory of this one.
@@ -76,7 +96,7 @@ priv fn MapStore.wipe(mut m: MapStore) {
     m.views = 0
     m.first = 0
     if n == 0 && m.keys.cap() == 0 { m.iters = 0; return }
-    if n == 0 || n > FEW_ENTRIES * 4 || m.keys.cap() > FEW_ENTRIES || m.vals.cap() > FEW_ENTRIES { m = MapStore {}; return }
+    if n == 0 || n > FEW_ENTRIES * 4 || m.keys.cap() > FEW_ENTRIES || m.vals.cap() > FEW_ENTRIES || n > KEPT_PLACES && m.used * KEPT_SHARE < n { m = MapStore {}; return }
     m.keys.clear()
     m.vals.clear()
     if m.used > 0 { all_free(mut m.table) }
@@ -104,7 +124,7 @@ pub const TOMB: u32 = 0xFFFFFFFE
 pub const CLASS_FINREG: u8 = 20
 pub const NOT_FOUND: u64 = 0xFFFFFFFFFFFFFFFF
 
-priv fn mix64(x0: u64) -> u64 {
+pub fn mix64(x0: u64) -> u64 {
     let x = x0 ^ (x0 >> 33)
     x = x.wrapping_mul(0xff51afd7ed558ccd)
     x = x ^ (x >> 33)
@@ -153,7 +173,7 @@ pub fn Vm.hash_value(vm: Vm, v: Value) -> u64 needs { Units } {
         },
         .Sym(s) => mix64(s.to_u64() ^ 0x5bd1e9955bd1e995),
         .Obj(o) => mix64(o.to_u64() ^ 0x27d4eb2f165667c5),
-        .BigInt(b) => mix64(std.Hash.hash(vm.big(b))),
+        .BigInt(b) => vm.bigint_hash(b),
     }
 }
 
@@ -167,8 +187,7 @@ priv fn table_insert(mut table: Vec<u32>, h: u64, e: u32) {
 priv fn Vm.build_table(vm: Vm, keys: [Value], min_live: u64) -> Vec<u32> needs { Units } {
     let cap: u64 = 8
     while cap < min_live * 4 { cap = cap * 2 }
-    let table: Vec<u32> = Vec.with_capacity(cap)
-    for _ in 0..cap { table.push(NONE) }
+    let table: Vec<u32> = Vec.filled(cap, NONE)
     for e in 0..keys.len() {
         if !(keys[e] is .Empty) { table_insert(mut table, vm.hash_value(keys[e]), e.to_u32()) }
     }
@@ -240,6 +259,7 @@ priv fn Vm.coll_fill(mut vm: Vm, target: u32, o: u64, n: u64, pairs: bool) needs
     // (as in `coll_append_by`)
     if m.keys.cap() > begun && m.keys.cap() > SOME_ENTRIES { vm.allocs += m.keys.cap() / 4 }
     vm.maps.data[si] = m
+    vm.warm_maps()
 }
 
 /// Makes `target`, a collection made just now, a copy of `o`, a map if it is one, else a set: the list, and the table as it is. False, with nothing done, if entries were deleted.
@@ -300,8 +320,10 @@ pub fn Vm.coll_val(vm: Vm, o: u32, e: u64) -> Value {
 priv fn Vm.coll_room(mut vm: Vm, o: u32, n: u64) needs { Units } {
     let si = vm.map_slot(o)
     if si == NOT_FOUND || n == 0 || n > 1000000 || vm.maps.data[si].keys.len() > 0 { return }
-    vm.maps.data[si].keys.reserve(n)
-    vm.maps.data[si].vals.reserve(n)
+    // (as many as the least table takes: the next one that gets this memory may have more of them)
+    let room = std.num.max(n, 4)
+    vm.maps.data[si].keys.reserve(room)
+    vm.maps.data[si].vals.reserve(room)
     // (one that was used before may have a table that will do)
     if vm.maps.data[si].used > 0 || vm.maps.data[si].table.len() < n * 2 { vm.maps.data[si].table = vm.build_table([], (n + 1) / 2); vm.maps.data[si].used = 0 }
     if n >= SOME_ENTRIES { vm.allocs += n / 4 }
@@ -420,6 +442,8 @@ priv fn Vm.registry_remove(mut vm: Vm, o: u32, token: Value) -> bool needs { Uni
     while vm.maps.data[si].table[i] != NONE {
         let e = vm.maps.data[si].table[i]
         if e != TOMB && vm.same_value(vm.registry_token(o, e.to_u64()), token) {
+            // (the library may have it in its hands: a target that is gone, whose callback has not run)
+            if vm.coll_val(o, e.to_u64()) is .Obj(cell) { vm.dense_set(cell, 1, .Bool(false)) }
             vm.coll_remove(o, e.to_u64())
             vm.maps.data[si].table[i] = TOMB
             removed = true
@@ -612,12 +636,21 @@ pub fn Vm.clear_dead_weak(mut vm: Vm) needs { Units } {
         let changed = false
         for e in 0..vm.maps.data[si].keys.len() {
             let key = vm.maps.data[si].keys[e]
-            if key is .Empty || vm.weak_key_live(key) { continue }
+            // (without a key: its target is gone, see below)
+            let told = registry && e > 0 && key is .Undef
+            if key is .Empty || (vm.weak_key_live(key) && !told) { continue }
             if vm.node.on && registry {
                 if vm.maps.data[si].vals[e] is .Obj(cell) {
-                    vm.node.finalized.push(vm.maps.data[si].vals[0])
-                    vm.node.finalized.push(vm.dense_get(cell, 0))
-                    vm.tell_library(CELL_FINALIZED, true)
+                    if !told {
+                        vm.node.finalized.push(vm.maps.data[si].vals[0])
+                        vm.node.finalized.push(.Obj(cell))
+                        vm.tell_library(CELL_FINALIZED, true)
+                    }
+                    // until its callback runs, `unregister` still finds it
+                    if vm.dense_get(cell, 1) is .Obj(w) && vm.objs[w.to_u64()].kind is .WeakRef(t) && !(t is .Undef) && vm.weak_key_live(t) {
+                        vm.maps.data[si].keys[e] = .Undef
+                        continue
+                    }
                 }
             }
             vm.maps.data[si].keys[e] = .Empty
@@ -753,7 +786,7 @@ pub fn Vm.iter_close_on_throw(mut vm: Vm, it: Value) -> Throw needs { Io } {
 }
 
 priv fn Vm.iter_close_quiet(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
-    if !(it is .Obj(_)) { return }
+    if !(it is .Obj(_)) || vm.library_iterates(it) { return }
     let ret = vm.get_v(it, .Atom(A_RETURN))?
     if ret.is_nullish() { return }
     let _ = vm.call(ret, it, [])?
@@ -804,9 +837,18 @@ priv fn Vm.fill_from_iterable(mut vm: Vm, target: u32, iterable: Value, adder_na
     let tried = vm.raw_kinds().kinds & RAW_ADDERS != 0 && vm.prop_count(t) == 0 && vm.proto_at(t).obj_id() == vm.intr[if pairs { I_MAP_PROTO } else { I_SET_PROTO }]
     if tried && vm.fill_at_once(target, iterable, pairs) { return }
     let adder = vm.get_here(.Obj(target), .Atom(adder_name))?
-    if !vm.is_callable(adder) { fail vm.throw_type("'${vm.str_to_utf8(adder_name)}' is not a function") }
+    if !vm.is_callable(adder) { fail vm.throw_type("'${vm.describe(adder)}' returned for property '${vm.str_to_utf8(adder_name)}' of object '${vm.describe(.Obj(target))}' is not a function") }
     if vm.builtin_id(adder) == (if pairs { N_MAP + 2 } else { N_MAP + 21 }) && !tried && vm.fill_at_once(target, iterable, pairs) { return }
     vm.handles.push(adder)
+    // (the library's own `add` and `set` cannot be seen at work, nor can what they do fail)
+    let own = vm.builtin_id(adder) == (if pairs { N_MAP + 2 } else { N_MAP + 21 }) && vm.objs[t].kind is .MapData { weak: false, .. }
+    if own && !pairs {
+        if vm.gather(iterable)? is .Some(all) {
+            vm.handles.push(.Obj(all))
+            for i in 0..vm.dense_len(all) { let v = vm.dense_get(all, i); vm.coll_put(target, v, v) }
+            return
+        }
+    }
     let (it, next) = vm.get_iterator(iterable)?
     vm.handles.push(it)
     vm.handles.push(next)
@@ -822,9 +864,10 @@ priv fn Vm.fill_from_iterable(mut vm: Vm, target: u32, iterable: Value, adder_na
             let .Ok(k) = kr else { fail vm.iter_close_on_throw(it) }
             let vr = try vm.get(io, .Idx(1))
             let .Ok(v) = vr else { fail vm.iter_close_on_throw(it) }
+            if own { vm.coll_put(target, k, v); continue }
             let r = try vm.call(adder, .Obj(target), [k, v])
             if r is .Err(_) { fail vm.iter_close_on_throw(it) }
-        } else {
+        } else if own { vm.coll_put(target, item, item) } else {
             let r = try vm.call(adder, .Obj(target), [item])
             if r is .Err(_) { fail vm.iter_close_on_throw(it) }
         }
@@ -1096,7 +1139,7 @@ priv fn Vm.set_method_inner(mut vm: Vm, k: u32, o: u32, other: Value, osize: f64
 /// ToPropertyKey (Object.groupBy), otherwise -0 becomes +0 (Map.groupBy).
 priv fn Vm.group_by(mut vm: Vm, items: Value, cb: Value, prop: bool) -> u32 needs { Io } fails { Throw } {
     if items.is_nullish() { fail vm.throw_type("${if prop { "Object" } else { "Map" }}.groupBy called on null or undefined") }
-    if !vm.is_callable(cb) { fail vm.throw_not_function(cb) }
+    if !vm.is_callable(cb) { fail vm.throw_type("${vm.describe(cb)} is not a function") }
     let p = vm.proto_of(I_MAP_PROTO)
     let groups = vm.new_coll(p, false, false)
     vm.handles.push(.Obj(groups))
