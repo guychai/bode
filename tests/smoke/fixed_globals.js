@@ -68,4 +68,41 @@ const other = vm.createContext({});
 const f = vm.runInContext('(n) => { let r = 0; for (let i = 0; i < n; i++) r += Math.floor(i / 2) + Math.min(i, 3); return r; }', other);
 say('other', run(f, 20)); vm.runInContext('Math.min = () => 50; Math = { floor: Math.floor, min: Math.min };', other); say('other changed', run(f, 20)); say('not here', Math.min(1, 2));
 say('flags', [Object.getOwnPropertyDescriptor(globalThis, 'JSON'), Object.getOwnPropertyDescriptor(Math, 'floor')].map((d) => [d.writable, d.enumerable, d.configurable]));
+
+// each call reads the name once, and nothing but the change tells that there is something else behind it
+const NAMES = ['WeakMap', 'WeakSet', 'Promise', 'Symbol', 'RegExp', 'Error', 'Reflect', 'Date', 'URIError', 'DataView', 'Proxy', 'BigInt'];
+const read = Object.fromEntries(NAMES.map((n) => [n, new Function(`return ${n};`)]));
+const twice = Object.fromEntries(NAMES.map((n) => [n, new Function('change', `const was = ${n}; change(); return [was, typeof ${n} === 'undefined' ? 'gone' : ${n}];`)]));
+const nothing = () => {}, old = Object.fromEntries(NAMES.map((n) => [n, globalThis[n]]));
+const heat = () => { for (const n of NAMES) for (let i = 0; i < 400; i++) { read[n](); twice[n](nothing); } };
+const show = (v) => typeof v === 'function' ? 'function ' + v.name : typeof v === 'object' ? 'object' : `${v}`;
+const changes = {
+  WeakMap: () => { WeakMap = 1; },
+  WeakSet: () => { Reflect.set(globalThis, 'WeakSet', 2); },
+  Promise: () => { Object.defineProperty(globalThis, 'Promise', { value: 3 }); },
+  Symbol: () => { Object.defineProperty(globalThis, 'Symbol', { get: () => 4 }); },
+  RegExp: () => { Object.assign(globalThis, { RegExp: 5 }); },
+  Error: () => { vm.runInThisContext('let Error = 6;'); },
+  Reflect: () => { delete globalThis.Reflect; globalThis.Reflect = 7; },
+  Date: () => { delete globalThis.Date; },
+  URIError: () => { Object.defineProperty(globalThis, 'URIError', { enumerable: true }); globalThis.URIError = 8; },
+  DataView: () => { (0, eval)('var DataView = 9;'); },
+  Proxy: () => { (0, eval)('function Proxy() {}'); },
+  BigInt: () => { vm.runInThisContext('class BigInt { static x = 1; }'); },
+};
+heat();
+for (const n of NAMES) say(n, [show(read[n]()), ...twice[n](changes[n]).map(show), attempt(() => show(read[n]())), twice.Proxy(nothing).map(show)[1]]);
+for (const n of ['WeakMap', 'WeakSet', 'Promise', 'RegExp', 'Date', 'DataView']) Object.defineProperty(globalThis, n, { value: old[n], writable: true, enumerable: false, configurable: n !== 'DataView' });
+for (const n of ['WeakMap', 'WeakSet', 'Promise', 'RegExp', 'Date', 'DataView']) { let ok = 0; for (let i = 0; i < 400; i++) if (read[n]() === old[n] && twice[n](nothing)[1] === old[n]) ok++; say(n + ' again', ok); }
+globalThis.Date = 10;
+say('and once more', [read.Date(), ...twice.Date(() => { globalThis.Date = old.Date; }).map(show), show(read.Date())]);
+// a name that comes and goes around them moves nothing
+for (let i = 0; i < 300; i++) { globalThis['name' + i] = i; if (i % 3) delete globalThis['name' + (i - 1)]; }
+say('others', NAMES.map((n) => attempt(() => show(read[n]()))));
+// two contexts take turns, and one of them changes
+const [c1, c2] = [vm.createContext({}), vm.createContext({})], text = '(() => [typeof Map, typeof Set])';
+const [f1, f2] = [vm.runInContext(text, c1), vm.runInContext(text, c2)];
+for (let i = 0; i < 400; i++) { f1(); f2(); }
+vm.runInContext('Map = 1; Set = "text";', c1);
+say('contexts', [f1(), f2(), typeof Map]);
 console.log(out.join('\n'));

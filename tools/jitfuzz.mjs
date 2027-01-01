@@ -238,7 +238,7 @@ class Maker {
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
     if (!KINDS && r.chance(SCOPES && d < 2 ? 0.6 : 0.02)) return this.scopes(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
-    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154, 166, 166, 167, 167, 169, 169, 170, 170, 173, 173]) : BOUND && d < 2 && r.chance(0.5) ? r.of([164, 175, 175]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162, 171, 171, 177, 177]) : r.int(d > 2 ? 15 : 183);
+    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154, 166, 166, 167, 167, 169, 169, 170, 170, 173, 173]) : BOUND && d < 2 && r.chance(0.5) ? r.of([164, 175, 175]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162, 171, 171, 177, 177]) : r.int(d > 2 ? 15 : 184);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -773,6 +773,20 @@ ${pad}  class A { ${fields().replace(/this\.a/g, '1')} constructor(a = 'no', ...
 ${pad}  const Mix = (Base) => ${cls('Base')}; class M1 extends Mix(A) { ${fields()} } class M2 extends Mix(${r.of(['B', 'R', 'F', 'Mix(A)'])}) {} const fs = [A, B, F, M1, M2, Array];
 ${pad}  const tell = (o) => log(Reflect.ownKeys(o).slice(0, 12).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k), v = d.value; return String(k) + (typeof v === 'function' ? 'f' + v.name : typeof v === 'object' && v ? 'o' : String(v)) + (d.writable ? 'w' : '') + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : ''); }).join() + (o instanceof M1));
 ${pad}  const ks = Array.from({ length: ${r.of([2, 5, 9, 14])} }, (_, i) => i & 1 ? ${cls('M1')} : ${cls('M2')});
+${pad}  for (j = 0; j < ${r.of([90, 130])}; j++) { ${body}} }
+`;
+      }
+      case 183: { // constructors, and functions that fill a literal, that call something between two fields, which now and then changes the object
+        const f = () => r.of(['a', 'b', 'c', 'd', 'e', 'f', 'g']), val = (o) => r.of(['j', '"t" + (j & 3)', 'j / 2', 'undefined', '[j]', `${o}.a`, `${o}.${f()}`, `call(${o})`, `sub(${o})`, 'new Q(j)', '() => j']);
+        const step = (o) => r.of([() => `${o}.${f()} = ${val(o)};`, () => `${o}.${f()} = ${val(o)};`, () => `${o}.${f()} = ${val(o)};`, () => `call(${o});`, () => `call(${o});`, () => `sub(${o});`, () => `log(${o}.${f()});`, () => `if (j ${r.of(['& 1', '% 9 === 4', '< 70'])}) ${o}.${f()} = ${val(o)};`, () => `for (let i = 0; i < ${r.int(4)}; i++) { ${o}.${f()} = i; call(${o}); }`, () => `try { ${o}.${f()} = call(${o}); } finally { ${o}.${f()} = 1; }`])();
+        const steps = (o) => Array.from({ length: 3 + r.int(6) }, () => step(o)).join(' ');
+        const turn = () => 20 + r.int(70);
+        const way = () => r.of(['() => 1', '() => 1', '(o) => { o.x = 1; }', '(o) => { o.c = 2; o.y = j; }', '(o) => { delete o.a; }', '(o) => { Object.freeze(o); }', '(o) => { Object.preventExtensions(o); }', '(o) => { Object.defineProperty(o, "d", { get() { return j; }, set(v) { log("set"); }, configurable: true, enumerable: true }); }', '(o) => { Object.setPrototypeOf(o, up); }', '(o) => { last = Object.create(o); }', '(o) => { for (let i = 0; i < 12; i++) o["k" + i] = i; }', '() => { throw 5; }']);
+        const body = Array.from({ length: 1 + r.int(3) }, () => `try { ${r.of(['', '', `if (j === ${turn()}) way = ${way()};`, `if (j % 11 === 5) way = ${way()}; else way = same;`])} tell(${r.of(['new A(j)', 'new B(j)', 'new C(j)', 'lit(j)', 'new ks[j % 3](j)'])}); } catch (e) { log(e.name ?? e); } `).join('');
+        return `${pad}if (TURN) { let j = 0, last; const same = ${way()}, up = { set b(v) { log('up'); }, get g() { return 'g'; } }; let way = same; const call = (o) => { try { way(o); } finally { j | 0; } return j; }, sub = (o) => o.a; class Q { constructor(v) { this.v = v; } }
+${pad}  class A { constructor(v) { this.a = v; ${steps('this')} } } class B extends A { constructor(v) { super(v); ${steps('this')} } } class C { ${f()} = call(this); ${f()} = 5; constructor(v) { ${steps('this')} this.fill(v); ${steps('this')} } fill(v) { ${steps('this')} } } const ks = [A, B, C];
+${pad}  const lit = (v) => { const o = ${r.of(['{}', '{ a: v }', '{ a: v, b: 1 }', '[v]'])}; ${steps('o')} return o; };
+${pad}  const tell = (o) => log(Reflect.ownKeys(o).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k), v = d.value; return String(k) + (typeof v === 'function' ? 'f' : typeof v === 'object' && v ? 'o' : String(v)) + (d.writable ? 'w' : '') + (d.configurable ? 'c' : ''); }).join() + Object.isFrozen(o));
 ${pad}  for (j = 0; j < ${r.of([90, 130])}; j++) { ${body}} }
 `;
       }

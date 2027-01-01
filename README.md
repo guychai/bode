@@ -35,7 +35,7 @@ Pre-alpha: do not run anything important on it.
 - **Missing:** the rarer parts of V8's C++ API for addons, and OpenSSL's functions, which a few of them (nodegit) take from the binary.
 - **Different:** each worker thread has a thread pool of its own.
 - **Speed**, against Node on one x86-64 machine: bode starts in a third of the time (`-e 0`: 10 ms, Node 26). Large programs such as
-  TypeScript's checker, ESLint, webpack and Jest take 0.6 to 1.1 times Node's CPU time, but up to twice its elapsed time, as bode does on one
+  TypeScript's checker, ESLint, webpack and Jest take 0.6 to 0.8 times Node's CPU time, but up to 1.6 times its elapsed time, as bode does on one
   thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Small servers take 0.8 to 1.6 times Node's CPU
   time for a request, whole applications such as those of NestJS, Apollo and React 1.1 to 1.9 times ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
   and the median takes 1.8 times as long; furthest behind are `Buffer.alloc`, comparing strings, regular expressions and
@@ -43,6 +43,21 @@ Pre-alpha: do not run anything important on it.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
   Nor is `--permission` a wall against code that you do not trust, as in Node: with `--allow-worker` a program can start a worker without any restrictions.
+
+## Install
+
+On Linux on x86-64, with a processor that has AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8). Take the archive from
+[Releases](https://github.com/guychai/bode/releases), unpack it where you like, and put its `bin` into `PATH`:
+
+```sh
+curl -fLO https://github.com/guychai/bode/releases/download/v0.0.1/bode-v0.0.1-linux-x64.tar.xz
+tar -xJf bode-v0.0.1-linux-x64.tar.xz
+export PATH="$PWD/bode-v0.0.1-linux-x64/bin:$PATH"
+bode file.js
+```
+
+In there are `bode`, the same program as `node`, and `npm` and `npx`. So while this folder comes first in `PATH`, all that asks for `node` gets bode.
+To go back to your Node, take it out of `PATH` again.
 
 ## Build
 
@@ -59,7 +74,7 @@ tools/build.sh       # produces ./bode
 The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
 
 `tools/pack.sh` makes from it a folder that can be installed, and its tarball, laid out as Node's own: `bin/` with `node`, `bode`, `npm` and `npx`, the headers for native addons,
-the manual page and the licenses. Nothing of it is published yet.
+the manual page and the licenses. The same commit gives the same bytes: what is published can be compared with a build of your own.
 
 ## test262
 

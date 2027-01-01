@@ -399,7 +399,8 @@ await Promise.all(Array.from({ length: jobs }, async () => {
     const seed = next++, file = path.join(dir, `w${seed}.js`), source = program(seed);
     fs.writeFileSync(file, source);
     const right = self ? await run(bode, file, { BODE_JIT: 'off' }) : await run(node, file, {});
-    if (right.lost) { if (self) lost.push(`${seed} (off)`); else console.log(`seed ${seed}: Node did not finish`); continue; }
+    // (without Node to compare with, it still has to say whether the program ends at all)
+    if (right.lost) { if (self && !(await run(node, file, {})).lost) lost.push(`${seed} (off)`); else console.log(`seed ${seed}: Node did not finish`); continue; }
     const found = new Map();
     for (const [name, mode] of MODES) {
       if (self && mode === 'off') continue;

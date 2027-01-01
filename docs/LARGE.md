@@ -4,24 +4,24 @@ Taken on 2026-12-28 on a virtual machine with 4 processors that others used too,
 Node is 26. `tsc` checks a small project, `tsc-big` compiles the source of rxjs, `css` is sass, postcss and others together, `misc` a
 handful of small libraries, the ones with `-big` work on the source of a large file.
 
-## Against Node, 2026-12-30
+## Against Node, 2026-12-31
 
-`main` at 54e8c343 against Node 26.15.1 on machines of GitHub that did nothing else (run 52854530727, `tools/bench/programs.mjs`): seconds of CPU time and of elapsed time, the least of 7 or 9 rounds
+`main` at 23d30d48 against Node 26.15.1 on machines of GitHub that did nothing else (run 53080021100, `tools/bench/programs.mjs`): seconds of CPU time and of elapsed time, the least of 7 or 9 rounds
 taken in turns. bode works on one thread; V8 collects and compiles on others, so its elapsed time is shorter than its CPU time. The programs ran on several machines: compare within a row, not between rows.
 
 | Program | CPU, Node | CPU, bode | | Elapsed, Node | Elapsed, bode | |
 |---|---|---|---|---|---|---|
-| ESLint on large files | 1.95 | 1.19 | 0.61 | 0.98 | 1.19 | 1.2 |
-| tsc, one file | 1.19 | 0.80 | 0.65 | 0.56 | 0.80 | 1.4 |
-| Babel on large files | 1.39 | 0.89 | 0.65 | 0.73 | 0.90 | 1.2 |
-| Zod, RxJS and others | 0.79 | 0.57 | 0.72 | 0.66 | 0.57 | 0.9 |
-| a server and its client | 3.52 | 2.75 | 0.78 | 2.07 | 2.52 | 1.2 |
-| Prettier on large files | 1.60 | 1.24 | 0.81 | 0.77 | 1.24 | 1.6 |
-| Jest | 0.44 | 0.37 | 0.83 | 0.36 | 0.37 | 1.0 |
-| webpack | 2.09 | 1.79 | 0.85 | 1.10 | 1.70 | 1.5 |
-| PostCSS and others | 0.72 | 0.62 | 0.86 | 0.53 | 0.62 | 1.2 |
-| jsdom | 0.76 | 0.66 | 0.88 | 0.63 | 0.66 | 1.0 |
-| tsc, large | 3.05 | 2.95 | 0.97 | 1.56 | 2.95 | 1.9 |
+| ESLint on large files | 1.57 | 0.91 | 0.59 | 0.79 | 0.91 | 1.2 |
+| tsc, one file | 0.97 | 0.57 | 0.59 | 0.44 | 0.57 | 1.3 |
+| Zod, RxJS and others | 0.81 | 0.51 | 0.64 | 0.66 | 0.52 | 0.8 |
+| Babel on large files | 1.10 | 0.72 | 0.66 | 0.59 | 0.72 | 1.2 |
+| Prettier on large files | 1.57 | 1.09 | 0.69 | 0.74 | 1.09 | 1.5 |
+| webpack | 2.33 | 1.67 | 0.70 | 1.28 | 1.57 | 1.2 |
+| a server and its client | 3.22 | 2.35 | 0.71 | 2.00 | 2.16 | 1.1 |
+| Jest | 0.58 | 0.42 | 0.73 | 0.47 | 0.42 | 0.9 |
+| PostCSS and others | 0.86 | 0.66 | 0.74 | 0.67 | 0.66 | 1.0 |
+| jsdom | 0.77 | 0.58 | 0.74 | 0.64 | 0.58 | 0.9 |
+| tsc, large | 3.96 | 3.20 | 0.82 | 2.07 | 3.21 | 1.6 |
 
 The columns without a name are bode's time over Node's: for CPU time from the medians, so not quite what the seconds give, for elapsed time from the seconds. What follows was measured earlier.
 
