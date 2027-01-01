@@ -102,7 +102,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   A way of its own for loops that fill such an array from 0 was left out after a count: of 21 large programs and servers most make fewer than 50 of them in a run, sass the most with 283. Only immutable and its like would gain.
 - **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
   fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
-  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more. And `for…in` over 100 dense
+  indexes took 21 to 29 ns a key with the value read, instead of 10 to 13 (Node 16 to 18): names that are in no shape have to be looked at one by one.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
