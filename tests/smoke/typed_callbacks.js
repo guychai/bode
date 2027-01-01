@@ -53,6 +53,14 @@ for (const u in USES) for (const c in CHANGES) for (const at of ['j < 0 ? 0 : 1'
   console.log(u, c, at.length, all.join('\n  '));
 }
 
+// comparisons that throw, sort the same array again, or change what is being sorted
+const INSIDE = { throws: 'throw new Error("at " + n)', same: 'a.sort(cmp)', other: 'a.sort((x, y) => y - x)', plain: 'a.sort()', copy: 'said.push(say(a.toSorted(cmp)))', all: '(go = 1, a.reverse())', cut: 'a.buffer.resizable && a.buffer.resize(4)', cutSort: 'a.buffer.resizable && (a.buffer.resize(5), a.sort(cmp))', grow: 'a.buffer.resizable && (a.buffer.resize(12), a.sort(cmp))', gone: '(a.buffer.transfer(), tried(() => a.sort(cmp)))', nan: 'nan = NaN' };
+for (const c in INSIDE) for (const m of ['sort', 'toSorted']) for (const at of [1, 4, 11]) {
+  const f = new Function('a', 'said', 'hot', 'say', 'tried', `let n = 0, go = 0, nan = 0; const cmp = (x, y) => { n++; if (n === ${at} && hot) ${INSIDE[c]}; return nan || x - y; }; try { const r = a.${m}(cmp); return [r === a, say(r), n].join(); } catch (e) { return e.message; }`), all = [];
+  for (let j = 0; j < 130; j++) for (const v of ['plain', 'fixed', 'tracks', 'later']) { const a = VIEWS[v](), said = []; a.reverse(); const t = `${v} ${f(a, said, j === 0 || j > 120, say, tried)} ${said} ${say(a)}`; if (!all.includes(t)) all.push(t); }
+  console.log(c, m, at, all.join('\n  '));
+}
+
 // what the methods rely on changes, then is as before: cold, and when all is hot
 const lengthOf = Object.getOwnPropertyDescriptor(TA.prototype, 'length'), speciesOf = Object.getOwnPropertyDescriptor(TA, Symbol.species), constructorOf = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'constructor');
 const def = (o, k, d) => Object.defineProperty(o, k, { configurable: true, ...d });
