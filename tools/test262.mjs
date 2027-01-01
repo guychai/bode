@@ -175,15 +175,15 @@ async function main() {
     if (o.save) { console.error("--save needs a whole run: use --out per shard, then --merge ... --save"); process.exit(2); }
   }
   // --times N: everything N times, for what goes wrong once in many; what failed once has failed. --seconds N: and no new ones after that time.
-  if (o.times > 1) { const once = files.slice(); for (let i = 1; i < o.times; i++) files.push(...once); }
+  const all = files.length * o.times;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bode262-"));
   const results = new Map(); // test path -> {status, why}
   let next = 0, finished = 0;
   const start = Date.now();
 
   async function work(wid) {
-    while (next < files.length && Date.now() - start < o.seconds * 1000) {
-      const rel = files[next++];
+    while (next < all && Date.now() - start < o.seconds * 1000) {
+      const rel = files[next++ % files.length];
       if (results.get(rel)?.status === "fail") { finished++; continue; }
       const src = fs.readFileSync(path.join(TEST_DIR, rel), "utf8");
       const meta = parseMeta(src);
