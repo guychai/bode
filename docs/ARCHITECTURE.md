@@ -438,10 +438,16 @@ of fresh values across a call into JS must push them onto `vm.handles`.** When t
 want to see something die that was in use just now, and is still on the stack. Then only the frames of built-in functions that wait for a callback are
 looked at: `NativeCall.from` says where such a function begins on the stack, and `run_in` notes where JavaScript begins to run for it, in the interpreter or in
 machine code. So **operators, which are no built-in functions, must keep what they hold on `vm.handles` or `vm.stack`**: what an assignment brings to a
-proxy, or the prototypes that `for…in` goes through. `holds_nothing` is for the function that runs the jobs. `tools/holdtest.mjs` calls all built-in functions
+proxy, or the prototypes that `for…in` goes through. `tools/holdtest.mjs` calls all built-in functions
 with arguments that nothing else holds, and collects in each callback.
 `tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
 handles after the native returns. A native that makes much without calling JavaScript, as `join` does with nested lists, has to ask itself (`vm.maybe_gc()`).
+
+A collection that the program did not ask for looks at the whole stack, but for objects it leaves out the frames that rest (`frames_at_rest`): those of the outermost run
+of the interpreter, and of the runs that the event loop's runner of jobs begins (`Vm.rests`). All that the interpreter works with lies on `vm.stack` where a collection begins and where an
+instruction calls a function, while its frames are large and keep values of instructions that are long over, for as long as the function runs. One such value held the syntax trees
+of prettier, and its peak was 190 MB or 270, by chance. Further in nothing rests: a built-in function or an operator that waits there may have an object in a register, and that
+lies in whichever frame below was the first to need the register. So `forEach`, `sort` and accessors see to what they leave only when they return. `tests/smoke/stale_values.js` looks at it.
 
 ### The dead
 
