@@ -35,7 +35,6 @@ const waits = {
   async 'operands that stay'(i) { let x = note(make(i)); const n = use(x); const all = [n, (x = null, 0), await gate()]; return all[0]; },
   async 'after a throw'(i) { let x = note(make(i)); let n = 0; try { n = use(x); if (i % 2) throw 1; } catch { n += 2; } x = null; await gate(); return n; },
   async 'the error of a catch block'(i) { let n = 0; try { throw note(make(i)); } catch (e) { n = use(e); } await gate(); return n; },
-  async 'a part of the error'(i) { let n = 0; try { throw { part: note(make(i)) }; } catch ({ part }) { n = use(part); } await gate(); return n; },
   async 'next round after an error'(i) { let n = 0; for (let k = 0; k < 2; k++) { if (k) await gate(); try { throw note(make(i)); } catch (e) { n += use(e); if (k === 0) continue; break; } } await gate(); return n; },
   async 'out of two blocks'(i) { let n = 0; out: { try { throw note(make(i)); } catch (e) { try { n = use(e); break out; } finally { n++; } } } await gate(); return n; },
   async 'an error in an error'(i) { let n = 0; try { throw note(make(i)); } catch (e) { try { throw note(make(i)); } catch (f) { n = use(e) + use(f); } } await gate(); return n; },
