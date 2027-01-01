@@ -65,6 +65,34 @@ rounds(60, 90, 200, true, (r, i) => (r + i) % 6); // all of them by turns
 rounds(90, 94, 12000, false, (r) => r % 6);       // so many that their places are given back at once without an option for that, too
 rounds(94, 110, 200, true, (r) => r % 6);
 
+// Many functions, each of which met one object of the round before last and nothing since. Every round makes the same things in the same order, so that a prototype has the place of the one
+// that the function knew, and the objects below it have the same shape as those had. (Places go back at once with BODE_GC=dead, else after more than 8192.)
+{
+  const COPIES = 512;
+  const text = `({
+    first: [(n) => ({ a: n, b: -n }), (n) => ({ b: -n, a: n }), (n) => ({ c: -5, a: n }), (n) => ({ get a() { return n; }, c: -6 })],
+    readers: Array.from({ length: ${COPIES} }, (_, i) => Function('o', 'return o.a /* ' + i + ' */')),
+    lacks: Array.from({ length: ${COPIES} }, (_, i) => Function('o', 'return o.b /* ' + i + ' */')),
+    puts: Array.from({ length: ${COPIES} }, (_, i) => Function('o', 'o.c = 1; return o.c /* ' + i + ' */')),
+  })`;
+  const users = [vm.runInThisContext(text), vm.runInNewContext(text)];
+  const wants = [(n) => -n, (n) => -n, () => undefined, () => undefined];
+  const round = (r, many, user) => {
+    const kind = (r >> 1) % 4, make = users[0].first[kind], want = wants[kind];
+    for (let i = 0; i < many; i++) {
+      const o = Object.create(make(i)), k = i % COPIES;
+      expect(user.readers[k](o), i, 'a', r);
+      expect(user.lacks[k](o), want(i), 'b', r);
+      expect(user.puts[k](o), 1, 'c', r);
+    }
+    gc();
+  };
+  for (const user of users) {
+    for (let r = 0; r < 40; r++) round(r, COPIES, user);
+    for (let r = 0; r < 12; r++) round(r, 9000, user);
+  }
+}
+
 // classes made anew, whose objects are made in hot code
 for (let r = 0; r < 60; r++) {
   const C = r % 2 ? class { f = r; get g() { return r; } } : class { get g() { return r; } constructor() { this.z = 1; this.f = r; } };
