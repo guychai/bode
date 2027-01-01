@@ -10,7 +10,7 @@ It is not Node.js, nor made or endorsed by the Node.js project or by npm. Its so
 
 ## Use
 
-It needs Linux on x86-64, a processor with AVX2, and glibc 2.28 or newer. Unpack the folder where you like, it can be moved later, and put its `bin` into `PATH`:
+It needs Linux on x86-64, a processor from about 2009 on (x86-64-v2), and glibc 2.28 or newer. Unpack the folder where you like, it can be moved later, and put its `bin` into `PATH`:
 
     export PATH="$PWD/bin:$PATH"
     bode file.js
