@@ -2000,6 +2000,9 @@ limit; the last one expects nothing. Paths that begin after a step of the interp
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
+A version that knows nothing of the object on top of the stack does not do for a way that knows its shape (`Fact.is_shape_on_top`): what comes next reads its properties, and code made
+for another shape would be left there each time. `const { enter, leave } = f(x)`, where `f` gives an object that it was given or a new one, went through five pieces in each round of a
+loop of graphql that way, and through two since. `tests/smoke/joined_shapes.js` has such objects.
 
 A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have two versions more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
