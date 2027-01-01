@@ -71,6 +71,13 @@ pub struct Tidy {
     held: Vec<u64> = []
     /// And the numbers of symbols, which are others.
     held_syms: Vec<u64> = []
+    /// The same without what lies in frames that hold nothing (`Vm.frames_at_rest`), if there are any: for objects.
+    held_objs: Vec<u64> = []
+    /// How many times JavaScript was called from Blood and is not done, and where on the stack the first of these calls is.
+    runs: u32 = 0
+    run_top: u64 = 0
+    /// Where the one waits that runs the jobs, or 0 (`Vm.rests`).
+    rest_at: u64 = 0
     /// A module was freed since the last time.
     lost_module: bool = false
     /// DEFER_*, or 0 (defer.blood).
@@ -419,28 +426,54 @@ pub fn Vm.tidy_trace(mut vm: Vm, mut work: Vec<Value>) -> bool {
 pub fn Vm.stack_numbers(mut vm: Vm) needs { Io } {
     let most = vm.objs.len()
     for n in [vm.strs.len(), vm.bigints.vals.len(), vm.protos.len(), vm.rx.progs.len()] { most = std.num.max(most, n) }
-    let held = Vec.filled(most / 64 + 1, 0u64)
-    let limit = held.len() * 64
-    let (first, n_syms) = (SYM_BASE.to_u64(), vm.syms.len())
-    let syms = Vec.filled(n_syms / 64 + 1, 0u64)
+    let n = most / 64 + 1
+    vm.tidy.held = Vec.filled(n, 0u64)
+    vm.tidy.held_syms = Vec.filled(vm.syms.len() / 64 + 1, 0u64)
     // (a ucontext_t; registers that callers rely on are in it or below on the stack)
     let words: Vec<u64> = Vec.filled(1024, 0u64)
     let to = Native.words_at(mut words, 0, 0)
     let _ = Native.getcontext(to)
-    let (p, n) = (stack_here() & 0xFFFFFFFFFFFFFFF8, 1024u64)
-    loop {
-        for i in 0..n {
-            let w = words[i]
-            if w == 0 { continue }
-            let (low, high) = (w & 0xFFFFFFFF, w >> 32)
-            if low < limit { held[low / 64] |= 1u64 << (low % 64).to_u32() }
-            if high < limit { held[high / 64] |= 1u64 << (high % 64).to_u32() }
-            for x in [low, high] { if x >= first && x - first < n_syms { syms[(x - first) / 64] |= 1u64 << ((x - first) % 64).to_u32() } }
-        }
-        if p >= vm.stack_top { break }
-        n = std.num.min((vm.stack_top - p + 7) / 8, 1024)
+    let (p, top, up) = (stack_here() & 0xFFFFFFFFFFFFFFF8, vm.stack_top, vm.tidy.run_top & 0xFFFFFFFFFFFFFFF8)
+    vm.tidy.held_objs = []
+    let rest = if vm.tidy.runs > 0 { vm.frames_at_rest(p) & 0xFFFFFFFFFFFFFFF8 } else { up }
+    if rest < p || rest >= up || up >= top {
+        vm.note_numbers(words, 1024)
+        vm.note_stack(mut words, p, top)
+        return
+    }
+    let registers = words.clone()
+    // (those of the interpreter say no more than its frames)
+    if rest > p { vm.note_numbers(registers, 1024) }
+    vm.note_stack(mut words, p, rest)
+    vm.note_stack(mut words, up, top)
+    vm.tidy.held_objs = vm.tidy.held.clone()
+    vm.note_numbers(registers, 1024)
+    vm.note_stack(mut words, rest, up)
+}
+
+/// Notes the numbers on the stack between `from` and `end`.
+priv fn Vm.note_stack(mut vm: Vm, mut words: Vec<u64>, from: u64, end: u64) needs { Io } {
+    let to = Native.words_at(mut words, 0, 0)
+    let p = from
+    while p < end {
+        let n = std.num.min((end - p + 7) / 8, 1024)
         let _ = Native.move_bytes(to, p, n * 8)
+        vm.note_numbers(words, n)
         p += n * 8
+    }
+}
+
+priv fn Vm.note_numbers(mut vm: Vm, words: Vec<u64>, n: u64) {
+    let (held, syms) = (std.mem.take(mut vm.tidy.held), std.mem.take(mut vm.tidy.held_syms))
+    let limit = held.len() * 64
+    let (first, n_syms) = (SYM_BASE.to_u64(), vm.syms.len())
+    for i in 0..n {
+        let w = words[i]
+        if w == 0 { continue }
+        let (low, high) = (w & 0xFFFFFFFF, w >> 32)
+        if low < limit { held[low / 64] |= 1u64 << (low % 64).to_u32() }
+        if high < limit { held[high / 64] |= 1u64 << (high % 64).to_u32() }
+        for x in [low, high] { if x >= first && x - first < n_syms { syms[(x - first) / 64] |= 1u64 << ((x - first) % 64).to_u32() } }
     }
     vm.tidy.held = move held
     vm.tidy.held_syms = move syms
@@ -498,8 +531,9 @@ pub fn Vm.pin_objects(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
         return
     }
     let n = vm.objs.len()
+    let rest = vm.tidy.held_objs.len() > 0
     for at in 0..vm.tidy.held.len() {
-        let bits = vm.tidy.held[at]
+        let bits = if rest { vm.tidy.held_objs[at] } else { vm.tidy.held[at] }
         while bits != 0 {
             let o = at * 64 + std.u64.trailing_zeros(bits)
             if o < n && vm.in_use(o) { work.push(.Obj(o.to_u32())) }

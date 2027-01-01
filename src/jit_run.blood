@@ -268,6 +268,9 @@ pub struct JitState {
     most_all: u64 = GROWN_ALL
     most_whole: u64 = GROWN_WHOLE
     patience_mend: u32 = MEND_PATIENCE
+    /// How many pieces behind side exits a function may have, large ones some more, and how often an exit without one is taken before the function starts over (`jit_renew`).
+    sides_most: u32 = SIDE_LIMIT
+    renew_after: u32 = RENEW_AFTER
     /// Machine code has met proxies.
     proxied: bool = false
     /// How many paths for proxies the accesses have that met some, by function and place.
@@ -276,6 +279,9 @@ pub struct JitState {
     regrown: Set<u32> = Set.new()
     /// How often functions that have grown were compiled again for what they turned out to do, in the upper half, and how often that was put off since.
     mended: Map<u32, u32> = Map.new()
+    /// How often functions were renewed (`jit_renew`), and what was noted of one until it is compiled again.
+    renewed: Map<u32, u32> = Map.new()
+    kept_notes: Map<u32, Vec<u16>> = Map.new()
     mends: u32 = MENDS
     /// `JitFun.notes` of functions that are a part of one that has grown, by `inner_key`. What one place calls, or finds in an object, says nothing about the others.
     inner: Map<u64, Vec<u16>> = Map.new()
@@ -596,6 +602,8 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "check:0" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
         else if w.starts_with("whole:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.most_whole = n.to_u64() } }
+        else if w.starts_with("sides:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.sides_most = n.to_u32() } }
+        else if w.starts_with("renew:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.renew_after = n.to_u32() } }
         else if w.starts_with("wait:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.patience_mend = n.to_u32() } }
         else if w.starts_with("late:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.late_in = n.to_u32() } }
         else if w.starts_with("deep:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.most_deep = std.num.min(n.to_u64(), INLINE_DEEPEST) } }
@@ -660,6 +668,8 @@ pub fn Vm.jit_has_fun(mut vm: Vm, move f: JitFun) -> u32 {
     vm.jit_has_realm(r)
     let _ = vm.jit.realms[r].fun_of.insert(f.proto, fun)
     if f.realm != 0 { vm.jit.foreign.push(fun) }
+    // (one that was renewed goes on with what it knows)
+    if vm.jit.kept_notes.remove(f.proto) is .Some(n) { if n.len() == f.notes.len() { f.notes = n } }
     vm.jit.funs.push(f)
     fun
 }
@@ -699,6 +709,8 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
         let _ = vm.jit.grown.remove(p)
         let _ = vm.jit.regrown.remove(p)
         let _ = vm.jit.mended.remove(p)
+        let _ = vm.jit.renewed.remove(p)
+        let _ = vm.jit.kept_notes.remove(p)
         if vm.jit.known.len() == 0 { continue }
         let .Some(by) = vm.jit.known.remove(p) else { continue }
         if by == NONE || !vm.scripts[by.to_u64()].dead { let _ = vm.jit.withheld.insert(p) }
@@ -739,8 +751,8 @@ priv fn Vm.jit_is_gone(mut vm: Vm, fun: u64) { vm.jit.dead += vm.jit.funs[fun].b
 
 /// Unused shapes are about to be let go. Tells `live` of those that machine code knows (`Jc.knows`), unless they begin with a prototype that is gone or are of a single
 /// object that is: no object will ever have one of these again. True in the answer is every shape whose number may not go to another one: those, and whatever looks
-/// like one in the code, at any byte, in case that somebody forgot to tell. (Shapes that were only found there do not stay themselves: most are no shapes at all, and each
-/// kept a chain of others, so that new ones got higher numbers, of which again some were found.) The tables that code looks shapes up in are emptied.
+/// like one in the code, at any byte, in case that somebody forgot to tell. (Shapes that were only found there do not stay themselves.) The tables that code looks shapes up in
+/// keep only those that stay.
 pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) -> Vec<bool> needs { Io } {
     if vm.jit.room == 0 { return [] }
     let gone: Vec<bool> = Vec.filled(live.len(), false)
@@ -754,12 +766,10 @@ pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) -> Vec<bool> needs { 
     if seen.len() < live.len() { seen.append_copy(Vec.filled(live.len() - seen.len(), false)) }
     let (at, end) = (vm.jit.room + vm.jit.looked, vm.jit.room + vm.jit.used)
     while at + 4 <= end {
-        let s = peek32(at).to_u64()
-        if s < live.len() { seen[s] = true }
+        let x = peek32(at)
+        if x & ~SHAPE_PLACE == SHAPE_MARK && place(x) < live.len() { seen[place(x)] = true }
         at += 1
     }
-    // (the first ones may be written as one byte)
-    for s in 2..std.num.min(live.len(), 128) { seen[s] = true }
     for x in vm.jit.shapes.items_view() {
         let s = place(x)
         if s >= live.len() { continue }
@@ -776,8 +786,16 @@ pub fn Vm.jit_keep_shapes(mut vm: Vm, mut live: Vec<bool>) -> Vec<bool> needs { 
     }
     vm.jit.coded = seen.clone()
     vm.jit.looked = vm.jit.used
-    if vm.jit.places.len() > 0 { vm.jit_clear_places() }
+    vm.jit_trim_places(live)
     seen
+}
+
+/// For BODE_JIT=check: the code just made for function `proto` compares or writes a number that looks like shape `s`. Ends the program if that did not tell (`Jc.knows`): the shape
+/// might be let go. (What `jit_keep_shapes` finds at any byte may also be something else.)
+pub fn Vm.jit_must_know(mut vm: Vm, s: u32, proto: u32) needs { Io } {
+    if place(s) < 2 || place(s) >= vm.shapes.info.len() || vm.shapes.info[place(s)].from == NO_SHAPE || vm.jit.shapes.contains(s) { return }
+    vm.write_err("jit: check: shape ${place(s)} is in the code of #$proto, and nobody told (Jc.knows)\n")
+    Native.abort()
 }
 
 /// Machine code `c` compares the number of function `proto`.
@@ -1048,6 +1066,7 @@ priv fn Vm.jit_shrink(mut vm: Vm) needs { Io } {
     vm.jit.grown = Set.new()
     vm.jit.regrown = Set.new()
     vm.jit.mended = Map.new()
+    vm.jit.renewed = Map.new()
     vm.jit.proxy_paths = Map.new()
     // (all code goes, and whoever counts begins anew)
     for i in 0..vm.jit.growers.len() { vm.jit.growers[i] = 0 }
@@ -1851,14 +1870,23 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.load64(RAX, mem(RBX, l.o_elems.to_i32() + 16))
     let out = a.label()
     if vm.jit.more_room != 0 {
-        // twice as much, as long as that is a block of the lists
+        // twice as much, as long as that is a block of the lists; for a few properties more, 4, as many objects end with 12 to 15
         let large = a.label()
+        let sure = a.label()
         a.cmp_i(RAX, (BLOCK_CAPS / 2).to_i32())
         a.jcc(CC_A, large)
         a.imm(RDI, 8)
         a.lea(RCX, mem_x(RAX, RAX, 0, 0))
         a.cmp_i(RCX, 8)
         a.cmov(CC_A, RDI, RCX)
+        a.cmp8_mi(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
+        a.jcc(CC_NE, sure)
+        a.lea(RCX, mem(RAX, 4))
+        a.cmp_i(RAX, 8)
+        a.cmov(CC_E, RDI, RCX)
+        a.cmp_i(RAX, 12)
+        a.cmov(CC_E, RDI, RCX)
+        a.bind(sure)
         a.call_to(vm.jit.more_room)
         a.test(RAX, RAX)
         a.jcc(CC_NE, out)
@@ -1907,15 +1935,16 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.mov(RSP, RBP)
     a.test(RAX, RAX)
     a.jcc(CC_E, fail)
+    a.load64(RDI, mem(RBX, l.o_elems.to_i32()))
     a.store64(mem(RBX, l.o_elems.to_i32()), RAX)
     a.store64(mem(RBX, l.o_elems.to_i32() + 16), RCX)
-    // the elements of a small array were in the object itself
+    // a few may have been in the object itself
     let moved = a.label()
     a.test(RDX, RDX)
     a.jcc(CC_NE, moved)
     a.cmp64_mi(mem(RBX, l.o_elems.to_i32() + 8), 0)
     a.jcc(CC_E, moved)
-    for i in 0..NEAR.to_i32() { a.load64(RDX, mem(RBX, l.o_vals.to_i32() + i * 8)); a.store64(mem(RAX, i * 8), RDX) }
+    for i in 0..NEAR.to_i32() { a.load64(RDX, mem(RDI, i * 8)); a.store64(mem(RAX, i * 8), RDX) }
     a.bind(moved)
     a.imm(RAX, 1)
     a.jmp(out)
@@ -2327,7 +2356,7 @@ priv fn Vm.jit_through(mut vm: Vm, to: u64, first: u64, job: u64) -> u64 needs {
         // nothing but this function decides how it goes on. (The frame knows its place in the program already.)
         let turn = vm.jit.turn
         let calls = vm.natives.len()
-        vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id: native, construct: news })
+        vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id: native, construct: news, calls: vm.runs_now() })
         let caller = vm.realm
         vm.enter_realm(realm.to_u32())
         let r = try vm.call_native(native, f, vm.stack[base + 1], base + 2, argc, if news { Value.Obj(f) } else { Value.Undef })
@@ -2449,7 +2478,8 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
         vm.jit.exits.ready[x].count = e.count + 1
         // the first times the interpreter goes on, which also fills the caches
         if !vm.jit.always { vm.jit.left = JIT_LOOKS }
-        if e.done || e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { return false }
+        if e.done { if e.count >= vm.jit.renew_after { vm.jit_renew(e) }; return false }
+        if e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { return false }
         at = vm.jit_extend(id, fi)
         if at == 0 { return false }
         vm.jit.left = 0
@@ -2551,7 +2581,7 @@ priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Thr
     vm.stack_check()?
     let f = vm.stack[base].obj_id()
     let .Native { id, realm, .. } = vm.objs[f.to_u64()].kind else { return }
-    vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct: false })
+    vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct: false, calls: vm.runs_now() })
     let caller = vm.realm
     vm.enter_realm(realm.to_u32())
     let r = try vm.call_native(id, f, vm.stack[base + 1], base + 2, argc, .Undef)
