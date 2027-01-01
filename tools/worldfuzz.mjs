@@ -42,6 +42,14 @@ class Random {
 
 const HEAD = `const fs = require('node:fs'), vm = require('node:vm'), EE = require('node:events'), { isDeepStrictEqual: deep, types: { isNativeError } } = require('node:util');
 const S = String, asText = JSON.stringify, Bytes = Uint8Array;
+// (the standard leaves open which bytes a NaN has, and V8 writes others for what was undefined)
+const Doubles = Float64Array, Words = Uint32Array;
+const sameNaN = (v) => {
+  if (!(v instanceof Doubles) || v.byteOffset % 8 || v.buffer.byteLength % 8) return v;
+  const all = new Doubles(new Doubles(v.buffer)), words = new Words(all.buffer);
+  for (let i = 0; i < all.length; i++) if (all[i] !== all[i]) { words[2 * i] = 0; words[2 * i + 1] = 0x7ff80000; }
+  return all;
+};
 const text = (v, d = 0) => {
   if (v === null || v === undefined || typeof v === 'boolean') return S(v);
   if (typeof v === 'number') return is(v, -0) ? '-0' : S(v);
@@ -53,7 +61,7 @@ const text = (v, d = 0) => {
   let t;
   try {
     if (v instanceof Error || isNativeError(v)) return '!' + told(v.name + ':' + v.message);
-    if (ArrayBuffer.isView(v)) return v.constructor?.name + '<' + shown(new Bytes(v.buffer)) + ';' + v.byteLength + '>';
+    if (ArrayBuffer.isView(v)) return v.constructor?.name + '<' + shown(new Bytes(sameNaN(v).buffer)) + ';' + v.byteLength + '>';
     if (v instanceof Map) { t = 'M'; apply(eachPair, v, [ (x, k) => { if (t.length < 200) t += text(k, d + 1) + '=' + text(x, d + 1) + ','; }]); return t; }
     if (v instanceof Set) { t = 'S'; apply(eachOne, v, [ (x) => { if (t.length < 200) t += text(x, d + 1) + ','; }]); return t; }
     const list = isArray(v), names = ownKeys(v);
