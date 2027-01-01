@@ -27,6 +27,10 @@ namespace bode
 pub const NO_SHAPE: u32 = 0
 /// In the number of a dictionary's shape. (`PRIM_SHAPE` has it, too, but no object has such a number.)
 pub const DICT_BIT: u32 = 0x40000000
+/// The bits of a shape's number that say where it is in `Shapes.info`.
+pub const SHAPE_PLACE: u32 = 0x03FFFFFF
+/// And those that are the same in all of them: hardly any other four bytes of machine code look like that, so that `jit_keep_shapes` finds the shapes in it and little else.
+pub const SHAPE_MARK: u32 = 0x2C000000
 /// What `shape_of` says of a dictionary, and what comes after a shape that no property can be added to: no object has it.
 pub const DICT_SHAPE: u32 = 1
 /// An object of which more properties than this come after one that changes gets a shape of its own.
@@ -367,6 +371,13 @@ pub struct Ic { shape: u32, holder: u32, idx: u32, epoch: u32 }
 /// Matches no object.
 pub const EMPTY_IC: Ic = Ic { shape: NONE, holder: NONE, idx: IC_ABSENT, epoch: 0 }
 
+/// Whether number `s` is no shape, or one of these that are in use.
+@inline
+pub fn is_live(live: [bool], s: u32) -> bool { s & ~(SHAPE_PLACE | DICT_BIT) != SHAPE_MARK || (place(s) < live.len() && live[place(s)]) }
+
+/// Whether the shapes in it are still in use. (`holder` may be one, or an object.)
+priv fn Ic.stays(c: Ic, live: [bool]) -> bool { is_live(live, c.shape) && is_live(live, c.holder) }
+
 /// Whether and how named properties of a kind are special, or how their values are kept: NONE for objects that are never cached.
 pub fn kind_class(k: Kind) -> u32 {
     match k {
@@ -396,14 +407,21 @@ priv fn Vm.new_shape(mut vm: Vm) -> u32 {
 
 /// Where shape `s` is in `Shapes.info`.
 @inline
-pub fn place(s: u32) -> u64 { (s & ~DICT_BIT).to_u64() }
+pub fn place(s: u32) -> u64 { (s & SHAPE_PLACE).to_u64() }
+
+/// The number of the shape at place `i`.
+@inline
+pub fn shape_at(i: u64) -> u32 { i.to_u32() | SHAPE_MARK }
 
 /// A number that stands for nothing yet; `dict` for that of a dictionary.
 priv fn Vm.shape_number(mut vm: Vm, dict: bool) -> u32 {
     if dict { vm.shapes.dicts += 1; return vm.shape_number(false) | DICT_BIT }
     if vm.shapes.free.try_pop() is .Some(s) { vm.shapes.info[place(s)] = ShapeInfo { table: NONE, count: 0, from: s }; return s }
     vm.shapes.last += 1
-    let s = vm.shapes.last
+    // (so many objects with shapes of their own take more than a heap may have; should it happen all the same, the program ends here)
+    let none: [u32; 1] = [0]
+    if vm.shapes.last > SHAPE_PLACE { return none[vm.shapes.last.to_u64()] }
+    let s = shape_at(vm.shapes.last.to_u64())
     vm.shapes.info.push(ShapeInfo { table: NONE, count: 0, from: s })
     s
 }
@@ -1121,7 +1139,7 @@ priv fn Vm.trim_dicts(mut vm: Vm) {
             vm.shapes.free_tables.push(f.table)
         }
         vm.shapes.info[s] = ShapeInfo { table: NONE, count: 0, from: NO_SHAPE }
-        vm.shapes.free.push(s.to_u32())
+        vm.shapes.free.push(shape_at(s))
     }
 }
 
@@ -1138,6 +1156,7 @@ pub fn Vm.trim_shapes(mut vm: Vm) needs { Io } {
     let used = vm.shapes.last.to_u64() - vm.shapes.free.len()
     if used < vm.shapes.trim_at && vm.shapes.tabled < vm.shapes.trim_tabled && vm.shapes.realms_gone < DEAD_REALMS && !vm.tidy.shapes { return }
     vm.shapes.realms_gone = 0
+    let start = vm.gc_clock()
     let live: Vec<bool> = Vec.filled(vm.shapes.info.len(), false)
     live[0] = true
     live[1] = true
@@ -1157,7 +1176,7 @@ pub fn Vm.trim_shapes(mut vm: Vm) needs { Io } {
             if vm.shapes.info[s].table != NONE { tables[vm.shapes.info[s].table.to_u64()] = true }
         } else {
             vm.shapes.info[s] = ShapeInfo { table: NONE, count: 0, from: NO_SHAPE }
-            if s < held.len() && held[s] { waits += 1 } else { vm.shapes.free.push(s.to_u32()) }
+            if s < held.len() && held[s] { waits += 1 } else { vm.shapes.free.push(shape_at(s)) }
         }
     }
     vm.shapes.free_tables.clear()
@@ -1167,8 +1186,8 @@ pub fn Vm.trim_shapes(mut vm: Vm) needs { Io } {
         else { vm.shapes.tables[t] = no_keys(); vm.shapes.free_tables.push(t.to_u32()) }
     }
     vm.shapes.unsettle_steps()
-    vm.shapes.steps.retain { step, to => live[step.from.to_u64()] && live[to.to_u64()] }
-    vm.shapes.roots.retain { _, to => live[to.to_u64()] }
+    vm.shapes.steps.retain { step, to => live[place(step.from)] && live[place(to)] }
+    vm.shapes.roots.retain { _, to => live[place(to)] }
     vm.shapes.recent = Vec.filled(ROOT_WORDS, NO_ROOT)
     vm.shapes.recent_steps = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
     vm.shapes.moves = Vec.filled(RECENT_MOVES, NO_MOVE)
@@ -1180,8 +1199,9 @@ pub fn Vm.trim_shapes(mut vm: Vm) needs { Io } {
     vm.forget_seen()
     vm.forget_key_lists()
     vm.json_forget()
-    for i in 0..vm.ics.len() { vm.ics[i] = EMPTY_IC }
+    for i in 0..vm.ics.len() { if !vm.ics[i].stays(live) { vm.ics[i] = EMPTY_IC } }
     vm.jit_forget_promises()
+    if vm.heap.log { write_stderr("gc: shapes: $count of $used stay, $waits numbers wait, ${vm.gc_clock() - start} us\n") }
 }
 
 /// Shape `s` is in use, and so are those that it came from.
