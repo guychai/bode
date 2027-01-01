@@ -1,0 +1,106 @@
+/// Counts what objects are made of: for a question about allocation, never for main. BODE_TALLY=1, and with BODE_JIT=off also where they come from.
+namespace bode
+
+pub struct Tally {
+    on: bool = false
+    /// The instruction that runs, by its place in `vm.code` and one more.
+    ip: u64 = 0
+    site: Vec<u32> = []
+    how: Vec<u8> = []
+    /// What the last collection left, and what was in use when this one began.
+    lived: Vec<u64> = []
+    used: Vec<u64> = []
+    sums: Map<u64, [u64; 2]> = Map.new()
+    rounds: u64 = 0
+}
+
+const HOW_LITERAL: u8 = 1
+const HOW_MADE: u8 = 2
+const HOW_LATER: u8 = 4
+const HOW_COPIED: u8 = 8
+const HOW_NATIVE: u8 = 16
+
+pub fn Vm.tally_made(mut vm: Vm, o: u64) {
+    while vm.tally.site.len() <= o { vm.tally.site.push(0u32); vm.tally.how.push(0u8) }
+    vm.tally.site[o] = vm.tally.ip.to_u32()
+    vm.tally.how[o] = 0
+}
+
+/// Object `o` gets another property.
+@inline(never)
+pub fn Vm.tally_adds(mut vm: Vm, o: u64) {
+    if o >= vm.tally.how.len() || vm.tally.ip == 0 { return }
+    let f = vm.frames.len()
+    let own = f > 0 && vm.frames[f - 1].construct && vm.frames[f - 1].this_val is .Obj(t) && t.to_u64() == o
+    let bit = match vm.code[vm.tally.ip - 1] {
+        .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } => HOW_LITERAL,
+        .DefineField { .. } => HOW_MADE,
+        .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetElem => if own { HOW_MADE } else { HOW_LATER },
+        .CopyDataProps | .SpreadSteps { .. } => HOW_COPIED,
+        _ => HOW_NATIVE,
+    }
+    vm.tally.how[o] = vm.tally.how[o] | bit
+}
+
+/// Before the marks of the last collection go.
+pub fn Vm.tally_begin(mut vm: Vm) {
+    let used: Vec<u64> = Vec.filled(vm.objs.len() / 64 + 1, 0u64)
+    for o in 0..vm.objs.len() { if vm.in_use(o) { used[o / 64] = used[o / 64] | (1u64 << (o % 64).to_u32()) } }
+    vm.tally.used = used
+}
+
+/// After marking, before anything is freed.
+pub fn Vm.tally_look(mut vm: Vm) {
+    let lives: Vec<u64> = Vec.filled(vm.objs.len() / 64 + 1, 0u64)
+    vm.tally.rounds += 1
+    let op = vm.intr[I_OBJECT_PROTO]
+    for o in 0..vm.objs.len() {
+        let bit = 1u64 << (o % 64).to_u32()
+        let live = vm.is_marked(o)
+        if live { lives[o / 64] = lives[o / 64] | bit }
+        if o / 64 >= vm.tally.used.len() || vm.tally.used[o / 64] & bit == 0 { continue }
+        if o / 64 < vm.tally.lived.len() && vm.tally.lived[o / 64] & bit != 0 { continue }
+        let n = vm.objs[o].count.to_u64()
+        let kind: u64 = match vm.objs[o].kind {
+            .Ordinary => if vm.objs[o].proto == op { 0 } else if vm.objs[o].proto == NONE { 2 } else { 1 },
+            .Array { len, .. } => { n = len.to_u64(); 3 },
+            .Closure { .. } | .Native { .. } | .Bound { .. } => 4,
+            .Env { .. } => 5,
+            .Promise { .. } => 6,
+            .Generator { .. } => 7,
+            .Values => 9,
+            _ => 8,
+        }
+        let (site, how) = if o < vm.tally.site.len() { (vm.tally.site[o].to_u64(), vm.tally.how[o].to_u64()) } else { (0u64, 0u64) }
+        let key = (site << 32) | (kind << 24) | (how << 16) | (std.num.min(n, 255) << 8) | (if live { 1u64 } else { 0u64 })
+        let was = vm.tally.sums.lookup(key) ?? [0u64, 0u64]
+        vm.tally.sums.insert(key, [was[0] + 1, was[1] + vm.objs[o].elems.cap()])
+    }
+    vm.tally.lived = lives
+    vm.tally.used = []
+}
+
+pub fn Vm.tally_report(mut vm: Vm) needs { Io } {
+    if !vm.tally.on { return }
+    let keys: Vec<(u64, u64, u64)> = []
+    vm.tally.sums.for_each { k, v => keys.push((k, v[0], v[1])) }
+    vm.write_err("tally rounds ${vm.tally.rounds}\n")
+    for (k, n, cap) in keys {
+        let site = k >> 32
+        vm.write_err("T $site ${k >> 24 & 255} ${k >> 16 & 255} ${k >> 8 & 255} ${k & 1} $n $cap\n")
+    }
+    // where the sites are
+    let told: Set<u64> = Set.new()
+    for (k, _, _) in keys {
+        let site = k >> 32
+        if site == 0 || !told.insert(site) { continue }
+        for p in 0..vm.protos.len() {
+            let at = vm.protos[p].code_at
+            if at == NOT_COMPILED || site - 1 < at.to_u64() || site - 1 >= at.to_u64() + vm.protos[p].pos.len() { continue }
+            let pc = site - 1 - at.to_u64()
+            let library = vm.scripts[vm.protos[p].script.to_u64()].library
+            vm.write_err("S $site ${if library { "lib" } else { "own" }} ${op_name(vm.code[site - 1]).split(" ")[0]} ${vm.str_to_utf8(vm.protos[p].name)}#$p $pc ${vm.scripts[vm.protos[p].script.to_u64()].name}\n")
+            break
+        }
+    }
+}
