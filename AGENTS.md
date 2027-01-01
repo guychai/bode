@@ -11,6 +11,11 @@ its own runtime. The goal is full parity with **Node.js 26 (LTS)**, native addon
 - Never edit, skip or special-case a test to make it pass. If something cannot work yet, say so.
 - Node's library source is the reference for behaviour, order of validation and error texts. Write our own,
   smaller code; do not paste whole files. Credit what is followed closely in `NOTICE`.
+- bode replaces Node for programs, not for Node's own inside. Where the two could differ, the first of these that applies decides:
+  1. What a program or package could notice is as in Node. For the language itself that is the standard, also where V8 deviates from it, unless a package in wide use depends on V8's way; for what is shown (dates, time zones,
+     messages) it is Node.
+  2. What only a test of V8, OpenSSL or Node's inside notices is done the simplest way, and written down (`docs/LAST_TESTS.md`).
+  3. Nothing claims to be what it is not, least of all about security: `setFips(1)` is refused, and heap snapshots show what there is.
 - Correct first, then fast. The section "What makes it fast" in `docs/ARCHITECTURE.md` holds rules that engine
   changes must keep.
 - Cryptography and TLS fail closed, compare secrets in constant time, and are described as unaudited.
