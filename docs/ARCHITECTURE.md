@@ -106,6 +106,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
+- Ordinary objects with four to six values, and scopes with as many variables, have those after the third in the part of `kind` that these two kinds do not use (`JitLayout.o_near`), in the same way, where
+  machine code made them: a block of memory for each took as long as the object. `Vm.store_kind` moves them out first. Machine code may rely on that room (`CA_OPEN`) only until the interpreter did
+  something, as `vm.objs` may have moved: then `elems` of an object without values there is an address from before.
 - A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
   is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
