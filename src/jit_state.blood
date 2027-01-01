@@ -455,6 +455,8 @@ pub struct Saved { disp: i32, slot: u16, how: u8, reg: u8 }
 /// Registers for values. rax, rcx and rdx, xmm0 and xmm1 are only used within an instruction.
 pub const POOL: [u8; 8] = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
 pub const POOL_SIZE: u32 = 8
+/// As many as the instruction that needs most has at once (BODE_JIT=tight).
+pub const TIGHT: u64 = 5
 priv const FIRST_XMM: u8 = 2
 
 /// The translator.
@@ -660,6 +662,14 @@ pub struct Jc {
     /// For BODE_JIT=check (jit_check.blood): 1 for versions and where code begins, 2 for each instruction; the shared code for it, the number of this piece, and what
     /// is believed where.
     checking: u8 = 0
+    /// For BODE_JIT=greedy: `Jc.crowd`, and how often that was asked.
+    greedy: bool = false
+    spoils: bool = false
+    turns: u32 = 0
+    /// How many registers of `POOL`, doubles and pairs of words for what had to leave them there are: all but with BODE_JIT=tight:N.
+    general: u64 = 8
+    doubles: u8 = 14
+    pairs: u32 = BESIDE_PAIRS
     /// And the numbers of the program that look like those of shapes: `Jc.note_numbers`.
     plain: Vec<u32> = []
     check_at: u64 = 0
@@ -791,7 +801,7 @@ priv fn Jc.last_wanted(c: Jc, best: u8) -> u8 {
         away[r.to_u64()] = std.num.min(away[r.to_u64()], n)
     }
     let last = best
-    for r in POOL {
+    for r in POOL[0..c.general] {
         if c.pins & reg_bit(r) != 0 { continue }
         let (x, y) = (away[r.to_u64()], away[last.to_u64()])
         if x > y || (x == y && c.used[r.to_u64()] < c.used[last.to_u64()]) { last = r }
@@ -799,9 +809,42 @@ priv fn Jc.last_wanted(c: Jc, best: u8) -> u8 {
     last
 }
 
+/// For BODE_JIT=greedy, which has every function short of registers: empties one of those from `first` to before `end`, doubles from 16 on, that something is in and nobody
+/// has pinned, and returns it, or NO_REG. Mostly the one that was used last, which whoever asks is the most likely to have looked up just now and to believe in still; each
+/// third time one of the others. So code that uses a register which it has not pinned goes wrong in every program that comes by, and not only in one that has as many values
+/// at that moment.
+priv fn Jc.crowd(mut c: Jc, first: u8, end: u8) -> u8 {
+    c.turns += 1
+    let older = if c.turns % 3 == 0 { c.turns / 3 % 7 } else { 0 }
+    let best = NO_REG
+    let below: u32 = 0xFFFFFFFF
+    for _ in 0..older + 1 {
+        let next = NO_REG
+        for r in first..end {
+            let k = r.to_u64()
+            if c.rc[k] > 0 && c.pins & reg_bit(r) == 0 && c.used[k] < below && (next == NO_REG || c.used[k] > c.used[next.to_u64()]) { next = r }
+        }
+        if next == NO_REG { break }
+        best = next
+        below = c.used[next.to_u64()]
+    }
+    if best != NO_REG { c.evict(best) }
+    best
+}
+
+/// For BODE_JIT=spoil: overwrites what putting a value away may overwrite, rax, xmm0 and the flags, whenever a register is taken. Code that has something in one of these
+/// then goes wrong even if there are free registers.
+priv fn Jc.spoil(mut c: Jc) {
+    c.a.imm(RAX, 0x7D3B5F1900000007)
+    c.a.from_bits(0, RAX)
+    c.a.cmp_i(RAX, 1)
+}
+
 /// A free register, taken from another value if there is none. It is pinned, but belongs to no slot yet.
 pub fn Jc.take(mut c: Jc) -> u8 {
-    for r in POOL {
+    if c.spoils { c.spoil() }
+    if c.greedy { let r = c.crowd(RBX, 12); if r != NO_REG { c.pin(r); c.a.whole(r); return r } }
+    for r in POOL[0..c.general] {
         if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); c.a.whole(r); return r }
     }
     // an index that no value is any more: nobody can ask for that element again
@@ -813,7 +856,7 @@ pub fn Jc.take(mut c: Jc) -> u8 {
     let best = NO_REG
     let least: u32 = 0
     let prices = c.prices()
-    for r in POOL {
+    for r in POOL[0..c.general] {
         if c.pins & reg_bit(r) != 0 { continue }
         let price = (prices >> (r.to_u32() * 2)) & 3
         if best == NO_REG || price < least || (price == least && c.used[r.to_u64()] < c.used[best.to_u64()]) { best = r; least = price }
@@ -831,14 +874,16 @@ pub fn Jc.as_index(c: Jc, r: u8) -> u8 { let n: u8 = 0; for f in c.facts { if f.
 pub fn Jc.forget_index(mut c: Jc, r: u8) { let i: u64 = 0; while i < c.facts.len() { if c.facts[i].kind == CA_IN && c.facts[i].r2 == r { c.drop_fact(i) } else { i += 1 } } }
 
 pub fn Jc.take_x(mut c: Jc) -> u8 {
-    for r in FIRST_XMM..16 {
+    if c.spoils { c.spoil() }
+    if c.greedy { let r = c.crowd(FIRST_XMM + 16, 32); if r != NO_REG { c.pin(r); return r - 16 } }
+    for r in FIRST_XMM..FIRST_XMM + c.doubles {
         if c.rc[r.to_u64() + 16] == 0 && c.pins & reg_bit(r + 16) == 0 { c.pin(r + 16); return r }
     }
     let best = NO_REG
     // one that only facts have is given up first: its value is in memory too
     let held: u32 = 0
     for i in 0..c.slots.len() { let r = c.register(i); if r >= 16 && r != NO_REG && c.is_live(c.pc, i) { held = held | reg_bit(r) } }
-    for r in FIRST_XMM + 16..32 {
+    for r in FIRST_XMM + 16..FIRST_XMM + 16 + c.doubles {
         if c.pins & reg_bit(r) != 0 { continue }
         let (mine, other) = (held & reg_bit(r) != 0, best != NO_REG && held & reg_bit(best) != 0)
         if best == NO_REG || (mine == other && c.used[r.to_u64()] < c.used[best.to_u64()]) || (!mine && other) { best = r }
@@ -851,7 +896,7 @@ pub fn Jc.take_x(mut c: Jc) -> u8 {
 
 pub fn Jc.free_count(c: Jc) -> u32 {
     let n: u32 = 0
-    for r in POOL { if c.rc[r.to_u64()] == 0 { n += 1 } }
+    for r in POOL[0..c.general] { if c.rc[r.to_u64()] == 0 { n += 1 } }
     n
 }
 
@@ -943,8 +988,8 @@ priv fn Jc.put_beside(mut c: Jc, f: Fact) -> bool {
     let taken: u32 = 0
     for g in c.facts { if g.kind == CA_BESIDE || g.kind == CA_AWAY { taken = taken | (1u32 << (g.v & 7)) } }
     let k: u32 = 0
-    while k < BESIDE_PAIRS && taken & (1u32 << k) != 0 { k += 1 }
-    if k == BESIDE_PAIRS && kind == CA_BESIDE {
+    while k < c.pairs && taken & (1u32 << k) != 0 { k += 1 }
+    if k == c.pairs && kind == CA_BESIDE {
         // where a typed array has its bytes is dearer to find out
         for i in 0..c.facts.len() {
             let g = c.facts[i]
@@ -954,7 +999,7 @@ priv fn Jc.put_beside(mut c: Jc, f: Fact) -> bool {
             break
         }
     }
-    if k == BESIDE_PAIRS || f.r2 == NO_REG || f.slot == NONE { return false }
+    if k == c.pairs || f.r2 == NO_REG || f.slot == NONE { return false }
     let at = mem(R15, (WORDS_BESIDE + k.to_i32() * 2) * 8)
     c.a.store64(at, f.r1)
     c.a.store64(at.plus(8), f.r2)
@@ -1023,7 +1068,7 @@ pub fn Jc.length_beside(mut c: Jc, id: u32) -> Mem {
 
 /// A floating point register that nobody uses, or NO_REG. Those that `take_x` gives last come first.
 priv fn Jc.idle_x(c: Jc) -> u8 {
-    let r: u8 = 16
+    let r: u8 = FIRST_XMM + c.doubles
     while r > FIRST_XMM { r -= 1; if c.rc[r.to_u64() + 16] == 0 && c.pins & reg_bit(r + 16) == 0 { return r } }
     NO_REG
 }
@@ -1601,7 +1646,7 @@ pub fn Jc.uproot(mut c: Jc, n: u64) {
     for i in c.slots.len() - n..c.slots.len() { let r = c.register(i); if r != NO_REG { c.pin(r) } }
     for i in c.slots.len() - n..c.slots.len() {
         let left: u32 = 0
-        for r in POOL { if c.pins & reg_bit(r) == 0 { left += 1 } }
+        for r in POOL[0..c.general] { if c.pins & reg_bit(r) == 0 { left += 1 } }
         if c.slots[i].at == AT_HOME && left < 3 {
             let x = c.take_x()
             let from = c.home(i)
