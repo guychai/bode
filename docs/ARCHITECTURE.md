@@ -2054,6 +2054,22 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
+*What is not compared there must depend on the place in the code alone.* `fit` compares slots, facts and how many handlers are open, and `conform` brings them into the form that the version
+expects. Nobody asks about anything else, so it has to be the same on all paths to an instruction: how many scopes the function has made, where the slots of its callers are, and since 0.0.3
+whether it is in a scope of its own (`Level.scoped`). Until then that depended on the path: a block that made a scope on one of two ways left its number in a word for good, the other way joined the code
+behind it, and that code read a word that nobody had written for it. It gave wrong numbers, and crashed where the scope in the word was a smaller one. Whoever adds to `Level` or `Jc`, or
+a word in `vm.jit.words` that is read by a later instruction than the one that writes it, either has it compared or gives it up before paths can meet, and adds it to `jit_verify`.
+In January 2027 the words that machine code writes were gone through for this, with all that read them:
+
+- Compared: `WORDS_RAW` (the slot is `AT_RAW` in the version too) and `WORDS_BESIDE` (`CA_BESIDE` and `CA_AWAY`, with the number of the pair). By the place alone: `WORDS_SCOPES`.
+- Written and read by one instruction, with no other JavaScript between: `WORDS_KEY`, `VALUE`, `SPARE`, `VIEW`, `VIEW_OF`, `BOX`; `LENGTH` and `ELEMENT`, whose address stands for a value until the same instruction has copied it;
+  `TARGET` and `THIS`, which the call of a constructor reads before anything else runs; `ARROW`, in the code that enters a function.
+- `WORDS_GETTER`: each look that gives 0 writes it, and only the way for that 0 reads it (`WAY_GETTER`), in the same instruction. Jumps from before the look go to another way (`slow`), which does not read it.
+- `WORDS_HANDS`: it stays, and not every call writes it. Who reads it compares it with the place that the caller goes on at, so an old one says something true: there is an `await` at that place. It is
+  cleared when code goes.
+- The rest is the same for all code, whichever path it is on: limits, tables, lists of free places, what the jobs know of the loop, and caches that are asked with a key.
+  Of these only the purpose was looked at, not each place that reads them.
+
 A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have two versions more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
 the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). The same goes for what the present round of the loop began with
