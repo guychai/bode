@@ -473,7 +473,7 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
   are used only after the next collection.
 - **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until all groups of realms that watched it have a new epoch, so what caches and
-  machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
+  machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait, and then that of the groups that most of them are closed for (`who_lets_go`). Advancing it for each dead one made
   large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
 - **Who may still hold the number of a dead watched object, and how each is told** before its place is taken again:
 
@@ -496,7 +496,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   eight groups, the program's own alone in the first; no two groups ever have the same number, so whatever is noted with a number was noted by code of that group. `Obj.watched` has a bit for each
   group whose code asked, and a change of the object is a new number for those only. So who watches an object must do so while the realm of its code is at work, and who
   answers from something noted earlier must have found the present number there. Test runners make a context for each file, and these change built-ins of theirs all the time (`Function.prototype.toString`,
-  polyfills): with one number for all, each of them outdated the machine code of the runner. `tests/smoke/contexts_change.js`, `worldfuzz --realms` and `jitfuzz --contexts` are about this.
+  polyfills): with one number for all, each of them outdated the machine code of the runner. A new realm joins the group whose oldest one has seen the fewest collections (`group_to_join`), so that the
+  few that stay are apart from the thousands that live for a moment. Its birth outdates nothing: what was noted by the number of a dead realm is forgotten when that is freed (`forget_free_realms`), and whoever
+  notes something by a realm's number has to do that there as well. When each birth outdated a group, webpack's tests, which make a context for every third one, ran with next to no machine code:
+  four times as slow. `tests/smoke/contexts_born.js`, `tests/smoke/contexts_change.js`, `worldfuzz --realms` and `jitfuzz --contexts` are about this.
 - **What a context costs.** The built-ins of a context get shapes of their own from the fourth property on (`settle`), as steps in the table that all share would only pile up there; those that are written in
   JavaScript (`I_JS_BUILTINS`) are compiled once, and each other realm gets a closure of the same function. Whoever adds something to `init_realm` pays for it with each context: count with a tracer, not with a clock.
 - **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do, and what looks for `Symbol.hasInstance`, a tag or a `then` that is not there: then a property whose name nobody
@@ -2637,7 +2640,7 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 (heat is four times the calls; the last two are in µs).
 
 **When to start over.** Code that relies on `vm.epoch` (`JitFun.relies`) is forgotten when it finds that this has advanced; other code stays. A function is never given up for that: after
-`AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
+`AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`). Code that served for more than `SERVED` collections does not count, or a program that runs for days would end up without any.
 When a script is gone, the numbers of its functions go to others. A number that machine code of a living script has in it (`vm.jit.known`) is withheld (`vm.jit.withheld`) and not given again until all machine code
 goes; only when `WITHHELD_MOST` wait does it go for that. It also goes when most of it, and 1 MB, is code of functions that are gone, or of realms that are (`vm.jit.dead`). `BODE_JIT=log` tells why machine code was dropped, and which objects of which realms outdated it.
 Shapes that no object has any more are let go when there are 200,000 (`trim_shapes`) or 500 contexts are gone, and their numbers are used again. Those that machine code has stay whole (`jit_keep_shapes`): whoever
