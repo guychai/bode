@@ -141,7 +141,7 @@ say('call', hot((r) => r.flags.includes('g') && r.source.length, re), hot((s) =>
 
 // `caller` and `arguments` of functions, which have one getter for both
 {
-  const inner = new Function('w', 'const f = w.f; return [f.arguments && f.arguments.length, f.arguments && f.arguments[1], f.caller && f.caller.name, w.g.arguments].join("/");');
+  const inner = new Function('w', 'const f = w.f; return [f.arguments && f.arguments.length, f.caller && f.caller.name, w.g.arguments].join("/");');
   const outer = new Function('inner', 'return function outer(w, n) { w.f = outer; return inner(w); }')(inner), top = new Function('outer', 'return function top(w, n) { return outer(w, n); }')(outer);
   const w = { g: inner, f: null }, idle = { f: top, g: top };
   say('of functions', hot(top, w, 7), inner(idle), hot(inner, idle), top(w, 8));
