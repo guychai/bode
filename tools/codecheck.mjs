@@ -239,6 +239,8 @@ class Shared {
         const d = at(x);
         if (!d) break;
         if (d.op === 'call') d.empty = this.names.get(d.to) === 'alloc' && zero.test(`${before} ${last}`);
+        // (functions in C are constants in the code, that of patterns is asked for)
+        if (d.op === 'call' && d.to === undefined) d.pattern = d.ops[0] === 'r10' || last.startsWith(`mov    ${d.ops[0]},QWORD PTR [r15+`);
         this.code.set(x, d);
         [before, last] = [last, d.text];
         if (d.to >= 0 && d.to < this.end) { work.push(d.to); if (d.op === 'call') called.add(d.to); }
@@ -252,7 +254,7 @@ class Shared {
   name(at) { const from = this.starts.findLast((x) => x <= at); return from === undefined ? '?' : from === at ? this.names.get(at) : `${this.names.get(from)}+${(at - from).toString(16)}`; }
   /** What a call at `d` may change. (`alloc` with rdx = 0, for an object without properties, does nothing with rsi.) */
   lost(d) { return this.changed(d) & ~(d.empty ? bits('rsi') : 0); }
-  changed(d) { return d.to !== undefined ? this.changes.get(d.to) ?? (d.to >= 0 && d.to < this.end ? IN_PROGRAM : d.to < 0 ? IN_C : IN_PROGRAM) : d.ops[0] === 'r10' ? IN_PATTERN : IN_C; }
+  changed(d) { return d.to !== undefined ? this.changes.get(d.to) ?? (d.to >= 0 && d.to < this.end ? IN_PROGRAM : d.to < 0 ? IN_C : IN_PROGRAM) : d.pattern ? IN_PATTERN : IN_C; }
 
   /** What the code from `start` on has changed where it returns. Follows values to the stack and back: a state has for each register, and each place of the stack, whose value of the beginning it is. */
   look(start) {
