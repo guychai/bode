@@ -20,6 +20,9 @@ esac
 if [ "$(uname -sm)" = 'Linux x86_64' ]; then
   tools/glibc.sh target/glibc
   export BLOOD_CC="$PWD/target/glibc/clang" BLOOD_NO_RELR=1
+  # for all processors with x86-64-v2, where Blood would take v3. By this name and not `x86-64-v2`, for which LLVM makes rotations of slow instructions
+  # ("Old processors" in docs/ARCHITECTURE.md)
+  export BLOOD_CPU="${BLOOD_CPU:-nehalem}"
 fi
 blood build -o "$out" "$@"
 "$out" tools/gen_image.mjs "$out"

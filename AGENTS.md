@@ -11,6 +11,11 @@ its own runtime. The goal is full parity with **Node.js 26 (LTS)**, native addon
 - Never edit, skip or special-case a test to make it pass. If something cannot work yet, say so.
 - Node's library source is the reference for behaviour, order of validation and error texts. Write our own,
   smaller code; do not paste whole files. Credit what is followed closely in `NOTICE`.
+- bode replaces Node for programs, not for Node's own inside. Where the two could differ, the first of these that applies decides:
+  1. What a program or package could notice is as in Node. For the language itself that is the standard, also where V8 deviates from it, unless a package in wide use depends on V8's way; for what is shown (dates, time zones,
+     messages) it is Node.
+  2. What only a test of V8, OpenSSL or Node's inside notices is done the simplest way, and written down (`docs/LAST_TESTS.md`).
+  3. Nothing claims to be what it is not, least of all about security: `setFips(1)` is refused, and heap snapshots show what there is.
 - Correct first, then fast. The section "What makes it fast" in `docs/ARCHITECTURE.md` holds rules that engine
   changes must keep.
 - Cryptography and TLS fail closed, compare secrets in constant time, and are described as unaudited.
@@ -71,8 +76,10 @@ node tools/imagetest.mjs                                  # the library's image:
 node tools/cachetest.mjs                                  # byte code in the compile cache: used, refused when damaged; after changes of the byte code, the compiler or src/code_cache.blood
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees; with --gc rest,dead after changes of what a sleeping program does (Vm.rest)
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
+BODE_JIT=always,narrow node tools/smoketest.mjs            # the same with machine code for old processors, without AVX2 and all that is newer; after any change of what asks for them (`Vm.has_avx2`)
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 tools/oldtest.sh                                          # does the binary start with glibc 2.28, and work? In containers of old systems, with the smoke tests and addons; for new functions of the C library; on GitHub
+tools/cputest.sh                                          # no instruction newer than x86-64-v2 in the binary, and does it work on an emulated processor of 2009? In a container; after changes of the build, of vectors, or of what asks the processor; on GitHub
 tools/packtest.sh                                         # what tools/pack.sh makes to be installed: npm, npx, `-g` and addons in containers without Node and network, against Node's own tarball; needs docker; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
@@ -143,6 +150,7 @@ node tools/urlfuzz.mjs                                    # random URLs, host na
 node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 node tools/scopefuzz.mjs --count 100                      # hot functions with sloppy `eval`, `with`, `arguments` and closures whose scopes change late, likewise; after changes of scopes, names or `arguments`
+node tools/scopefuzz.mjs --closures --count 100           # the same without `eval` and `with`: functions that share variables in all kinds of ways; after changes of late.blood, names.blood or how variables are compiled
 node tools/threaddeath.mjs                                # workers stopped at any moment within all kinds of work, and messages, locks, waits and memories shared with one that changes or dies; after the same changes
 ```
 

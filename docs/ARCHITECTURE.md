@@ -37,6 +37,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `epochs.blood` | The numbers by which caches and machine code learn that something has changed, one for each group of realms |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
+| `late.blood` | Captured variables that are registers all the same: a function gets a scope of its own with their values |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Functions compiled at their first call |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
@@ -204,7 +205,32 @@ that have nothing but names, those of `tools/glibc/symbols.txt` in their oldest 
 initialisers itself, and has `fstat`, `lstat`, `atexit` and `pthread_atfork`, which old systems have only in a part that is linked in. The functions behind the names are still the system's, so nothing is
 slower, and a function that is not in the list is an error of the linker. What glibc has only since 2.29 is asked of the kernel (`getdents64`, `pidfd_open`), or looked
 for while bode runs: without `posix_spawn_file_actions_addchdir_np` a child that starts in a folder is made with `fork`. `tools/oldtest.sh` starts the binary in containers of old
-systems, with the smoke tests and the addons, and looks at the versions that it asks for. The processor has to know AVX2 (`x86-64-v3`), which Node does not ask for.
+systems, with the smoke tests and the addons, and looks at the versions that it asks for.
+
+**Old processors.** The binary needs x86-64-v2 (SSE4.2 and POPCNT, about 2009), where Blood would make it for v3 (AVX2 and BMI2, about 2013); Node 26 starts on still older ones. What is worth
+newer instructions is machine code that asks the processor first, of our own (`Vm.cpu_features`) or in Blood's library; Blood keeps `@target_feature` and `cpu_has` to its own library. The compiler of WebAssembly stays off without BMI2 and LZCNT.
+Whoever writes an emitter of such instructions asks `Vm.has_avx2` first, or for what it needs (`Vm.cpu_features`), and has another way without: the entry of a function with many locals clears them by 32 bytes or by 16.
+`BODE_JIT=narrow` takes that other way on any processor. Careful with `tzcnt` and `lzcnt`: processors without them compute something else, and say nothing.
+`tools/build.sh` says `BLOOD_CPU=nehalem` and not `x86-64-v2`. That is the same level, but by the second name LLVM turns rotations into `shld`, which is slow on AMD: SHA-512 took 2.3 times and
+SHA-3 2.1 times as long as in a build for v3. By the first it writes `rol`. Measured in December 2026 on GitHub's machines (Intel, Zen 4 and Zen 5), a build for `nehalem` against one for v3, in turn and both with the profile:
+
+| | Time for v2, v3 = 1 |
+|---|---|
+| `programs.mjs`, `servers.mjs`, nearly all of `run.mjs` | 1.0, within chance |
+| SHA-256, AES in GCM and CBC, which ask the processor | 1.0 |
+| JSON, UTF-8, decoding hex and base64, zlib, MD5; RSA, ECDSA, Ed25519, ML-KEM | 0.9 to 1.1 |
+| SHA-3, BLAKE2b, ChaCha20 | 1.1 to 1.35; since then SHA-3 takes 0.9 of the time it took, and ChaCha20 as machine code of our own (`crypto_chacha.blood`) 0.6, on one Intel machine |
+| encoding base64, Camellia, ARIA, SM4 | 1.1 to 1.55; since then base64 takes 0.6 to 0.75 of the time it took, on the same machine |
+| SHA-512 | 1.35 on Intel, 1.5 to 2.0 on AMD; as machine code of our own (`crypto_sha.blood`) 0.9 to 0.95 |
+| comparing buffers, `indexOf` of buffers and strings, encoding hex | 1.05 to 2.0; since they take 16 bytes at a time, 0.85 to 1.2 |
+| gzip, which looks for equal bytes | 1.0; since then 0.7 to 0.8 |
+
+What the compiler adds from elsewhere must be as old: conversions of half-precision numbers came from the `libgcc` of the building system, which some systems build for v3, so they are our own (`half_bits`, `half_value`).
+`tools/cputest.sh` looks at all instructions of the binary, and starts it on an emulated Nehalem.
+
+Measured again on 2027-01-01, with all that the table has as machine code of our own in both builds (run 53189796160; EPYC 9V74 and two Xeons). `programs.mjs`: +0.2 % and -0.1 %, where a copy of one and the same binary
+was off by as much; `servers.mjs` and `apps.mjs`: within chance. Cryptography with the processor's instructions or machine code of our own, JSON, base64 and zlib: 1.0 to 1.08. What still takes longer, on the EPYC: searching a
+megabyte for one character 1.4 to 1.6 (10 µs more), Camellia and ARIA 1.34, BLAKE2b and SM4 1.2, hexadecimal digits 1.1.
 
 **What one installs.** `tools/pack.sh` lays out a build as Node's tarballs are, so that what knows those knows this. `bin/node` is the program and `bin/bode` the link: `process.execPath`
 is the file behind all links, npm and others look at its name, and `npm install -g` goes to the folder above it. `process.config.variables.node_prefix` is that folder as well, and with
@@ -256,6 +282,12 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
+- **Late scopes** (`late.blood`). Of all scopes that graphql, tsc and prettier made, 40, 68 and 81 % never had a function: it stood on a path that was not taken, an error or a
+  promise. So a captured variable that nobody writes to once a function has it is a register like others, and where a function is made that uses such variables, that gets a scope of its own
+  with their values (`compile_closure`). To it they are constants. `find_late` decides before a function is compiled, by the order of its text; loops, classes, `eval`, `with`,
+  `arguments` and the first value count as well, and what it cannot tell stays in an environment. A block gives up its scope only if that makes no more of them on the usual path, and fewer on another:
+  a function that is made each time needs its scope each time. The parser marks those that stand on a condition or behind an early end (`FuncNode.seldom`), and where there is none nothing is searched: without that mark
+  1,000 functions of jest were, 93 of them for something, and it took 1.4 % longer. A function with a seldom closure in it takes 0.7 to 4.3 ns instead of 11 to 23. `tools/scopefuzz.mjs --closures` compares such functions with Node.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -1073,6 +1105,8 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_blocks.blood` | ARIA, Camellia and SM4, for the same modes |
 | `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them; sixteen blocks at a time where it has them for 32 bytes (VAES, VPCLMULQDQ) |
+| `src/crypto_sha.blood` | SHA-384 and SHA-512 in machine code, for processors with AVX2 and BMI2 |
+| `src/crypto_chacha.blood` | ChaCha20 in machine code, eight blocks at a time, for processors with AVX2 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_fine.blood` | The same with limbs of 52 bits for 1024, 1536 and 2048 bits, the primes of RSA keys, where the processor multiplies those (AVX512-IFMA); powers with it look at the whole table for each window. For keys of 2048 bits both primes at once, as each step of a product waits for the one before |
@@ -1102,10 +1136,12 @@ Node's tests find out whether there is cryptography.
   PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
   all of them, or measured it, so a compiler may have made a branch of one.
-- **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
-  (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
+- **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), the multiplication under RSA, Diffie-Hellman and the prime curves
+  (`mont_kit`), and SHA-384 and SHA-512 where data are hashed or a password is stretched (`sha_kit`; signatures and TLS take Blood's), and ChaCha20 from eight blocks on (`crypto_chacha.blood`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
   secret, only on lengths. After a change compare random input with Node, with and without `--jitless` (`tests/smoke/long_numbers.js`).
+  SHA-512 and ChaCha20 have 16 KB of memory of their own (`ShaKit`), mapped without a file. It is written, and only then made readable and executable, never both writable and executable;
+  where the system refuses that, or the JIT is off, there is none and the Blood code does the work.
   From 16 words on (RSA, Diffie-Hellman) products are made in blocks of eight by eight words, whose sums stay in registers, and squares have code of their own.
 - **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`), found by all numbers
   of the curve, since one given by its parameters may share its base point with another. `mul_base` reads every entry of a
@@ -2049,6 +2085,22 @@ limit; the last one expects nothing. Paths that begin after a step of the interp
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
+
+*What is not compared there must depend on the place in the code alone.* `fit` compares slots, facts and how many handlers are open, and `conform` brings them into the form that the version
+expects. Nobody asks about anything else, so it has to be the same on all paths to an instruction: how many scopes the function has made, where the slots of its callers are, and since 0.0.3
+whether it is in a scope of its own (`Level.scoped`). Until then that depended on the path: a block that made a scope on one of two ways left its number in a word for good, the other way joined the code
+behind it, and that code read a word that nobody had written for it. It gave wrong numbers, and crashed where the scope in the word was a smaller one. Whoever adds to `Level` or `Jc`, or
+a word in `vm.jit.words` that is read by a later instruction than the one that writes it, either has it compared or gives it up before paths can meet, and adds it to `jit_verify`.
+In January 2027 the words that machine code writes were gone through for this, with all that read them:
+
+- Compared: `WORDS_RAW` (the slot is `AT_RAW` in the version too) and `WORDS_BESIDE` (`CA_BESIDE` and `CA_AWAY`, with the number of the pair). By the place alone: `WORDS_SCOPES`.
+- Written and read by one instruction, with no other JavaScript between: `WORDS_KEY`, `VALUE`, `SPARE`, `VIEW`, `VIEW_OF`, `BOX`; `LENGTH` and `ELEMENT`, whose address stands for a value until the same instruction has copied it;
+  `TARGET` and `THIS`, which the call of a constructor reads before anything else runs; `ARROW`, in the code that enters a function.
+- `WORDS_GETTER`: each look that gives 0 writes it, and only the way for that 0 reads it (`WAY_GETTER`), in the same instruction. Jumps from before the look go to another way (`slow`), which does not read it.
+- `WORDS_HANDS`: it stays, and not every call writes it. Who reads it compares it with the place that the caller goes on at, so an old one says something true: there is an `await` at that place. It is
+  cleared when code goes.
+- The rest is the same for all code, whichever path it is on: limits, tables, lists of free places, what the jobs know of the loop, and caches that are asked with a key.
+  Of these only the purpose was looked at, not each place that reads them.
 
 A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have two versions more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where

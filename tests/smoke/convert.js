@@ -2,6 +2,7 @@
 // Prints a line for each, to be compared with Node. Run with frequent collections:
 //   BODE_GC=100 bode tests/smoke/convert.js
 'use strict';
+process.env.TZ = 'UTC';
 const churn = () => { const k = []; for (let i = 0; i < 260; i++) k.push('text number ' + i, { i }); return k.length; };
 const S = (s) => ({ toString() { churn(); return s + churn(); } });      // a text
 const N = (n) => ({ valueOf() { churn(); return n; } });                 // a number or BigInt
