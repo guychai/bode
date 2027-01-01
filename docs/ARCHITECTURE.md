@@ -384,7 +384,9 @@ take very different amounts:
   in its functions mean the values of that time (`Vm.keep_globals`).
 - **The library's methods** (`kept.blood`): neither does it notice when a program replaces or removes a built-in method, such as `Map.prototype.get` or `Object.keys`. All of them are pinned at
   the same moment, as those are that machine code relies on; the first change of one puts what was there aside, and from then on the library's functions, and built-in functions that they
-  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing. What a program *adds* to `Object.prototype` does reach the library: tables that are
+  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing.
+  It goes through its own lists, maps and sets with the iterators of the start, too (`library_iterates`), and never asks these for a `return`, which only a program can have given them. So `const [a, b] = list` is
+  as good in `lib/` as `const { 0: a, 1: b } = list` (`tests/smoke/library_lists.js`). What a program *adds* to `Object.prototype` does reach the library: tables that are
   asked with a program's keys, and objects of options, therefore have `__proto__: null`. Classes that are written in JavaScript are not protected, as programs patch those of Node, too.
   Functions that modules export are taken when the library is loaded (`const { setTimeout } = require('timers')`), except where programs count on Node looking them up each time, as `exec()` does with
   `child_process.execFile`; the smoke test `replaced_functions` has these.
