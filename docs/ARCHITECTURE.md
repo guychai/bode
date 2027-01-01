@@ -910,7 +910,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
     A collection may be what comes next then, so the addresses that its lists need are taken beforehand and given back while it runs (`Vm.spare_take`); nobody writes there, so they take no memory.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
-  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
+  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then takes from the queue (`linkTake`), never the other way round.
+    It takes as many as waited after that (`linkWaiting`) and not what comes meanwhile, which wakes it again: where others send without end, the thread would else never get to its timers. Broadcasts do the same (`hubHear`).
     `receiveMessageOnPort()` and a second look for more messages leave the socket alone and need no call of the system.
   - Whoever owns a side is noted (`linkMove`), as a side that travels belongs to nobody. The last one to let go of a pair frees it (`linkClose`, and `Vm.release_links` at the end of an engine).
 
