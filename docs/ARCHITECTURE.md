@@ -99,6 +99,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   An array that is not filled from its start goes the same way as one that is: if its length was said before (`new Array(n)`), the list reaches as far as the first element,
   and elements that had become properties, as they came far behind the others, move to the list as soon as it takes no more room than they do (`gather_elems`). Machine code makes one with room for the length
   that it is given each time, up to `BLOCK_CAPS` (`jit_array_of`), and fills it from its end or here and there as well (`jit_shared_key`).
+- **Indexes of plain objects are properties**, each with a place in the shape. To keep them in a list, as arrays do, once there are 32 (`wip/indexed`, a kind of its own) made 1,000 of them 6 to 8 times as
+  fast to fill, 3 times as small, and multiplying numbers of 148 digits as jsbn does 2.3 to 2.8 times as fast. But after two repairs fresh objects with 5 to 20 indexes, of which programs make far more, still
+  took 2 to 13 % longer on two processors of AMD (on two others hardly), and the interpreter 2.5 % longer for a program full of lists: each place that adds or reads an index has one question more.
 - New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
   those who fill a new array use `fill`.
@@ -649,6 +652,7 @@ wrong behind it, and after an error it still looks at the blocks and functions t
 - `yield*` and `for await` in async functions over an iterator that is not async, `Iterator.concat` and `Object.fromEntries`: V8 calls `return` of an iterator that failed itself, in `next`, `done` or `value`. By the standard that is over.
 - `take` and `drop` of iterators refuse limits above `Number.MAX_SAFE_INTEGER`, which V8 does not yet.
 - `f.apply(x, list)` and Reflect.apply read `length` of a typed array as of any other object. V8 takes as many elements as there are, whatever its `length` was made to say (`tests/smoke/typed_arguments_length.js`).
+- A sealed array stays sealed when one of its elements is made read-only. V8 then takes the others for configurable, and lets them be deleted. `tools/jitfuzz.mjs` leaves that out.
 - An assignment in a `with` finds its variable before the value is evaluated, and looks once more whether it is there when it assigns (`has` of a proxy). V8 looks once, after the value.
 - What a class extends is looked at before the keys of its members are evaluated, not after.
 - A variable that is used too early where its name passes a `with` or what a sloppy `eval` declared: V8 says that it "is not defined", bode "Cannot access 'x' before initialization", as everywhere else.
@@ -2011,6 +2015,9 @@ code, `Jc.opened` those that are unpacked. Do not keep places in one of the pack
 
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
 it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
+
+**Older forms of a function are not worth collecting one by one.** At the peak of terser's test suite, with its sandbox, 60.5 MB of code were there in 105,398 pieces, and only 0.8 MB of them (1,495 pieces) could
+be reached from no present form of a function; without the sandbox 0.9 of 26.3 MB. What takes the room is paths of the forms that run: 200 of 1,215 functions had 47.9 MB.
 
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
