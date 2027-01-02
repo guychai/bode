@@ -74,6 +74,121 @@ priv fn hash_steps(mut a: Asm, r: u8) {
     a.xor64(r, RDX)
 }
 
+/// `mix64` of rax. Changes rdx.
+priv fn mix(mut a: Asm) {
+    for by in [0xff51afd7ed558ccdu64, 0xc4ceb9fe1a85ec53u64] {
+        a.mov(RDX, RAX)
+        a.shr_i(RDX, 33)
+        a.xor64(RAX, RDX)
+        a.imm(RDX, by.cast_signed())
+        a.imul(RAX, RDX)
+    }
+    a.mov(RDX, RAX)
+    a.shr_i(RDX, 33)
+    a.xor64(RAX, RDX)
+}
+
+/// The start of `jit_shared_map` for what nearly all keys are, a text that knows its hash: it does the whole work with few registers, except that it goes to `new` with
+/// one that is not there yet and is to be put in. With any other key it has changed nothing.
+priv fn Vm.jit_known_hash(vm: Vm, mut a: Asm, how: u64, new: u32) {
+    let l = vm.jit.layout
+    let puts = how == MAP_PUT || how == MAP_ADD
+    let (other, out, absent) = (a.label(), a.label(), a.label())
+    let saved = [RBX, RSI, RDI, R8, R9]
+    for r in saved { a.push(r) }
+    // the text in rdi, its address in r9, its hash in rbx
+    a.cmp8_mi(mem(RCX, 0), l.text.to_u8())
+    a.jcc(CC_NE, other)
+    a.load32(RDI, mem(RCX, 8))
+    a.times(R9, RDI, l.str_size.to_i32())
+    a.add_m(R9, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(R9, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, other)
+    a.load32(RBX, mem(R9, l.s_next.to_i32()))
+    a.test32(RBX, RBX)
+    a.jcc(CC_NS, other)
+    // the collection, which is no weak one: no text is in those
+    a.cmp32_i(RDX, 1)
+    a.jcc(CC_A, other)
+    a.times(RSI, RAX, l.obj_size.to_i32())
+    a.add(RSI, R13)
+    a.cmp8_mi(mem(RSI, l.o_kind.to_i32()), l.k_map.to_u8())
+    a.jcc(CC_NE, other)
+    a.cmp8_mi(mem(RSI, l.map_weak.to_i32()), 0)
+    a.jcc(CC_NE, other)
+    a.cmp_byte(RDX, mem(RSI, l.map_is_set.to_i32()))
+    a.jcc(CC_NE, other)
+    // its store in rsi, the mask of the table in r8
+    a.load32(RSI, mem(RSI, l.map_slot.to_i32()))
+    a.imul_i(RSI, RSI, l.store_size.to_i32())
+    a.add_m(RSI, mem(R15, l.v_maps))
+    a.load64(R8, mem(RSI, l.m_table.to_i32() + 8))
+    a.sub_i(R8, 1)
+    a.jcc(CC_B, if puts { other } else { absent })
+    let (look, free, unlike, here) = (a.label(), a.label(), a.label(), a.label())
+    a.bind(look)
+    a.and64(RBX, R8)
+    a.load64(RAX, mem(RSI, l.m_table.to_i32()))
+    a.load32(RAX, mem_x(RAX, RBX, 2, 0))
+    a.add_i(RBX, 1)
+    a.cmp32_i(RAX, TOMB.cast_signed())
+    a.jcc(CC_AE, free)
+    a.shl_i(RAX, 4)
+    a.mov(RDX, RAX)
+    a.add_m(RDX, mem(RSI, l.m_keys.to_i32()))
+    a.cmp8_mi(mem(RDX, 0), l.text.to_u8())
+    a.jcc(CC_NE, look)
+    a.load32(RDX, mem(RDX, 8))
+    a.cmp32(RDX, RDI)
+    a.jcc(CC_NE, unlike)
+    a.bind(here)
+    if how == MAP_HAS || how == MAP_ADD { a.imm(RAX, 1) } else {
+        a.add_m(RAX, mem(RSI, l.m_vals.to_i32()))
+        if how == MAP_PUT {
+            a.load128(0, mem(R15, WORDS_VALUE * 8))
+            a.store128(mem(RAX, 0), 0)
+            a.imm(RAX, 1)
+        }
+    }
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    // another string: the same if not both are atoms, and all is alike
+    a.bind(unlike)
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    a.cmp32_m(RCX, mem(R9, l.s_len.to_i32()))
+    a.jcc(CC_NE, look)
+    let read = a.label()
+    a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_E, read)
+    a.cmp8_mi(mem(R9, l.s_atom.to_i32()), 0)
+    a.jcc(CC_NE, look)
+    a.bind(read)
+    a.push(RAX)
+    a.mov(RAX, R9)
+    a.call_to(vm.jit.same)
+    a.pop(RAX)
+    a.jcc(CC_E, here)
+    a.jmp(look)
+    a.bind(free)
+    a.jcc(CC_E, look)
+    a.bind(absent)
+    if puts {
+        a.mov(RAX, R9)
+        a.mov(RCX, RSI)
+        a.mov(RDX, RDI)
+        for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+        a.jmp(new)
+    } else {
+        if how == MAP_GET { a.lea(RAX, mem(R15, WORDS_UNDEF * 8)) } else { a.imm(RAX, 2) }
+        a.jmp(out)
+    }
+    a.bind(other)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+}
+
 /// eax is the number of an object, rcx the address of a key and edx which collection it must be: 1 for a set, and 2 for a weak one.
 /// MAP_GET gives the address of the value in rax, MAP_HAS and MAP_DELETE 1 or 2, the others store the value of WORDS_VALUE, or the key, and give 1; all
 /// give 0 if the interpreter has to do it. Changes only rax, rcx and rdx.
@@ -81,6 +196,8 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     let l = vm.jit.layout
     let puts = how == MAP_PUT || how == MAP_ADD
     let saved = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
+    let new = a.label()
+    if how <= MAP_ADD { vm.jit_known_hash(mut a, how, new) }
     for r in saved { a.push(r) }
     let slow = a.label()
     let out = a.label()
@@ -123,10 +240,8 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.load8(RBX, mem(RCX, 0))
     a.imm(R9, 0xFFFFFFFF)
     let text = a.label()
-    let mix = a.label()
+    let mixed = a.label()
     let ready = a.label()
-    let next = a.label()
-    a.bind(next)
     for (tag, salt) in [(l.obj, 0x27d4eb2f165667c5i64), (l.sym, 0x5bd1e9955bd1e995i64)] {
         let not = a.label()
         a.cmp32_i(RBX, tag.to_i32())
@@ -134,7 +249,7 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
         a.load32(R8, mem(RCX, 8))
         a.imm(RAX, salt)
         a.xor64(RAX, R8)
-        a.jmp(mix)
+        a.jmp(mixed)
         a.bind(not)
     }
     a.cmp32_i(RBX, l.text.to_i32())
@@ -151,7 +266,7 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.fbits(R8, 0)
     a.imm(R9, -1)
     a.mov(RAX, R8)
-    a.jmp(mix)
+    a.jmp(mixed)
     a.bind(other)
     a.cmp32_i(RBX, l.big.to_i32())
     a.jcc(CC_E, slow)
@@ -176,6 +291,14 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.mov(R10, R8)
     a.imul_i(R10, R10, l.str_size.to_i32())
     a.add_m(R10, mem(R15, l.v_strs))
+    let unknown = a.label()
+    let hashed = a.label()
+    a.load32(RAX, mem(R10, l.s_next.to_i32()))
+    a.cmp32_mi(mem(R10, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, unknown)
+    a.test32(RAX, RAX)
+    a.jcc(CC_S, ready)
+    a.bind(unknown)
     text_units(mut a, l, vm.jit.flat, RSI, R10)
     a.load32(RDI, mem(R10, l.s_len.to_i32()))
     a.imm(RAX, HASH_BEGIN.cast_signed())
@@ -214,10 +337,10 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.bind(last)
     a.xor64_m(RAX, mem(RDI, 0))
     hash_steps(mut a, RAX)
-    a.jmp(mix)
+    a.jmp(hashed)
     a.bind(few)
     a.test32(RDI, RDI)
-    a.jcc(CC_E, mix)
+    a.jcc(CC_E, hashed)
     a.mov32(RCX, RDI)
     a.shl_i(RCX, 48)
     a.xor64(RAX, RCX)
@@ -231,17 +354,21 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.shl_i(RCX, 16)
     a.xor64(RAX, RCX)
     hash_steps(mut a, RAX)
-    a.bind(mix)
-    for by in [0xff51afd7ed558ccdu64, 0xc4ceb9fe1a85ec53u64] {
-        a.mov(RDX, RAX)
-        a.shr_i(RDX, 33)
-        a.xor64(RAX, RDX)
-        a.imm(RDX, by.cast_signed())
-        a.imul(RAX, RDX)
-    }
-    a.mov(RDX, RAX)
-    a.shr_i(RDX, 33)
-    a.xor64(RAX, RDX)
+    a.bind(hashed)
+    mix(mut a)
+    // `short_hash`, which a text with units of its own keeps, unless its name is there or it is so long that what it was made of counts
+    a.shr_i(RAX, 33)
+    a.or32_i(RAX, HASH_KNOWN.cast_signed())
+    a.cmp32_mi(mem(R10, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, ready)
+    a.cmp32_mi(mem(R10, l.s_len.to_i32()), GROW_FROM.to_i32())
+    a.jcc(CC_AE, ready)
+    a.cmp32_mi(mem(R10, l.s_next.to_i32()), NAMED_FROM.to_i32())
+    a.jcc(CC_GE, ready)
+    a.store32(mem(R10, l.s_next.to_i32()), RAX)
+    a.jmp(ready)
+    a.bind(mixed)
+    mix(mut a)
     a.bind(ready)
     // the table: place in r11, its mask in rdi
     a.load64(RDI, mem(RBP, l.m_table.to_i32() + 8))
@@ -332,6 +459,19 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.jmp(out)
     a.bind(absent)
     if how == MAP_GET { a.lea(RAX, mem(R15, WORDS_UNDEF * 8)) } else if !puts { a.imm(RAX, 2) } else {
+        // from `jit_known_hash` with the address of the text in rax, the store in rcx, the text in rdx
+        let room = a.label()
+        a.jmp(room)
+        a.bind(new)
+        for r in saved { a.push(r) }
+        a.mov(RBP, RCX)
+        a.mov(R8, RDX)
+        a.load32(RAX, mem(RAX, l.s_next.to_i32()))
+        a.imm(RBX, l.text.to_i64())
+        a.load64(RSI, mem(RBP, l.m_table.to_i32()))
+        a.load64(RDI, mem(RBP, l.m_table.to_i32() + 8))
+        a.sub_i(RDI, 1)
+        a.bind(room)
         // the hash is in rax; there must be room everywhere
         a.load64(RCX, mem(RBP, l.m_used.to_i32()))
         a.lea(RDX, mem_x(RCX, RCX, 0, 1))
