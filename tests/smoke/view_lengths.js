@@ -26,6 +26,9 @@ if (isMainThread) {
     w.on('exit', next);
   };
   for (let k = 0; k < 2; k++) next();
+  // (nothing of this is tested, and nothing is fast, if the library cuts one itself at the start)
+  const { stderr } = require('child_process').spawnSync(process.execPath, ['-e', 'for (let i = 0; i < 1e5; i++);'], { env: { ...process.env, BODE_JIT: 'log' }, encoding: 'utf8' });
+  if (stderr.includes('a buffer was cut')) console.log('cut at the start');
 } else {
   const [way, when] = workerData, out = [], K = KINDS;
   const look = Function('v', 'return [v.byteLength, v.byteOffset, v.buffer.byteLength, v.length, v.byteLength]');
