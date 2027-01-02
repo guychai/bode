@@ -1,16 +1,25 @@
-// Trial: makes so many functions with scopes, objects and texts as a server does between two collections, with so many objects alive. argv: functions of a round, live objects, KB of other memory read in each round
-const [per, live, other] = process.argv.slice(2).map(Number), now = () => performance.now();
-const held = []; for (let i = 0; i < live / 3; i++) held.push({ i, f: [i], g: { i } });
-const memory = new Int32Array(other * 256 || 1);
-let keep, sum = 0, made = 0;
-const ring = Array(64).fill(null);
-function round(r) {
-  for (let i = 0; i < per; i++) { const c = i + r; const f = () => c; ring[i & 63] = f; }
-  made += per;
-  for (let i = r & 7; i < memory.length; i += 16) sum += memory[i];
+// Trial: takes places for objects as a server does. argv: NAME=NUMBER...
+//   live   objects alive          walk   KB of other memory read for 800 objects, going on through `of` MB
+//   large  one object of so many has a block of memory of its own      code   different functions that take turns
+const o = { live: 56000, walk: 0, of: 64, large: 0, code: 1, secs: 1.5 };
+for (const a of process.argv.slice(2)) { const [k, v] = a.split('='); o[k] = Number(v); }
+const now = () => performance.now(), held = []; for (let i = 0; i < o.live / 3; i++) held.push({ i, f: [i], g: { i } });
+const memory = new Int32Array(o.walk ? o.of << 18 : 16), ring = Array(64).fill(null);
+let sum = 0, at = 0;
+// each makes 20 functions with their scopes: 40 objects
+const list = [];
+for (let k = 0; k < o.code; k++) {
+  const big = o.large ? Math.max(1, Math.round(40 / o.large)) : 0, lines = [];
+  for (let j = 0; j < 20 - big / 2; j++) lines.push(`{ const c = i + ${j + k}; ring[${(j + k) & 63}] = () => c; }`);
+  for (let j = 0; j < big; j++) lines.push(`ring[${(j * 7 + k) & 63}] = { a: i, b: ${k}, c: i, d: ${j}, e: i, f: 1 };`);
+  list.push(new Function('ring', 'i', lines.join('\n')));
 }
-let r = 0; const until = (ms) => { const t = now(); let n = 0; while (now() - t < ms) { for (let k = 0; k < 20; k++) round(r++); n += 20; } return (now() - t) * 1e6 / n; };
-until(1500); process.stdout.write('ready\n');
-const ns = until(1500), before = made; console.error(`Y loop ${process.argv.slice(2)}: ${(ns / per).toFixed(1)} ns for a function and its scope, with reading`);
-Atomics.isLockFree('tally:tell'); const m = made; until(500); const d = made - m; Atomics.isLockFree('tally:tell'); console.error(`Y made ${d}`);
-if (!process.env.ONCE) until(20000); if (sum === 1) keep = held;
+let turn = 0;
+function round() {
+  for (let i = 0; i < 20; i++) { list[turn](ring, i); if (++turn === list.length) turn = 0; }
+  const to = at + (o.walk << 8); for (; at < to; at += 16) sum += memory[at]; if (at + (o.walk << 8) >= memory.length) at = 0;
+}
+const until = (ms) => { const t = now(); let n = 0; while (now() - t < ms) { for (let k = 0; k < 20; k++) round(); n += 20; } return (now() - t) * 1e6 / n; };
+until(o.code > 1 ? 4000 : 1500); process.stdout.write('ready\n');
+console.error(`Y loop ${process.argv.slice(2)}: ${(until(o.secs * 1000) / 800).toFixed(1)} ns for an object, all included`);
+if (!process.env.ONCE) until(25000); if (sum === 1) console.log(held);
