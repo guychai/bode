@@ -55,6 +55,7 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit.quote = 0
     vm.jit.cases = [0; 2]
     vm.jit.join = 0
+    vm.jit.join_parts = 0
     vm.jit.few_text = 0
     let malloc = Native.dlsym(0, c"malloc")
     if l.packed != 0 && malloc != 0 {
@@ -94,6 +95,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         jit_shared_fraction(mut a, make, joins, vm.jit.digits)
         vm.jit.join = a.here()
         vm.jit_shared_join(mut a, make)
+        vm.jit.join_parts = a.here()
+        vm.jit_shared_join_parts(mut a, make)
         vm.jit.fixed = a.here()
         jit_shared_fixed(mut a, make)
         vm.jit.digits_by = a.here()
@@ -2172,6 +2175,76 @@ priv fn Vm.jit_shared_join(vm: Vm, mut a: Asm, make: u64) {
     a.ret()
 }
 
+/// The rcx strings whose numbers are at rdx, two at least, as one text: its number in rax, or -1 if the interpreter has to do it this time. Changes only rax, rcx, rdx and xmm0.
+priv fn Vm.jit_shared_join_parts(vm: Vm, mut a: Asm, make: u64) {
+    let l = vm.jit.layout
+    let ways = vm.jit.concat_ways
+    let (next, copy, pairs, more, last, done, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let saved = [RBX, RSI, RDI, R8, R9, R10]
+    for r in saved { a.push(r) }
+    // rbx: the numbers, r8: how many, r9: which one, r10: the length of all
+    a.mov(RBX, RDX)
+    a.mov(R8, RCX)
+    a.imm(R9, 0)
+    a.imm(R10, 0)
+    a.bind(next)
+    a.load32(RAX, mem_x(RBX, R9, 2, 0))
+    a.imul_i(RAX, RAX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RAX, l.s_len.to_i32()))
+    a.add(R10, RCX)
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_B, next)
+    // short ones may be keys, which are remembered, and long ones become links or get longer where they are
+    a.lea(RCX, mem(R10, -(REMEMBERED_MOST.to_i32() + 1)))
+    a.cmp_i(RCX, (LINK_FROM - REMEMBERED_MOST - 1).to_i32())
+    a.jcc(CC_AE, pairs)
+    a.mov(RDX, R10)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov32(R10, RAX)
+    a.imm(R9, 0)
+    a.bind(copy)
+    a.load32(RDX, mem_x(RBX, R9, 2, 0))
+    copy_string(mut a, l, vm.jit.flat)
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_B, copy)
+    a.mov(RAX, R10)
+    a.imul_i(RCX, RAX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.store32_i(mem(RCX, l.s_next.to_i32()), WAS_JOINED.to_i32())
+    a.jmp(out)
+    a.bind(pairs)
+    a.load32(RAX, mem(RBX, 0))
+    a.load32(RDX, mem(RBX, 4))
+    a.imm(R9, 2)
+    a.cmp(R9, R8)
+    let two = a.label()
+    a.jcc(CC_E, two)
+    a.call_to(ways[SUM_GOES_ON.to_u64()])
+    a.bind(more)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.load32(RDX, mem_x(RBX, R9, 2, 0))
+    a.add_i(R9, 1)
+    a.cmp(R9, R8)
+    a.jcc(CC_E, last)
+    a.call_to(ways[(SUM_OURS | SUM_GOES_ON).to_u64()])
+    a.jmp(more)
+    a.bind(last)
+    a.call_to(ways[SUM_OURS.to_u64()])
+    a.jmp(done)
+    a.bind(two)
+    a.call_to(ways[0])
+    a.bind(done)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
 /// Copies the units of string rdx to rdi, which goes on after them. Changes rax, rcx, rdx, rsi and xmm0.
 priv fn copy_string(mut a: Asm, l: JitLayout, flat: u64) {
     a.imul_i(RDX, RDX, l.str_size.to_i32())
@@ -3233,6 +3306,36 @@ pub fn Jc.add_texts(mut c: Jc) -> u32 {
     c.a.call_to(c.concat_ways[c.part.to_u64()])
     c.take_text(d, slow)
     c.pops(2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// `Op.JoinParts`: their numbers go to the native stack, and from there to shared code.
+pub fn Jc.join_parts_of(mut c: Jc, n: u64) -> u32 {
+    let first = c.slots.len() - n
+    if c.join_parts == 0 || c.noted(JR_TYPE) >= 3 { return c.step() }
+    for i in first..first + n { if c.guess(i) != TY_STR || !c.need(i, TY_STR) { return c.step() } }
+    let parts: Vec<u64> = []
+    for i in first..first + n { if !c.is_empty_text(i) { parts.push(i) } }
+    // (one alone may belong to others too)
+    if parts.len() < 2 { return c.step() }
+    let d = c.take()
+    let room = ((parts.len() * 4 + 15) & ~15).to_i32()
+    c.a.sub_i(RSP, room)
+    let pins = c.pins
+    for k in 0..parts.len() {
+        c.pins = pins
+        let (i, to) = (parts[k], mem(RSP, (k * 4).to_i32()))
+        if c.slots[i].at == AT_CONST && c.slots[i].k is .Str(s) { c.a.store32_i(to, s.cast_signed()) } else { let r = c.reg(i); c.a.store32(to, r) }
+    }
+    c.pins = pins
+    c.a.mov(RDX, RSP)
+    c.a.imm(RCX, parts.len().to_i64())
+    c.a.call_to(c.join_parts)
+    c.a.add_i(RSP, room)
+    let slow = c.other_way()
+    c.take_text(d, slow)
+    c.pops(n)
     c.push_reg(TY_STR, d)
     c.pc + 1
 }
