@@ -487,6 +487,9 @@ Microseconds without collections (of the collections), Xeon 8370C and EPYC 7763:
 
 The smallest heaps also lose what the caches had with each collection, so this cannot show what a small area for new objects would do that needs no marking of the rest. It could save hardly more than those 3.1 %.
 
+Looked at again in January 2027, in more applications and on more processors: with the freeing of the dead it is 4.4 to 7 % in NestJS and 7.5 to 9 % in GraphQL. Most of that is waiting for code and memory. Neither large pages nor asking for
+the lines one by one made it worth a change ([ALLOCATION.md](ALLOCATION.md), "Taking a place in a running server").
+
 **Ruled out before that:** calls (a merged one saves 11 to 17 ns), and functions that take others into them earlier (no steady gain, 7 to 34 % more memory).
 
 # RxJS and class-validator: no single fault
