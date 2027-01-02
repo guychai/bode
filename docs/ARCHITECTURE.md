@@ -289,6 +289,9 @@ is two to four times as fast as in the list, where it follows 600 others in the 
   way up (`names_settled`), such a list has these names too, and the epoch stands beside the shape in it. From then on the prototypes tell of each change, which outdates machine code. So one that changed after its
   names were kept has to stay the same for twice as many loops the next time: scopes and records are prototypes too. Not for arrays, functions and errors, nor with more than ordinary objects above. Indexes are in the lists as numbers, sorted, before all names, and an
   array without other properties needs no list at all but what it has now; the texts of small numbers are remembered (`Vm.index_text`).
+  In the body machine code knows the slot of that list (`JitLoop.names`). `has.call(o, k)`, `Object.hasOwn(o, k)`, `o.hasOwnProperty(k)` and `o[k]` first compare the shape of `o` with that of the list, and `k`
+  with the name whose turn it is (`Jc.is_listed`): then the object has the property, and its value is at the place that the name has in the list, if that is `extensible`. Any other object or key goes to the shared
+  code, as elsewhere. Nearly all loops over objects ask one or both, and the table of properties took half of their time.
 - **Heads in JSON**: `JSON.stringify` keeps what comes before the values of objects of one shape (`,"key":` for each, `JsonHeads` in `b_json.blood`), from call to call. Only for shapes that objects share, as these do not change. Whatever gives
   numbers of shapes or names anew has to call `json_forget`: `trim_shapes` and `tidy_end` do.
 - **Late scopes** (`late.blood`). Of all scopes that graphql, tsc and prettier made, 40, 68 and 81 % never had a function: it stood on a path that was not taken, an error or a
