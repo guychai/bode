@@ -732,6 +732,9 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 `ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain. Buffers may be larger than 4 GB; indices from
 4294967295 on are then strings on their way through `PropKey`, so they are slower.
 
+Machine code reads `byteLength`, `byteOffset` and `buffer` from the view alone, without a look at the buffer. That is right until the first buffer is detached or gets shorter:
+`Vm.bytes_cut` notes it and outdates this code, once in the life of an engine. Whatever new way takes bytes from a buffer has to call it.
+
 A **growable SharedArrayBuffer** may be made longer by any thread. Its length is beside the mutex of the block, and each engine has the length that it saw
 last; `see_growth` looks again, without touching bytes behind the old end. While there is such a buffer, that is done before each instruction of `exec_op` and each native function, and machine code leaves
 views that are as long as their buffer to the interpreter (`WORDS_GROWING`): a loop that waits for the other thread may do nothing but look at the length. Numbers and offsets that a program gives are converted
