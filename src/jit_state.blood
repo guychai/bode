@@ -156,6 +156,8 @@ pub const CA_WRITES: u8 = 28
 pub const CA_AWAY: u8 = 29
 /// It is an array that has an element, and no hole, at the index in `r2`. It holds as long as CA_ELEMS would, and only until paths meet: there nobody compares registers.
 pub const CA_IN: u8 = 30
+/// It is a text that was compared with one of the program's (v = 0), and found to be an atom (v = 1): then it is equal to another atom only if it is the same one.
+pub const CA_ATOM: u8 = 31
 /// Among the facts of ways that are still to be made (`WayTable`): this one is not so any more.
 pub const CA_GONE: u8 = 255
 
@@ -453,6 +455,8 @@ pub struct Saved { disp: i32, slot: u16, how: u8, reg: u8 }
 /// Registers for values. rax, rcx and rdx, xmm0 and xmm1 are only used within an instruction.
 pub const POOL: [u8; 8] = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
 pub const POOL_SIZE: u32 = 8
+/// So many are left with BODE_JIT=tight. With 6, 2 of 100 pieces of code cannot be made, as an instruction needs more at once; with 5 it would be 30.
+pub const TIGHT: u64 = 6
 priv const FIRST_XMM: u8 = 2
 
 /// The translator.
@@ -658,6 +662,18 @@ pub struct Jc {
     /// For BODE_JIT=check (jit_check.blood): 1 for versions and where code begins, 2 for each instruction; the shared code for it, the number of this piece, and what
     /// is believed where.
     checking: u8 = 0
+    /// For BODE_JIT=greedy: `Jc.crowd`, and how often that was asked.
+    greedy: bool = false
+    spoils: bool = false
+    turns: u32 = 0
+    /// How many registers of `POOL`, doubles and pairs of words for what had to leave them there are: all but with BODE_JIT=tight:N.
+    general: u64 = 8
+    doubles: u8 = 14
+    pairs: u32 = BESIDE_PAIRS
+    /// And the numbers of the program that look like those of shapes: `Jc.note_numbers`.
+    plain: Vec<u32> = []
+    /// What was found by `Asm.took` with BODE_JIT=check:tell.
+    misuses: Vec<str> = []
     check_at: u64 = 0
     piece: u32 = 0
     checks: Checks = Checks {}
@@ -787,7 +803,7 @@ priv fn Jc.last_wanted(c: Jc, best: u8) -> u8 {
         away[r.to_u64()] = std.num.min(away[r.to_u64()], n)
     }
     let last = best
-    for r in POOL {
+    for r in POOL[0..c.general] {
         if c.pins & reg_bit(r) != 0 { continue }
         let (x, y) = (away[r.to_u64()], away[last.to_u64()])
         if x > y || (x == y && c.used[r.to_u64()] < c.used[last.to_u64()]) { last = r }
@@ -795,9 +811,49 @@ priv fn Jc.last_wanted(c: Jc, best: u8) -> u8 {
     last
 }
 
+/// For BODE_JIT=greedy, which has every function short of registers: empties one of those from `first` to before `end`, doubles from 16 on, that something is in and nobody
+/// has pinned, and returns it, or NO_REG. Mostly the one that was used last, which whoever asks is the most likely to have looked up just now and to believe in still; each
+/// third time one of the others. So code that uses a register which it has not pinned goes wrong in every program that comes by, and not only in one that has as many values
+/// at that moment.
+priv fn Jc.crowd(mut c: Jc, first: u8, end: u8) -> u8 {
+    c.turns += 1
+    let older = if c.turns % 3 == 0 { c.turns / 3 % 7 } else { 0 }
+    let best = NO_REG
+    let below: u32 = 0xFFFFFFFF
+    for _ in 0..older + 1 {
+        let next = NO_REG
+        for r in first..end {
+            let k = r.to_u64()
+            if c.rc[k] > 0 && c.pins & reg_bit(r) == 0 && c.used[k] < below && (next == NO_REG || c.used[k] > c.used[next.to_u64()]) { next = r }
+        }
+        if next == NO_REG { break }
+        best = next
+        below = c.used[next.to_u64()]
+    }
+    if best != NO_REG { c.evict(best) }
+    best
+}
+
+/// For BODE_JIT=spoil, whenever register `r` is taken: overwrites that, and what putting a value away may overwrite, rax, xmm0 and the flags. So code that has something in
+/// one of these goes wrong even if there are free registers, and so does an exit that was made before and is taken after this: it says that `r` has what it had then.
+priv fn Jc.spoil(mut c: Jc, r: u8) {
+    c.a.imm(RAX, 0x7D3B5F1900000007)
+    c.a.from_bits(0, RAX)
+    if r >= 16 { c.a.from_bits(r - 16, RAX) } else { c.a.mov(r, RAX) }
+    c.a.cmp_i(RAX, 1)
+}
+
 /// A free register, taken from another value if there is none. It is pinned, but belongs to no slot yet.
 pub fn Jc.take(mut c: Jc) -> u8 {
-    for r in POOL {
+    let r = c.find_one()
+    if c.spoils { c.spoil(r) }
+    c.a.took()
+    r
+}
+
+priv fn Jc.find_one(mut c: Jc) -> u8 {
+    if c.greedy { let r = c.crowd(RBX, 12); if r != NO_REG { c.pin(r); c.a.whole(r); return r } }
+    for r in POOL[0..c.general] {
         if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); c.a.whole(r); return r }
     }
     // an index that no value is any more: nobody can ask for that element again
@@ -809,7 +865,7 @@ pub fn Jc.take(mut c: Jc) -> u8 {
     let best = NO_REG
     let least: u32 = 0
     let prices = c.prices()
-    for r in POOL {
+    for r in POOL[0..c.general] {
         if c.pins & reg_bit(r) != 0 { continue }
         let price = (prices >> (r.to_u32() * 2)) & 3
         if best == NO_REG || price < least || (price == least && c.used[r.to_u64()] < c.used[best.to_u64()]) { best = r; least = price }
@@ -827,14 +883,22 @@ pub fn Jc.as_index(c: Jc, r: u8) -> u8 { let n: u8 = 0; for f in c.facts { if f.
 pub fn Jc.forget_index(mut c: Jc, r: u8) { let i: u64 = 0; while i < c.facts.len() { if c.facts[i].kind == CA_IN && c.facts[i].r2 == r { c.drop_fact(i) } else { i += 1 } } }
 
 pub fn Jc.take_x(mut c: Jc) -> u8 {
-    for r in FIRST_XMM..16 {
+    let r = c.find_double()
+    if c.spoils { c.spoil(r + 16) }
+    c.a.took()
+    r
+}
+
+priv fn Jc.find_double(mut c: Jc) -> u8 {
+    if c.greedy { let r = c.crowd(FIRST_XMM + 16, 32); if r != NO_REG { c.pin(r); return r - 16 } }
+    for r in FIRST_XMM..FIRST_XMM + c.doubles {
         if c.rc[r.to_u64() + 16] == 0 && c.pins & reg_bit(r + 16) == 0 { c.pin(r + 16); return r }
     }
     let best = NO_REG
     // one that only facts have is given up first: its value is in memory too
     let held: u32 = 0
     for i in 0..c.slots.len() { let r = c.register(i); if r >= 16 && r != NO_REG && c.is_live(c.pc, i) { held = held | reg_bit(r) } }
-    for r in FIRST_XMM + 16..32 {
+    for r in FIRST_XMM + 16..FIRST_XMM + 16 + c.doubles {
         if c.pins & reg_bit(r) != 0 { continue }
         let (mine, other) = (held & reg_bit(r) != 0, best != NO_REG && held & reg_bit(best) != 0)
         if best == NO_REG || (mine == other && c.used[r.to_u64()] < c.used[best.to_u64()]) || (!mine && other) { best = r }
@@ -847,13 +911,14 @@ pub fn Jc.take_x(mut c: Jc) -> u8 {
 
 pub fn Jc.free_count(c: Jc) -> u32 {
     let n: u32 = 0
-    for r in POOL { if c.rc[r.to_u64()] == 0 { n += 1 } }
+    for r in POOL[0..c.general] { if c.rc[r.to_u64()] == 0 { n += 1 } }
     n
 }
 
 /// Frees a register: what is in it goes home.
 pub fn Jc.evict(mut c: Jc, r: u8) {
     c.moves += 1
+    c.a.took()
     let i: u64 = 0
     while i < c.facts.len() {
         let f = c.facts[i]
@@ -894,6 +959,8 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         c.slots[i].at = AT_ASIDE
         c.slots[i].reg = x
     }
+    // (again, as what was written here is no value of whoever asked for this)
+    c.a.put_away()
 }
 
 /// The word of slot `i` for AT_RAW.
@@ -939,8 +1006,8 @@ priv fn Jc.put_beside(mut c: Jc, f: Fact) -> bool {
     let taken: u32 = 0
     for g in c.facts { if g.kind == CA_BESIDE || g.kind == CA_AWAY { taken = taken | (1u32 << (g.v & 7)) } }
     let k: u32 = 0
-    while k < BESIDE_PAIRS && taken & (1u32 << k) != 0 { k += 1 }
-    if k == BESIDE_PAIRS && kind == CA_BESIDE {
+    while k < c.pairs && taken & (1u32 << k) != 0 { k += 1 }
+    if k == c.pairs && kind == CA_BESIDE {
         // where a typed array has its bytes is dearer to find out
         for i in 0..c.facts.len() {
             let g = c.facts[i]
@@ -950,7 +1017,7 @@ priv fn Jc.put_beside(mut c: Jc, f: Fact) -> bool {
             break
         }
     }
-    if k == BESIDE_PAIRS || f.r2 == NO_REG || f.slot == NONE { return false }
+    if k == c.pairs || f.r2 == NO_REG || f.slot == NONE { return false }
     let at = mem(R15, (WORDS_BESIDE + k.to_i32() * 2) * 8)
     c.a.store64(at, f.r1)
     c.a.store64(at.plus(8), f.r2)
@@ -979,10 +1046,12 @@ pub fn Jc.known_pair(mut c: Jc, has: u8, id: u32, kind: u32, all: bool) -> Optio
     }
     let .Some(g) = c.fact(beside_of(has), id) else { return .None }
     if g.v >> 3 != kind { return .None }
-    let p = NO_REG
-    if at == NONE.to_u64() { p = c.take(); c.a.load64(p, beside(g).plus(-8)) } else { p = c.facts[at].r1 }
-    let n = NO_REG
-    if all { n = c.take(); c.a.load64(n, beside(g)) }
+    let p = if at == NONE.to_u64() { c.take() } else { c.facts[at].r1 }
+    let n = if all { c.take() } else { NO_REG }
+    // (a typed array that had to leave one of these registers may have its place there now)
+    if !(c.fact(g.kind, id) is .Some(h) && h == g) { return .None }
+    if at == NONE.to_u64() { c.a.load64(p, beside(g).plus(-8)) }
+    if all { c.a.load64(n, beside(g)) }
     // (taking registers may have moved it)
     for i in 0..c.facts.len() { if c.facts[i].kind == has && c.facts[i].slot == id { c.drop_fact(i); break } }
     c.add_fact(Fact { kind: has, slot: id, v: kind, r1: p, r2: n })
@@ -1017,7 +1086,7 @@ pub fn Jc.length_beside(mut c: Jc, id: u32) -> Mem {
 
 /// A floating point register that nobody uses, or NO_REG. Those that `take_x` gives last come first.
 priv fn Jc.idle_x(c: Jc) -> u8 {
-    let r: u8 = 16
+    let r: u8 = FIRST_XMM + c.doubles
     while r > FIRST_XMM { r -= 1; if c.rc[r.to_u64() + 16] == 0 && c.pins & reg_bit(r + 16) == 0 { return r } }
     NO_REG
 }
@@ -1035,7 +1104,7 @@ pub fn Jc.send_home(mut c: Jc, i: u64) {
     c.slots[i].filed = false
     let s = c.slots[i]
     if s.at == AT_HOME { return }
-    if s.dirty { c.save(i, s) }
+    if s.dirty { c.save(i, s); c.a.put_away() }
     c.release(i)
     c.slots[i].at = AT_HOME
     c.slots[i].dirty = false
@@ -1152,6 +1221,23 @@ pub fn Jc.knows(mut c: Jc, shape: u32) { if shape != NO_SHAPE && (c.shapes.len()
 
 /// Shape `shape` as it is written into code that compares it or gives it to an object.
 pub fn Jc.told(mut c: Jc, shape: u32) -> i32 { c.knows(shape); shape.cast_signed() }
+
+/// For BODE_JIT=check: constants of the program that look like a shape, or that an instruction can make one of that does (x < n is x <= n - 1, x - n is x + -n). The assembler sees
+/// only numbers, and nobody tells of these. A double is there with its lower half.
+pub fn Jc.note_numbers(mut c: Jc) {
+    for s in c.slots {
+        if s.at != AT_CONST { continue }
+        let .Num(x) = s.k else { continue }
+        let low = (std.f64.to_bits(x) & 0xFFFFFFFF).to_u32()
+        if looks_like_shape(low) { c.plain.push(low) }
+        if !(x >= -4294967296.0 && x <= 4294967296.0) { continue }
+        let n = x.to_i64()
+        for v in [n - 1, n, n + 1, -n - 1, -n, 1 - n] {
+            let u = (v.cast_unsigned() & 0xFFFFFFFF).to_u32()
+            if looks_like_shape(u) { c.plain.push(u) }
+        }
+    }
+}
 
 /// Forgets what is known about an object in slot `s`, which gets another value.
 pub fn Jc.forget(mut c: Jc, s: u32) {
@@ -1578,7 +1664,7 @@ pub fn Jc.uproot(mut c: Jc, n: u64) {
     for i in c.slots.len() - n..c.slots.len() { let r = c.register(i); if r != NO_REG { c.pin(r) } }
     for i in c.slots.len() - n..c.slots.len() {
         let left: u32 = 0
-        for r in POOL { if c.pins & reg_bit(r) == 0 { left += 1 } }
+        for r in POOL[0..c.general] { if c.pins & reg_bit(r) == 0 { left += 1 } }
         if c.slots[i].at == AT_HOME && left < 3 {
             let x = c.take_x()
             let from = c.home(i)
@@ -1821,7 +1907,7 @@ pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
 /// A register with the value of `r` that the instruction may change: `r` itself when only the temporary `i` has it, which is
 /// about to be popped.
 pub fn Jc.own(mut c: Jc, i: u64, r: u8) -> u8 {
-    if i >= c.fixed() && c.slots[i].at == AT_REG && c.slots[i].reg == r && c.rc[r.to_u64()] == 1 { return r }
+    if i >= c.fixed() && c.slots[i].at == AT_REG && c.slots[i].reg == r && c.rc[r.to_u64()] == 1 { c.a.took(); return r }
     let d = c.take()
     c.a.mov(d, r)
     d
@@ -1830,7 +1916,7 @@ pub fn Jc.own_x(mut c: Jc, i: u64, x: u8) -> u8 {
     let mine = c.slots[i].at == AT_XMM && c.slots[i].reg == x
     // one that `xmm` made
     if !mine && c.rc[x.to_u64() + 16] == 0 { return x }
-    if mine && ((i >= c.fixed() && c.rc[x.to_u64() + 16] == 1) || c.takes_over(i, x + 16)) { return x }
+    if mine && ((i >= c.fixed() && c.rc[x.to_u64() + 16] == 1) || c.takes_over(i, x + 16)) { c.a.took(); return x }
     let d = c.take_x()
     c.a.fmov(d, x)
     d
@@ -2024,7 +2110,7 @@ pub fn Jc.is_live(c: Jc, pc: u32, i: u64) -> bool {
 /// instruction may have been done yet, and its operands must still be on the stack.
 pub fn Jc.side(mut c: Jc, why: u8) -> u32 {
     let (at, w, l, m) = c.last_exit
-    if at == c.pc && w == why && m == c.moves + c.clock { return l }
+    if at == c.pc && w == why && m == c.moves + c.clock { c.a.note(l); return l }
     let label = c.a.label()
     let id = c.new_exit(JX_SIDE, why)
     c.stub(label, id)
@@ -2050,6 +2136,7 @@ pub fn Jc.exit_at(mut c: Jc, kind: u8, why: u8, fun: u32, deep: u32, pc: u32, op
 
 /// Notes the code of an exit from the present state, to be written at the end.
 pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
+    c.a.note(label)
     let (pc, state, from, to) = c.last_saves
     // with an object that is not made, all is as it was before that
     let un = c.at.un

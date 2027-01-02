@@ -19,8 +19,8 @@ Pre-alpha: do not run anything important on it.
 
 - **Engine:** 51,948 of the 51,968 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 537 are skipped by feature (a few proposals).
-- **Runtime:** 5,854 of the 5,889 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
-  are not counted.
+- **Runtime:** 5,855 of the 5,868 [Node tests](tests/node/summary.md) that apply pass. Another 21 only look at V8, OpenSSL
+  or the inside of Node and are left out, each with the reason in [left-out.txt](tests/node/left-out.txt).
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb, swc, onnxruntime and polars.
   `tools/suitetest.mjs` runs the test suites of some 180 packages themselves, of noble-curves only the quick part, as the rest takes Node itself many minutes (bode up to twice as long).
@@ -40,13 +40,15 @@ Pre-alpha: do not run anything important on it.
   time for a request, whole applications such as those of NestJS, Apollo and React 1.1 to 1.9 times ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
   and the median takes 1.8 times as long; furthest behind are `Buffer.alloc`, comparing strings, regular expressions and
   private fields.
+- **1.0** will mean: somebody independent has audited the cryptography and TLS, arm64 is supported as x86-64 is, and programs in real use had no wrong results for some months. Passing the tests is not enough for that:
+  they all passed while 0.0.1 to 0.0.3 had faults that gave wrong results ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) says how the compiler to machine code is checked for these now).
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
   Nor is `--permission` a wall against code that you do not trust, as in Node: with `--allow-worker` a program can start a worker without any restrictions.
 
 ## Install
 
-On Linux on x86-64, with a processor that has AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8). Take the archive from
+On Linux on x86-64 with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8). Version 0.0.3 needs a processor with AVX2 (from about 2013 on); versions after it run on those from about 2009 on. Take the archive from
 [Releases](https://github.com/guychai/bode/releases), unpack it where you like, and put its `bin` into `PATH`:
 
 ```sh
@@ -71,7 +73,7 @@ tools/build.sh       # produces ./bode
 ./bode file.js
 ```
 
-The binary runs on Linux on x86-64 with AVX2 and glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on.
+The binary runs on Linux with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, RHEL 8), whatever system it was built on, and on x86-64 processors from about 2009 on (x86-64-v2: SSE4.2 and POPCNT). WebAssembly is interpreted, and much slower, on those without BMI2 and LZCNT, that is, before about 2013.
 
 `tools/pack.sh` makes from it a folder that can be installed, and its tarball, laid out as Node's own: `bin/` with `node`, `bode`, `npm` and `npx`, the headers for native addons,
 the manual page and the licenses. The same commit gives the same bytes: what is published can be compared with a build of your own.

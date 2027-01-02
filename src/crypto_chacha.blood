@@ -1,0 +1,130 @@
+/// ChaCha20 as machine code written at run time, for processors with AVX2: eight blocks at a time, each number of the state in a register with its value for all eight.
+///
+/// Blood's library does the same with registers of 16 bytes where bode is built for older processors, and takes twice as long. It stays for those, for `--jitless` and for
+/// what is left over at the end. The state has 16 numbers and there are 16 registers, of which two are for shifting: so of the third row only one half is
+/// in registers, which changes once in each round. Nothing here depends on the key or the text but how many blocks there are, and the frame is cleared at the end.
+namespace bode
+
+// Places in the frame: the state as it begins, a row of 32 bytes for each number; the third and the fourth row of the state at work
+priv const CHA_THIRD: i32 = 512
+priv const CHA_FOURTH: i32 = 640
+priv const CHA_RSP: i32 = 768
+priv const CHA_FRAME: i32 = 800
+
+/// The registers for the half of the third row, and for shifting.
+priv const CHA_HALF: u8 = 8
+priv const CHA_SPARE: u8 = 10
+
+/// On eight numbers of 4 bytes: sum, xor, or.
+priv fn Asm.cha_add(mut a: Asm, d: u8, x: u8) { a.vex_rr(1, 1, false, true, 0xFE, d, d, x) }
+priv fn Asm.cha_xor(mut a: Asm, d: u8, x: u8) { a.vex_rr(1, 1, false, true, 0xEF, d, d, x) }
+priv fn Asm.cha_load(mut a: Asm, d: u8, at: i32) { a.vex_m(1, 1, true, 0x6F, d, 0, RSP, at) }
+priv fn Asm.cha_store(mut a: Asm, s: u8, at: i32) { a.vex_m(1, 1, true, 0x7F, s, 0, RSP, at) }
+
+/// Two of the four quarters of a round, side by side, as each step waits for the one before. `q` has their numbers of the first, second and fourth row; those of the third are in CHA_HALF.
+priv fn Asm.cha_two(mut a: Asm, q: [(u8, u8, u8); 2]) {
+    for (turn, left) in [(0i32, 12u8), (32, 7)] {
+        for (x, y, _) in q { a.cha_add(x, 4 + y) }
+        for (x, _, w) in q { a.cha_xor(12 + w, x) }
+        // by 16 bits, and by 8: whole bytes, which one instruction puts in their places
+        for (_, _, w) in q { a.vex_m(2, 1, true, 0x00, 12 + w, 12 + w, RCX, turn) }
+        for k in 0..2u8 { a.cha_add(CHA_HALF + k, 12 + q[k.to_u64()].2) }
+        for k in 0..2u8 { a.cha_xor(4 + q[k.to_u64()].1, CHA_HALF + k) }
+        for k in 0..2u8 { a.vex_rr(1, 1, false, true, 0x72, 6, CHA_SPARE + k, 4 + q[k.to_u64()].1); a.data(left) }
+        for (_, y, _) in q { a.vex_rr(1, 1, false, true, 0x72, 2, 4 + y, 4 + y); a.data(32 - left) }
+        for k in 0..2u8 { let y = 4 + q[k.to_u64()].1; a.vex_rr(1, 1, false, true, 0xEB, y, y, CHA_SPARE + k) }
+    }
+}
+/// The other half of the third row.
+priv fn Asm.cha_other(mut a: Asm, was: i32, then: i32) {
+    for k in 0..2i32 { a.cha_store(CHA_HALF + k.to_u8(), CHA_THIRD + (was + k) * 32) }
+    for k in 0..2i32 { a.cha_load(CHA_HALF + k.to_u8(), CHA_THIRD + (then + k) * 32) }
+}
+/// Registers 0 to 7 hold eight numbers of each block, that is 32 bytes: xor of these with the text, where they belong in each block.
+priv fn Asm.cha_out(mut a: Asm, from: i32) {
+    for b in [0u8, 4] {
+        for k in 0..2u8 {
+            a.vex_rr(1, 1, false, true, 0x62, 8 + k * 2, b + k * 2, b + k * 2 + 1)
+            a.vex_rr(1, 1, false, true, 0x6A, 9 + k * 2, b + k * 2, b + k * 2 + 1)
+        }
+        for k in 0..2u8 {
+            a.vex_rr(1, 1, false, true, 0x6C, b + k * 2, 8 + k, 10 + k)
+            a.vex_rr(1, 1, false, true, 0x6D, b + k * 2 + 1, 8 + k, 10 + k)
+        }
+    }
+    for (k, half) in [(0u8, 0x20u8), (1, 0x20), (2, 0x20), (3, 0x20), (0, 0x31), (1, 0x31), (2, 0x31), (3, 0x31)] {
+        let to = from + (k.to_i32() + (if half == 0x31 { 4i32 } else { 0 })) * 64
+        a.vex_rr(3, 1, false, true, 0x46, 8, k, 4 + k)
+        a.data(half)
+        a.vex_m(1, 1, true, 0xEF, 8, 8, RSI, to)
+        a.vex_m(1, 2, true, 0x7F, 8, 0, RSI, to)
+    }
+}
+
+/// Code that takes the addresses of the state (the counter in it must not wrap) and of the text, and how many times 512 bytes that has, which is not 0.
+pub fn chacha_code(at: u64) -> std.Option<(Vec<u8>, u64)> {
+    let a = Asm.at(at)
+    let sums = a.label()
+    a.bind(sums)
+    for turn in [2u8, 3] { for i in 0..32u8 { a.data((i & 12) | ((i + turn) & 3)) } }
+    for i in 0..8u8 { for b in [i, 0u8, 0, 0] { a.data(b) } }
+    for _ in 0..8u8 { for b in [8u8, 0, 0, 0] { a.data(b) } }
+    a.align()
+    let start = a.here()
+    a.mov(RAX, RSP)
+    a.sub_i(RSP, CHA_FRAME)
+    a.and_i(RSP, -32)
+    a.store64(mem(RSP, CHA_RSP), RAX)
+    a.address(RCX, sums)
+    for i in 0..16i32 {
+        a.vex_m(2, 1, true, 0x58, 0, 0, RDI, i * 4)
+        if i == 12 { a.vex_m(1, 1, true, 0xFE, 0, 0, RCX, 64) }
+        a.cha_store(0, i * 32)
+    }
+    let next = a.label()
+    let round = a.label()
+    a.align()
+    a.bind(next)
+    for i in [10i32, 11] { a.cha_load(0, i * 32); a.cha_store(0, CHA_THIRD + (i - 8) * 32) }
+    for r in 0..16u8 { if r < CHA_HALF + 2 || r >= 12 { a.cha_load(r, r.to_i32() * 32) } }
+    a.imm(RAX, 10)
+    a.align()
+    a.bind(round)
+    a.cha_two([(0, 0, 0), (1, 1, 1)])
+    a.cha_other(0, 2)
+    a.cha_two([(2, 2, 2), (3, 3, 3)])
+    a.cha_two([(0, 1, 3), (1, 2, 0)])
+    a.cha_other(2, 0)
+    a.cha_two([(2, 3, 1), (3, 0, 2)])
+    a.sub_i(RAX, 1)
+    a.jcc(CC_NE, round)
+    for k in 0..2i32 { a.cha_store(CHA_HALF + k.to_u8(), CHA_THIRD + k * 32) }
+    for k in 0..4i32 { a.cha_store(12 + k.to_u8(), CHA_FOURTH + k * 32) }
+    for r in 0..8u8 { a.vex_m(1, 1, true, 0xFE, r, r, RSP, r.to_i32() * 32) }
+    a.cha_out(0)
+    for r in 0..8u8 { a.cha_load(r, CHA_THIRD + r.to_i32() * 32); a.vex_m(1, 1, true, 0xFE, r, r, RSP, 256 + r.to_i32() * 32) }
+    a.cha_out(32)
+    a.cha_load(0, 12 * 32)
+    a.vex_m(1, 1, true, 0xFE, 0, 0, RCX, 96)
+    a.cha_store(0, 12 * 32)
+    a.add_i(RSI, 512)
+    a.sub_i(RDX, 1)
+    a.jcc(CC_NE, next)
+    // the key does not stay in the frame, nor what the stream could be made of again
+    for r in 0..16u8 { a.vex_rr(1, 1, false, true, 0xEF, r, r, r) }
+    for i in 0..24i32 { a.cha_store(0, i * 32) }
+    for b in [0xC5u8, 0xF8, 0x77] { a.data(b) }
+    a.load64(RSP, mem(RSP, CHA_RSP))
+    a.ret()
+    if !a.finish() { return .None }
+    .Some((std.mem.take(mut a.code), start))
+}
+
+/// Adds the stream to `data`, whole blocks of 512 bytes. `code` is where `chacha_code` begins.
+pub fn chacha_blocks(code: u64, mut state: [u32], mut data: [u8]) needs { Native } requires state.len == 16 {
+    if data.len < 512 { return }
+    let w: [u64; 8] = [0; 8]
+    for i in 0..8u64 { w[i] = state[i * 2].to_u64() | (state[i * 2 + 1].to_u64() << 32) }
+    let _ = Native.call3(code, Native.words_at(mut w, 0, 0), Native.place_of(mut data, 0, 0), data.len / 512)
+    for i in 0..8u64 { w[i] = 0u64.black_box() }
+}
