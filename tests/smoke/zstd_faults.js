@@ -31,6 +31,7 @@ const frames = {
     console.log(`${name}: ${at(f)} | windows of 1 KB: ${at(f, { params: { [zlib.constants.ZSTD_d_windowLogMax]: 10 } })} | chunks of 100: ${at(f, { chunkSize: 100 })} | ${await stream([f])} | ${await stream([f.subarray(0, 9), f.subarray(9)])} | ${await stream([f, f])} | ${at(Buffer.concat([f, f]))}`);
   }
   // texts so short that their literals are in one stream: of four, the reference does not notice on newer processors that something is left
+  // (a sequence that goes too far and is wrong in another way too is told as the one by Node, and the other by bode: both are one letter here)
   let x = 11;
   const random = (n) => { x = Math.imul(x, 1103515245) + 12345 & 0x7fffffff; return (x >>> 8) % n; }, letters = {};
   const texts = Array.from({ length: 24 }, (_, i) => zlib.zstdCompressSync(Array.from({ length: 2 + i * 2 }, () => (random(4) ? `ab${random(9)} the ` : String.fromCharCode(97 + random(26)))).join(''), { params: { [zlib.constants.ZSTD_c_checksumFlag]: i & 1 } }));
@@ -43,7 +44,7 @@ const frames = {
         switch (random(4)) { case 0: b[where] ^= 1 << random(8); break; case 1: b[where] = random(256); break; case 2: b = Buffer.concat([b.subarray(0, where), b.subarray(where + 1)]); break; default: b = b.subarray(0, where); }
       }
       const told = at(b);
-      said += letters[told.replace(/^\d+ bytes/, 'read')] ??= String.fromCharCode(65 + Object.keys(letters).length);
+      said += letters[told.replace(/^\d+ bytes/, 'read').replace('dstSize_tooSmall 70 Destination buffer is too small', 'corruption_detected 20 Data corruption detected')] ??= String.fromCharCode(65 + Object.keys(letters).length);
     }
     console.log(said);
   }

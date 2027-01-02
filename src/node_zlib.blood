@@ -86,8 +86,9 @@ pub struct ZstdUnpack {
     most: u64 = 0
     /// how much of it was unpacked
     made: u64 = 0
-    /// the largest window, as the power of two
-    widest: u64 = 27
+    /// the window that it asks for, and the largest that is allowed
+    window: u64 = 0
+    widest: u64 = 0
     /// whether there is a tree for the literals of blocks that bring none: from a block before, or a dictionary
     tree: bool = false
     dictionary: bool = false
@@ -336,7 +337,8 @@ priv fn ZstdUnpack.in_one_go(z: ZstdUnpack, room: u64) -> bool {
 }
 
 /// Whether the compressed block at hand, which is wrong, would have gone beyond `room` bytes before anything else was wrong with it. The decoder does not tell, as the size
-/// in the frame's header was not kept either way; so the frame is unpacked once more, up to here, without that size.
+/// in the frame's header was not kept either way; so the frame is unpacked once more, up to here, without that size. (Where one sequence goes too far and is wrong in another
+/// way too, the decoder tells the other, and the reference this one.)
 priv fn ZstdUnpack.goes_beyond(z: ZstdUnpack, room: u64) -> bool {
     if z.began == NOT_YET || z.dictionary || room > 131072 { return false }
     let b = z.src.view_of()[z.began..z.at]
@@ -357,12 +359,13 @@ priv fn ZstdUnpack.sees_header(mut z: ZstdUnpack) -> bool fails { std.compress.z
     let size = header_size(d)
     if b.len() < size { return false }
     if (d & 8) != 0 { z.odd = true; fail .Corrupt }
-    if single == 0 && b[1] > 0xA8 { fail .WindowTooLarge } // more than 2 GB, the most that anybody can allow
+    if single == 0 && b[1] > 0xAF { fail .WindowTooLarge } // 4 GB and more, which no decoder takes
     let wide = [single, 2u64, 4u64, 8u64][d >> 6]
     z.holds = if wide == 0 { NOT_YET } else if wide == 2 { 256 } else { 0 }
     if wide > 0 { for i in 0..std.num.min(wide, 7) { z.holds += b[size - wide + i].to_u64() << (8 * i) } }
     let base = 1u64 << (10 + (b[1].to_u64() >> 3))
-    z.most = std.num.min(if single == 1 { z.holds } else { base + base / 8 * (b[1].to_u64() & 7) }, 131072)
+    z.window = if single == 1 { z.holds } else { base + base / 8 * (b[1].to_u64() & 7) }
+    z.most = std.num.min(z.window, 131072)
     true
 }
 
@@ -406,7 +409,7 @@ priv fn ZstdUnpack.fault_of(z: ZstdUnpack, e: std.compress.zstd.Error, room: u64
     let room = if whole { left } else if z.holds == NOT_YET { NOT_YET } else { z.holds.saturating_sub(z.made) }
     let k = z.block
     let small = ZFault { msg: "Destination buffer is too small", code: "ZSTD_error_dstSize_tooSmall", errno: 70 }
-    if k.size == 0 { return if k.said > room && (k.kind == 1 || k.kind == 0 && whole) { small } else { zstd_fault(e) } }
+    if k.size == 0 { return if k.said > room && (whole && k.kind == 0 || (whole || z.most > 0) && k.kind == 1) { small } else { zstd_fault(e) } }
     if k.size > z.most { return if whole { ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } } else { zstd_fault(e) } }
     if k.size < 2 || k.at < k.size { return zstd_fault(e) }
     let form = k.head[0] & 15
@@ -414,7 +417,8 @@ priv fn ZstdUnpack.fault_of(z: ZstdUnpack, e: std.compress.zstd.Error, room: u64
     if k.literals > z.most || (form & 3) > 1 && k.size < 5 { return zstd_fault(e) }
     // four streams of less than six literals
     if (form & 3) > 1 && form > 3 && k.literals < 6 { return ZFault { msg: "Header of Literals' block doesn't respect format specification", code: "ZSTD_error_literals_headerWrong", errno: 24 } }
-    if e is .Truncated && k.short() { return ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } }
+    // (what comes first is unpacked first: four streams have at least ten bytes)
+    if e is .Truncated && k.short() && !((form & 3) > 1 && form > 3 && k.end < 10 + (form >> 2) + 2) { return ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } }
     if k.end <= k.size && z.goes_beyond(room) { small } else { zstd_fault(e) }
 }
 
@@ -438,19 +442,21 @@ priv fn ZstdUnpack.run(mut z: ZstdUnpack, want: u64) -> ZStatus fails { std.comp
             seen.push_bytes(z.src.view_of()[z.at..to])
             if !starts_frame(seen.view_of()) { z.junk = true; z.ended = true; return .End }
         }
-        let narrower = false
+        let (wide, refused) = (false, false)
         if z.stage == 1 {
             if !z.sees_header()? { return .More }
             z.made = 0
-            // a window that is too large, but need not be for so little: the decoder gets the largest
-            narrower = z.holds <= 1u64 << z.widest && (z.src[z.at] & 32) == 0 && (z.src[z.at + 1] >> 3).to_u64() + 10 >= z.widest && z.in_one_go(want.saturating_sub(z.out.len() - z.gone))
+            wide = z.window > z.widest
+            refused = wide && !z.in_one_go(want.saturating_sub(z.out.len() - z.gone))
         }
         let n = std.num.min(z.src.len() - z.at, z.walk())
         let piece: Vec<u8> = z.src.slice(z.at, z.at + n)
-        if narrower { piece[1] = ((z.widest - 10) << 3).to_u8() }
+        // (the decoder sees a window that it takes: for so little it needs none as large, and where that is refused, a wrong dictionary is told first)
+        if wide && (piece[0] & 32) == 0 && piece[1] > 0x88 { piece[1] = 0x88 }
         z.at += n
         let before = z.out.len()
         z.d.push(piece.view_of(), mut z.out)?
+        if refused { fail .WindowTooLarge }
         z.made += z.out.len() - before
     }
 }
@@ -785,8 +791,9 @@ pub fn Vm.sys_zlib(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
 }
 
 priv fn zstd_unpack(window: u64, dict: [u8]) -> ZstdUnpack {
-    let widest = if window > 0 { window } else { 27 }
-    let o = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1u64 << widest, reject_large_window: true }
+    let widest = 1u64 << (if window > 0 { window } else { 27 })
+    // (`run` judges the window)
+    let o = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: std.num.max(widest, 1 << 27), reject_large_window: true }
     if dict.len() > 0 {
         let d = try std.compress.zstd.Dict.parse(dict)
         if d is .Ok(x) { return ZstdUnpack { d: std.compress.zstd.Decoder.with_dict(o, x), dictionary: true, widest } }
