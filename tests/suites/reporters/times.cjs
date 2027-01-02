@@ -33,6 +33,7 @@ module.exports = class {
   onTestResult(test, result) {
     const n = result.testResults.length, t = running.get(test.path); running.delete(test.path); tests += n; files++;
     const bad = result.testResults.filter((x) => x.status === 'failed').length;
+    for (const x of result.testResults) if (x.status === 'failed') console.log(`BAD ${[...x.ancestorTitles, x.title].join(' > ').slice(0, 220)} || ${String(x.failureMessages?.[0]).replace(/\x1b\[\d*m/g, '').replace(/\s+/g, ' ').slice(0, 500)}`);
     console.log(`${at()} FILE ${((Date.now() - t) / 1000).toFixed(1)} s ${n} tests ${bad} failed ${path.relative(process.cwd(), test.path)}${result.testExecError ? ' ' + String(result.testExecError.message).slice(0, 200) : ''}`);
   }
   onRunComplete() {
