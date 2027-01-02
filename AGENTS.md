@@ -104,6 +104,7 @@ node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with
 node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
 node tools/jitfuzz.mjs --contexts --count 100             # the same, while contexts of node:vm come, change their built-ins and go; after any change of epochs.blood, realm.blood or of what is watched
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
+node tools/jitfuzz.mjs --jit greedy,spoil --count 100    # the same where registers are always short, and what a taken one may overwrite is overwritten; after any change of code that takes registers
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
 node tools/worldfuzz.mjs --realms --count 50              # the same, where code of several contexts works with each other's objects
