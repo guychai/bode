@@ -93,6 +93,17 @@ bench('array/destructure', (n) => { let s = 0; const p = [1, 2]; for (let i = 0;
 const text = 'The quick brown fox jumps over the lazy dog. '.repeat(20);
 bench('string/concat', (n) => { let s = ''; for (let i = 0; i < n; i++) { s += 'ab'; if (s.length > 20000) s = ''; } return s; });
 bench('string/template', (n) => { let s; for (let i = 0; i < n; i++) s = `a${i}b`; return s; });
+// what template engines make of a page, one entry after the other: the text so far belongs to the function itself, or to one outside, as in Pug and EJS
+const entries = Array.from({ length: 200 }, (_, i) => ({ name: `entry ${i}`, kind: i & 1 ? 'open' : 'done' }));
+const pageOwn = (count) => { let html = ''; for (let i = 0; i < count; i++) { const e = entries[i]; html = html + '<li class="' + e.kind + '">' + e.name + '</li>'; } return html; };
+const pageShared = (count) => {
+  let html = '';
+  (function () { for (let i = 0; i < count; i++) { const e = entries[i]; html = html + '<li class="' + e.kind + '">' + e.name + '</li>'; } })();
+  return html;
+};
+for (const [name, page] of [['own', pageOwn], ['shared', pageShared]]) for (const [size, count] of [['short', 8], ['long', 200]]) {
+  bench(`string/page, ${name}, ${size}`, (n) => { let c = 0; for (let i = 0; i < n; i += count) c += page(count).charCodeAt(9); return c; });
+}
 bench('string/slice', (n) => { let s; for (let i = 0; i < n; i++) s = text.slice(i % 800, i % 800 + 12); return s; });
 bench('string/compare', (n) => {
   const a = 'some-event-name' + n, b = 'some-event-name' + n;
