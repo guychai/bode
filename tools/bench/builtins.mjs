@@ -44,8 +44,8 @@ else {
 
 const rows = Object.entries(times).filter(([, l]) => l.every((v) => v !== undefined)).map(([k, l]) => ({ name: k.slice(0, k.indexOf('|')), way: k.slice(k.indexOf('|') + 1), l, factor: l[0] / l.at(-1), calls: 0, lost: 0, most: 0, where: '' }));
 if (o.calls) {
-  const { keys } = createRequire(import.meta.url)('./builtins_count.cjs'), { one } = createRequire(import.meta.url)(FORMS), byKey = new Map(), byName = new Map(), missing = new Map();
-  for (const row of rows) {
+  const { keys } = createRequire(import.meta.url)('./builtins_count.cjs'), { forms, one } = createRequire(import.meta.url)(FORMS), place = new Map(forms.map(([name, way], k) => [`${name}|${way}`, k])), byKey = new Map(), byName = new Map(), missing = new Map();
+  for (const row of rows.sort((a, b) => place.get(`${a.name}|${a.way}`) - place.get(`${b.name}|${b.way}`))) {
     const key = keys(() => one(row.way)(3)).find((k) => k.startsWith(`${row.name}|`));
     if (key === undefined) continue;
     if (!byKey.has(key)) byKey.set(key, row);
