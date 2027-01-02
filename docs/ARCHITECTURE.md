@@ -1282,6 +1282,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     `sequences.blood` and `entropy.blood` write them; `split.blood` and `Encoder.divide` decide where blocks end. When a
     change makes the bytes differ from Node's with input inside the window, the change is wrong. The decoder is
     `std.compress.zstd`; `ZstdUnpack` walks the frame format itself to hand it exactly one frame at a time.
+    What Blood's decoder does not tell apart, `ZstdUnpack.fault_of` finds out once a frame is wrong, as errors have their codes in Node. Three things stay different. Literals in four
+    streams of which something is left over are refused, as RFC 8878 (4.2.2) says. Node reads them where the processor has BMI2, and gives wrong data if the frame has no checksum;
+    on older processors it refuses them, too. A sequence that goes beyond the frame and has a wrong offset as well is `corruption_detected` here, and `dstSize_tooSmall` in Node. And a frame
+    without content that is cut off before the one byte of its block is `unexpected end of file`.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
