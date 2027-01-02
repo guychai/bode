@@ -466,10 +466,19 @@ So bode does not run more instructions, but fetches more code and data from fart
 **Fewer copies of functions: not built.** With less merging (`BODE_JIT=ops:N`) the code shrinks to 2.0 MB, and neither the misses nor the time do. One copy of each function would bring about 5 % where the second cache has
 1 MB, and 1 to 2 % with 2 MB. That is what a model gives, not a measurement.
 
-**Code that lies closer together: open.** All machine code was dropped once in a warm server, so that only what is hot was made again, side by side. Processor time against processes that kept theirs, on six machines:
-GraphQL 4 to 11 % less, each time; NestJS 2 to 5 % less, about 3 % in the mean, where two processes of one binary are up to 5 % apart. But in the simulator neither instructions nor misses are fewer, only those of
-the first level of pages in GraphQL (1,390 to 1,070). So nobody knows yet what the gain comes from: what the simulator does not know, as the processor's memory of where branches go, is a guess. Making the code again
-takes 1.2 to 1.9 billion instructions once, by estimate half a second.
+**Code that lies closer together: tried twice, and dropped (2027-01-02).** All machine code of a warm server is dropped once, so that only what is hot is made again, side by side. In December that had given GraphQL 4 to
+11 % and NestJS 2 to 5 %. Repeated with two processes of the unchanged binary beside it, three rounds on each of two machines, there is nothing left of it. Microseconds of processor time for each request:
+
+| | unchanged, twice | made again, side by side | the same, with room between functions |
+|---|---|---|---|
+| NestJS | 122.2, 124.7 | 124.0 | 132.6 |
+| GraphQL | 274.6, 271.3 | 277.2 | 291.2 |
+| pages | 509.7, 504.0 | 501.1 | 511.9 |
+| NestJS, second machine | 101.8, 102.6 | 103.4 | 106.4 |
+| GraphQL, second machine | 230.2, 223.7 | 229.4 | 236.3 |
+| pages, second machine | 405.8, 408.7 | 405.4 | 408.7 |
+
+With code of half the density it takes 0 to 7 % more, so the distance does count, but what the hot code has in between now is not enough to be seen. Making it again costs 1.2 to 1.9 billion instructions once.
 
 **The memory of new objects: not worth a change of the collector.** Of 1,900 lines of data a request that were not among the last 1 MB touched, about 850 are fetched when places for new objects are taken: what dead
 objects own is freed just before (`next_group`). A place comes round once for each collection, after 36 MB of others. About 560 are the collector's marking, which reads all that lives, 56,000 objects, every 460 to 520 requests. But little

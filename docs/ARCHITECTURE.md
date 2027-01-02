@@ -2364,6 +2364,13 @@ by the code that they are in. `arguments` inside of the function itself is right
 those of integers. `x.toFixed(2)`, with any constant from 1 to 15, is an exact product by a power of ten there (`jit_shared_fixed`), as long as it has 17 digits at most. The other way, `Number(text)`, `+text`, `parseFloat` and `parseInt` read digits with a point in machine code, up to 19 characters (`jit_shared_number`,
 which ends as `nearest` does). `tools/mathfuzz.mjs` compares all of it with Node, also at texts that lie just between two numbers.
 
+**Four parts and more are put together at once.** `a${x}b${y}` and `'a' + x + 'b' + y` were a string for each `+`, of which only the last is wanted. From four parts on (`PARTS_LEAST` in compiler.blood) each value
+becomes a text where its turn is (`TextOf`, or `ToPart` for a sum, whose objects are asked in another way), all stay on the stack, and `JoinParts` makes one string of them. A sum is compiled so only if one
+of its first two operands is surely a text, as `1 + 2 + 'a'` is no row of texts, and not where it is added to a variable that grows (`out += …`), which has its own ways. In machine code the numbers of the
+strings go to the native stack (`jit_shared_join_parts`): 33 to 511 units are copied into one new string, longer ones are joined in pairs as ever, since they become links or go on in a buffer, and those of up
+to 32, which are often keys, are remembered by the numbers of up to six parts, as joins of two are. What a template takes is often not known when its code is made (a field of an object that was made just before
+it): then the code asks for texts, numbers and words itself, and only objects go another way (`WAY_METHOD`). It was taken for an object before, and each number went to the interpreter, for good.
+
 **Templates.** EJS, and what lodash and underscore compile, read each name inside of `with`. `DynProbe` asks the table of places for the name in the object of the scope and, where it is there, for
 `Symbol.unscopables` (`jit_probe`); what reads the value comes next in the program and is done at the same time. Before that, where one shape of object came by, code looks only whether it is that shape (`jit_dyn_probe`),
 which takes half the time and leaves what is known of the object to what follows; after two exits, and for dictionaries, it is the table. That has a price: where six shapes take turns, or a
