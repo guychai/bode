@@ -466,7 +466,7 @@ if (args.includes('--case')) {
   process.exit(0);
 }
 if (fs.existsSync(bode) && bode.startsWith(root)) expectSource();
-let next = first, bad = 0, shown = 0, lost = 0, ended = 0;
+let next = first, bad = 0, shown = 0, lost = 0, ended = 0, unsure = 0;
 const kinds_seen = new Map();
 await Promise.all(Array.from({ length: jobs }, async () => {
   while (next < first + count) {
@@ -485,7 +485,10 @@ await Promise.all(Array.from({ length: jobs }, async () => {
         console.log(`seed ${seed}: ${name} ended with ${got.end}, by case ${seed}:${part[0]}`);
       } else for (let k = 0; k < cases; k++) if (!same(want.lines[k], got.lines[k], texts[k]) && !found.has(k)) found.set(k, [name, env]);
     }
+    // (a case to which Node itself gives two answers says nothing: it is named and left out)
+    const again = found.size > 0 ? await run(node, texts, {}) : want;
     for (const [k, [name, env]] of found) {
+      if (!again.end && again.lines[k] !== want.lines[k]) { unsure++; console.log(`case ${seed}:${k}: Node says something else the second time\n  first ${want.lines[k]}\n  then  ${again.lines[k]}`); continue; }
       bad++;
       kinds_seen.set(kinds[k % kinds.length], (kinds_seen.get(kinds[k % kinds.length]) ?? 0) + 1);
       if (shown >= most) continue;
@@ -499,5 +502,5 @@ await Promise.all(Array.from({ length: jobs }, async () => {
   }
 }));
 fs.rmSync(dir, { recursive: true });
-console.log(`${count * cases} cases, ${bad} differ${bad ? ` (${[...kinds_seen].map(([k, n]) => `${k} ${n}`).join(', ')})` : ''}${lost ? `, ${lost} programs left out, as Node did not finish them` : ''}`);
+console.log(`${count * cases} cases, ${bad} differ${bad ? ` (${[...kinds_seen].map(([k, n]) => `${k} ${n}`).join(', ')})` : ''}${lost ? `, ${lost} programs left out, as Node did not finish them` : ''}${unsure ? `, ${unsure} cases left out, as Node is not sure of them` : ''}`);
 process.exit((args.includes('--ends') ? ended : bad || lost) ? 1 : 0);
