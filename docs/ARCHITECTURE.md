@@ -197,6 +197,8 @@ then, and what is called most is inlined. Large programs spend about half their 
 minutes: seven for a bode with counters, three for what it runs, which is the programs and tools of `tests/packages`, larger ones and servers (`tools/profile/large.mjs`), the smoke tests and
 the benchmarks. Each of them counts the same, however long it runs. Otherwise the few longest loops decide what is hot, and what every program does once, being loaded, passes for cold.
 Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
+The build says how many (`stale fn(s)`): with a new profile that must be next to none. In January 2027 it was some 370 each time, among them the parser of expressions and half of the
+interpreter, as `tools/profile.sh` counted with another version of Clang than `tools/build.sh` builds with: each simplifies functions in its own way before it counts.
 Compare speeds only between builds made the same way.
 
 **Old systems.** The binary starts wherever Node's does, with glibc 2.28 and newer, whatever it was built with. A linker takes the newest version of each
