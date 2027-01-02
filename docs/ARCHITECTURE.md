@@ -2229,6 +2229,8 @@ watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to 
 only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
 A `delete` of a name that the object has not got goes to the interpreter: 52 ns, Node 8 to 33. In machine code it took 8, but no program got faster (tsc, webpack, babel and eslint stayed within 0.5 %, which is what
 two copies of one binary differ by), and a `delete` that does something took 6 % longer. So that was dropped (2027-01-01).
+An object that stays a dictionary after a `delete` is slow when names come and go: taking one away and putting it back takes about 170 ns, Node 49. Nobody in our set does that in numbers: counted in nine command
+line programs and nine servers, at most 1.1 % of all accesses are to such objects (one object for each request of `stock`, with six accesses), and only the list of connections of the HTTP client gets the same name back.
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -2402,6 +2404,9 @@ Four rows of an earlier table looked as if it took twice as long, and are such d
 63 → 167). Lists that are sorted, backwards or in runs take what they took.
 *Tried and left:* more versions of such loops, one for each way that the lists are known, brought the mean of 22 lists from 124 ns to 94, but cost tsc 0.2 to 0.8 % and babel 0.4 % of their time; only for loops of up to 45 instructions, babel still
 0.3 %. Real programs sort little with a function: css.mjs 10,308 elements in a second, babel 3,082, webpack 918, tsc 48. Even 104 ns more for each is 0.1 % in the first and less in all others.
+
+**JSON.stringify of a text** (`jit_shared_quote`). Programs write keys and single values that way more often than objects: `accounts` of tools/bench/apps does it five times for each answer. Up to `TEXT_MOST` units in which nothing has to be escaped
+are looked through four at a time and copied between two quotes, 17 ns instead of 79 for a word (Node 28). Anything to escape, halves of pairs and whole pairs too, is left to the native.
 
 **Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
 then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
