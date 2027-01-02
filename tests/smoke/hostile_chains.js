@@ -17,19 +17,34 @@ const names = (n) => der(0x30, oid('551d11'), der(4, der(0x30, ...list(n, (i) =>
 const excluded = (n, more = []) => der(0x30, oid('551d1e'), critical, der(4, der(0x30, der(0xa1, ...list(n, (i) => der(0x30, der(0x82, Buffer.from('.x' + i)))), ...more))));
 const authority = der(0x30, oid('551d13'), critical, der(4, der(0x30, critical)));
 const root = make('root', 'root', 9, authority), key = privateKey.export({ type: 'pkcs8', format: 'pem' });
-const attempt = async (what, ...chain) => {
+const connect = async (chain) => {
   const server = tls.createServer({ key, cert: chain.join('') }).listen(0);
   await once(server, 'listening');
-  const socket = tls.connect({ port: server.address().port, ca: root, servername: 'n5', rejectUnauthorized: false }), from = Date.now();
+  const socket = tls.connect({ port: server.address().port, ca: root, servername: 'n5', rejectUnauthorized: false }), from = performance.now();
   await once(socket, 'secureConnect');
-  console.log(what, socket.authorized, socket.authorizationError ?? null, Date.now() - from < 2500 ? 'in time' : 'slow');
+  const r = { time: performance.now() - from, said: `${socket.authorized} ${socket.authorizationError ?? null}` };
   socket.destroy(); server.close();
+  return r;
+};
+// The time is compared with that of two chains which have only one of the long lists each: so it must not grow with the product of both, on any machine and in any mode of the
+// engine. Each is tried three times at most, and the shortest time counts.
+const MOST = 25;
+const attempt = async (what, n, m, ...more) => {
+  const chain = (long, m, ...rest) => [make('leaf', 'ca', 1, names(long)), make('ca', 'root', 2, authority, excluded(m, ...rest))];
+  const chains = [chain(n, m, ...more), chain(n, 10), chain(10, m)], best = [Infinity, Infinity, Infinity], slow = () => !(best[0] < (best[1] + best[2]) * MOST);
+  let said;
+  for (let i = 0; i < 3 && slow(); i++) for (const [k, one] of chains.entries()) {
+    const r = await connect(one);
+    if (k === 0) said = r.said;
+    best[k] = Math.min(best[k], r.time);
+  }
+  console.log(what, said, slow() ? 'slow' : 'in time');
 };
 (async () => {
-  await attempt('few', make('leaf', 'ca', 1, names(10)), make('ca', 'root', 2, authority, excluded(10)));
-  await attempt('one that is excluded', make('leaf', 'ca', 1, names(10)), make('ca', 'root', 2, authority, excluded(10, [der(0x30, der(0x82, Buffer.from('n7')))])));
-  await attempt('many', make('leaf', 'ca', 1, names(3000)), make('ca', 'root', 2, authority, excluded(300)));
-  await attempt('too many', make('leaf', 'ca', 1, names(3500)), make('ca', 'root', 2, authority, excluded(4500)));
+  await attempt('few', 10, 10);
+  await attempt('one that is excluded', 10, 10, [der(0x30, der(0x82, Buffer.from('n7')))]);
+  await attempt('many', 3000, 300);
+  await attempt('too many', 3500, 4500);
   const leaf = make('leaf', 'ca', 1, names(10)), ca = make('ca', 'root', 2, authority);
   for (const [what, cert] of Object.entries({
     whole: leaf + ca, 'a text behind': leaf + ca + 'text', 'a key behind': leaf + ca + key, 'an empty line': leaf + ca.replace('\n-----END', '\n\n-----END'),
