@@ -2225,6 +2225,8 @@ watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to 
 only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
 A `delete` of a name that the object has not got goes to the interpreter: 52 ns, Node 8 to 33. In machine code it took 8, but no program got faster (tsc, webpack, babel and eslint stayed within 0.5 %, which is what
 two copies of one binary differ by), and a `delete` that does something took 6 % longer. So that was dropped (2027-01-01).
+An object that stays a dictionary after a `delete` is slow when names come and go: taking one away and putting it back takes about 170 ns, Node 49. Nobody in our set does that in numbers: counted in nine command
+line programs and nine servers, at most 1.1 % of all accesses are to such objects (one object for each request of `stock`, with six accesses), and only the list of connections of the HTTP client gets the same name back.
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.

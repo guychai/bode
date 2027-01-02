@@ -504,6 +504,11 @@ They take 3.4 and 4.5 times as long as in Node, and were looked at from outside 
 A subscription to one value takes 875 ns, Node 258, and one more value through an operator about 290, Node 40. `validateSync` of an object with a list takes 7.7 µs, Node 1.7, and makes 237 objects. What is 13 % there is what an inlined function costs that makes a real call: its frame is written then, and RxJS is made of
 short functions that call the next one. Node makes neither these frames nor many of the objects, as its compiler puts the whole chain into one function.
 
+Such a late frame costs about 8 ns, of which 3 to 4 are writing it (measured by writing each several times). If all of them cost nothing, RxJS would take 12 to 14 % less time, pages by React 9, NestJS 7, `chat`, `stock` and
+GraphQL 5 to 7, the other servers 1 to 4, and command line tools nothing. What was done: the numbers of a frame that are known are written two at a time (`Asm.store_two`), and a return that finds no address on the
+machine's stack jumps by itself instead of through one place for all, where the processor cannot foresee it. Four calls inside each other with one real call at the end take 29 ns instead of 32, three 22 instead of 27, `next` of
+a subject in RxJS 120 instead of 129, and recursion 7.5 instead of 8.2. Servers stay within what two copies of one binary differ by. Real calls for late frames, so that the processor foresees the return, gained nothing more.
+
 # React once more
 
 A page of `pages` takes 311 µs without its server, Node about 200 (2027-01-01). Samples of both, side by side: writing the 1,400 pieces costs about the same in both, 50 to 60 µs. What takes longer is the work on the elements:
