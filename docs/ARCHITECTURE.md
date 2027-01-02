@@ -197,6 +197,8 @@ then, and what is called most is inlined. Large programs spend about half their 
 minutes: seven for a bode with counters, three for what it runs, which is the programs and tools of `tests/packages`, larger ones and servers (`tools/profile/large.mjs`), the smoke tests and
 the benchmarks. Each of them counts the same, however long it runs. Otherwise the few longest loops decide what is hot, and what every program does once, being loaded, passes for cold.
 Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
+The build says how many (`stale fn(s)`): with a new profile that must be next to none. In January 2027 it was some 370 each time, among them the parser of expressions and half of the
+interpreter, as `tools/profile.sh` counted with another version of Clang than `tools/build.sh` builds with: each simplifies functions in its own way before it counts.
 Compare speeds only between builds made the same way.
 
 **Old systems.** The binary starts wherever Node's does, with glibc 2.28 and newer, whatever it was built with. A linker takes the newest version of each
@@ -2224,6 +2226,8 @@ deleted just before (`goes_often`).
 Hot code does the first of these itself, for objects of any shape (`jit_delete`, shared code from `jit_shared_take`): the last property of an ordinary object that nobody
 watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to the interpreter, with nothing done, and the first `delete` of a name is always such a case, since
 only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
+A `delete` of a name that the object has not got goes to the interpreter: 52 ns, Node 8 to 33. In machine code it took 8, but no program got faster (tsc, webpack, babel and eslint stayed within 0.5 %, which is what
+two copies of one binary differ by), and a `delete` that does something took 6 % longer. So that was dropped (2027-01-01).
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -2372,8 +2376,31 @@ In a round of such a loop as little as possible may be asked anew. That the list
 loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
 what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop. The callback may be bound, in which case its target counts, or
 native, if it only makes a value of what it is given (`map(Number)`, `filter(Boolean)`; `only_makes` has the list): `Vm.stand_callback`. Traces show such a native function, but no other that the stand-in calls.
+Typed arrays and Buffers have functions of their own for that: an element that is gone, as a callback cut the buffer, is `undefined` there and not left out,
+`map` and `filter` ask for the class of their result as the native ones do (`TypedRoom`), and `sort` halves the array as `sort_half` does, in a loop. Whoever calls them has made sure that `length` is the library's (`has_typed_length`)
+and that there are elements; all else, as the errors for what is out of bounds, is left to the native ones. BigInts and `Float16Array` go the same way, but machine code does not hold their elements.
+
 `[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
 `list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
+
+**Lists that change places**, as `from` and `to` in a merge sort. A round of a loop ends with what the next one may believe (`Jc.drop_all_but_places`). With more lists than registers the number of elements of one may
+have left its register, and then no end of the round fitted its beginning: the loop got no machine code at all ("could not, 14"), and a merge sort over a `Float64Array` took 1,920 ns an element instead of 92. Now that number is
+loaded again, or stays known where it is in memory.
+What `sort` with a function takes hangs on the list that it met first, probably as that decides which paths of the merge are made first. That was so before and still is: in random order, one list of 1,000 numbers
+takes 55 ns an element and another one 180. So a single list proves nothing, only the mean of many does. Means of 200 lists in random order, half of them sorted downwards, each in a process of its own (Node: 40 lists):
+
+| ns an element | before | now | Node |
+|---|---|---|---|
+| 30 numbers | 30 | 29 | |
+| 100 numbers | 49 | 66 | 48 |
+| 1,000 numbers | 91 | 104 | 91 |
+| 300 objects by a property | 124 | 93 | 68 |
+| 1,000 objects by a property | 122 | 113 | |
+
+Four rows of an earlier table looked as if it took twice as long, and are such draws: `i * 37 % 101` sorted upwards (100 numbers 39 → 84, 1,000 numbers 82 → 163), and one random list sorted downwards (100 numbers 41 → 82, 1,000 numbers
+63 → 167). Lists that are sorted, backwards or in runs take what they took.
+*Tried and left:* more versions of such loops, one for each way that the lists are known, brought the mean of 22 lists from 124 ns to 94, but cost tsc 0.2 to 0.8 % and babel 0.4 % of their time; only for loops of up to 45 instructions, babel still
+0.3 %. Real programs sort little with a function: css.mjs 10,308 elements in a second, babel 3,082, webpack 918, tsc 48. Even 104 ns more for each is 0.1 % in the first and less in all others.
 
 **Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
 then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
@@ -2536,6 +2563,28 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
+**Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
+register has it, the number of a fact) may be wrong afterwards, unless it is pinned or looked up again, and rax, xmm0 and the flags may be overwritten. All this costs nothing while there are free
+registers, so a mistake shows only in programs with many values alive: until January 2027 nine of them stayed unseen through all suites. The rules:
+
+- Whatever is needed in registers is taken first, then the exit is made (`side`, `other_way`, `way`), then comes the code that jumps to it. An exit says what the registers held when it was made.
+- No register is taken between two jumps to the same label of an instruction, or between a jump and its label, as only one of the two ways would put the old value away.
+- Nothing stays in rax, xmm0 or the flags over a take.
+
+`BODE_JIT=check` and `spoil` find what breaks them when the code is made, whatever the program does then, and end the process (`Asm.took`). No place needs an exception. Each of the eight mistakes
+of that kind that were found in January 2027, put back alone, ends smoke tests that are older than the check, but for one in `bind`, which needed a new one. Not noticed is a value in rax for shared
+code when a register is taken between the two, what a jump back brings, and an exit that is made only after `result` or `own` gave back the register of an operand and something was written to it:
+the operand is still said to be there. What was read from the state and not looked up again is found by `BODE_JIT=greedy,spoil`, as it goes wrong in
+most programs: `greedy` takes registers from other values although there are free ones, mostly the one that was used last, and `spoil` overwrites the register and the three above. `tight:N` leaves N
+registers of each kind (6 without a number; with 5, 30 of 100 pieces of code cannot be made) and finds less.
+
+**What shared code changes.** A comment before each piece of shared code says which registers are its results and which are lost, and whoever calls it relies on that. Where the comment or the
+caller is wrong, a value is gone only if it happened to be in that register. `node tools/codecheck.mjs` looks at the finished code instead: it runs the smoke tests, takes the code out of the memory
+of the process, disassembles it, works out from the instructions which registers each piece of shared code changes (what it puts on the stack and takes back does not count), and follows from each
+call what is read afterwards. What was changed and is no result, yet read, is told with the instruction of the program and the place in `src/`. Results besides rax are in `RESULTS` there: a new
+piece of shared code that gives more needs a line, and a name where `BODE_JIT=map` tells the addresses (`Vm.jit_shared_code`, or `Asm.name` if no field has it). Each run begins with the proof that it
+still sees something: it leaves out the saving of a register in five places, which has to be told. It cannot see a value that the compiler writes over within an instruction, as by `take`.
+
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
 way begins, on every way into a version, and after each instruction that wrote into an object; with `check:2` before every instruction. It compares each slot, copy, constant and fact with
@@ -2630,6 +2679,9 @@ the same on all machines, and so is tested everywhere. Whoever runs code they do
 When the region is full all code is dropped and `vm.jit.turn` goes up, which tells everybody with an address in hand. This is so with less than 1 MB left, or when a piece did not
 fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size of a piece. `BODE_JIT=small` has 2 MB only, for tests.
 
+Beside the code there are lists of exits, ways and functions, which grow in the memory of everybody else, where an allocation that fails ends the process. So where the address space is limited (`ulimit -v`), a piece
+is only made while 16 MB and what the lists may grow by are free (`jit_has_memory`). If not, all code goes, the program goes on in the interpreter, and 200 pieces later somebody asks again.
+
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
 What an allocation still costs, and what would change that, is in `docs/ALLOCATION.md`.
@@ -2699,7 +2751,9 @@ Shapes that no object has any more are let go when there are 200,000 (`trim_shap
 writes a shape into code takes it from `Jc.told`, calls `Jc.knows`, or adds a fact with it, and `BODE_JIT=check` ends the program at one that nobody told. Not those that begin with a prototype that is gone, as no object can get one again: of these only the numbers wait until the code goes, and so
 does every number that looks like one in the bytes of the code. (To keep those shapes as well made memory grow with each context.) All numbers of shapes have the same upper bits (`SHAPE_MARK`), which hardly any other bytes of code do: most
 of what was found without these were no shapes at all. `place(s)` is where a shape is in `Shapes.info`. The assembler notes each number that it writes and that looks like a shape
-(`Asm.marked`), and the check goes through these, as single bytes may be anything: 44 is the upper byte of the mark and a common number behind an address. `tests/smoke/shape_numbers.js` gives numbers out again
+(`Asm.marked`), and the check goes through these, as single bytes may be anything: 44 is the upper byte of the mark and a common number behind an address. A program may have
+such numbers too, as `x ^ 0x2C000190`, or an `11 << 26` and a sum that are worked out while compiling: these are constants in slots, which `Jc.note_numbers` notes in checked code, with those that an instruction makes of them, and the
+check leaves them out (`tests/smoke/program_numbers.js`). In the code they do no harm: nothing compares them with the shape of an object, and a shape that has the number by chance keeps it a little longer. `tests/smoke/shape_numbers.js` gives numbers out again
 under code that stays hot. To see that both still notice something, break it on purpose: leave `Jc.knows` out of `Jc.stamp` (what code gives to objects that it makes), or out of `Jc.told` and `Jc.add_fact` (what it compares).
 Each has to end that test with `BODE_JIT=check`, and the second one goes wrong with `BODE_JIT=always BODE_GC=shapes,3000` even without the check. `BODE_GC=log` tells how long each trim took. Whoever keeps shapes in a table for machine code has to
 take those out of it in `trim_shapes` that are not `live`, as `jit_trim_places` and the inline caches do: what was learned of the others stays. `tests/smoke/shape_places.js` is the test of that

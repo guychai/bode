@@ -17,6 +17,9 @@ merge=${LLVM_PROFDATA:-$([ -x "$own" ] && echo "$own" || command -v llvm-profdat
 [ -x "$merge" ] || { echo "no llvm-profdata: set LLVM_PROFDATA" >&2; exit 1; }
 dir=$(realpath -m "${1:-$(mktemp -d)}")
 mkdir -p "$dir/raw" "$dir/logs"
+# for the same processors and with the same Clang as tools/build.sh: where there are several, Blood takes the newest by itself. Each simplifies functions in its own way before it
+# counts, and the counts of those that come out differently are not taken
+export BLOOD_CPU="${BLOOD_CPU:-nehalem}" BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
 export LLVM_PROFILE_FILE="$dir/build.profraw"
 if [ ! -x "$dir/bode" ]; then
   # with the library's image, as programs start with it

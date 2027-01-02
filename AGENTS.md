@@ -104,6 +104,7 @@ node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with
 node tools/jitfuzz.mjs --scopes --count 300              # the same, mostly with small functions that share variables with their caller; after any change of scopes or of what is known of variables
 node tools/jitfuzz.mjs --contexts --count 100             # the same, while contexts of node:vm come, change their built-ins and go; after any change of epochs.blood, realm.blood or of what is watched
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
+node tools/jitfuzz.mjs --jit greedy,spoil --count 100    # the same where registers are always short, and what a taken one may overwrite is overwritten; after any change of code that takes registers
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/worldfuzz.mjs --count 50                       # functions that got hot, and in which prototypes, methods, buffers, arrays and getters change in the middle of an expression, likewise; after any change of what machine code believes
 node tools/worldfuzz.mjs --realms --count 50              # the same, where code of several contexts works with each other's objects
@@ -125,6 +126,7 @@ node tools/zlibfuzz.mjs                                   # what deflate and gzi
 node tools/packfuzz.mjs                                   # does what bode packs with Brotli, Zstandard, gzip and deflate come out again as it went in, unpacked by Node, and the other way round; after changes there
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
+node tools/codecheck.mjs                                  # reads the finished machine code: does somebody count on a register that a call of shared code changes? Needs objdump (binutils); after changes of shared code of the JIT, or of calls of it; with `--jit always` (17 minutes) before a release
 node tools/exittest.mjs                                   # what leaves machine code each time and never gets better code, which only takes time and fails no other test; what stays so is in tests/exits/stays.txt with the reason; after changes of the JIT
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 node tools/answerfuzz.mjs --count 5 --cases 100           # servers that answer fetch and http.request with damaged, doubled, early and lying messages on kept connections, likewise; "WRONG" must never be there: a request got what was not for it; after changes of lib/internal/fetch/ or lib/_http_client.js

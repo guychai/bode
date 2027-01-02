@@ -78,8 +78,129 @@ pub struct Asm {
     /// One of them was used as a whole, or in an address: this code must not run. `misuse` tells which: the opcode, and the two registers.
     misused: bool = false
     misuse: [u32; 3] = [0; 3]
+    /// Shared code that no field of `Jit` has, with its address, for `BODE_JIT=map`.
+    names: Vec<(str, u64)> = []
     /// The numbers in the code that look like those of shapes, see `Vm.jit_must_know`.
     marked: Vec<u32> = []
+    /// For BODE_JIT=check and spoil: looks whether registers are taken where code still counts on what was before, see `Asm.took`.
+    watched: bool = false
+    /// How often a register was taken so far, and which instruction of the program is made, from 1.
+    taken: u32 = 1
+    turn: u32 = 1
+    seen: Vec<SeenLabel> = []
+    /// What the last taking left without meaning, as no value may be there then: a bit for each register, doubles from 16 on, and `FLAGS`.
+    stale: u64 = 0
+    /// What `misuse` is about: a half, or one of `LATE_EXIT`, `LATE_LABEL` and `STALE`.
+    late: u8 = 0
+}
+
+/// By label: what was without meaning at the jumps to it, and `Asm.taken` when an exit with it noted what the registers hold (0: it is none), and when something last jumped to it, or it was bound, and in which turn.
+@derive(Copy)
+priv struct SeenLabel { noted: u32, jumped: u32, turn: u32, bound: u32, bound_in: u32, stale: u64 }
+
+const LATE_EXIT: u8 = 1
+const LATE_LABEL: u8 = 2
+const STALE: u8 = 3
+const FLAGS: u64 = 1u64 << 32
+
+/// A register is taken: whoever has it will write to it, and putting away what was there writes to rax, xmm0 and the flags. So from here on no jump may go to an exit that
+/// was made before, as that says what the registers held then, no label of the same instruction may be reached both from before and from after this, and what is in
+/// those three must not be read before it is written. Code for which that is wrong would work nearly always: only where all registers hold something a take costs anything.
+/// The same when the register of an operand that nobody else needs is used for the result.
+@inline
+pub fn Asm.took(mut a: Asm) { if a.watched { a.taken += 1; a.put_away() } }
+/// Only the latter, after a value was put away.
+@inline
+pub fn Asm.put_away(mut a: Asm) { if a.watched { a.stale = a.stale | (1u64 << RAX.to_u32()) | (1u64 << 16) | FLAGS } }
+
+priv fn Asm.seen_at(mut a: Asm, l: u32) -> SeenLabel {
+    while a.seen.len() < a.labels.len() { a.seen.push(SeenLabel { noted: 0, jumped: 0, turn: 0, bound: 0, bound_in: 0, stale: 0 }) }
+    a.seen[l.to_u64()]
+}
+priv fn Asm.tell_late(mut a: Asm, why: u8, l: u32) { if !a.misused { a.misused = true; a.late = why; a.misuse = [l, a.taken, 0] } }
+
+/// Label `l` is an exit, or a way to somewhere else, that has just noted what is where.
+pub fn Asm.note(mut a: Asm, l: u32) {
+    if !a.watched { return }
+    let s = a.seen_at(l)
+    if s.jumped != 0 && s.turn == a.turn && s.jumped != a.taken { a.tell_late(LATE_EXIT, l) }
+    a.seen[l.to_u64()].noted = a.taken
+}
+
+priv fn Asm.look_jump(mut a: Asm, l: u32) {
+    let s = a.seen_at(l)
+    if s.noted != 0 { if s.noted != a.taken { a.tell_late(LATE_EXIT, l) } }
+    else if (s.bound != 0 && s.bound_in == a.turn && s.bound != a.taken) || (s.jumped != 0 && s.turn == a.turn && s.jumped != a.taken) { a.tell_late(LATE_LABEL, l) }
+    a.seen[l.to_u64()].jumped = a.taken
+    a.seen[l.to_u64()].turn = a.turn
+    a.seen[l.to_u64()].stale = s.stale | a.stale
+}
+
+/// What a later jump back brings without meaning to what stands behind `l` is not noticed.
+priv fn Asm.look_bind(mut a: Asm, l: u32) {
+    let s = a.seen_at(l)
+    if s.noted == 0 && s.jumped != 0 && s.turn == a.turn && s.jumped != a.taken { a.tell_late(LATE_LABEL, l) }
+    a.seen[l.to_u64()].bound = a.taken
+    a.seen[l.to_u64()].bound_in = a.turn
+    a.stale = a.stale | s.stale
+}
+
+/// Reads and writes what `bits` says, of those that `Asm.took` left without meaning.
+priv fn Asm.touch(mut a: Asm, op: u32, reads: u64, writes: u64) {
+    if a.stale & reads != 0 && !a.misused { a.misused = true; a.late = STALE; a.misuse = [op, (a.stale & reads & 0xFFFFFFFF).to_u32(), ((a.stale & reads) >> 32).to_u32()] }
+    a.stale = a.stale & ~writes
+}
+
+/// Which registers and flags an instruction reads and which it writes without reading them. `m`: the second operand is a place in memory, else it is register `rm`.
+priv fn Asm.look_stale(mut a: Asm, prefix: u8, op: u32, reg: u8, rm: u8, m: Option<Mem>) {
+    let (none, all) = (0u64, 0xFFFFFFFFu64)
+    let (g, x) = (1u64 << reg.to_u32(), 1u64 << (reg.to_u32() + 16))
+    let (in_memory, base, gm, xm) = match m {
+        .Some(p) => (true, (1u64 << p.base.to_u32()) | (if p.index == NO_REG { none } else { 1u64 << p.index.to_u32() }), none, none),
+        .None => (false, none, 1u64 << rm.to_u32(), 1u64 << (rm.to_u32() + 16)),
+    }
+    let same = !in_memory && reg == rm
+    if prefix == 0x66 || prefix == 0xF2 || prefix == 0xF3 {
+        let (reads, writes) = match op {
+            0x0F7E => if prefix == 0x66 { (x, gm) } else { (xm, x) },
+            0x0F2C | 0x0FD7 => (xm, g),
+            0x0F2A | 0x0F6E => (gm, x),
+            0x0F10 | 0x0F12 | 0x0F28 | 0x0F51 | 0x0F5A | 0x0F6F | 0x0F70 | 0x0F3A0B => (xm, x),
+            0x0F11 | 0x0F7F | 0x0FD6 => (x, xm),
+            0x0F71 | 0x0F72 | 0x0F73 => (xm, none),
+            0x0F38F6 => (g | gm, none),
+            0x0FB8 | 0x0FBC | 0x0FBD => (gm, g | FLAGS),
+            0x89 | 0x39 => (g, FLAGS & none),
+            0x3B => (g, FLAGS),
+            0x81 => (none, FLAGS),
+            0x0F2E => (x | xm, FLAGS),
+            _ => if same && (op == 0x0FEF || op == 0x0F57 || op == 0x0F76) { (none, x) } else { (x | xm, none) },
+        }
+        a.touch(op, reads | base, writes)
+        return
+    }
+    let (reads, writes) = match op {
+        0x89 | 0x88 => (g, gm),
+        0x8B | 0x63 | 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF => (gm, g),
+        0x8D => (none, g),
+        0x0FBC | 0x0FBD | 0x69 | 0x6B => (gm, g | FLAGS),
+        0xC6 | 0xC7 => (none, gm),
+        0x0F18 | 0x0F0D => (none, none),
+        0x80 | 0x81 | 0x83 | 0xC1 | 0xD1 | 0xD3 | 0x0FBA | 0xF6 => (gm, FLAGS),
+        // multiplications and divisions have one of the numbers in rax; `not` leaves the flags
+        0xF7 => if reg >= 4 { (gm | (1u64 << RAX.to_u32()), FLAGS) } else if reg == 2 { (gm, none) } else { (gm, FLAGS) },
+        // (calls and jumps by a register: what they expect in the others is not known here)
+        0xFF => if reg == 2 || reg == 4 { (gm, all | FLAGS) } else { (gm, FLAGS) },
+        0x0F10 | 0x0F28 => (xm, x),
+        0x0F11 | 0x0F29 => (x, xm),
+        0x0F57 if same => (none, x),
+        0x0F2E => (x | xm, FLAGS),
+        0x0F54 | 0x0F56 | 0x0F57 | 0x0F14 | 0x0F15 | 0x0F16 => (x | xm, none),
+        0x31 | 0x29 | 0x33 | 0x2B if same => (none, g | FLAGS),
+        0x19 | 0x1B | 0x11 | 0x13 => (g | gm | FLAGS, none),
+        _ => if op >= 0x0F40 && op <= 0x0F4F { (g | gm | FLAGS, none) } else { (g | gm, FLAGS) },
+    }
+    a.touch(op, reads | base, writes)
 }
 
 /// The upper half of `d` counts from now on.
@@ -159,18 +280,21 @@ priv fn Asm.word(mut a: Asm, v: u32) {
 /// A constant that code compares, stores or loads, which may be the number of a shape. (Distances and the halves of addresses are `word`: memory of another thread often
 /// begins where its lower half looks like one.)
 priv fn Asm.number(mut a: Asm, v: u32) {
-    if v & ~(SHAPE_PLACE | DICT_BIT) == SHAPE_MARK { a.marked.push(v) }
+    if looks_like_shape(v) { a.marked.push(v) }
     a.word(v)
 }
 
 // ---------------------------------------------------------------- labels
+
+/// What begins here is called `name` where the addresses of shared code are told.
+pub fn Asm.name(mut a: Asm, move name: str) { a.names.push((name, a.here())) }
 
 pub fn Asm.label(mut a: Asm) -> u32 {
     a.labels.push(UNBOUND)
     (a.labels.len() - 1).to_u32()
 }
 
-pub fn Asm.bind(mut a: Asm, l: u32) { a.labels[l.to_u64()] = a.code.len().to_u32(); a.settled = a.code.len() }
+pub fn Asm.bind(mut a: Asm, l: u32) { if a.watched { a.look_bind(l) }; a.labels[l.to_u64()] = a.code.len().to_u32(); a.settled = a.code.len() }
 
 @inline
 pub fn Asm.is_bound(a: Asm, l: u32) -> bool { a.labels[l.to_u64()] != UNBOUND }
@@ -187,6 +311,7 @@ pub fn Asm.address_of(a: Asm, l: u32) -> u64 { a.base + a.labels[l.to_u64()].to_
 
 @overflow(wrap)
 priv fn Asm.distance(mut a: Asm, l: u32) {
+    if a.watched { a.look_jump(l) }
     let at = a.code.len().to_u32()
     let to = a.labels[l.to_u64()]
     a.settled = a.code.len() + 4
@@ -223,24 +348,25 @@ pub fn Asm.leads_to(a: Asm, l: u32) -> u64 {
 /// Whether the code from offset `from` on is the same wherever it lies, and nothing jumps into it.
 pub fn Asm.is_plain(a: Asm, from: u64) -> bool { a.settled <= from }
 
-/// Once more the code from offset `from` to `to`.
-pub fn Asm.again(mut a: Asm, from: u64, to: u64) { for i in from..to { let b = a.code[i]; a.byte(b) } }
+/// Once more the code from offset `from` to `to`. (That was looked at when it was made, and begins where nothing is in rax, xmm0 or the flags.)
+pub fn Asm.again(mut a: Asm, from: u64, to: u64) { for i in from..to { let b = a.code[i]; a.byte(b) }; if to > from { a.stale = 0 } }
 
-pub fn Asm.jmp(mut a: Asm, l: u32) { a.byte(0xE9); a.distance(l) }
-pub fn Asm.jcc(mut a: Asm, c: u8, l: u32) { a.byte(0x0F); a.byte(0x80 | c); a.distance(l) }
-pub fn Asm.call(mut a: Asm, l: u32) { a.byte(0xE8); a.distance(l) }
+// (nobody comes to what is behind a jump but by a label)
+pub fn Asm.jmp(mut a: Asm, l: u32) { a.byte(0xE9); a.distance(l); a.stale = 0 }
+pub fn Asm.jcc(mut a: Asm, c: u8, l: u32) { if a.stale != 0 { a.touch(0x0F80, FLAGS, 0) }; a.byte(0x0F); a.byte(0x80 | c); a.distance(l) }
+pub fn Asm.call(mut a: Asm, l: u32) { a.byte(0xE8); a.distance(l); a.stale = 0 }
 
 /// To code outside of this piece, which has to be within 2 GB.
 @overflow(wrap)
 /// The distance to `to`, as it ends a jump.
 pub fn Asm.far(mut a: Asm, to: u64) { a.word((to - (a.here() + 4)).to_u32()); a.settled = a.code.len() }
-pub fn Asm.jmp_to(mut a: Asm, to: u64) { a.byte(0xE9); a.far(to) }
-pub fn Asm.jcc_to(mut a: Asm, c: u8, to: u64) { a.byte(0x0F); a.byte(0x80 | c); a.far(to) }
-pub fn Asm.call_to(mut a: Asm, to: u64) { a.byte(0xE8); a.far(to) }
+pub fn Asm.jmp_to(mut a: Asm, to: u64) { a.byte(0xE9); a.far(to); a.stale = 0 }
+pub fn Asm.jcc_to(mut a: Asm, c: u8, to: u64) { if a.stale != 0 { a.touch(0x0F80, FLAGS, 0) }; a.byte(0x0F); a.byte(0x80 | c); a.far(to) }
+pub fn Asm.call_to(mut a: Asm, to: u64) { a.byte(0xE8); a.far(to); a.stale = 0 }
 pub fn Asm.jmp_reg(mut a: Asm, r: u8) { a.op_rr(0, false, 0xFF, 4, r) }
 pub fn Asm.jmp_mem(mut a: Asm, m: Mem) { a.op_rm(0, false, 0xFF, 4, m) }
 pub fn Asm.call_reg(mut a: Asm, r: u8) { a.op_rr(0, false, 0xFF, 2, r) }
-pub fn Asm.ret(mut a: Asm) { a.byte(0xC3) }
+pub fn Asm.ret(mut a: Asm) { a.byte(0xC3); a.stale = 0 }
 /// Copies rcx bytes from rsi to rdi.
 pub fn Asm.copy_bytes(mut a: Asm) { a.byte(0xF3); a.byte(0xA4) }
 /// The processor forgets what it has read ahead of the code: `iretq` to the next instruction does that, and needs no rights. Uses rax and r8.
@@ -251,8 +377,8 @@ pub fn Asm.read_anew(mut a: Asm) {
         0x8C, 0xC8, 0x50, 0x48, 0x8D, 0x05, 3, 0, 0, 0, 0x50, 0x48, 0xCF, // mov eax, cs; push rax; lea rax, [rip + 3]; push rax; iretq
     ] { a.byte(b) }
 }
-pub fn Asm.push(mut a: Asm, r: u8) { a.aside = (a.aside << 1) | (if a.is_half(r) { 1 } else { 0 }); if r >= 8 { a.byte(0x41) }; a.byte(0x50 | (r & 7)) }
-pub fn Asm.pop(mut a: Asm, r: u8) { if a.aside & 1 != 0 { a.half(r) } else { a.whole(r) }; a.aside = a.aside >> 1; if r >= 8 { a.byte(0x41) }; a.byte(0x58 | (r & 7)) }
+pub fn Asm.push(mut a: Asm, r: u8) { if a.stale != 0 { a.touch(0x50, 1u64 << r.to_u32(), 0) }; a.aside = (a.aside << 1) | (if a.is_half(r) { 1 } else { 0 }); if r >= 8 { a.byte(0x41) }; a.byte(0x50 | (r & 7)) }
+pub fn Asm.pop(mut a: Asm, r: u8) { a.stale = a.stale & ~(1u64 << r.to_u32()); if a.aside & 1 != 0 { a.half(r) } else { a.whole(r) }; a.aside = a.aside >> 1; if r >= 8 { a.byte(0x41) }; a.byte(0x58 | (r & 7)) }
 
 /// A byte that is no instruction.
 pub fn Asm.data(mut a: Asm, b: u8) { a.byte(b) }
@@ -278,6 +404,7 @@ priv fn Asm.opcode(mut a: Asm, op: u32) {
 /// `prefix` (0 for none), REX, opcode and a register as second operand.
 @inline @overflow(wrap)
 priv fn Asm.op_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) {
+    if a.stale != 0 { a.look_stale(prefix, op, reg, rm, .None) }
     if a.halves != 0 { a.look_rr(prefix, wide, op, reg, rm) }
     if prefix != 0 { a.byte(prefix) }
     let rex = (if wide { 8u8 } else { 0u8 }) | ((reg >> 3) << 2) | (rm >> 3)
@@ -289,6 +416,7 @@ priv fn Asm.op_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) 
 /// The same with a place in memory. `low`: `reg` is a byte register, of which some need a REX prefix.
 @overflow(wrap)
 priv fn Asm.op_mem(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, m: Mem, low: bool) {
+    if a.stale != 0 { a.look_stale(prefix, op, reg, 0, .Some(m)) }
     if a.halves != 0 { a.look_mem(prefix, wide, op, reg, m) }
     if prefix != 0 { a.byte(prefix) }
     let x: u8 = if m.index == NO_REG { 0 } else { m.index >> 3 }
@@ -330,6 +458,7 @@ pub fn Asm.mov32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x89, s, d) }
 /// Any constant. Leaves the flags alone.
 @overflow(wrap)
 pub fn Asm.imm(mut a: Asm, d: u8, v: i64) {
+    a.stale = a.stale & ~(1u64 << d.to_u32())
     a.whole(d)
     if v >= 0 && v <= 0xFFFFFFFF {
         if d >= 8 { a.byte(0x41) }
@@ -371,7 +500,7 @@ pub fn Asm.store32_i(mut a: Asm, m: Mem, v: i32) { a.op_rm(0, false, 0xC7, 0, m)
 pub fn Asm.store8_i(mut a: Asm, m: Mem, v: u8) { a.op_rm(0, false, 0xC6, 0, m); a.byte(v) }
 pub fn Asm.lea(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, true, 0x8D, d, m) }
 /// The address of a label in this piece of code.
-pub fn Asm.lea_label(mut a: Asm, d: u8, l: u32) { a.whole(d); a.byte(0x48 | ((d >> 3) << 2)); a.byte(0x8D); a.byte(5 | ((d & 7) << 3)); a.distance(l) }
+pub fn Asm.lea_label(mut a: Asm, d: u8, l: u32) { a.stale = a.stale & ~(1u64 << d.to_u32()); a.whole(d); a.byte(0x48 | ((d >> 3) << 2)); a.byte(0x8D); a.byte(5 | ((d & 7) << 3)); a.distance(l) }
 /// The lower half as a signed number.
 pub fn Asm.extend32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x63, d, s) }
 pub fn Asm.extend8(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x0FBE, d, s) }
@@ -379,6 +508,7 @@ pub fn Asm.extend16(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x0FBF, d, s) }
 pub fn Asm.cmov(mut a: Asm, c: u8, d: u8, s: u8) { a.op_rr(0, true, 0x0F40 | c.to_u32(), d, s) }
 /// 1 or 0 in the whole register.
 pub fn Asm.setcc(mut a: Asm, c: u8, d: u8) {
+    if a.stale != 0 { a.touch(0x0F90, FLAGS, 1u64 << d.to_u32()) }
     a.whole(d)
     // the REX prefix makes registers 4 to 7 mean spl..dil, not ah..bh
     a.byte(0x40 | (d >> 3))
@@ -428,8 +558,8 @@ pub fn Asm.sub32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x29, s, d) }
 pub fn Asm.and32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 4, d, v) }
 pub fn Asm.xor32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 6, d, v) }
 /// The bytes of `d` turned around: all 8, or the lower 4 and nothing above them.
-pub fn Asm.swap64(mut a: Asm, d: u8) { a.look_at(0x0FC8, d); a.byte(0x48 | (d >> 3)); a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
-pub fn Asm.swap32(mut a: Asm, d: u8) { if d >= 8 { a.byte(0x41) }; a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
+pub fn Asm.swap64(mut a: Asm, d: u8) { if a.stale != 0 { a.touch(0x0FC8, 1u64 << d.to_u32(), 0) }; a.look_at(0x0FC8, d); a.byte(0x48 | (d >> 3)); a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
+pub fn Asm.swap32(mut a: Asm, d: u8) { if a.stale != 0 { a.touch(0x0FC8, 1u64 << d.to_u32(), 0) }; if d >= 8 { a.byte(0x41) }; a.byte(0x0F); a.byte(0xC8 | (d & 7)) }
 pub fn Asm.neg(mut a: Asm, d: u8) { a.op_rr(0, true, 0xF7, 3, d) }
 pub fn Asm.not64(mut a: Asm, d: u8) { a.op_rr(0, true, 0xF7, 2, d) }
 pub fn Asm.not32(mut a: Asm, d: u8) { a.op_rr(0, false, 0xF7, 2, d) }
@@ -453,7 +583,7 @@ pub fn Asm.shl_c(mut a: Asm, d: u8) { a.op_rr(0, true, 0xD3, 4, d) }
 pub fn Asm.shr_c(mut a: Asm, d: u8) { a.op_rr(0, true, 0xD3, 5, d) }
 pub fn Asm.sar_c(mut a: Asm, d: u8) { a.op_rr(0, true, 0xD3, 7, d) }
 /// rax and rdx = quotient and remainder of rax by `s`, signed. Traps for 0, and for the least number by -1.
-pub fn Asm.divide(mut a: Asm, s: u8) { a.look_at(0x99, RAX); a.byte(0x48); a.byte(0x99); a.op_rr(0, true, 0xF7, 7, s) }
+pub fn Asm.divide(mut a: Asm, s: u8) { if a.stale != 0 { a.touch(0x99, 1u64 << RAX.to_u32(), 0) }; a.look_at(0x99, RAX); a.byte(0x48); a.byte(0x99); a.op_rr(0, true, 0xF7, 7, s) }
 /// rdx:rax = rax * s
 pub fn Asm.multiply64u(mut a: Asm, s: u8) { a.op_rr(0, true, 0xF7, 4, s) }
 /// The same with 32 bits and without signs: rdx has to be 0.
@@ -484,7 +614,7 @@ pub fn Asm.test_bit(mut a: Asm, r: u8, n: u8) { a.op_rr(0, true, 0x0FA3, n, r) }
 pub fn Asm.set_bit(mut a: Asm, r: u8, n: u8) { a.op_rr(0, true, 0x0FAB, n, r) }
 pub fn Asm.clear_bit(mut a: Asm, r: u8, n: u8) { a.op_rr(0, true, 0x0FB3, n, r) }
 /// Compares the lowest byte.
-pub fn Asm.cmp8_i(mut a: Asm, r: u8, v: u8) { if r >= 4 { a.byte(0x40 | (r >> 3)) }; a.byte(0x80); a.byte(0xC0 | (7 << 3) | (r & 7)); a.byte(v) }
+pub fn Asm.cmp8_i(mut a: Asm, r: u8, v: u8) { if a.stale != 0 { a.touch(0x80, 1u64 << r.to_u32(), FLAGS) }; if r >= 4 { a.byte(0x40 | (r >> 3)) }; a.byte(0x80); a.byte(0xC0 | (7 << 3) | (r & 7)); a.byte(v) }
 pub fn Asm.cmp16_mi(mut a: Asm, m: Mem, v: u16) { a.op_rm(0x66, false, 0x81, 7, m); a.byte((v & 0xFF).to_u8()); a.byte((v >> 8).to_u8()) }
 pub fn Asm.cmp32_mi(mut a: Asm, m: Mem, v: i32) { a.group_m(false, 7, m, v) }
 pub fn Asm.cmp64_mi(mut a: Asm, m: Mem, v: i32) { a.group_m(true, 7, m, v) }
@@ -515,7 +645,7 @@ pub fn Asm.load128(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, false, 0x0F10, d, m) 
 /// The upper half of `d` only.
 pub fn Asm.load_high(mut a: Asm, d: u8, m: Mem) { a.op_rm(0x66, false, 0x0F16, d, m) }
 pub fn Asm.store128(mut a: Asm, m: Mem, s: u8) { a.op_rm(0, false, 0x0F11, s, m) }
-pub fn Asm.load128_l(mut a: Asm, d: u8, l: u32) { if d >= 8 { a.byte(0x44) }; a.opcode(0x0F10); a.byte(((d & 7) << 3) | 5); a.distance(l) }
+pub fn Asm.load128_l(mut a: Asm, d: u8, l: u32) { a.stale = a.stale & ~(1u64 << (d.to_u32() + 16)); if d >= 8 { a.byte(0x44) }; a.opcode(0x0F10); a.byte(((d & 7) << 3) | 5); a.distance(l) }
 /// Compares eight times 16 bits: ones where they are equal. And one bit for each byte.
 /// An operation on two vector registers; one with a number; and a shift by a number.
 pub fn Asm.vec(mut a: Asm, op: u32, d: u8, s: u8) { a.op_rr(0x66, false, op, d, s) }
