@@ -2543,9 +2543,17 @@ registers, so a mistake shows only in programs with many values alive: until Jan
 
 `BODE_JIT=check` and `spoil` find what breaks them when the code is made, whatever the program does then, and end the process (`Asm.took`). No place needs an exception. Each of the eight mistakes
 of that kind that were found in January 2027, put back alone, ends smoke tests that are older than the check, but for one in `bind`, which needed a new one. Not noticed is a value in rax for shared
-code when a register is taken between the two, and what a jump back brings. What was read from the state and not looked up again is found by `BODE_JIT=greedy,spoil`, as it goes wrong in
+code when a register is taken between the two, what a jump back brings, and an exit that is made only after `result` or `own` gave back the register of an operand and something was written to it:
+the operand is still said to be there. What was read from the state and not looked up again is found by `BODE_JIT=greedy,spoil`, as it goes wrong in
 most programs: `greedy` takes registers from other values although there are free ones, mostly the one that was used last, and `spoil` overwrites the register and the three above. `tight:N` leaves N
 registers of each kind (6 without a number; with 5, 30 of 100 pieces of code cannot be made) and finds less.
+
+**What shared code changes.** A comment before each piece of shared code says which registers are its results and which are lost, and whoever calls it relies on that. Where the comment or the
+caller is wrong, a value is gone only if it happened to be in that register. `node tools/codecheck.mjs` looks at the finished code instead: it runs the smoke tests, takes the code out of the memory
+of the process, disassembles it, works out from the instructions which registers each piece of shared code changes (what it puts on the stack and takes back does not count), and follows from each
+call what is read afterwards. What was changed and is no result, yet read, is told with the instruction of the program and the place in `src/`. Results besides rax are in `RESULTS` there: a new
+piece of shared code that gives more needs a line, and a name where `BODE_JIT=map` tells the addresses (`Vm.jit_shared_code`, or `Asm.name` if no field has it). Each run begins with the proof that it
+still sees something: it leaves out the saving of a register in five places, which has to be told. It cannot see a value that the compiler writes over within an instruction, as by `take`.
 
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
