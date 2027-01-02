@@ -596,7 +596,7 @@ long sleep begins anew. Afterwards the rest can stop anywhere and goes on in the
 A program with a large heap spends much of its time on pages: the system makes each of 4 KB when it is first used, and the processor looks them up. `pages.blood` asks Linux
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
 so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
-the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
+the next collection is due: set both, with `Vm.pace`. Machine code is in large pages, too, once there are more than 2 MB of it.
 A thread that has the next pages of the tables and the heap ready (`MADV_POPULATE_WRITE`) was tried: with large pages it saved nothing (-0.1 % of the time) and took 6 % more memory.
 The table of objects grows by moving its pages (`grow_table`), which the system only does for one mapping: so whatever is mapped or asked for on a part of it has to be made the same
 everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which of both happened.
@@ -2690,6 +2690,7 @@ For the natives that stays so: one element takes 98 to 166 ns there and 26 to 59
   memory of two versions, or with Node, take `Pss` of `/proc/PID/smaps_rollup`.
 - `writer` ends with an instruction that makes the processor read the code anew, since it may not notice a change made by another address.
 - Files in memory do not get large pages by themselves on most systems, so `writer`'s caller asks for one whenever the code reaches the next 2 MB (`jit_large_page`).
+  The first 2 MB, which hold what all code shares and what was hot first, become one when the second begin: servers take 1 to 3 % less time so, and programs with less code pay nothing.
 - `--jitless` and `BODE_JIT=off` make none of this. The option may come from the environment or a file, so there is no machine code until the library has read all of them (`jit_wait`, `jit_decide`).
 
 Where the system refuses that (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
