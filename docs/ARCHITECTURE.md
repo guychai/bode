@@ -508,6 +508,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   65,536 strings at most, about 0.1 ms, after which the table grows a little instead. The even share of each stop is taken from the front, where a program has what it keeps from its beginning on. No more than needed is swept:
   what is freed long before its memory is used again is no longer in the cache then. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
+- **Places of strings that nobody needs rest** (`text_rests`). The list of free places is made anew by each collection, so a table that was long once cost every later collection a look at all of its places: 0.8 ms for 300,000, and
+  20 of 490 µs for each page of a server that had made 600,000 strings at its start. What is left over, beyond as many as were taken since the collection before, was not needed for two rounds: so many places may rest in the next
+  one, in rows of 256 in which no string is. No sweep looks at those. They are woken when a stop finds too few others, but only where no sweep is still to come: it would take a new string there for a dead one. What maps have, too, is
+  counted only where the heap may be near its limit (`maps_most`).
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
 - **Before a program sleeps** (`give_back` in `node_bind.blood`) it collects once if blocks of 32 MB and more in all were made since the last time and are more than the rest of the heap (`Vm.large_waits`).
   The collection that such a block brings on finds it in use, mostly, and the next one is far away. It looks only at what the program can reach, as `gc()` does, since the stack still has numbers of what was in use.
@@ -548,7 +552,9 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 - **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
-  there may be up to three times as many, but no more than the free places of both tables have room for: the program had that memory already (`longer_step`).
+  there may be up to three times as many, but no more than the free places of both tables have room for: the program had that memory already (`longer_step`). What collections would
+  take with the short step counts: when what they took after a long one did, long and short ones took turns in a server whose tables had grown once, and each short one freed all that only the long one had used. After 600,000
+  objects at its start a server of small pages took 70 to 80 µs for each instead of 42 to 45.
 - **One thread marks.** Helpers were counted before they were built: on GitHub's machines (two cores with two threads each) three processes that mark at once get through 2.3 times as much as one, four
   through 2.4 times. Marking is 5 % of the time of a large program of tsc and 7 % of prettier's, so that less than 3 % of tsc's was to be had, without what sharing the work costs.
 
