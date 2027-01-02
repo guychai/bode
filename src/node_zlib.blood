@@ -46,11 +46,15 @@ pub struct ZstdPack {
 priv const NOT_YET: u64 = 0xFFFFFFFFFFFFFFFF
 /// Of a compressed block as much as tells whether it is long enough: its first bytes, and those behind its literals, where the sequences begin.
 priv struct ZBlock {
+    /// of any block: as it is (0), one byte repeated (1), compressed (2), and the size that its header says
+    kind: u64 = 0
+    said: u64 = 0
     size: u64 = 0
     at: u64 = 0
     head: Vec<u8> = []
-    /// where the literals end, once that is known
+    /// where the literals end, once that is known, and how many they are
     end: u64 = NOT_YET
+    literals: u64 = 0
     tail: Vec<u8> = []
 }
 
@@ -80,6 +84,10 @@ pub struct ZstdUnpack {
     /// what it says it holds, or NOT_YET, and the largest block that it may have
     holds: u64 = NOT_YET
     most: u64 = 0
+    /// how much of it was unpacked
+    made: u64 = 0
+    /// the largest window, as the power of two
+    widest: u64 = 27
     /// whether there is a tree for the literals of blocks that bring none: from a block before, or a dictionary
     tree: bool = false
     dictionary: bool = false
@@ -249,7 +257,7 @@ priv fn ZstdUnpack.walk(mut z: ZstdUnpack) -> u64 {
                 let v = z.head[0].to_u64() | (z.head[1].to_u64() << 8) | (z.head[2].to_u64() << 16)
                 z.skip = if ((v >> 1) & 3) == 1 { 1 } else { v >> 3 }
                 if z.block.size > 0 && (z.block.head[0] & 3) == 2 { z.tree = true }
-                z.block = ZBlock { size: if ((v >> 1) & 3) == 2 { v >> 3 } else { 0 } }
+                z.block = ZBlock { kind: (v >> 1) & 3, said: v >> 3, size: if ((v >> 1) & 3) == 2 { v >> 3 } else { 0 } }
                 z.head.clear()
                 if (v & 1) != 0 {
                     if z.checksum { z.skip += 4 }
@@ -273,7 +281,7 @@ priv fn ZstdUnpack.walk(mut z: ZstdUnpack) -> u64 {
 priv fn ZBlock.see(mut k: ZBlock, bytes: [u8]) {
     let (from, to) = (k.at, std.num.min(k.at + bytes.len(), k.size))
     for i in from..std.num.min(to, 5) { k.head.push(bytes[i - from]) }
-    if k.end == NOT_YET && k.head.len() == std.num.min(k.size, 5) { k.end = literals_end(k.head.view_of()) }
+    if k.end == NOT_YET && k.head.len() == std.num.min(k.size, 5) { let (n, end) = literals_of(k.head.view_of()); k.literals = n; k.end = end }
     // (the sequences begin behind the first byte at the earliest, and may do so in what was seen before)
     if k.end != NOT_YET {
         for i in k.end + k.tail.len()..std.num.min(k.end + 3, to) { k.tail.push(if i < from { k.head[i] } else { bytes[i - from] }) }
@@ -281,17 +289,17 @@ priv fn ZBlock.see(mut k: ZBlock, bytes: [u8]) {
     k.at = to
 }
 
-/// Where the literals of a compressed block end, by its first bytes.
-priv fn literals_end(b: [u8]) -> u64 {
+/// How many literals a compressed block has, and where they end, by its first bytes.
+priv fn literals_of(b: [u8]) -> (u64, u64) {
     let v: u64 = 0
     for i in 0..b.len() { v |= b[i].to_u64() << (8 * i) }
     let form = (v >> 2) & 3
-    match v & 3 {
+    if (v & 3) < 2 {
         // as they are, or one byte that is repeated
-        0 => if form == 1 { 2 + ((v & 0xFFFF) >> 4) } else if form == 3 { 3 + ((v & 0xFFFFFF) >> 4) } else { 1 + ((v & 0xFF) >> 3) },
-        1 => if form == 1 { 3 } else if form == 3 { 4 } else { 2 },
-        _ => if form == 2 { 4 + ((v >> 18) & 0x3FFF) } else if form == 3 { 5 + ((v >> 22) & 0x3FFFF) } else { 3 + ((v >> 14) & 0x3FF) },
+        let (n, used) = if form == 1 { ((v & 0xFFFF) >> 4, 2u64) } else if form == 3 { ((v & 0xFFFFFF) >> 4, 3u64) } else { ((v & 0xFF) >> 3, 1u64) }
+        return (n, used + (if (v & 3) == 1 { 1 } else { n }))
     }
+    if form == 2 { ((v >> 4) & 0x3FFF, 4 + ((v >> 18) & 0x3FFF)) } else if form == 3 { ((v >> 4) & 0x3FFFF, 5 + ((v >> 22) & 0x3FFFF)) } else { ((v >> 4) & 0x3FF, 3 + ((v >> 14) & 0x3FF)) }
 }
 
 /// Whether a block ends before its sequences are described. The reference has an error of its own for that, and another one for what else is missing.
@@ -309,11 +317,10 @@ priv fn ZBlock.short(k: ZBlock) -> bool {
 /// How long the header of a frame is behind the magic number, by its first byte.
 priv fn header_size(d: u64) -> u64 { let single = (d >> 5) & 1; 2 - single + [0u64, 1u64, 2u64, 4u64][d & 3] + [single, 2u64, 4u64, 8u64][d >> 6] }
 
-/// Whether the block is larger than the frame allows, and the frame is there as a whole, with room for what it says it holds. The reference takes such a frame in one
-/// go, and tells this in another way there.
-priv fn ZstdUnpack.too_large(z: ZstdUnpack, room: u64) -> bool {
-    if z.began == NOT_YET || z.block.size == 0 { return false }
-    if z.block.size <= z.most || z.holds > room { return false }
+/// Whether the frame is there as a whole, and there is room for what it says it holds; `room` is what there was at its start. The reference takes such a frame in one
+/// go, and is then content with any window, and tells some errors in another way.
+priv fn ZstdUnpack.in_one_go(z: ZstdUnpack, room: u64) -> bool {
+    if z.began == NOT_YET || z.holds > room { return false }
     let b = z.src.view_of()[z.began..z.src.len()]
     if b.len() < 5 { return false }
     let d = b[4].to_u64()
@@ -321,10 +328,23 @@ priv fn ZstdUnpack.too_large(z: ZstdUnpack, room: u64) -> bool {
     loop {
         if at + 3 > b.len() { return false }
         let v = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16)
+        if ((v >> 1) & 3) == 3 { return false }
         at += 3 + (if ((v >> 1) & 3) == 1 { 1 } else { v >> 3 })
         if (v & 1) != 0 { break }
     }
     at + (if (d & 4) != 0 { 4 } else { 0 }) <= b.len()
+}
+
+/// Whether the compressed block at hand, which is wrong, would have gone beyond `room` bytes before anything else was wrong with it. The decoder does not tell, as the size
+/// in the frame's header was not kept either way; so the frame is unpacked once more, up to here, without that size.
+priv fn ZstdUnpack.goes_beyond(z: ZstdUnpack, room: u64) -> bool {
+    if z.began == NOT_YET || z.dictionary || room > 131072 { return false }
+    let b = z.src.view_of()[z.began..z.at]
+    let again: Vec<u8> = [0x28, 0xB5, 0x2F, 0xFD, 0, 0x88]
+    again.push_bytes(b[4 + header_size(b[4].to_u64())..b.len()])
+    let out: Vec<u8> = []
+    let r = try std.compress.zstd.decompress_into(again.view_of(), z.made + room, mut out)
+    if r is .Err(e) { e is .OutputTooLarge } else { false }
 }
 
 /// The rest of a frame's header, behind the magic number, which is judged when all of it is there: whether it is. The decoder has one error for all
@@ -378,12 +398,24 @@ priv fn zstd_fault(e: std.compress.zstd.Error) -> ZFault {
 
 /// What the reference says of what is wrong: it tells more than the decoder does. `room` is what is left for output.
 priv fn ZstdUnpack.fault_of(z: ZstdUnpack, e: std.compress.zstd.Error, room: u64) -> ZFault {
-    let fits = z.block.size > 1 && z.block.size <= z.most && z.block.at == z.block.size
-    if z.odd { ZFault { msg: "Unsupported frame parameter", code: "ZSTD_error_frameParameter_unsupported", errno: 14 } }
-    else if !(e is .Corrupt | .Truncated) { zstd_fault(e) }
-    else if fits && !z.tree && (z.block.head[0] & 3) == 3 { ZFault { msg: "Dictionary is corrupted", code: "ZSTD_error_dictionary_corrupted", errno: 30 } }
-    else if fits && e is .Truncated && z.block.short() || z.too_large(room) { ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } }
-    else { zstd_fault(e) }
+    if z.odd { return ZFault { msg: "Unsupported frame parameter", code: "ZSTD_error_frameParameter_unsupported", errno: 14 } }
+    if !(e is .Corrupt | .Truncated) { return zstd_fault(e) }
+    let left = room.saturating_sub(z.out.len() - z.gone)
+    let whole = z.in_one_go(left + z.made)
+    // what fits behind the blocks before
+    let room = if whole { left } else if z.holds == NOT_YET { NOT_YET } else { z.holds.saturating_sub(z.made) }
+    let k = z.block
+    let small = ZFault { msg: "Destination buffer is too small", code: "ZSTD_error_dstSize_tooSmall", errno: 70 }
+    if k.size == 0 { return if k.said > room && (k.kind == 1 || k.kind == 0 && whole) { small } else { zstd_fault(e) } }
+    if k.size > z.most { return if whole { ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } } else { zstd_fault(e) } }
+    if k.size < 2 || k.at < k.size { return zstd_fault(e) }
+    let form = k.head[0] & 15
+    if !z.tree && (form & 3) == 3 { return ZFault { msg: "Dictionary is corrupted", code: "ZSTD_error_dictionary_corrupted", errno: 30 } }
+    if k.literals > z.most || (form & 3) > 1 && k.size < 5 { return zstd_fault(e) }
+    // four streams of less than six literals
+    if (form & 3) > 1 && form > 3 && k.literals < 6 { return ZFault { msg: "Header of Literals' block doesn't respect format specification", code: "ZSTD_error_literals_headerWrong", errno: 24 } }
+    if e is .Truncated && k.short() { return ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 } }
+    if k.end <= k.size && z.goes_beyond(room) { small } else { zstd_fault(e) }
 }
 
 /// Decodes until about `want` bytes wait: .More, .Full or .End.
@@ -406,11 +438,20 @@ priv fn ZstdUnpack.run(mut z: ZstdUnpack, want: u64) -> ZStatus fails { std.comp
             seen.push_bytes(z.src.view_of()[z.at..to])
             if !starts_frame(seen.view_of()) { z.junk = true; z.ended = true; return .End }
         }
-        if z.stage == 1 && !z.sees_header()? { return .More }
+        let narrower = false
+        if z.stage == 1 {
+            if !z.sees_header()? { return .More }
+            z.made = 0
+            // a window that is too large, but need not be for so little: the decoder gets the largest
+            narrower = z.holds <= 1u64 << z.widest && (z.src[z.at] & 32) == 0 && (z.src[z.at + 1] >> 3).to_u64() + 10 >= z.widest && z.in_one_go(want.saturating_sub(z.out.len() - z.gone))
+        }
         let n = std.num.min(z.src.len() - z.at, z.walk())
         let piece: Vec<u8> = z.src.slice(z.at, z.at + n)
+        if narrower { piece[1] = ((z.widest - 10) << 3).to_u8() }
         z.at += n
+        let before = z.out.len()
         z.d.push(piece.view_of(), mut z.out)?
+        z.made += z.out.len() - before
     }
 }
 
@@ -744,12 +785,13 @@ pub fn Vm.sys_zlib(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
 }
 
 priv fn zstd_unpack(window: u64, dict: [u8]) -> ZstdUnpack {
-    let o = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1u64 << (if window > 0 { window } else { 27 }), reject_large_window: true }
+    let widest = if window > 0 { window } else { 27 }
+    let o = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 1u64 << widest, reject_large_window: true }
     if dict.len() > 0 {
         let d = try std.compress.zstd.Dict.parse(dict)
-        if d is .Ok(x) { return ZstdUnpack { d: std.compress.zstd.Decoder.with_dict(o, x), dictionary: true } }
+        if d is .Ok(x) { return ZstdUnpack { d: std.compress.zstd.Decoder.with_dict(o, x), dictionary: true, widest } }
     }
-    ZstdUnpack { d: std.compress.zstd.Decoder.with_options(o) }
+    ZstdUnpack { d: std.compress.zstd.Decoder.with_options(o), widest }
 }
 
 /// What a write gives: the room and the input left, then what went wrong.
