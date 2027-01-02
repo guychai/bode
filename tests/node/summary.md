@@ -2,7 +2,7 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5854 / 5889 passed.** 148 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5855 / 5868 passed.** 148 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,7 +21,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | test-runner | 110 | 110 | 1 | 0 |
 | repl | 104 | 104 | 2 | 3 |
 | vm | 104 | 104 | 0 | 0 |
-| process | 102 | 103 | 2 | 0 |
+| process | 103 | 103 | 2 | 0 |
 | zlib | 99 | 99 | 0 | 1 |
 | async-hooks | 89 | 89 | 1 | 4 |
 | cluster | 86 | 86 | 0 | 2 |
@@ -104,6 +104,26 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | stdio | 5 | 5 | 0 | 0 |
 | webstream | 5 | 5 | 0 | 0 |
 
-Tests that say nothing about bode, whether they pass or fail (`left-out.txt`), and are not counted as passed:
+21 tests are left out of these numbers, whether they pass or fail, as they only look at V8, OpenSSL or the inside of Node (`left-out.txt`):
 
 - `parallel/test-fs-readfile-one-roundtrip.js`: it wants the program's own /proc/self/maps to be longer than 4096 characters, as an example of a file whose size the system gives as 0. bode loads so few libraries that its map has about 3300, and it passes or fails with the length of the path that bode lies in. With a longer path the whole test passes.
+- `pummel/test-heapdump-zstd.js`: how much memory the library zstd takes for a stream. bode has its own, with smaller tables that come with the first bytes.
+- `parallel/test-crypto-provider-cache-snapshot.js`: `blowfish` and `md4` of OpenSSL's legacy provider, loaded by a configuration file of OpenSSL.
+- `parallel/test-strace-openat-openssl.js`: that the process reads OpenSSL's configuration file. There is no OpenSSL here.
+- `parallel/test-trace-env.js`: that `NODE_ICU_DATA` and `OPENSSL_CONF` are read. There is no ICU and no OpenSSL here.
+- `parallel/test-tls-renegotiate-authorized.js`: an addon that finds OpenSSL's C function `TLS_client_method` in the program.
+- `parallel/test-tls-renegotiate-servername.js`: an addon that finds OpenSSL's C function `TLS_client_method` in the program.
+- `parallel/test-tls-off-thread-cert-loading.js`: messages of Node's thread that loads certificates. There is no such thread here.
+- `parallel/test-tls-off-thread-cert-loading-system.js`: messages of Node's thread that loads certificates. There is no such thread here.
+- `parallel/test-bootstrap-modules.js`: the list of Node's own internal modules.
+- `parallel/test-inspector-network-websocket.js`: what fails is the name of a file inside of Node (`node:internal/deps/undici/undici`) in a stack.
+- `parallel/test-node-output-sourcemaps.mjs`: what fails is a line of Node's `internal/modules/esm/module_job` in the text of an error.
+- `parallel/test-node-output-console.mjs`: what fails is that 10,000 nested arrays have to overflow V8's stack in `JSON.stringify`. Here they do not.
+- `parallel/test-experimental-shared-value-conveyor.js`: `SharedArray`, which V8 has with its flag `--harmony-struct`.
+- `parallel/test-trace-events-metadata.js`: a thread with the name of one of V8's platform.
+- `parallel/test-perf-hooks-histogram-external-memory.js`: that memory outside of the heap makes V8 start a major collection. Here histograms are too small for that.
+- `wasm-allocation/test-wasm-allocation.js`: that small memories do not fit into the address space, as V8 reserves gigabytes for each. Here they fit.
+- `wasm-allocation/test-wasm-allocation-memory64.js`: that small memories do not fit into the address space, as V8 reserves gigabytes for each. Here they fit.
+- `ffi/test-ffi-no-rx-memory.js`: that V8's fast calls fail without memory that can be executed. Here calls go on without it.
+- `ffi/test-ffi-shared-buffer.js`: what fails is the metadata of V8's fast calls (`kFastArguments`) on functions.
+- `parallel/test-permission-fs-one-round-trip-path.js`: how often Node's internal request object has its `ondone` set. There is no such object here.
