@@ -2376,6 +2376,25 @@ and that there are elements; all else, as the errors for what is out of bounds, 
 `[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
 `list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
 
+**Lists that change places**, as `from` and `to` in a merge sort. A round of a loop ends with what the next one may believe (`Jc.drop_all_but_places`). With more lists than registers the number of elements of one may
+have left its register, and then no end of the round fitted its beginning: the loop got no machine code at all ("could not, 14"), and a merge sort over a `Float64Array` took 1,920 ns an element instead of 92. Now that number is
+loaded again, or stays known where it is in memory.
+What `sort` with a function takes hangs on the list that it met first, probably as that decides which paths of the merge are made first. That was so before and still is: in random order, one list of 1,000 numbers
+takes 55 ns an element and another one 180. So a single list proves nothing, only the mean of many does. Means of 200 lists in random order, half of them sorted downwards, each in a process of its own (Node: 40 lists):
+
+| ns an element | before | now | Node |
+|---|---|---|---|
+| 30 numbers | 30 | 29 | |
+| 100 numbers | 49 | 66 | 48 |
+| 1,000 numbers | 91 | 104 | 91 |
+| 300 objects by a property | 124 | 93 | 68 |
+| 1,000 objects by a property | 122 | 113 | |
+
+Four rows of an earlier table looked as if it took twice as long, and are such draws: `i * 37 % 101` sorted upwards (100 numbers 39 → 84, 1,000 numbers 82 → 163), and one random list sorted downwards (100 numbers 41 → 82, 1,000 numbers
+63 → 167). Lists that are sorted, backwards or in runs take what they took.
+*Tried and left:* more versions of such loops, one for each way that the lists are known, brought the mean of 22 lists from 124 ns to 94, but cost tsc 0.2 to 0.8 % and babel 0.4 % of their time; only for loops of up to 45 instructions, babel still
+0.3 %. Real programs sort little with a function: css.mjs 10,308 elements in a second, babel 3,082, webpack 918, tsc 48. Even 104 ns more for each is 0.1 % in the first and less in all others.
+
 **Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
 then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
 empty for `join`; `WORDS_JOINING` says whether there is any, as the `toString` of an element may ask for it.
