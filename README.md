@@ -19,8 +19,8 @@ Pre-alpha: do not run anything important on it.
 
 - **Engine:** 51,948 of the 51,968 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 537 are skipped by feature (a few proposals).
-- **Runtime:** 5,855 of the 5,868 [Node tests](tests/node/summary.md) that apply pass; 21 more are left out, as they only look at V8, OpenSSL or the inside of Node. Tests of V8 or Node internals
-  are not counted, each with the reason in [left-out.txt](tests/node/left-out.txt).
+- **Runtime:** 5,855 of the 5,868 [Node tests](tests/node/summary.md) that apply pass. Another 21 only look at V8, OpenSSL
+  or the inside of Node and are left out, each with the reason in [left-out.txt](tests/node/left-out.txt).
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb, swc, onnxruntime and polars.
   `tools/suitetest.mjs` runs the test suites of some 180 packages themselves, of noble-curves only the quick part, as the rest takes Node itself many minutes (bode up to twice as long).
