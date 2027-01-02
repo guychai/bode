@@ -52,6 +52,7 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit.slice = 0
     vm.jit.piece = 0
     vm.jit.trim = 0
+    vm.jit.quote = 0
     vm.jit.cases = [0; 2]
     vm.jit.join = 0
     vm.jit.few_text = 0
@@ -72,6 +73,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit_shared_slice(mut a, make, true)
         vm.jit.trim = a.here()
         vm.jit_shared_trim(mut a, vm.jit.slice)
+        vm.jit.quote = a.here()
+        vm.jit_shared_quote(mut a, make)
         vm.jit.cases[0] = a.here()
         vm.jit_shared_case(mut a, make, joins + JOINS * 32, false)
         vm.jit.cases[1] = a.here()
@@ -856,6 +859,91 @@ priv fn Vm.jit_shared_trim(vm: Vm, mut a: Asm, slice: u64) {
     a.bind(out)
     a.pop(RBX)
     a.pop(RSI)
+    a.ret()
+}
+
+/// String eax between quotes, as JSON.stringify writes it: its number in rax, or -1, also if something in it has to be escaped. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_quote(vm: Vm, mut a: Asm, make: u64) {
+    let l = vm.jit.layout
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11, R12]
+    for r in saved { a.push(r) }
+    let (fail, out) = (a.label(), a.label())
+    a.times(RBX, RAX, l.str_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_strs))
+    a.load32(R9, mem(RBX, l.s_len.to_i32()))
+    a.cmp_i(R9, TEXT_MOST.to_i32() - 2)
+    a.jcc(CC_A, fail)
+    text_units(mut a, l, vm.jit.flat, RSI, RBX)
+    // rsi goes from the first unit to r8, the end. Four units at a time, all ASCII: the top bit of each is set in a sum when it is 32 or more, or when it differs from
+    // the quote, or from the backslash
+    a.lea(R8, mem_x(RSI, R9, 1, 0))
+    a.imm(RBX, 0x7FE07FE07FE07FE0)
+    a.imm(R10, 0x7FFF7FFF7FFF7FFF)
+    a.imm(RDI, 0x0022002200220022)
+    a.imm(R11, 0x005C005C005C005C)
+    a.imm(R12, 0xFF80FF80FF80FF80u64.cast_signed())
+    let (four, one, other, sound) = (a.label(), a.label(), a.label(), a.label())
+    a.bind(four)
+    a.lea(RAX, mem(RSI, 8))
+    a.cmp(RAX, R8)
+    a.jcc(CC_A, one)
+    a.load64(RAX, mem(RSI, 0))
+    a.mov(RCX, RAX)
+    a.and64(RCX, R12)
+    a.jcc(CC_NE, one)
+    a.lea(RCX, mem_x(RAX, RBX, 0, 0))
+    a.mov(RDX, RAX)
+    a.xor64(RDX, RDI)
+    a.add(RDX, R10)
+    a.and64(RCX, RDX)
+    a.xor64(RAX, R11)
+    a.add(RAX, R10)
+    a.and64(RCX, RAX)
+    a.or64(RCX, R10)
+    a.add_i(RCX, 1)
+    a.jcc(CC_NE, fail)
+    a.add_i(RSI, 8)
+    a.jmp(four)
+    // one at a time, as long as they are not ASCII
+    a.bind(one)
+    a.cmp(RSI, R8)
+    a.jcc(CC_AE, sound)
+    a.load16(RAX, mem(RSI, 0))
+    a.add_i(RSI, 2)
+    a.cmp32_i(RAX, 128)
+    a.jcc(CC_AE, other)
+    a.cmp32_i(RAX, 32)
+    a.jcc(CC_B, fail)
+    a.cmp32_i(RAX, 34)
+    a.jcc(CC_E, fail)
+    a.cmp32_i(RAX, 92)
+    a.jcc(CC_NE, four)
+    a.jmp(fail)
+    a.bind(other)
+    a.and32_i(RAX, 0xF800)
+    a.cmp32_i(RAX, 0xD800)
+    a.jcc(CC_NE, one)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(sound)
+    a.lea(RDX, mem(R9, 2))
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(R10, RAX)
+    a.mov(RCX, R9)
+    a.add(R9, R9)
+    a.mov(RSI, R8)
+    a.sub(RSI, R9)
+    a.imm(RAX, 34)
+    a.store16(mem(RDI, 0), RAX)
+    a.store16(mem_x(RDI, R9, 0, 2), RAX)
+    a.add_i(RDI, 2)
+    copy_units(mut a)
+    a.mov(RAX, R10)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
 }
 
@@ -3065,9 +3153,21 @@ priv fn Jc.takes_any(mut c: Jc, a: u64, b: u64) -> bool {
     true
 }
 
-/// JSON.stringify of a number or a boolean: the text of that. NONE, with nothing done but checks, for all else, also for numbers that have none in JSON.
+/// JSON.stringify of a number, a boolean or a text in which nothing is to be escaped. NONE, with nothing done but checks, for all else, also for numbers that have none in JSON.
 pub fn Jc.json_of(mut c: Jc, base: u64, id: u32) -> u32 {
     let x = base + 2
+    if c.guess(x) == TY_STR {
+        if c.quote == 0 || c.noted(JR_TYPE) >= 3 || c.noted(JR_SLOW) >= 3 || !c.need_native(base, id) || !c.need(x, TY_STR) { return NONE }
+        let s = c.reg(x)
+        let d = c.take()
+        let slow = c.other_way()
+        c.a.mov32(RAX, s)
+        c.a.call_to(c.quote)
+        c.take_text(d, slow)
+        c.pops(3)
+        c.push_reg(TY_STR, d)
+        return c.pc + 1
+    }
     let word = c.guess(x) == TY_BOOL
     if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !(word || c.has_text(x)) || !c.need_native(base, id) { return NONE }
     let d = NO_REG

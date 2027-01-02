@@ -201,6 +201,7 @@ pub struct Compiler {
     part_name: u32 = NONE
     trap_name: u32 = NONE
     room_name: u32 = NONE
+    same_name: u32 = NONE
     /// Where the stack ends for recursion (stack.blood).
     floor: u64 = 0
     /// Compiling a program whose functions can wait, if they are not shorter than this in bytes.
@@ -231,6 +232,7 @@ pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 needs { Sta
         c.part_name = vm.intern_str("__part")
         c.trap_name = vm.intern_str("__trapped")
         c.room_name = vm.intern_str("__list")
+        c.same_name = vm.intern_str("__same")
     }
     vm.note_script_referrer(script)
     let top = c.compile_top()?
@@ -2124,7 +2126,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         .Func(fi) => c.compile_closure(fi)?,
         .Class(ci) => c.compile_class(ci)?,
         .Unary { op, arg } => c.compile_unary(op, if op == OP_DELETE { c.unparen(arg) } else { arg })?,
-        .Update { op, prefix, arg } => { let drops = c.drops; c.drops = false; c.compile_update(op, prefix || drops, c.unparen(arg))? },
+        .Update { op, prefix, arg } => { let drops = c.drops; c.drops = false; c.compile_update(e, op, prefix || drops, c.unparen(arg))? },
         .Binary { .. } | .Logical { .. } => c.compile_operators(e)?,
         .Cond { .. } => {
             // the end of `a ? b : c ? d : ...` can be far away
@@ -2150,7 +2152,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         .Assign { op, target, value } => c.compile_assign(op, target, value)?,
         .Seq(l) => {
             for i in 0..l.len {
-                if i > 0 { c.mark_at(start_of(c.ast.nodes, c.item(l, i))); c.stop_at_part(c.item(l, i), i + 1 == l.len) }
+                if i > 0 { c.marks_from(start_of(c.ast.nodes, c.item(l, i))); c.stop_at_part(c.item(l, i), i + 1 == l.len) }
                 if i + 1 < l.len { c.compile_unused(c.item(l, i))? } else { c.compile_expr(c.item(l, i))? }
             }
         },
@@ -2469,12 +2471,14 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) needs { Stack 
         match c.node(arg) {
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
-                c.at_member(obj)
+                c.at_mark()
                 let _ = c.emit(Op.DeleteProp(c.atom(name)))
             },
             .Index { obj, prop, .. } => {
                 c.compile_expr(obj)?
                 c.compile_expr(prop)?
+                c.at_mark()
+                c.at_key(prop)
                 let _ = c.emit(Op.DeleteElem)
             },
             .Ident(id) => {
@@ -2501,6 +2505,14 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) needs { Stack 
     let _ = c.emit(o)
     if op == OP_VOID { let _ = c.emit(Op.Undef) }
 }
+
+/// Goes to where V8 is once `e` was evaluated, which is what an operation without a place of its own is reported at: the variable, or what was noted last.
+pub fn Compiler.at_value(mut c: Compiler, e: u32) {
+    if c.node(c.unparen(e)) is .Ident(_) { c.set_pos(c.unparen(e)) } else { c.at_mark() }
+}
+
+/// The same for a key, if that is not a constant.
+priv fn Compiler.at_key(mut c: Compiler, prop: u32) { if !(c.node(c.unparen(prop)) is .Str(_) | .Num { .. }) { c.at_value(prop) } }
 
 /// Goes to the position of `obj` when it is a property itself.
 priv fn Compiler.at_member(mut c: Compiler, obj: u32) {
@@ -2552,27 +2564,35 @@ priv fn Compiler.compile_unused(mut c: Compiler, e: u32) needs { Stack } fails {
     let _ = c.emit(Op.Pop)
 }
 
-priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32) needs { Stack } fails { SyntaxError } {
+priv fn Compiler.compile_update(mut c: Compiler, e: u32, op: u8, prefix: bool, arg: u32) needs { Stack } fails { SyntaxError } {
     if c.compile_class_update(op, prefix, arg)? { return }
+    // the assignment is reported at the last that was read: the sign, or the name or bracket of the property
+    let place = match c.node(e) {
+        .Update { prefix: false, .. } => c.ast.nodes[e.to_u64()].end - 2,
+        .Update { arg: whole, .. } if whole != arg || c.node(arg) is .Index { .. } => c.ast.nodes[whole.to_u64()].end - 1,
+        _ => c.ast.nodes[arg.to_u64()].pos,
+    }
     let step = if op == P_INC { Op.Inc } else { Op.Dec }
     match c.node(arg) {
         .Ident(id) => {
-            c.compile_name_update(step, prefix, c.atom(id))
+            c.compile_name_update(step, prefix, c.atom(id), place)
         },
         .Member { obj, name, .. } => {
             let a = c.atom(name)
             c.compile_expr(obj)?
-            c.at_member(obj)
+            if c.node(obj) is .Call { .. } { c.at_mark() } else { c.at_member(obj) }
             let _ = c.emit(Op.Dup)
             let _ = c.emit(Op.GetProp(a))
             let _ = c.emit(Op.ToNumeric)
             if prefix {
                 let _ = c.emit(step)
+                c.put_pos(place)
                 let _ = c.emit(Op.SetProp(a))
             } else {
                 let _ = c.emit(Op.Dup)
                 let _ = c.emit(Op.Rot3)
                 let _ = c.emit(step)
+                c.put_pos(place)
                 let _ = c.emit(Op.SetProp(a))
                 let _ = c.emit(Op.Pop)
             }
@@ -2580,17 +2600,20 @@ priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32)
         .Index { obj, prop, .. } => {
             c.compile_expr(obj)?
             c.compile_expr(prop)?
+            c.at_key(prop)
             let _ = c.emit(Op.ToElemKey)
             let _ = c.emit(Op.Dup2)
             let _ = c.emit(Op.GetElem)
             let _ = c.emit(Op.ToNumeric)
             if prefix {
                 let _ = c.emit(step)
+                c.put_pos(place)
                 let _ = c.emit(Op.SetElem)
             } else {
                 let _ = c.emit(Op.Dup)
                 let _ = c.emit(Op.Rot4)
                 let _ = c.emit(step)
+                c.put_pos(place)
                 let _ = c.emit(Op.SetElem)
                 let _ = c.emit(Op.Pop)
             }
@@ -2708,16 +2731,21 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
                 c.patch_here(jend)
             } else {
                 c.compile_expr(value)?
+                c.at_value(value)
                 let _ = c.emit(compound_op(op))
+                c.put_pos(at)
                 let _ = c.emit(Op.SetProp(a))
             }
         },
         .Index { obj, prop, .. } => {
             c.compile_expr(obj)?
             c.compile_expr(prop)?
+            let at = c.fns[c.fns.len() - 1].cur_pos
+            c.at_key(prop)
             let _ = c.emit(Op.ToElemKey)
             let _ = c.emit(Op.Dup2)
             let _ = c.emit(Op.GetElem)
+            c.put_pos(at)
             if logical {
                 // [obj key v]
                 let j = c.emit_logical_jump_keep2(op)
@@ -2733,7 +2761,9 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
                 c.patch_here(jend)
             } else {
                 c.compile_expr(value)?
+                c.at_value(value)
                 let _ = c.emit(compound_op(op))
+                c.put_pos(at)
                 let _ = c.emit(Op.SetElem)
             }
         },
@@ -2847,9 +2877,10 @@ priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain
             let _ = c.emit(Op.ArrayRoom)
             return
         }
-        if c.atom(id) == c.trap_name {
+        if c.atom(id) == c.trap_name || c.atom(id) == c.same_name {
             for i in 1..args.len { c.compile_expr(c.item(args, i))? }
-            let _ = c.emit(Op.Trapped(if c.node(c.item(args, 0)) is .Num { hi, lo } { number_of_halves(hi, lo).to_u8() } else { 0 }))
+            let k = if c.node(c.item(args, 0)) is .Num { hi, lo } { number_of_halves(hi, lo).to_u8() } else { 0 }
+            let _ = c.emit(if c.atom(id) == c.trap_name { Op.Trapped(k) } else { Op.TypedRoom(k) })
             return
         }
         if c.atom(id) == c.part_name {
@@ -2956,6 +2987,7 @@ priv fn Compiler.compile_delete_chain(mut c: Compiler, e: u32) needs { Stack } f
             c.compile_chain_part(obj, mut exits, mut exits2)?
             if optional { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
             c.compile_expr(prop)?
+            c.at_key(prop)
             let _ = c.emit(Op.DeleteElem)
         },
         _ => {
