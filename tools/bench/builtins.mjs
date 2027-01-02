@@ -5,7 +5,7 @@
 //
 // NAME      the beginning of a function's name, as `String#sl`, `Object.keys`, `Map#`, or a whole form, as it is printed
 // --bin     binaries to compare (default ./bode and node); what comes last is what the others are compared with
-// --rounds  they take turns so many times (default 5); the median counts. A round takes about 12 s for all 618 forms with --ms 3, the time of a sample
+// --rounds  they take turns so many times (default 5); the median counts. A round takes about half a minute for all 635 forms with --ms 5, the time of each of four samples: take shards
 // --save    writes the medians, --with reads such files instead of measuring (those of several shards)
 // --calls   a folder in which programs have noted what they call. Then the list is in the order of what is lost: the calls times the difference. For such a folder:
 //             node tools/bench/programs.mjs --rounds 1 --bin node,COUNT_CALLS=$DIR,NODE_OPTIONS=--require=$PWD/tools/bench/builtins_count.cjs        (or apps.mjs, for servers)
@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const ROOT = path.resolve(import.meta.dirname, '../..'), FORMS = path.join(ROOT, 'tools/bench/builtins_forms.cjs');
-const names = [], bins = [], saved = [], o = { rounds: 5, ms: 3, shard: '0/1', top: 1000, save: '', calls: '' };
+const names = [], bins = [], saved = [], o = { rounds: 5, ms: 5, shard: '0/1', top: 1000, save: '', calls: '' };
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (a[i] === '--bin') bins.push(a[++i]); else if (a[i] === '--with') saved.push(a[++i]); else if (a[i].startsWith('--') && a[i].slice(2) in o) o[a[i].slice(2)] = a[++i]; else names.push(a[i]);
 }

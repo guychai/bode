@@ -381,12 +381,13 @@ if (require.main === module) {
   forms.filter(([name, way], k) => k % Number(parts) === Number(part) && (wanted.length === 0 || wanted.some((w) => name.startsWith(w) || way === w))).forEach(([name, way]) => {
     try {
       const run = Function(...Object.keys(data), `'use strict'; return (n) => { for (let i = 0; i < n; i++) { const j = i & 7; to.v = (${way}); } };`)(...Object.values(data));
-      // machine code for it, and then as many rounds as take `ms`
-      for (let k = 0, from = now(); k < 60 && (k < 8 || now() - from < 4 * ms); k++) run(300);
+      // machine code for it, and a collection or two: the first time that memory is used costs more than all else. Then as many rounds as take `ms`
+      for (let k = 0, from = now(); k < 1000 && (k < 8 || now() - from < 25); k++) run(300);
       let n = 300, t = 0;
       for (;;) { const from = now(); run(n); t = now() - from; if (t > ms || n > 1e8) break; n = Math.ceil(n * Math.min(20, Math.max(1.3, 1.2 * ms / Math.max(t, 1e-3)))); }
-      for (let k = 0; k < 3; k++) { const from = now(); run(n); t = Math.min(t, now() - from); }
-      got[`${name}|${way}`] = t * 1e6 / n;
+      // (the mean: the least would be what it costs while nothing is collected)
+      for (let k = 0; k < 3; k++) { const from = now(); run(n); t += now() - from; }
+      got[`${name}|${way}`] = t * 1e6 / n / 4;
     } catch (e) { got[`${name}|${way}`] = `${e}`; }
   });
   process.stdout.write(JSON.stringify(got));
