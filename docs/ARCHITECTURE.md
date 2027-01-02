@@ -244,6 +244,13 @@ and does the same with Node's own, whose output has to be the same.
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
+Two builds differ by about 2 % although they do the same, as the code lies elsewhere: a build in which the new way was never used was 2 % faster in `pages`, in both of two copies and far outside of what the
+copies differed by. Copies of a binary show the noise of the machine, not this. So a gain below about 3 % needs a second pair of builds, for example with a function that nobody calls added to both, or a
+count of instructions, which does not depend on where the code lies. And first make sure that the new way is used at all: `BODE_JIT=log` says how long the code is that was made.
+
+`tools/bench/builtins.mjs` says what a call of each built-in function costs, and with what programs call (`--calls`) what they lose by it. That is an upper limit: in a small program of its own a function that allocates
+is two to four times as fast as in the list, where it follows 600 others in the same process.
+
 - **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
@@ -2405,6 +2412,9 @@ Four rows of an earlier table looked as if it took twice as long, and are such d
 *Tried and left:* more versions of such loops, one for each way that the lists are known, brought the mean of 22 lists from 124 ns to 94, but cost tsc 0.2 to 0.8 % and babel 0.4 % of their time; only for loops of up to 45 instructions, babel still
 0.3 %. Real programs sort little with a function: css.mjs 10,308 elements in a second, babel 3,082, webpack 918, tsc 48. Even 104 ns more for each is 0.1 % in the first and less in all others.
 
+**JSON.stringify of a text** (`jit_shared_quote`). Programs write keys and single values that way more often than objects: `accounts` of tools/bench/apps does it five times for each answer. Up to `TEXT_MOST` units in which nothing has to be escaped
+are looked through four at a time and copied between two quotes, 17 ns instead of 79 for a word (Node 28). Anything to escape, halves of pairs and whole pairs too, is left to the native.
+
 **Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
 then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
 empty for `join`; `WORDS_JOINING` says whether there is any, as the `toString` of an element may ask for it.
@@ -2564,6 +2574,15 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
 - *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
   of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
+- *Built-in functions* (January 2027, by `tools/bench/builtins.mjs --calls`). Parts of texts that refer to the whole from 32 units on instead of 512: 2 % of the cuts in tsc have 128 to 511 units, in all
+  less than 1 ms, and the code that joins short texts relies on them never being parts. `push` and `pop` on objects: at most 1 ns a call, 0.1 % of prettier. `byteLength`,
+  `byteOffset` and `buffer` read from the view alone as long as no buffer lost bytes: 6.1 → 4.2 ns, but -0.1, 0 and -2 % in `pages`, which asks 7,200 times for each answer, and whatever takes bytes from a
+  buffer, snapshots and the library itself would have to keep to it. What is left of `map`, `filter`, `some` and
+  `forEach` on short lists is the closure, the new list and the call; of `exec`, `slice` and `substring` the text that they make.
+- *Short texts without a block of their own* (January 2027, tried): up to 16 units in a second table beside that of the strings, a row of 32 bytes for each entry. To cut 4 characters out took 13.6 ns instead of
+  23.8, 12 characters 15.9 instead of 20.3. But `notes`, which makes about 113 texts of up to 12 characters for an answer, needed 61.7 and 63.6 µs against 63.7 and 63.0, and `pages`, which makes 395, 305 and 293 against
+  298 and 294. Memory at most grew from 91 to 99 MB there and from 52 to 62 here, as new texts go round through all entries and so touch all rows. Entries that are 24 bytes larger, with the text inside, would
+  have cost webpack, prettier, babel and eslint 0.5 to 0.7 % of their memory by the census of what lives, and programs of 34 MB 1.6 %.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
