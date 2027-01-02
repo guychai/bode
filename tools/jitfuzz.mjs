@@ -1010,7 +1010,6 @@ ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally 
     return `${pad}if (TURN) { class Digits { constructor() { this.t = 0; this.s = 0; } } const n = ${N}; let o = ${begin}, u = { t: 1 }, z = {}, c = 0; try { ${fill} } catch (e) { log(e.message); } const go = (o, u, z, j) => { for (let i = 0; i < n; i++) { ${Array.from({ length: 1 + r.int(4) }, step).join(' ')} } return c; }; `
       + `for (let j = 0; j < ${r.of([30, 90, 200])}; j++) { try { ${r.chance(0.7) ? `if (j === ${r.of([5, 20, 25, 60])}) { ${turn()}; } ` : ''}${r.chance(0.4) ? `if (j % 29 === 28) { ${turn()}; } ` : ''}${anew}go(o, u, z, j); } catch (e) { if (j % 16 < 2) log(e.name, e.message); } if (j % 23 === 1) log(c, ${tell('o')}); } delete Object.prototype[11]; log(c, ${tell('o')}, ${tell('u')}); for (const k in u) c += k.length; log(c); }\n`;
   }
-  /** What hash functions do: more numbers than there are registers, turned and mixed, and typed arrays at constant indexes. */
   /** Typed arrays and DataViews made of others and on buffers, by code that gets hot with one kind of them and may then meet another. */
   madeViews(d, pad) {
     const r = this.r, kind = () => r.of(['Uint8Array', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
@@ -1049,6 +1048,7 @@ ${pad}  try { for (let j = 0; j < ${r.of([90, 130])}; j++) { ${body}} } finally 
     const names = [...order.map((_, i) => `t${i}`), ...Array.from({ length: L }, (_, i) => `l${i}`)].join(', '), vs = Array.from({ length: V }, (_, i) => `a${i}`);
     return `${pad}if (views++ < 25) { const go = (${names}) => { let ${vs.map((x, i) => `${x} = ${i}`).join(', ')}; for (let i = 0; i < 8; i++) { ${body}${vs.map((x) => `${x} &= 1023;`).join(' ')} } return ${vs.join(' * 3 + ')}; }; const of = [${order.map((_, i) => `new ${r.of(['Uint8Array', 'Int32Array', 'Uint16Array', 'Int8Array', 'Float64Array'])}(${20 + i}).fill(${i * 7 + 1})`).join(', ')}, ${Array.from({ length: L }, (_, i) => `Array.from({ length: ${9 + i} }, (_, k) => k * ${i + 5})`).join(', ')}]; let sum = 0; for (let j = 0; j < 150; j++) sum = (sum * 31 + go(...of)) | 0; log(sum, of.map((o) => o.join()).join("|")); c += sum & 1; }\n`;
   }
+  /** What hash functions do: more numbers than there are registers, turned and mixed, and typed arrays at constant indexes. */
   hashing(d, pad) {
     const r = this.r, n = r.of([6, 12, 20, 26]), v = () => `h${r.int(n)}`, view = () => r.of(['p', 'p', 'q', 'q', 'w', 'WORDS[2]']);
     const at = () => r.of(['0', '1', '2', '3', '7', '12', '15', r.int(16), r.int(16), 'j & 15', 'j', `${v()} & 15`, '16', '31', '-1']), read = () => `${view()}[${at()}]`;
