@@ -2,7 +2,7 @@
 import { spawn, execFileSync } from 'node:child_process'; import { once } from 'node:events'; import fs from 'node:fs'; import path from 'node:path'; import { layers } from './layers.mjs';
 const [bin, ...args] = process.argv.slice(2), here = import.meta.dirname, at = `/tmp/al-${process.pid}`, prog = '/tmp/sample-prog';
 if (!fs.existsSync(prog)) execFileSync('cc', ['-O2', '-o', prog, path.join(here, 'sample.c')]);
-const log = fs.openSync(`${at}.log`, 'w'), child = spawn(prog, ['16000', at, bin, path.join(here, 'alloc_loop.cjs'), ...args], { stdio: ['ignore', 'pipe', log], env: { ...process.env, BODE_JIT: 'ops' } });
+const log = fs.openSync(`${at}.log`, 'w'), child = spawn(prog, ['16000', at, bin, path.join(here, 'alloc_loop.cjs'), ...args], { stdio: ['ignore', 'pipe', log], env: { ...process.env, BODE_JIT: process.env.SPREAD ? 'ops,spread' : 'ops' } });
 await once(child.stdout, 'data'); await new Promise((r) => setTimeout(r, 1800)); process.kill(child.pid, 'SIGUSR1');
 while (!fs.existsSync(`${at}.maps`)) await new Promise((r) => setTimeout(r, 100));
 await new Promise((r) => setTimeout(r, 300)); child.kill('SIGKILL');
