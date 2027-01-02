@@ -244,6 +244,13 @@ and does the same with Node's own, whose output has to be the same.
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
+Two builds differ by about 2 % although they do the same, as the code lies elsewhere: a build in which the new way was never used was 2 % faster in `pages`, in both of two copies and far outside of what the
+copies differed by. Copies of a binary show the noise of the machine, not this. So a gain below about 3 % needs a second pair of builds, for example with a function that nobody calls added to both, or a
+count of instructions, which does not depend on where the code lies. And first make sure that the new way is used at all: `BODE_JIT=log` says how long the code is that was made.
+
+`tools/bench/builtins.mjs` says what a call of each built-in function costs, and with what programs call (`--calls`) what they lose by it. That is an upper limit: in a small program of its own a function that allocates
+is two to four times as fast as in the list, where it follows 600 others in the same process.
+
 - **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
@@ -501,6 +508,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   65,536 strings at most, about 0.1 ms, after which the table grows a little instead. The even share of each stop is taken from the front, where a program has what it keeps from its beginning on. No more than needed is swept:
   what is freed long before its memory is used again is no longer in the cache then. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
+- **Places of strings that nobody needs rest** (`text_rests`). The list of free places is made anew by each collection, so a table that was long once cost every later collection a look at all of its places: 0.8 ms for 300,000, and
+  20 of 490 µs for each page of a server that had made 600,000 strings at its start. What is left over, beyond as many as were taken since the collection before, was not needed for two rounds: so many places may rest in the next
+  one, in rows of 256 in which no string is. No sweep looks at those. They are woken when a stop finds too few others, but only where no sweep is still to come: it would take a new string there for a dead one. What maps have, too, is
+  counted only where the heap may be near its limit (`maps_most`).
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
 - **Before a program sleeps** (`give_back` in `node_bind.blood`) it collects once if blocks of 32 MB and more in all were made since the last time and are more than the rest of the heap (`Vm.large_waits`).
   The collection that such a block brings on finds it in use, mostly, and the next one is far away. It looks only at what the program can reach, as `gc()` does, since the stack still has numbers of what was in use.
@@ -541,7 +552,9 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 - **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
-  there may be up to three times as many, but no more than the free places of both tables have room for: the program had that memory already (`longer_step`).
+  there may be up to three times as many, but no more than the free places of both tables have room for: the program had that memory already (`longer_step`). What collections would
+  take with the short step counts: when what they took after a long one did, long and short ones took turns in a server whose tables had grown once, and each short one freed all that only the long one had used. After 600,000
+  objects at its start a server of small pages took 70 to 80 µs for each instead of 42 to 45.
 - **One thread marks.** Helpers were counted before they were built: on GitHub's machines (two cores with two threads each) three processes that mark at once get through 2.3 times as much as one, four
   through 2.4 times. Marking is 5 % of the time of a large program of tsc and 7 % of prettier's, so that less than 3 % of tsc's was to be had, without what sharing the work costs.
 
@@ -2405,6 +2418,9 @@ Four rows of an earlier table looked as if it took twice as long, and are such d
 *Tried and left:* more versions of such loops, one for each way that the lists are known, brought the mean of 22 lists from 124 ns to 94, but cost tsc 0.2 to 0.8 % and babel 0.4 % of their time; only for loops of up to 45 instructions, babel still
 0.3 %. Real programs sort little with a function: css.mjs 10,308 elements in a second, babel 3,082, webpack 918, tsc 48. Even 104 ns more for each is 0.1 % in the first and less in all others.
 
+**JSON.stringify of a text** (`jit_shared_quote`). Programs write keys and single values that way more often than objects: `accounts` of tools/bench/apps does it five times for each answer. Up to `TEXT_MOST` units in which nothing has to be escaped
+are looked through four at a time and copied between two quotes, 17 ns instead of 79 for a word (Node 28). Anything to escape, halves of pairs and whole pairs too, is left to the native.
+
 **Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
 then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
 empty for `join`; `WORDS_JOINING` says whether there is any, as the `toString` of an element may ask for it.
@@ -2564,6 +2580,22 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
 - *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
   of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
+- *Built-in functions* (January 2027, by `tools/bench/builtins.mjs --calls`). Parts of texts that refer to the whole from 32 units on instead of 512: 2 % of the cuts in tsc have 128 to 511 units, in all
+  less than 1 ms, and the code that joins short texts relies on them never being parts. `push` and `pop` on objects: at most 1 ns a call, 0.1 % of prettier. `byteLength`,
+  `byteOffset` and `buffer` read from the view alone as long as no buffer lost bytes: 6.1 → 4.2 ns, but -0.1, 0 and -2 % in `pages`, which asks 7,200 times for each answer, and whatever takes bytes from a
+  buffer, snapshots and the library itself would have to keep to it. What is left of `map`, `filter`, `some` and
+  `forEach` on short lists is the closure, the new list and the call; of `exec`, `slice` and `substring` the text that they make.
+- *Short texts without a block of their own* (January 2027, tried): up to 16 units in a second table beside that of the strings, a row of 32 bytes for each entry. To cut 4 characters out took 13.6 ns instead of
+  23.8, 12 characters 15.9 instead of 20.3. But `notes`, which makes about 113 texts of up to 12 characters for an answer, needed 61.7 and 63.6 µs against 63.7 and 63.0, and `pages`, which makes 395, 305 and 293 against
+  298 and 294. Memory at most grew from 91 to 99 MB there and from 52 to 62 here, as new texts go round through all entries and so touch all rows. Entries that are 24 bytes larger, with the text inside, would
+  have cost webpack, prettier, babel and eslint 0.5 to 0.7 % of their memory by the census of what lives, and programs of 34 MB 1.6 %.
+- *Not making functions that only a built-in one calls* (`list.some((x) => …)`; January 2027, counted with the JIT off and sampled by instruction). Functions and scopes for a request: `graph` 500 and 267,
+  `nest` 114 and 106, `pages` 109 and 46, `shop` 73 and 69, `passage` 62 and 61, `chat` 50 and 73, `notes` 46 and 34, `stock` 29 and 23, `accounts` 22 and 16; tsc makes 1.15 million functions in all. To make them
+  takes 4 to 6 % of the time in `graph`, about 4 in `nest`, 2 to 2.6 in `notes`, 2 in `shop` and 0.5 in `pages`, on three machines, and 60 to 75 % of that is taking the place of an object. A quarter of the
+  functions in `graph` and a third in `nest` are handed to a built-in function or called at once: at most 1.4 to 1.9 % in both, if their scopes went too, and below 1.5 without `then`, which keeps them.
+- *Marking only the scopes of the own call when machine code makes a function* (January 2027, built and left): it reads the next scope up each time and finds it marked already. Without that `MakeClosure` took 7.6 µs
+  instead of 9.1 in `graph`, 2.4 instead of 3.2 in `nest`, 2.1 instead of 2.5 in `shop` and 1.1 instead of 1.4 in `notes`: 0.2 to 0.6 % of a request. For that `eval` and the debugger, which do not mark the
+  scopes around what they make, would have to, and a scope that a loop uses again while a function keeps it is a wrong result. `tests/smoke/scopes_kept.js` looks for that.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
