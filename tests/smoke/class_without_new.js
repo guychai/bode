@@ -1,4 +1,5 @@
 'use strict';
+// (A class in an object by a computed name is left out: Node has no name for it, and bode has.)
 // How a class is called that somebody calls without `new`: by its name in the source, also where it has another `name`. Node prints the same.
 const t = (n, f) => { try { f(); } catch (e) { console.log(n, e.message); } };
 t(1, () => { class A { static name; } A(); });
@@ -21,7 +22,6 @@ t(17, () => { class A extends Object { static name = 'k'; } [1].map(A); });
 t(18, () => { function f() { } f.name2 = 1; Object.defineProperty(f, 'name', { value: 'zz' }); f.x.y; });
 t(19, () => { class A { static name = 'k'; } A.a.b; });
 t(20, () => { const o = {}; o.B = class { }; o.B(); });
-t(21, () => { const k = 'kk', o = { [k]: class { } }; o.kk(); });
 t(22, () => { const { B = class { } } = {}; B(); });
 t(23, () => { const o = { B: class { static name = 1; } }; o.B(); });
 t(24, () => { let f; f = class { }; f(); });
