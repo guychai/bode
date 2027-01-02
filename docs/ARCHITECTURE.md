@@ -2575,7 +2575,9 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
 - *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
   of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
 - *Built-in functions* (January 2027, by `tools/bench/builtins.mjs --calls`). Parts of texts that refer to the whole from 32 units on instead of 512: 2 % of the cuts in tsc have 128 to 511 units, in all
-  less than 1 ms, and the code that joins short texts relies on them never being parts. `push` and `pop` on objects: at most 1 ns a call, 0.1 % of prettier. What is left of `map`, `filter`, `some` and
+  less than 1 ms, and the code that joins short texts relies on them never being parts. `push` and `pop` on objects: at most 1 ns a call, 0.1 % of prettier. `byteLength`,
+  `byteOffset` and `buffer` read from the view alone as long as no buffer lost bytes: 6.1 → 4.2 ns, but -0.1, 0 and -2 % in `pages`, which asks 7,200 times for each answer, and whatever takes bytes from a
+  buffer, snapshots and the library itself would have to keep to it. What is left of `map`, `filter`, `some` and
   `forEach` on short lists is the closure, the new list and the call; of `exec`, `slice` and `substring` the text that they make.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
