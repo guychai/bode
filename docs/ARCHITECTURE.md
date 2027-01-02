@@ -2596,6 +2596,13 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   23.8, 12 characters 15.9 instead of 20.3. But `notes`, which makes about 113 texts of up to 12 characters for an answer, needed 61.7 and 63.6 µs against 63.7 and 63.0, and `pages`, which makes 395, 305 and 293 against
   298 and 294. Memory at most grew from 91 to 99 MB there and from 52 to 62 here, as new texts go round through all entries and so touch all rows. Entries that are 24 bytes larger, with the text inside, would
   have cost webpack, prettier, babel and eslint 0.5 to 0.7 % of their memory by the census of what lives, and programs of 34 MB 1.6 %.
+- *Not making functions that only a built-in one calls* (`list.some((x) => …)`; January 2027, counted with the JIT off and sampled by instruction). Functions and scopes for a request: `graph` 500 and 267,
+  `nest` 114 and 106, `pages` 109 and 46, `shop` 73 and 69, `passage` 62 and 61, `chat` 50 and 73, `notes` 46 and 34, `stock` 29 and 23, `accounts` 22 and 16; tsc makes 1.15 million functions in all. To make them
+  takes 4 to 6 % of the time in `graph`, about 4 in `nest`, 2 to 2.6 in `notes`, 2 in `shop` and 0.5 in `pages`, on three machines, and 60 to 75 % of that is taking the place of an object. A quarter of the
+  functions in `graph` and a third in `nest` are handed to a built-in function or called at once: at most 1.4 to 1.9 % in both, if their scopes went too, and below 1.5 without `then`, which keeps them.
+- *Marking only the scopes of the own call when machine code makes a function* (January 2027, built and left): it reads the next scope up each time and finds it marked already. Without that `MakeClosure` took 7.6 µs
+  instead of 9.1 in `graph`, 2.4 instead of 3.2 in `nest`, 2.1 instead of 2.5 in `shop` and 1.1 instead of 1.4 in `notes`: 0.2 to 0.6 % of a request. For that `eval` and the debugger, which do not mark the
+  scopes around what they make, would have to, and a scope that a loop uses again while a function keeps it is a wrong result. `tests/smoke/scopes_kept.js` looks for that.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which

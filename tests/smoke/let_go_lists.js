@@ -1,6 +1,7 @@
-// Flags: --expose-gc
 // What a program lets go of with `= null` is gone, also where machine code runs and nobody reads the variable again.
 const assert = require('assert');
+require('v8').setFlagsFromString('--expose-gc');
+const gc = require('vm').runInNewContext('gc');
 
 const used = () => { gc(); return process.memoryUsage().heapUsed; };
 const before = used();
