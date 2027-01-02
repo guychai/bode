@@ -17,6 +17,8 @@ merge=${LLVM_PROFDATA:-$([ -x "$own" ] && echo "$own" || command -v llvm-profdat
 [ -x "$merge" ] || { echo "no llvm-profdata: set LLVM_PROFDATA" >&2; exit 1; }
 dir=$(realpath -m "${1:-$(mktemp -d)}")
 mkdir -p "$dir/raw" "$dir/logs"
+# for the same processors as tools/build.sh: code for others has other branches, and the counts of such functions are not taken
+export BLOOD_CPU="${BLOOD_CPU:-nehalem}"
 export LLVM_PROFILE_FILE="$dir/build.profraw"
 if [ ! -x "$dir/bode" ]; then
   # with the library's image, as programs start with it
