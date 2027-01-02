@@ -125,7 +125,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 | `at` | The units |
 |---|---|
-| `[NONE, _]` | its own, in `own`. The second word notes how they came about (`WAS_LINKED`, `WAS_JOINED` to `WAS_GROWN`), or the name with this text (`NAMED_FROM`) |
+| `[NONE, _]` | its own, in `own`. The second word notes how they came about (`WAS_LINKED`, `WAS_JOINED` to `WAS_GROWN`), or the name with this text (`NAMED_FROM`), or its hash as a key of maps (`HASH_KNOWN`) |
 | `[b, 0]` | the first `len` of buffer `b` (`vm.str_bufs`), which other strings may share and extend |
 | `[s, t]` | a *link*: those of string `s`, then those of `t`. Nobody has read it yet |
 | `[s, PART_OF + i]` | a *part*: `len` units of string `s`, from number `i` on. `s` is neither a link nor a part |
@@ -459,6 +459,10 @@ For those that are filled one by one this does not pay: it only saves time until
 (`jit_new_coll`); as they have the kind of a map, whatever asks for a map by its kind must also ask whether it is weak (`need_coll`).
 **The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
 knows objects that natives made without a look at them first.
+
+**Texts as keys** of maps and sets keep their hash where a string with units of its own notes how it came about (`HASH_KNOWN`), if they are shorter than 64 units: machine code writes it there the first
+time. In the applications that we measure, 75 to 100 % of the keys were hashed before, in compilers and tools 55 % (eslint) to 94 % (prettier), and React asks for the same few names 700 times a page. A text whose
+hash is known goes through `jit_known_hash`, which needs few registers; the rest goes the long way. A name that was found for the text stays there instead: to look for that again costs more than the hash.
 
 ### Math
 
@@ -2585,6 +2589,8 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   `byteOffset` and `buffer` read from the view alone as long as no buffer lost bytes: 6.1 → 4.2 ns, but -0.1, 0 and -2 % in `pages`, which asks 7,200 times for each answer, and whatever takes bytes from a
   buffer, snapshots and the library itself would have to keep to it. What is left of `map`, `filter`, `some` and
   `forEach` on short lists is the closure, the new list and the call; of `exec`, `slice` and `substring` the text that they make.
+- *More numbers remembered as texts* (January 2027, only counted): there is a table of 512 (`JOINS`). Applications make 0 to 13 texts of numbers in a request, a page of React 150, and nearly all of these numbers
+  are below 256 or in the table already. tsc makes the most, 145,000, of which a table of 4,096 would find 13 % more: 0.3 ms of 2 s.
 - *Short texts without a block of their own* (January 2027, tried): up to 16 units in a second table beside that of the strings, a row of 32 bytes for each entry. To cut 4 characters out took 13.6 ns instead of
   23.8, 12 characters 15.9 instead of 20.3. But `notes`, which makes about 113 texts of up to 12 characters for an answer, needed 61.7 and 63.6 µs against 63.7 and 63.0, and `pages`, which makes 395, 305 and 293 against
   298 and 294. Memory at most grew from 91 to 99 MB there and from 52 to 62 here, as new texts go round through all entries and so touch all rows. Entries that are 24 bytes larger, with the text inside, would
