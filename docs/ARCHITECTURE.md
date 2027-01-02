@@ -2221,6 +2221,8 @@ deleted just before (`goes_often`).
 Hot code does the first of these itself, for objects of any shape (`jit_delete`, shared code from `jit_shared_take`): the last property of an ordinary object that nobody
 watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to the interpreter, with nothing done, and the first `delete` of a name is always such a case, since
 only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
+A `delete` of a name that the object has not got goes to the interpreter: 52 ns, Node 8 to 33. In machine code it took 8, but no program got faster (tsc, webpack, babel and eslint stayed within 0.5 %, which is what
+two copies of one binary differ by), and a `delete` that does something took 6 % longer. So that was dropped (2027-01-01).
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -2648,6 +2650,9 @@ the same on all machines, and so is tested everywhere. Whoever runs code they do
 
 When the region is full all code is dropped and `vm.jit.turn` goes up, which tells everybody with an address in hand. This is so with less than 1 MB left, or when a piece did not
 fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size of a piece. `BODE_JIT=small` has 2 MB only, for tests.
+
+Beside the code there are lists of exits, ways and functions, which grow in the memory of everybody else, where an allocation that fails ends the process. So where the address space is limited (`ulimit -v`), a piece
+is only made while 16 MB and what the lists may grow by are free (`jit_has_memory`). If not, all code goes, the program goes on in the interpreter, and 200 pieces later somebody asks again.
 
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
