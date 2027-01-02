@@ -244,6 +244,13 @@ and does the same with Node's own, whose output has to be the same.
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
+Two builds differ by about 2 % although they do the same, as the code lies elsewhere: a build in which the new way was never used was 2 % faster in `pages`, in both of two copies and far outside of what the
+copies differed by. Copies of a binary show the noise of the machine, not this. So a gain below about 3 % needs a second pair of builds, for example with a function that nobody calls added to both, or a
+count of instructions, which does not depend on where the code lies. And first make sure that the new way is used at all: `BODE_JIT=log` says how long the code is that was made.
+
+`tools/bench/builtins.mjs` says what a call of each built-in function costs, and with what programs call (`--calls`) what they lose by it. That is an upper limit: in a small program of its own a function that allocates
+is two to four times as fast as in the list, where it follows 600 others in the same process.
+
 - **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
   leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
@@ -2567,6 +2574,9 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
 - *Machine code made on another thread*: 15 to 22 % of the time of large programs, but in tens of thousands of pieces of some 10 µs. What could be handed over is 2 to 8 % of the clock at most. The table
   of all shares, beside Node with one thread and with all, is in `docs/LARGE.md` ("Other threads").
+- *Built-in functions* (January 2027, by `tools/bench/builtins.mjs --calls`). Parts of texts that refer to the whole from 32 units on instead of 512: 2 % of the cuts in tsc have 128 to 511 units, in all
+  less than 1 ms, and the code that joins short texts relies on them never being parts. `push` and `pop` on objects: at most 1 ns a call, 0.1 % of prettier. What is left of `map`, `filter`, `some` and
+  `forEach` on short lists is the closure, the new list and the call; of `exec`, `slice` and `substring` the text that they make.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
