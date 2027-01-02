@@ -105,6 +105,26 @@ Least of three runs, or medians of pauses, large programs and latencies, on a ma
 - **Few but large values** (strings, lists, buffers of megabytes) are freed at once. In slices they took up to half as much memory again.
 - `tools/bench` takes the shortest of short samples, and before this many of them had no collection in them. Now each allocation pays its share, so small objects look no faster there. Averages show it.
 
+## Taking a place in a running server
+
+January 2027. A loop that makes nothing but objects needs 2 ns (AMD 9V45) to 5 or 6 ns (Intel) to free 64 dead ones, ask for the next 64 (`group`, `next group`) and take a place (`alloc`). In `graph` it is 7 ns on that AMD and
+11 to 16 on three kinds of Intel, in `nest` 7 and 12 to 17: 7.5 to 9 and 4.4 to 7 % of a request, sampled with `BODE_JIT=ops`. A request makes 1,746 objects in `graph`, 432 in `nest`, 343 in `shop`, 207 in `notes`
+and 3,740 in `pages`; one of 11 has a block of memory of its own. The code is the same, so the rest is waiting. What a loop must have to show it:
+
+- **Much different code.** With 800 functions that take turns `alloc` rises from 1 to 2.5 ns to 4 to 9, as in the servers or more: it is called from code that is not in the cache.
+- **Other memory in between**, here and there, 3,500 lines for 800 objects. `group` rises from 2.3 to 4 ns on an AMD 7763, from 2.5 to 5 on an Intel 6975P. (That memory has to be written to once: pages that were only read are all
+  the same page of zeros, and nothing leaves the cache. One test was worthless for that reason.)
+- Blocks, maps and buffers of the dead are another 2 to 4 ns an object, 1.1 to 2.4 % of a request, in which nothing stands out.
+
+Tried and left:
+
+- **Asking for places one by one.** `group` asks for up to 128 lines at once. Instead, whoever took a place asked for the one 64 further; 2 to 10 % of these were not taken then. In a loop with 800 functions and other memory the whole
+  took 3 % less time on an Intel 6973P, and 7, 2, 1 and 0 % less on four AMD machines. But `alloc` and `group` together only fell from 7.1 to 6.5 ns there, which is 0.4 % of `graph`, and in the bare loop
+  AMD lost: 9 % on a 9V45, in each of six pairs, 1 and 2 % on two 7763 (a 9V74 won 2 %, Intel 11). `graph` and `nest` were not measured with it. Branch `wip/ask-ahead`, with the loop (`tools/bench/alloc_loop.cjs`).
+- **Large pages for the table of objects and the heap.** In a server 2 to 14 of 84 MB lie in pages of 2 MB, as `pages.blood` asks too late for what was used before. So another process merged the pages of running servers
+  (`process_madvise` with `MADV_COLLAPSE`). The first test, on four machines, gave 4 % less processor time in `graph` and `nest`. That was noise: the second, with 20 rounds instead of 12 on five machines, gave -0.4 ± 0.8 % and +1.3 ± 0.7 %, with
+  2 to 20 % more memory at most. Two copies of the same binary differed by up to 8 % in the first test and 6 in the second.
+
 ## Next
 
 - **Marking** is what is left of a pause: 0.7 ms for a small server, 1.1 ms for Express, 35 ms in the TypeScript compiler with 330,000 objects alive. Only marking in steps would change that, and it needs a write barrier.
