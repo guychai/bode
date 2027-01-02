@@ -57,4 +57,23 @@ for (const n of COUNTS) {
     return new C(z, z < 1500 ? { t: 1 } : { u: 1, t: 2 }).told;
   }, (z) => `${rare(z) ? 'TypeError' : ''}${z < 1500 ? 1 : 2}:${sum(n, z)}`);
 }
+
+// functions whose length and name come after other properties, so that they lie apart from the object, and for some are other ones
+const filled = (length) => {
+  const f = function (x, y) { return [this, x, y]; };
+  delete f.name; delete f.length;
+  for (let i = 0; i < 6; i++) f[`p${i}`] = i;
+  Object.defineProperty(f, 'name', { value: 'far', configurable: true });
+  Object.defineProperty(f, 'length', { value: length, configurable: true });
+  return f;
+};
+const withStatics = (length) => class { static a = 1; static b = 2; static c = 3; static d = 4; static e = 5; static f = 6; static name = 'far'; static length = length; };
+for (const [name, make] of [['bind, deleted and defined', filled], ['bind, static fields', withStatics]]) for (const n of COUNTS) {
+  const f = new Function('from', 'to', 'all', 'out', `'use strict'; for (let z = from; z < to; z++) { const g = all[z]; ${made(n)} const b = g.bind(null, 1); ${added(n)} out[z] = b.length + b.name + ':' + (s + z); }`);
+  const rare = (z) => z > 1500 && z % 5 === 0;
+  const usual = Array.from({ length: 30 }, () => make(3)), other = Array.from({ length: 30 }, () => make(5));
+  const all = Array.from({ length: 2000 }, (_, z) => (rare(z) ? other : usual)[z % 30]), out = all.map(() => '');
+  for (let z = 0; z < 2000; z += 50) f(z, z + 50, all, out);
+  check(name, n, 2000, (z) => out[z], (z) => `${rare(z) ? 4 : 2}bound far:${sum(n, z)}`);
+}
 console.log(programs, 'programs,', wrong, 'wrong');
