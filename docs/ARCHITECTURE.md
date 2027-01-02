@@ -197,6 +197,8 @@ then, and what is called most is inlined. Large programs spend about half their 
 minutes: seven for a bode with counters, three for what it runs, which is the programs and tools of `tests/packages`, larger ones and servers (`tools/profile/large.mjs`), the smoke tests and
 the benchmarks. Each of them counts the same, however long it runs. Otherwise the few longest loops decide what is hot, and what every program does once, being loaded, passes for cold.
 Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
+The build says how many (`stale fn(s)`): with a new profile that must be next to none. In January 2027 it was some 370 each time, among them the parser of expressions and half of the
+interpreter, as `tools/profile.sh` counted with another version of Clang than `tools/build.sh` builds with: each simplifies functions in its own way before it counts.
 Compare speeds only between builds made the same way.
 
 **Old systems.** The binary starts wherever Node's does, with glibc 2.28 and newer, whatever it was built with. A linker takes the newest version of each
@@ -2221,6 +2223,8 @@ deleted just before (`goes_often`).
 Hot code does the first of these itself, for objects of any shape (`jit_delete`, shared code from `jit_shared_take`): the last property of an ordinary object that nobody
 watches, with a plain key that is in `vm.jit.undone`. For all else it leaves to the interpreter, with nothing done, and the first `delete` of a name is always such a case, since
 only the interpreter notes names. Afterwards nothing is known of the shape of any object: it may be the same one by another name.
+A `delete` of a name that the object has not got goes to the interpreter: 52 ns, Node 8 to 33. In machine code it took 8, but no program got faster (tsc, webpack, babel and eslint stayed within 0.5 %, which is what
+two copies of one binary differ by), and a `delete` that does something took 6 % longer. So that was dropped (2027-01-01).
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
@@ -2369,8 +2373,31 @@ In a round of such a loop as little as possible may be asked anew. That the list
 loop keep it (`Jc.lasts`), and a path that knows it does not go to one that has forgotten it (`fit`). `reduce` without a value to begin with has a function of its own, `fold`: in one function for both,
 what is known of the first value (nothing) made each `a + b` in the callback a way that needs a frame, and such callbacks do not become a part of the loop. The callback may be bound, in which case its target counts, or
 native, if it only makes a value of what it is given (`map(Number)`, `filter(Boolean)`; `only_makes` has the list): `Vm.stand_callback`. Traces show such a native function, but no other that the stand-in calls.
+Typed arrays and Buffers have functions of their own for that: an element that is gone, as a callback cut the buffer, is `undefined` there and not left out,
+`map` and `filter` ask for the class of their result as the native ones do (`TypedRoom`), and `sort` halves the array as `sort_half` does, in a loop. Whoever calls them has made sure that `length` is the library's (`has_typed_length`)
+and that there are elements; all else, as the errors for what is out of bounds, is left to the native ones. BigInts and `Float16Array` go the same way, but machine code does not hold their elements.
+
 `[].map.call(list, f)` is taken as `list.map(f)`: `call` goes away first, in the interpreter (`unwrap_call`, only where `may_stand` says that it can help) as in machine code (`jit_stand_in` with `through`). In the same way
 `list.push.apply(list, other)` is `list.push(...other)` (`jit_push_by`).
+
+**Lists that change places**, as `from` and `to` in a merge sort. A round of a loop ends with what the next one may believe (`Jc.drop_all_but_places`). With more lists than registers the number of elements of one may
+have left its register, and then no end of the round fitted its beginning: the loop got no machine code at all ("could not, 14"), and a merge sort over a `Float64Array` took 1,920 ns an element instead of 92. Now that number is
+loaded again, or stays known where it is in memory.
+What `sort` with a function takes hangs on the list that it met first, probably as that decides which paths of the merge are made first. That was so before and still is: in random order, one list of 1,000 numbers
+takes 55 ns an element and another one 180. So a single list proves nothing, only the mean of many does. Means of 200 lists in random order, half of them sorted downwards, each in a process of its own (Node: 40 lists):
+
+| ns an element | before | now | Node |
+|---|---|---|---|
+| 30 numbers | 30 | 29 | |
+| 100 numbers | 49 | 66 | 48 |
+| 1,000 numbers | 91 | 104 | 91 |
+| 300 objects by a property | 124 | 93 | 68 |
+| 1,000 objects by a property | 122 | 113 | |
+
+Four rows of an earlier table looked as if it took twice as long, and are such draws: `i * 37 % 101` sorted upwards (100 numbers 39 → 84, 1,000 numbers 82 → 163), and one random list sorted downwards (100 numbers 41 → 82, 1,000 numbers
+63 → 167). Lists that are sorted, backwards or in runs take what they took.
+*Tried and left:* more versions of such loops, one for each way that the lists are known, brought the mean of 22 lists from 124 ns to 94, but cost tsc 0.2 to 0.8 % and babel 0.4 % of their time; only for loops of up to 45 instructions, babel still
+0.3 %. Real programs sort little with a function: css.mjs 10,308 elements in a second, babel 3,082, webpack 918, tsc 48. Even 104 ns more for each is 0.1 % in the first and less in all others.
 
 **Short lists joined** (`jit_join`). `join` of up to 32 texts, numbers, undefined and null values, with a text of up to `TEXT_MOST` units, is a piece of code that all share: once through the list for the strings and their lengths,
 then the memory, then the copies. It changes nothing before it is sure, so whatever else is in the list, or a missing piece of memory, leaves all to the native. An array that is being joined already is
@@ -2648,6 +2675,9 @@ the same on all machines, and so is tested everywhere. Whoever runs code they do
 
 When the region is full all code is dropped and `vm.jit.turn` goes up, which tells everybody with an address in hand. This is so with less than 1 MB left, or when a piece did not
 fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size of a piece. `BODE_JIT=small` has 2 MB only, for tests.
+
+Beside the code there are lists of exits, ways and functions, which grow in the memory of everybody else, where an allocation that fails ends the process. So where the address space is limited (`ulimit -v`), a piece
+is only made while 16 MB and what the lists may grow by are free (`jit_has_memory`). If not, all code goes, the program goes on in the interpreter, and 200 pieces later somebody asks again.
 
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
