@@ -2037,6 +2037,58 @@ priv fn Compiler.still_first(mut c: Compiler, was_first: bool, noted_nothing: bo
 /// Goes on with a part that depends on `cond`, before which nothing was noted if `nothing`.
 priv fn Compiler.goes_on(mut c: Compiler, cond: u32, nothing: bool) { if nothing && c.is_known_value(cond) { c.still_first(false, true) } }
 
+/// So many parts a template or a sum has at least if `Op.JoinParts` is to put them together, and so many it takes at most.
+const PARTS_LEAST: u32 = 4
+const PARTS_MOST: u32 = 32
+
+/// One more after `parts` of them is on the stack: how many are there now. As many as are put together at once become one.
+priv fn Compiler.part_made(mut c: Compiler, parts: u32) -> u32 {
+    if parts + 1 < PARTS_MOST { return parts + 1 }
+    let _ = c.emit(Op.JoinParts(PARTS_MOST))
+    1
+}
+
+/// Whether `e` is a text, whatever happens.
+priv fn Compiler.is_text(c: Compiler, e: u32) -> bool { c.node(c.unparen(e)) is .Str(_) | .Template { .. } }
+
+/// `a + 'b' + c + 'd' ...`: from the first operand that is a text in the program on, all there is is added to a text. So each is made one at once, and all are put together at the end.
+/// False, with nothing done, if there are too few.
+priv fn Compiler.sum_at_once(mut c: Compiler, e: u32) -> bool needs { Stack } fails { SyntaxError } {
+    let sums: Vec<u32> = []
+    let first = e
+    while c.node(first) is .Binary { op: P_PLUS, l, .. } && c.number_of(first, 6) is .None { sums.push(first); first = l }
+    let n = sums.len()
+    if n + 1 < PARTS_LEAST.to_u64() { return false }
+    // what each of them adds: the operands from the second one on
+    let more: Vec<u32> = []
+    for k in 0..n { if c.node(sums[n - 1 - k]) is .Binary { r, .. } { more.push(r) } }
+    let text: u64 = 0
+    if !c.is_text(first) {
+        while text < n && !c.is_text(more[text]) { text += 1 }
+        if text == n || c.may_leave(e, first, more[0]) { return false }
+        text += 1
+    }
+    // (operand 0 is `first`; what is before the text is one part)
+    let parts = n + 1 - text + (if text > 0 { 1 } else { 0 })
+    if c.node(c.unparen(first)) is .Str(s) && c.atom(s) == A_EMPTY { parts -= 1 }
+    for r in more { if c.node(c.unparen(r)) is .Str(s) && c.atom(s) == A_EMPTY { parts -= 1 } }
+    if parts < PARTS_LEAST.to_u64() { return false }
+    c.compile_expr(if text < 2 { first } else { sums[n + 1 - text] })?
+    if text > 0 {
+        c.set_pos(sums[n - text])
+        let _ = c.emit(Op.ToPart)
+    }
+    let made: u32 = 1
+    for k in std.num.max(text, 1)..n + 1 {
+        c.set_pos(sums[n - k])
+        c.compile_expr(more[k - 1])?
+        if !c.is_text(more[k - 1]) { let _ = c.emit(Op.ToPart) }
+        made = c.part_made(made)
+    }
+    if made > 1 { let _ = c.emit(Op.JoinParts(made)) }
+    true
+}
+
 /// A value that V8 knows while it compiles, so that it makes no code that asks for it.
 pub fn Compiler.is_known_value(c: Compiler, e: u32) -> bool {
     match c.node(c.unparen(e)) {
@@ -2087,6 +2139,11 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             // (one without parts is a text like others)
             if !nothing && exprs.len > 0 { c.mark_at(c.fns[c.f()].cur_pos) }
             c.still_first(first, nothing && bare)
+            // many parts become one text at the end, and a few one after the other: those are short often, and remembered
+            let parts = 1 + exprs.len
+            for i in 0..exprs.len { if c.node(c.item(quasis, i + 1)) is .TemplateElem { cooked: ck, .. } && c.atom(ck) != A_EMPTY { parts += 1 } }
+            let at_once = exprs.len > 1 && parts - (if bare { 1 } else { 0 }) >= PARTS_LEAST
+            parts = 1
             for i in 0..exprs.len {
                 c.compile_expr(c.item(exprs, i))?
                 c.set_pos(c.item(exprs, i))
@@ -2094,6 +2151,15 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
                 let _ = c.emit(Op.Call(0))
                 let _ = c.emit(Op.TextDone)
                 c.patch(text, c.here())
+                if at_once {
+                    parts = c.part_made(parts)
+                    if c.node(c.item(quasis, i + 1)) is .TemplateElem { cooked: ck, .. } && c.atom(ck) != A_EMPTY {
+                        let _ = c.emit(Op.Str(c.atom(ck)))
+                        parts = c.part_made(parts)
+                    }
+                    if i + 1 == exprs.len && parts > 1 { let _ = c.emit(Op.JoinParts(parts)) }
+                    continue
+                }
                 let ours = if i > 0 { SUM_OURS } else { 0 }
                 let more = if i + 1 < exprs.len { SUM_GOES_ON } else { 0 }
                 let q = c.item(quasis, i + 1)
@@ -2260,6 +2326,7 @@ priv fn Compiler.compile_operators(mut c: Compiler, e: u32) needs { Stack } fail
     let first = e
     let stays = c.onto == e
     c.onto = NONE
+    if !stays && c.sum_at_once(e)? { return }
     loop {
         match c.node(first) {
             .Binary { op, l, .. } if op != OP_PRIVATE_IN => { if c.number_of(first, 6) is .Some(_) { break }; around.push(first); first = l },
