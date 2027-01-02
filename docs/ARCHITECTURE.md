@@ -2579,6 +2579,10 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   `byteOffset` and `buffer` read from the view alone as long as no buffer lost bytes: 6.1 → 4.2 ns, but -0.1, 0 and -2 % in `pages`, which asks 7,200 times for each answer, and whatever takes bytes from a
   buffer, snapshots and the library itself would have to keep to it. What is left of `map`, `filter`, `some` and
   `forEach` on short lists is the closure, the new list and the call; of `exec`, `slice` and `substring` the text that they make.
+- *Short texts without a block of their own* (January 2027, tried): up to 16 units in a second table beside that of the strings, a row of 32 bytes for each entry. To cut 4 characters out took 13.6 ns instead of
+  23.8, 12 characters 15.9 instead of 20.3. But `notes`, which makes about 113 texts of up to 12 characters for an answer, needed 61.7 and 63.6 µs against 63.7 and 63.0, and `pages`, which makes 395, 305 and 293 against
+  298 and 294. Memory at most grew from 91 to 99 MB there and from 52 to 62 here, as new texts go round through all entries and so touch all rows. Entries that are 24 bytes larger, with the text inside, would
+  have cost webpack, prettier, babel and eslint 0.5 to 0.7 % of their memory by the census of what lives, and programs of 34 MB 1.6 %.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
