@@ -298,7 +298,8 @@ is two to four times as fast as in the list, where it follows 600 others in the 
   a function that is made each time needs its scope each time. The parser marks those that stand on a condition or behind an early end (`FuncNode.seldom`), and where there is none nothing is searched: without that mark
   1,000 functions of jest were, 93 of them for something, and it took 1.4 % longer. A function with a seldom closure in it takes 0.7 to 4.3 ns instead of 11 to 23. `tools/scopefuzz.mjs --closures` compares such functions with Node.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
-  (`keep_env`; a scope that is kept has `extensible` false).
+  (`keep_env`; a scope that is kept has `extensible` false). Whoever makes a function marks the scopes around it, `eval` and the debugger too, so all scopes around a function that runs are marked.
+  Machine code knows how many the call made itself, and marks these only (`jit_own_scopes`): it used to read the next one too, whose line is often not in the cache. `BODE_JIT=check` looks whether they are marked.
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
   from 64 units on, once `s` is itself the result of three joins (see "Strings"). Machine code remembers the joins of up to 32 units and the digits of integers until
   the next collection (`Vm.forget_joins`), and a string that was used as a key its name: so `o['k' + i]` finds the same string and the same name again. `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
@@ -2589,6 +2590,10 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   23.8, 12 characters 15.9 instead of 20.3. But `notes`, which makes about 113 texts of up to 12 characters for an answer, needed 61.7 and 63.6 µs against 63.7 and 63.0, and `pages`, which makes 395, 305 and 293 against
   298 and 294. Memory at most grew from 91 to 99 MB there and from 52 to 62 here, as new texts go round through all entries and so touch all rows. Entries that are 24 bytes larger, with the text inside, would
   have cost webpack, prettier, babel and eslint 0.5 to 0.7 % of their memory by the census of what lives, and programs of 34 MB 1.6 %.
+- *Not making functions that only a built-in one calls* (`list.some((x) => …)`; January 2027, counted with the JIT off and sampled by instruction). Functions and scopes for a request: `graph` 500 and 267,
+  `nest` 114 and 106, `pages` 109 and 46, `shop` 73 and 69, `passage` 62 and 61, `chat` 50 and 73, `notes` 46 and 34, `stock` 29 and 23, `accounts` 22 and 16; tsc makes 1.15 million functions in all. To make them
+  takes 4.3 % of the time in `graph`, 3.6 in `nest`, 2.6 in `notes`, 2.3 in `shop` and 0.5 in `pages`, and about three quarters of that is taking the place of an object. Only a quarter of the functions in `graph`
+  and a third in `nest` are handed to a built-in function or called at once, `then` and what keeps them included: at most 1.9 and 1.4 %, if their scopes went too.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
