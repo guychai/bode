@@ -59,7 +59,7 @@ priv fn Vm.collection(mut vm: Vm) needs { Io } {
     if vm.heap.exact || vm.tidy.wanted { vm.fresh.clear() }
     let before: Vec<u64> = if vm.heap.yields { vm.heap.marks.clone() } else { [] }
     vm.heap_begin()
-    let texts = vm.strs.len() - vm.free_strs.len()
+    let texts = vm.strs_in_use()
     if vm.tidy.mixed { vm.tidy.always = !vm.tidy.always }
     // (one at rest could not stop while it goes through many names)
     vm.tidy.on = vm.tidy_due() && !(vm.heap.yields && texts > REST_TEXTS)
@@ -146,8 +146,13 @@ priv fn Vm.collection(mut vm: Vm) needs { Io } {
     vm.pace(step)
     if vm.heap_limit > 0 || vm.pages.limit != NO_LIMIT {
         // strings are counted while they are swept. Before that this is the most that they can be: long ones count as many allocations
-        let used = live * OBJ_BYTES + extra + vm.map_bytes() + vm.bigints.bytes + vm.strs.len() * 48 + vm.heap.text_bytes + since * 256 + vm.tidy.code_live + vm.tidy.code_new
-        if used > std.num.min(if vm.heap_limit > 0 { vm.heap_limit } else { NO_LIMIT }, vm.pages.limit) / 2 { vm.sweep_texts(ALL_TEXTS); used = vm.heap_used_with(extra) }
+        let known = live * OBJ_BYTES + extra + vm.bigints.bytes + vm.strs.len() * 48 + vm.heap.text_bytes + since * 256 + vm.tidy.code_live + vm.tidy.code_new
+        let half = std.num.min(if vm.heap_limit > 0 { vm.heap_limit } else { NO_LIMIT }, vm.pages.limit) / 2
+        // the same goes for what maps have: to look at each of them each time costs much where there were many once, and is for nothing far from the limit
+        vm.heap.maps_most += since * 256
+        if known + vm.heap.maps_most > half { vm.heap.maps_most = vm.map_bytes() }
+        let used = known + vm.heap.maps_most
+        if used > half { vm.sweep_texts(ALL_TEXTS); used = vm.heap_used_with(extra) }
         if vm.heap_limit > 0 { vm.pace_to_limit(used, live) }
         if vm.pages.limit != NO_LIMIT { vm.pace_to_memory(used, live) }
         // what new WeakRefs keep is not worth running out of memory for, and the next one lets go of it
@@ -206,7 +211,10 @@ priv fn Vm.longer_step(mut vm: Vm, step: u64, live: u64, made: u64, texts: u64, 
     vm.heap.took = took
     vm.heap.ended = std.perf.now_ns()
     // (a heap that was copied into another thread brings a time of the first one along)
-    if vm.heap.exact || last == 0 || last > began || took * COSTS_MUCH < began - last || made == 0 || since <= made { return step }
+    if vm.heap.exact || last == 0 || last > began || made == 0 || since <= made { return step }
+    // (what it would cost with the short step counts: else a long one, after which it costs little, would be followed by a short one, in which all places that only the long
+    // one needs are freed at the stops, each time anew)
+    if took * COSTS_MUCH < (began - last) * step / std.num.max(step, since) { return step }
     // (what is no object counts as a string)
     let others = since - made
     let objs = (vm.places() - live) * since / made
@@ -323,16 +331,20 @@ priv fn Vm.text_bytes(vm: Vm) -> u64 {
     units * 2
 }
 
+/// Strings that live, and dead ones that were not swept yet.
+@inline
+priv fn Vm.strs_in_use(vm: Vm) -> u64 { vm.strs.len() - vm.free_strs.len() - vm.texts_resting() }
+
 /// The part of the bytes in use that is known without looking at every object and text.
 pub fn Vm.heap_used_quickly(vm: Vm) -> u64 {
-    vm.objects_in_use() * OBJ_BYTES + (vm.strs.len() - vm.free_strs.len()) * 48 + vm.bigints.bytes + vm.tidy.code_live + vm.tidy.code_new
+    vm.objects_in_use() * OBJ_BYTES + vm.strs_in_use() * 48 + vm.bigints.bytes + vm.tidy.code_live + vm.tidy.code_new
 }
 
 /// `heap_used` for programs that ask all the time, such as pools of workers after each task. What takes long to count is counted again after a collection, and when
 /// a sixteenth as much was allocated as there is to look at: a program pays for it no more than for what it allocates.
 pub fn Vm.heap_used_about(mut vm: Vm) -> u64 {
     let was = vm.heap.sized
-    let (objs, strs) = (vm.objects_in_use(), vm.strs.len() - vm.free_strs.len())
+    let (objs, strs) = (vm.objects_in_use(), vm.strs_in_use())
     let since = if vm.allocs < was.allocs { NO_LIMIT } else { std.num.max(vm.allocs - was.allocs, objs - std.num.min(objs, was.objs) + strs - std.num.min(strs, was.strs)) }
     if vm.heap.rounds + 1 != was.rounds || since > (vm.objs.len() + vm.strs.len()) / 16 {
         let bytes = vm.text_bytes() + vm.map_bytes()

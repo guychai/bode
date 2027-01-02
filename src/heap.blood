@@ -64,6 +64,15 @@ pub struct Heap {
     text_need: u64 = 1024
     text_had: u64 = 0
     text_len: u64 = 0
+    /// Rows of TEXT_ROW places of strings that are all free and that nobody needs for now, how many there are, and how many places more may become such in this round.
+    text_rests: Vec<bool> = []
+    text_resting: u64 = 0
+    text_spare: u64 = 0
+    /// How many places were found since the last collection, and how long the table was then.
+    text_found: u64 = 0
+    text_was: u64 = 0
+    /// The most that the entries of maps can have: what they had when that was counted last, and 256 bytes for each allocation since. At first that is not known.
+    maps_most: u64 = 0xFFFFFFFFFFFF
     /// A byte for each string, 1 if the last collection found it. They lie beside the strings, so that marking one that lives need not fetch it.
     /// Those of strings that were swept mean nothing any more.
     text_marks: Vec<u64> = []
@@ -603,6 +612,12 @@ pub fn Vm.heap_paced(mut vm: Vm, places: u64) needs { Io } {
 /// After marking: strings without a mark are dead, atoms only in a tidy collection. The list of free places is empty until some were swept, so that no
 /// new string gets a place that is still to be looked at.
 pub fn Vm.sweep_texts_begin(mut vm: Vm) {
+    // what is left beyond as many as were taken was not needed for two rounds
+    let left = vm.free_strs.len()
+    let taken = vm.heap.text_found.saturating_sub(left) + vm.strs.len().saturating_sub(vm.heap.text_was)
+    vm.heap.text_spare = left.saturating_sub(taken)
+    vm.heap.text_found = 0
+    vm.heap.text_was = vm.strs.len()
     vm.free_strs.clear()
     vm.fit_texts()
     vm.heap.text_at = 0
@@ -620,6 +635,8 @@ pub fn Vm.sweep_texts_begin(mut vm: Vm) {
 const FIND_MOST: u64 = 0x10000
 /// Steps in which they are.
 const FIND_ROW: u64 = 256
+/// So many places rest together.
+const TEXT_ROW: u64 = 256
 pub const ALL_TEXTS: u64 = 0xFFFFFFFFFFFFFFFF
 
 /// At a stop: sweeps at the end of the table until there are numbers for as many strings as were made between the last two stops, and some more. Where many live there are
@@ -631,8 +648,9 @@ priv fn Vm.find_texts(mut vm: Vm) needs { Io } {
     while vm.free_strs.len() < vm.heap.text_need && vm.heap.text_end > least {
         let end = vm.heap.text_end
         vm.heap.text_end = std.num.max(end.saturating_sub(FIND_ROW), least)
-        vm.sweep_row(vm.heap.text_end, end)
+        vm.sweep_row(vm.heap.text_end, end, false)
     }
+    while vm.free_strs.len() < vm.heap.text_need && vm.wake_row() {}
     vm.texts_ready()
 }
 
@@ -640,7 +658,32 @@ priv fn Vm.find_texts(mut vm: Vm) needs { Io } {
 priv fn Vm.texts_ready(mut vm: Vm) {
     vm.heap.text_had = vm.free_strs.len()
     vm.heap.text_len = vm.strs.len()
-    vm.jit.words[WORDS_SHUT] = if vm.heap.text_at < vm.heap.text_end { 1 } else { 0 }
+    vm.jit.words[WORDS_SHUT] = if vm.heap.text_at < vm.heap.text_end || vm.heap.text_resting > 0 { 1 } else { 0 }
+}
+
+/// Whether places `row * TEXT_ROW` and the ones after it rest: they are free, but not in the list of those, and no sweep looks at them.
+@inline
+priv fn Vm.row_rests(vm: Vm, row: u64) -> bool { row < vm.heap.text_rests.len() && vm.heap.text_rests[row] }
+
+/// How many places rest.
+@inline
+pub fn Vm.texts_resting(vm: Vm) -> u64 { vm.heap.text_resting * TEXT_ROW }
+
+/// Adds the places of a row that rests to the free ones. False if there is none, or only some that the sweep has not passed: it would take new strings there for dead ones.
+priv fn Vm.wake_row(mut vm: Vm) -> bool {
+    if vm.heap.text_resting == 0 { return false }
+    for k in 0..vm.heap.text_rests.len() {
+        let row = vm.heap.text_rests.len() - 1 - k
+        if !vm.heap.text_rests[row] { continue }
+        let from = row * TEXT_ROW
+        if vm.heap.text_at < vm.heap.text_end && from < vm.heap.text_end && from + TEXT_ROW > vm.heap.text_at { continue }
+        vm.heap.text_rests[row] = false
+        vm.heap.text_resting -= 1
+        for i in from..from + TEXT_ROW { vm.free_strs.push(i.to_u32()) }
+        vm.heap.text_found += TEXT_ROW
+        return true
+    }
+    false
 }
 
 /// There is no number for a new string, but strings that were not swept yet: looks for some. If `FIND_MOST` have none the table does grow until the next stop, so that nobody waits for a large one.
@@ -651,8 +694,10 @@ pub fn Vm.text_places(mut vm: Vm) {
     while vm.free_strs.len() == 0 && vm.heap.text_end > least {
         let end = vm.heap.text_end
         vm.heap.text_end = std.num.max(end.saturating_sub(FIND_ROW), least)
-        for i in vm.heap.text_end..end { vm.sweep_str(i) }
+        for i in vm.heap.text_end..end { if !vm.row_rests(i / TEXT_ROW) { vm.sweep_str(i) } }
+        vm.heap.text_found += vm.free_strs.len()
     }
+    if vm.free_strs.len() == 0 { let _ = vm.wake_row() }
     vm.heap.text_had += vm.free_strs.len()
     if vm.free_strs.len() == 0 { vm.jit.words[WORDS_SHUT] = 0 }
 }
@@ -663,21 +708,45 @@ pub fn Vm.sweep_texts(mut vm: Vm, n: u64) needs { Io } {
     let to = from + std.num.min(n, vm.heap.text_end - from)
     if from == to { return }
     vm.heap.text_at = to
-    vm.sweep_row(from, to)
+    vm.sweep_row(from, to, true)
 }
 
-/// Sweeps these strings.
-priv fn Vm.sweep_row(mut vm: Vm, from: u64, to: u64) needs { Io } {
+/// Sweeps these strings, except for places that rest. In a program whose table was long once, each collection would else look at all its places again, of which it needs few. `may_rest`: rows
+/// without a string are left to rest as long as there are places enough.
+priv fn Vm.sweep_row(mut vm: Vm, from: u64, to: u64, may_rest: bool) needs { Io } {
+    let at = from
+    while at < to {
+        let row = at / TEXT_ROW
+        let next = (row + 1) * TEXT_ROW
+        if vm.row_rests(row) { at = next; continue }
+        let had = vm.free_strs.len()
+        let end = std.num.min(next, to)
+        let try_rest = may_rest && vm.heap.text_spare >= TEXT_ROW
+        // (all at once up to the next ones that rest)
+        if !try_rest { while end < to && !vm.row_rests(end / TEXT_ROW) { end = std.num.min(end + TEXT_ROW, to) } }
+        vm.sweep_some(at, end)
+        if try_rest && end - at == TEXT_ROW && vm.free_strs.len() - had == TEXT_ROW {
+            vm.free_strs.truncate(had)
+            while vm.heap.text_rests.len() <= row { vm.heap.text_rests.push(false) }
+            vm.heap.text_rests[row] = true
+            vm.heap.text_resting += 1
+            vm.heap.text_spare -= TEXT_ROW
+        } else { vm.heap.text_found += vm.free_strs.len() - had }
+        at = end
+    }
+    if vm.heap.text_at == vm.heap.text_end { vm.texts_swept() }
+}
+
+priv fn Vm.sweep_some(mut vm: Vm, from: u64, to: u64) needs { Io } {
     let all = vm.jit_sweep_texts(from, to)
     if !all { for i in from..to { vm.sweep_str(i) } }
     // (machine code lets names live)
     if all && vm.tidy.on { for i in from..to { if vm.strs[i].atom && !vm.text_marked(i.to_u32()) { vm.sweep_str(i) } } }
-    if vm.heap.text_at == vm.heap.text_end { vm.texts_swept() }
 }
 
 /// All strings are swept: now it is known how much of the buffers is in use.
 priv fn Vm.texts_swept(mut vm: Vm) needs { Io } {
-    vm.jit.words[WORDS_SHUT] = 0
+    vm.jit.words[WORDS_SHUT] = if vm.heap.text_resting > 0 { 1 } else { 0 }
     let units = vm.heap.text_sum
     for (b, had) in vm.heap.bufs {
         let i = b.to_u64()
@@ -931,7 +1000,7 @@ pub fn Vm.gc_clock(vm: Vm) -> u64 needs { Io } {
 /// `at`: when marking, objects, strings, the rest and the choice of the next time began, and when all was over.
 pub fn Vm.gc_says(mut vm: Vm, at: [u64; 6], live: u64, tidy: bool) needs { Io } {
     if !vm.heap.log { return }
-    write_stderr("gc: ${at[5] - at[0]} us: marks ${at[1] - at[0]}, objects ${at[2] - at[1]}, strings ${at[3] - at[2]}, rest ${at[4] - at[3]}, pace ${at[5] - at[4]}; stops before ${vm.heap.stops}, longest ${vm.heap.longest}; $live of ${vm.objs.len()} objects live${if tidy { ", tidy" } else { "" }}\n")
+    write_stderr("gc: ${at[5] - at[0]} us: marks ${at[1] - at[0]}, objects ${at[2] - at[1]}, strings ${at[3] - at[2]}, rest ${at[4] - at[3]}, pace ${at[5] - at[4]}; stops before ${vm.heap.stops}, longest ${vm.heap.longest}; ${vm.heap.since} allocations; $live of ${vm.objs.len()} objects live${if tidy { ", tidy" } else { "" }}\n")
     vm.heap.stops = 0
     vm.heap.longest = 0
 }
