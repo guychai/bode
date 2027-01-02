@@ -1,0 +1,99 @@
+/// Counts what functions are made, and what becomes of them: for a question, never for main. BODE_TALLY=1 with BODE_JIT=off, as only the interpreter counts.
+/// A call of any built-in function with the text "tally:zero" begins anew.
+namespace bode
+
+const RECENT: u64 = 32
+
+pub struct Tally {
+    on: bool = false
+    scopes: u64 = 0
+    calls: u64 = 0
+    sizes: Vec<u64> = Vec.filled(16, 0u64)
+    /// The functions made last, and their places in the code.
+    fresh: Vec<u32> = Vec.filled(RECENT, NONE)
+    sites: Vec<u64> = Vec.filled(RECENT, 0u64)
+    at: u64 = 0
+    /// By place, whether there is a scope of this call: how many.
+    made: Map<u64, u64> = Map.new()
+    /// By place and built-in function: how many were handed to it at once.
+    used: Map<u64, u64> = Map.new()
+    protos: Map<u64, u64> = Map.new()
+}
+
+/// To JavaScript code, called itself, what is no built-in function but is called with `new`.
+const TO_CODE: u64 = 60000
+const CALLED: u64 = 60001
+const TO_NEW: u64 = 60002
+
+pub fn Vm.tally_closure(mut vm: Vm, fi: u64, pc: u64, p: u32, o: u32) {
+    let func = vm.frames[fi].func
+    let around = match func { .Obj(f) => match vm.objs[f.to_u64()].kind { .Closure { env, .. } => env, _ => NONE }, _ => NONE }
+    let site = vm.protos[vm.frames[fi].proto.to_u64()].code_at.to_u64() + pc
+    let key = site * 4 + (if vm.frames[fi].env != around { 1u64 } else { 0u64 }) + (if vm.protos[p.to_u64()].kind == FK_ARROW { 2u64 } else { 0u64 })
+    vm.tally.made.insert(key, (vm.tally.made.lookup(key) ?? 0u64) + 1)
+    vm.tally.protos.insert(site, p.to_u64())
+    vm.tally.fresh[vm.tally.at % RECENT] = o
+    vm.tally.sites[vm.tally.at % RECENT] = key
+    vm.tally.at += 1
+}
+
+priv fn Vm.tally_use(mut vm: Vm, v: Value, how: u64) {
+    let .Obj(o) = v else { return }
+    for i in 0..RECENT {
+        if vm.tally.fresh[i] != o { continue }
+        vm.tally.fresh[i] = NONE
+        let key = (vm.tally.sites[i] << 20) | how
+        vm.tally.used.insert(key, (vm.tally.used.lookup(key) ?? 0u64) + 1)
+        return
+    }
+}
+
+pub fn Vm.tally_call(mut vm: Vm, base: u64, argc: u64, news: bool) needs { Io } {
+    vm.tally.calls += 1
+    let native = vm.builtin_id(vm.stack[base])
+    let is_native = vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { .. }
+    if is_native && argc > 0 && vm.stack[base + 2] is .Str(s) && vm.str_len(s) == 10 && vm.str_to_utf8(s) == "tally:zero" {
+        vm.tally.made = Map.new()
+        vm.tally.used = Map.new()
+        vm.tally.scopes = 0
+        vm.tally.calls = 0
+        vm.tally.sizes = Vec.filled(16, 0u64)
+    }
+    if is_native && argc > 0 && vm.stack[base + 2] is .Str(s) && vm.str_len(s) == 10 && vm.str_to_utf8(s) == "tally:tell" { vm.tally_report() }
+    vm.tally_use(vm.stack[base], CALLED)
+    if is_native { vm.tally_use(vm.stack[base + 1], CALLED) }
+    for i in 0..argc { vm.tally_use(vm.stack[base + 2 + i], if is_native { native.to_u64() } else if news { TO_NEW } else { TO_CODE }) }
+}
+
+pub fn Vm.tally_report(mut vm: Vm) needs { Io } {
+    if !vm.tally.on { return }
+    let sizes = ""
+    for n in vm.tally.sizes { sizes = "$sizes $n" }
+    vm.write_err("Y total ${vm.tally.scopes} ${vm.tally.calls}$sizes\n")
+    let keys: Vec<(u64, u64)> = []
+    vm.tally.made.for_each { k, v => keys.push((k, v)) }
+    for (k, n) in keys {
+        let site = k / 4
+        let p = vm.tally.protos.lookup(site) ?? 0u64
+        for q in 0..vm.protos.len() {
+            let at = vm.protos[q].code_at
+            if at == NOT_COMPILED || site < at.to_u64() || site >= at.to_u64() + vm.protos[q].pos.len() { continue }
+            let script = vm.protos[q].script.to_u64()
+            vm.write_err("Y made $k $n ${if vm.scripts[script].library { "lib" } else { "own" }} ${vm.str_to_utf8(vm.protos[q].name)}>${vm.str_to_utf8(vm.protos[p].name)}#$p ${vm.scripts[script].name}\n")
+            break
+        }
+    }
+    let uses: Vec<(u64, u64)> = []
+    vm.tally.used.for_each { k, v => uses.push((k, v)) }
+    let told: Set<u64> = Set.new()
+    for (k, n) in uses { vm.write_err("Y used ${k >> 20} ${k & 0xFFFFF} $n\n"); let _ = told.insert(k & 0xFFFFF) }
+    for o in 0..vm.objs.len() {
+        if !vm.in_use(o) { continue }
+        let Kind.Native { id, .. } = vm.objs[o].kind else { continue }
+        if !told.contains(id.to_u64()) { continue }
+        let _ = told.remove(id.to_u64())
+        let i = vm.find_prop(o.to_u32(), .Atom(A_NAME))
+        if i == NONE { continue }
+        if vm.prop_value(o, i.to_u64()) is .Str(s) { vm.write_err("Y name $id ${vm.str_to_utf8(s)}\n") }
+    }
+}
