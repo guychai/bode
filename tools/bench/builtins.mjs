@@ -9,7 +9,7 @@
 // --save    writes the medians, --with reads such files instead of measuring (those of several shards)
 // --calls   a folder in which programs have noted what they call. Then the list is in the order of what is lost: the calls times the difference. For such a folder:
 //             node tools/bench/programs.mjs --rounds 1 --bin node,COUNT_CALLS=$DIR,NODE_OPTIONS=--require=$PWD/tools/bench/builtins_count.cjs        (or apps.mjs, for servers)
-//           Calls of forms that are not in the list count as the form of that function that is most like them.
+//           Of forms that cannot be told apart the first has all calls, and forms that are not in the list count as the one of that function that is most like them.
 //
 // Each form stands in a loop of its own with arguments that change, and its result is kept, so that neither engine can leave it out. Still Node does part of the work only once for short functions, and what
 // is there 0.5 ns says only "nearly nothing": look at the difference in ns, not only at the factor.
@@ -48,22 +48,20 @@ if (o.calls) {
   for (const row of rows) {
     const key = keys(() => one(row.way)(3)).find((k) => k.startsWith(`${row.name}|`));
     if (key === undefined) continue;
-    byKey.set(key, [...byKey.get(key) ?? [], row]);
+    if (!byKey.has(key)) byKey.set(key, row);
     byName.set(row.name, [...byName.get(row.name) ?? [], [Number(key.slice(key.indexOf('|') + 1)), row]]);
   }
   for (const f of fs.readdirSync(o.calls)) {
     const { what, asked, warm, sums } = JSON.parse(fs.readFileSync(path.join(o.calls, f), 'utf8'));
-    for (const [key, [n]] of Object.entries(sums)) {
-      const name = key.slice(0, key.indexOf('|')), at = Number(key.slice(key.indexOf('|') + 1)), calls = warm ? (n - (warm[key]?.[0] ?? 0)) / Math.max(1, asked - 2000) : n;
+    for (const [key, n] of Object.entries(sums)) {
+      const name = key.slice(0, key.indexOf('|')), at = Number(key.slice(key.indexOf('|') + 1)), calls = warm ? (n - (warm[key] ?? 0)) / Math.max(1, asked - 2000) : n;
       // as many arguments are more alike than the same types are
-      const like = byKey.get(key) ?? byName.get(name)?.toSorted(([a], [b]) => Math.abs(a - at) - Math.abs(b - at)).slice(0, 1).map(([, row]) => row);
-      if (like === undefined) { missing.set(name, (missing.get(name) ?? 0) + n); continue; }
-      for (const row of like) {
-        const some = calls / like.length, lost = some * (row.l[0] - row.l.at(-1)) / 1e3;
-        row.calls += some;
-        row.lost += lost;
-        if (lost > row.most) { row.most = lost; row.where = `${lost.toFixed(lost < 10 ? 2 : 0)} us ${warm ? 'of a request' : 'in'} ${what}`.slice(0, 50); }
-      }
+      const row = byKey.get(key) ?? byName.get(name)?.toSorted(([a], [b]) => Math.abs(a - at) - Math.abs(b - at))[0][1];
+      if (row === undefined) { missing.set(name, (missing.get(name) ?? 0) + n); continue; }
+      const lost = calls * (row.l[0] - row.l.at(-1)) / 1e3;
+      row.calls += calls;
+      row.lost += lost;
+      if (lost > row.most) { row.most = lost; row.where = `${lost.toFixed(lost < 10 ? 2 : 0)} us ${warm ? 'of a request' : 'in'} ${what}`.slice(0, 50); }
     }
   }
   const rest = [...missing].sort((a, b) => b[1] - a[1]).slice(0, 12);
