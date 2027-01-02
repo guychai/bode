@@ -25,6 +25,8 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
 }
 if (bins.length === 0) bins.push(path.join(ROOT, 'bode'), 'node');
 
+/** How far two keys of builtins_count.cjs are from each other: most by the number of arguments, then the receiver, then the types. */
+const unlike = (a, b) => 1e4 * Math.abs(Math.floor(a / 720) - Math.floor(b / 720)) + 100 * Math.abs(a % 5 - b % 5) + (Math.floor(a / 60) === Math.floor(b / 60) ? 0 : 10) + (Math.floor(a / 5) % 12 === Math.floor(b / 5) % 12 ? 0 : 1);
 const median = (l) => l.toSorted((a, b) => a - b)[l.length >> 1];
 let times = {};
 if (saved.length > 0) for (const f of saved) Object.assign(times, JSON.parse(fs.readFileSync(f, 'utf8')));
@@ -56,7 +58,7 @@ if (o.calls) {
     for (const [key, n] of Object.entries(sums)) {
       const name = key.slice(0, key.indexOf('|')), at = Number(key.slice(key.indexOf('|') + 1)), calls = warm ? (n - (warm[key] ?? 0)) / Math.max(1, asked - 2000) : n;
       // as many arguments are more alike than the same types are
-      const row = byKey.get(key) ?? byName.get(name)?.toSorted(([a], [b]) => Math.abs(a - at) - Math.abs(b - at))[0][1];
+      const row = byKey.get(key) ?? byName.get(name)?.toSorted(([a], [b]) => unlike(a, at) - unlike(b, at))[0][1];
       if (row === undefined) { missing.set(name, (missing.get(name) ?? 0) + n); continue; }
       const lost = calls * (row.l[0] - row.l.at(-1)) / 1e3;
       row.calls += calls;
