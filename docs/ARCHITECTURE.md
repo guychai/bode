@@ -2592,8 +2592,8 @@ takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_
   have cost webpack, prettier, babel and eslint 0.5 to 0.7 % of their memory by the census of what lives, and programs of 34 MB 1.6 %.
 - *Not making functions that only a built-in one calls* (`list.some((x) => …)`; January 2027, counted with the JIT off and sampled by instruction). Functions and scopes for a request: `graph` 500 and 267,
   `nest` 114 and 106, `pages` 109 and 46, `shop` 73 and 69, `passage` 62 and 61, `chat` 50 and 73, `notes` 46 and 34, `stock` 29 and 23, `accounts` 22 and 16; tsc makes 1.15 million functions in all. To make them
-  takes 4.3 % of the time in `graph`, 3.6 in `nest`, 2.6 in `notes`, 2.3 in `shop` and 0.5 in `pages`, and about three quarters of that is taking the place of an object. Only a quarter of the functions in `graph`
-  and a third in `nest` are handed to a built-in function or called at once, `then` and what keeps them included: at most 1.9 and 1.4 %, if their scopes went too.
+  takes 4 to 6 % of the time in `graph`, about 4 in `nest`, 2 to 2.6 in `notes`, 2 in `shop` and 0.5 in `pages`, on three machines, and 60 to 75 % of that is taking the place of an object. A quarter of the
+  functions in `graph` and a third in `nest` are handed to a built-in function or called at once: at most 1.4 to 1.9 % in both, if their scopes went too, and below 1.5 without `then`, which keeps them.
 - *A shorter way to native functions*, and *one call for many jobs of the thread pool*: at most 0.25 % of the time, and slower where files are served. Both are in `docs/LARGE.md` too.
 
 **Taking a register.** `take` and `take_x` give a free register, and if there is none, one whose value they put away first. What was read from the compiler's state before (where a value is, which
