@@ -22,11 +22,16 @@ const REMEMBERED_MOST: u64 = 32
 /// fraction, which no integer of 53 bits has, and the string. The last one wins.
 const JOINS: u64 = 512
 const NO_JOIN: u64 = 0x7FFFFFFFFFFFFFFF
+/// Behind these tables there is another one, of texts of 3 to `PARTS_KNOWN` parts that were put together at once (`Vm.jit_shared_join_parts`): a place has the
+/// numbers of the parts, with -1 for each that is not there, and the string.
+const PARTS_KNOWN: u64 = 6
+const PART_BITS: u64 = 8
 
 /// Empties the tables: a collection may free the strings. Their memory stays where it is, as machine code knows the address.
 pub fn Vm.forget_joins(mut vm: Vm) {
-    if vm.jit.joins.len() == 0 { vm.jit.joins = Vec.filled(JOINS * 6, NO_JOIN); return }
+    if vm.jit.joins.len() == 0 { vm.jit.joins = Vec.filled(JOINS * 6 + (4 << PART_BITS), NO_JOIN); return }
     for i in 0..JOINS * 3 { vm.jit.joins[i * 2] = NO_JOIN }
+    for i in 0u64..1 << PART_BITS { vm.jit.joins[JOINS * 6 + i * 4] = NO_JOIN }
 }
 
 /// Where `join_place` finds what is known of `key`.
@@ -96,7 +101,7 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit.join = a.here()
         vm.jit_shared_join(mut a, make)
         vm.jit.join_parts = a.here()
-        vm.jit_shared_join_parts(mut a, make)
+        vm.jit_shared_join_parts(mut a, make, joins + JOINS * 48)
         vm.jit.fixed = a.here()
         jit_shared_fixed(mut a, make)
         vm.jit.digits_by = a.here()
@@ -2176,7 +2181,9 @@ priv fn Vm.jit_shared_join(vm: Vm, mut a: Asm, make: u64) {
 }
 
 /// The rcx strings whose numbers are at rdx, two at least, as one text: its number in rax, or -1 if the interpreter has to do it this time. Changes only rax, rcx, rdx and xmm0.
-priv fn Vm.jit_shared_join_parts(vm: Vm, mut a: Asm, make: u64) {
+///
+/// (If their number is odd, there has to be room for one more behind them.)
+priv fn Vm.jit_shared_join_parts(vm: Vm, mut a: Asm, make: u64, table: u64) {
     let l = vm.jit.layout
     let ways = vm.jit.concat_ways
     let (next, copy, pairs, more, last, done, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
@@ -2196,14 +2203,61 @@ priv fn Vm.jit_shared_join_parts(vm: Vm, mut a: Asm, make: u64) {
     a.add_i(R9, 1)
     a.cmp(R9, R8)
     a.jcc(CC_B, next)
-    // short ones may be keys, which are remembered, and long ones become links or get longer where they are
-    a.lea(RCX, mem(R10, -(REMEMBERED_MOST.to_i32() + 1)))
-    a.cmp_i(RCX, (LINK_FROM - REMEMBERED_MOST - 1).to_i32())
+    // long ones become links or get longer where they are
+    a.lea(RCX, mem(R10, -1))
+    a.cmp_i(RCX, (LINK_FROM - 1).to_i32())
     a.jcc(CC_AE, pairs)
+    // rcx: the place of a short one, which may be a key, or 0
+    let (at_once, known, even, three, lost) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.imm(RCX, 0)
+    a.cmp_i(R10, REMEMBERED_MOST.to_i32())
+    a.jcc(CC_A, at_once)
+    a.cmp_i(R8, 2)
+    a.jcc(CC_E, pairs)
+    a.cmp_i(R8, PARTS_KNOWN.to_i32())
+    a.jcc(CC_A, at_once)
+    a.mov(RAX, R8)
+    a.and_i(RAX, 1)
+    a.jcc(CC_E, even)
+    a.store32_i(mem_x(RBX, R8, 2, 0), -1)
+    a.bind(even)
+    a.load64(RSI, mem(RBX, 0))
+    a.load64(RDI, mem(RBX, 8))
+    a.imm(R9, -1)
+    a.cmp_i(R8, 4)
+    a.jcc(CC_BE, three)
+    a.load64(R9, mem(RBX, 16))
+    a.bind(three)
+    a.imm(RAX, 0x9E3779B97F4A7C15u64.cast_signed())
+    a.mov(RCX, RSI)
+    for r in [RDI, R9] { a.imul(RCX, RAX); a.mov(RDX, RCX); a.shr_i(RDX, 32); a.add(RCX, RDX); a.add(RCX, r) }
+    a.imul(RCX, RAX)
+    a.shr_i(RCX, (64 - PART_BITS).to_u8())
+    a.shl_i(RCX, 5)
+    a.imm(RAX, table.cast_signed())
+    a.add(RCX, RAX)
+    a.cmp_m(RSI, mem(RCX, 0))
+    a.jcc(CC_NE, lost)
+    a.cmp_m(RDI, mem(RCX, 8))
+    a.jcc(CC_NE, lost)
+    a.cmp_m(R9, mem(RCX, 16))
+    a.jcc(CC_E, known)
+    a.bind(lost)
+    a.store64(mem(RCX, 0), RSI)
+    a.store64(mem(RCX, 8), RDI)
+    a.store64(mem(RCX, 16), R9)
+    a.bind(at_once)
+    a.push(RCX)
     a.mov(RDX, R10)
     a.call_to(make)
+    a.pop(RCX)
+    let (noted, failed) = (a.label(), a.label())
     a.cmp32_i(RAX, -1)
-    a.jcc(CC_E, out)
+    a.jcc(CC_E, failed)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, noted)
+    a.store32(mem(RCX, 24), RAX)
+    a.bind(noted)
     a.store32_i(last_join(), -1)
     a.mov32(R10, RAX)
     a.imm(R9, 0)
@@ -2217,6 +2271,15 @@ priv fn Vm.jit_shared_join_parts(vm: Vm, mut a: Asm, make: u64) {
     a.imul_i(RCX, RAX, l.str_size.to_i32())
     a.add_m(RCX, mem(R15, l.v_strs))
     a.store32_i(mem(RCX, l.s_next.to_i32()), WAS_JOINED.to_i32())
+    a.jmp(out)
+    a.bind(known)
+    a.load32(RAX, mem(RCX, 24))
+    a.jmp(out)
+    a.bind(failed)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, out)
+    // (the place was written already)
+    a.store64_i(mem(RCX, 0), -1)
     a.jmp(out)
     a.bind(pairs)
     a.load32(RAX, mem(RBX, 0))
